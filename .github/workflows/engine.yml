@@ -153,7 +153,14 @@ jobs:
       - name: Test
         env:
           RUST_MIN_STACK: "16777216"
-        run: bash ../../script/engine-test-shard.sh "${{ matrix.shard }}" "${{ matrix.shards }}"
+          # Self-hosted runners carry the operator's real miao config. A
+          # default model route that is valid on that machine is not a fixture
+          # route, and tests/stdio starts the engine as a child that would read
+          # it. Keep the suite hermetic: an empty config directory per run.
+          MIAO_CONFIG_DIR: ${{ runner.temp }}/miao-test-config
+        run: |
+          mkdir -p "$MIAO_CONFIG_DIR"
+          bash ../../script/engine-test-shard.sh "${{ matrix.shard }}" "${{ matrix.shards }}"
 
       - name: Verify accuracy checks detect injected faults
         if: matrix.os == 'ubuntu-24.04'
