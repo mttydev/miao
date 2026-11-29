@@ -142,19 +142,18 @@ async fn boundary(store: &Store, child: &str) -> Value {
 }
 
 /// The last user prompt of a request, the branch selector every scripted
-/// provider below relies on.
+/// provider below relies on. The engine appends request-only guidance
+/// (`<system-reminder>`) to the newest message after three silent tool
+/// batches, so a reminder is skipped: it must not select a branch.
 fn last_user(request: &ModelRequest) -> String {
     request
         .messages
         .iter()
         .rev()
         .filter(|message| message.role == "user")
-        .find_map(|message| {
-            message
-                .content
-                .as_array()
-                .and_then(|parts| parts.iter().find_map(|part| part["text"].as_str()))
-        })
+        .flat_map(|message| message.content.as_array().into_iter().flatten())
+        .filter_map(|part| part["text"].as_str())
+        .find(|text| !text.starts_with("<system-reminder>"))
         .unwrap_or("")
         .to_string()
 }
