@@ -137,6 +137,7 @@ impl Shell {
                 usage: None,
                 usage_hourly: None,
                 quota: None,
+                provider: None,
                 goal: None,
                 plan: None,
                 todos: Vec::new(),
@@ -850,6 +851,7 @@ impl Shell {
         }
         self.transcript.render(frame, body_area);
         if let (Some(sidebar), Some(sidebar_area)) = (self.sidebar.as_mut(), sidebar_area) {
+            sidebar.provider = self.status.provider.clone();
             sidebar.render(frame, sidebar_area);
         }
         if let Some(panel) = self.panel.as_ref() {
@@ -4360,6 +4362,101 @@ fn plan_figure(value: f64) -> String {
     }
 }
 
+/// The provider id inside the status strip's serving facts: `facts()` joins
+/// the catalog provider, account, protocol and variant with ` · `, and the
+/// ledger's routes are keyed by that first fragment.
+fn provider_id(serving: &str) -> &str {
+    serving.split(" · ").next().unwrap_or(serving)
+}
+
+/// The billing slot: how the next request is charged.
+///
+/// A plan provider counts down its subscription windows. A provider paid per
+/// use has no window to count, so it reports what its turns cost and what
+/// prompt caching kept off the bill, in the currency it charges in. Until a
+/// model is selected there is no provider to ask about, and the stored meters
+/// are what the install has to show.
+fn billing_lines(
+    usage: Option<&crate::status::HourlyUsage>,
+    quota: Option<&crate::status::PlanQuota>,
+    provider: Option<&str>,
+    lang: Lang,
+    palette: &crate::theme::Palette,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let provider = provider.map(provider_id);
+    let metered = provider.is_some_and(|provider| {
+        quota.is_some_and(|quota| quota.providers.iter().any(|row| row.provider == provider))
+    });
+    match (provider, metered) {
+        (Some(_), true) => quota_lines(quota, lang, palette, width),
+        (Some(_), false) => pay_lines(usage, provider, lang, palette),
+        (None, _) => quota_lines(quota, lang, palette, width),
+    }
+}
+
+/// What a pay-per-use provider charged over the window, and the cache read's
+/// saving. A provider with no priced turn in the window says so rather than
+/// reading as a provider that spent nothing.
+fn pay_lines(
+    usage: Option<&crate::status::HourlyUsage>,
+    provider: Option<&str>,
+    lang: Lang,
+    palette: &crate::theme::Palette,
+) -> Vec<Line<'static>> {
+    let Some(provider) = provider else {
+        return Vec::new();
+    };
+    let muted = Style::new().fg(palette.text_muted);
+    let mut lines = vec![section_header(lang.t("pay.title"), palette.syntax.variable)];
+    let Some(spend) =
+        usage.and_then(|usage| usage.providers.iter().find(|row| row.provider == provider))
+    else {
+        lines.push(Line::from(Span::styled(
+            format!("  {}", lang.t("usage.none")),
+            muted,
+        )));
+        return lines;
+    };
+    let label = |text: &str| {
+        format!(
+            "  {}{}",
+            text,
+            " ".repeat(8usize.saturating_sub(unicode_width::UnicodeWidthStr::width(text)))
+        )
+    };
+    lines.push(Line::from(vec![
+        Span::styled(label(lang.t("pay.spent")), muted),
+        Span::styled(
+            money(&spend.currency, spend.cost),
+            Style::new().fg(palette.text),
+        ),
+    ]));
+    // A gateway that billed the turn itself reports the money but no rates,
+    // so its saving is unknown: a zero would claim caching saved nothing.
+    if spend.rated_turns > 0 {
+        lines.push(Line::from(vec![
+            Span::styled(label(lang.t("pay.saved")), muted),
+            Span::styled(
+                money(&spend.currency, spend.saved),
+                Style::new().fg(palette.success),
+            ),
+        ]));
+    }
+    lines
+}
+
+/// A money figure in the currency the provider bills in. The ledger never
+/// converts, so the symbol has to name the unit a reader is looking at.
+fn money(currency: &str, amount: f64) -> String {
+    match currency {
+        "usd" => format!("${amount:.3}"),
+        "cny" => format!("¥{amount:.3}"),
+        "" => format!("{amount:.3}"),
+        other => format!("{amount:.3} {}", other.to_ascii_uppercase()),
+    }
+}
+
 /// How long a window has left, in the unit a reader would say it in. A reset
 /// that already passed reads "now" rather than a negative countdown.
 fn until_reset(lang: Lang, at_ms: u64) -> String {
@@ -4646,6 +4743,10 @@ pub struct SidebarPane {
     /// The subscription meters behind the stored credentials: what is left of
     /// the plan, as opposed to what this Session already spent.
     quota: Option<crate::status::PlanQuota>,
+    /// The provider the window answers through, from the status strip's
+    /// serving facts. The billing slot asks it whether the next request draws
+    /// from a subscription or is paid per use.
+    provider: Option<String>,
     /// The durable Goal, painted above the checklist and never mixed into it.
     goal: Option<crate::session::GoalView>,
     /// The pending plan: how the Session means to get there. Its own section,
@@ -4729,13 +4830,21 @@ impl Pane for SidebarPane {
                     text,
                 });
             }
-            // Plan quota answers a different question from the ledger below:
-            // how much of the subscription is left, not what this workspace
-            // already spent. It only appears when a provider published a meter.
-            let quota = quota_lines(self.quota.as_ref(), self.lang, &palette, text_width);
-            if !quota.is_empty() {
+            // The billing slot answers one question: how the next request is
+            // charged. A subscription counts down its plan windows; a provider
+            // paid per use reports what it has spent and what prompt caching
+            // kept off the bill.
+            let billing = billing_lines(
+                self.usage_hourly.as_ref(),
+                self.quota.as_ref(),
+                self.provider.as_deref(),
+                self.lang,
+                &palette,
+                text_width,
+            );
+            if !billing.is_empty() {
                 lines.push(Line::default());
-                lines.extend(quota);
+                lines.extend(billing);
             }
             // The rows below are a different scope from the workspace strip
             // above: they are what this Session was billed, not what the
@@ -6582,6 +6691,85 @@ mod tests {
             3,
             "{text}"
         );
+    }
+
+    /// The billing slot follows the provider the window answers through: a
+    /// subscription keeps its quota rows, a provider paid per use reports
+    /// spend and the cache saving in its own currency, and a provider whose
+    /// turns a gateway billed itself shows no saving it cannot know.
+    #[test]
+    fn the_billing_slot_switches_between_quota_and_paid_use() {
+        let palette = home_theme().palette;
+        let quota = crate::status::PlanQuota::from_value(&serde_json::json!({
+            "providers": [{"provider":"zhipuai-coding-plan","plan":"lite","windows":[
+                {"id":"5h","label":"credits · 5 Hours","unit":"credits","used":1438.0,"limit":12000.0,"percent":11.9,"status":"ok"}
+            ]}]
+        }));
+        let usage = crate::status::HourlyUsage::from_value(&serde_json::json!({
+            "providers": [
+                {"provider":"deepseek","currency":"cny","cost_micros":12_345_000,"saved_micros":8_210_000,"rated_turns":3},
+                {"provider":"opencode-go","currency":"usd","cost_micros":500_000,"saved_micros":0,"rated_turns":0}
+            ]
+        }));
+        let text = |lines: Vec<Line<'static>>| {
+            lines
+                .iter()
+                .map(|line| {
+                    line.spans
+                        .iter()
+                        .map(|span| span.content.as_ref())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let plan = text(super::billing_lines(
+            Some(&usage),
+            Some(&quota),
+            Some("zhipuai-coding-plan · coding-plan"),
+            Lang::En,
+            &palette,
+            42,
+        ));
+        assert!(plan.contains("PLAN · QUOTA"), "{plan}");
+        assert!(!plan.contains("24H · COST"), "{plan}");
+
+        let paid = text(super::billing_lines(
+            Some(&usage),
+            Some(&quota),
+            Some("deepseek · deepseek · openai"),
+            Lang::En,
+            &palette,
+            42,
+        ));
+        assert!(paid.contains("24H · COST"), "{paid}");
+        assert!(!paid.contains("PLAN · QUOTA"), "{paid}");
+        assert!(paid.contains("¥12.345"), "{paid}");
+        assert!(paid.contains("¥8.210"), "{paid}");
+
+        // A gateway-reported charge has no rates, so the saving row stays out
+        // instead of claiming caching saved nothing.
+        let unknown = text(super::billing_lines(
+            Some(&usage),
+            Some(&quota),
+            Some("opencode-go"),
+            Lang::En,
+            &palette,
+            42,
+        ));
+        assert!(unknown.contains("$0.500"), "{unknown}");
+        assert!(!unknown.contains("saved"), "{unknown}");
+
+        // No provider selected yet: the stored meters are all there is.
+        let landing = text(super::billing_lines(
+            None,
+            Some(&quota),
+            None,
+            Lang::En,
+            &palette,
+            42,
+        ));
+        assert!(landing.contains("PLAN · QUOTA"), "{landing}");
     }
 
     #[test]
@@ -10709,6 +10897,7 @@ mod tests {
             usage: None,
             usage_hourly: None,
             quota: None,
+            provider: None,
             goal: None,
             plan: None,
             todos: vec![crate::session::TodoView {
@@ -10773,6 +10962,7 @@ mod tests {
         let usage = crate::status::HourlyUsage {
             buckets,
             models: Vec::new(),
+            providers: Vec::new(),
             input: 300_000,
             output: 9_000,
             cache_read: 120_000,
@@ -10794,6 +10984,7 @@ mod tests {
             usage: None,
             usage_hourly: Some(usage.clone()),
             quota: None,
+            provider: None,
             goal: None,
             plan: None,
             todos: Vec::new(),
@@ -10904,6 +11095,7 @@ mod tests {
                 model(Some("opencode-go"), "deepseek-v4.1-flash", 400_000),
                 model(None, "claude-opus", 100_000),
             ],
+            providers: Vec::new(),
             input: 1_400_000,
             output: 140_000,
             cache_read: 0,
@@ -10925,6 +11117,7 @@ mod tests {
             usage: None,
             usage_hourly: Some(usage),
             quota: None,
+            provider: None,
             goal: None,
             plan: None,
             todos: Vec::new(),
@@ -11004,6 +11197,7 @@ mod tests {
             usage: None,
             usage_hourly: None,
             quota: None,
+            provider: None,
             goal: None,
             plan: None,
             todos: (0..40)
@@ -11059,6 +11253,7 @@ mod tests {
             usage: None,
             usage_hourly: None,
             quota: None,
+            provider: None,
             goal: None,
             plan: None,
             todos: (0..40)
@@ -11118,6 +11313,7 @@ mod tests {
         let usage = crate::status::HourlyUsage {
             buckets,
             models: Vec::new(),
+            providers: Vec::new(),
             input: 123_000,
             output: 1_000,
             cache_read: 0,
@@ -11167,6 +11363,7 @@ mod tests {
             crate::status::HourlyUsage {
                 buckets: (0..6).map(bucket).collect(),
                 models: Vec::new(),
+                providers: Vec::new(),
                 input,
                 output: 1_000,
                 cache_read,
@@ -11242,6 +11439,7 @@ mod tests {
                 model("glm-5", 1_200, 300, 900),
                 model("claude-opus", 500, 100, 0),
             ],
+            providers: Vec::new(),
             input: 1_700,
             output: 400,
             cache_read: 900,
@@ -11299,6 +11497,7 @@ mod tests {
         let (bare, _) = hourly_lines(
             Some(&crate::status::HourlyUsage {
                 models: Vec::new(),
+                providers: Vec::new(),
                 ..usage
             }),
             40,
@@ -11342,6 +11541,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>(),
             models,
+            providers: Vec::new(),
             input: 8_000,
             output: 0,
             cache_read: 0,
@@ -11438,6 +11638,7 @@ mod tests {
                 usage: Some(usage),
                 usage_hourly: None,
                 quota: None,
+                provider: None,
                 goal: None,
                 plan: None,
                 todos: Vec::new(),
@@ -11565,6 +11766,7 @@ mod tests {
                 usage: Some(usage),
                 usage_hourly: None,
                 quota: None,
+                provider: None,
                 goal: None,
                 plan: None,
                 todos: Vec::new(),
@@ -11673,6 +11875,7 @@ mod tests {
             usage: Some(usage),
             usage_hourly: None,
             quota: None,
+            provider: None,
             goal: None,
             plan: None,
             todos: Vec::new(),
@@ -11730,6 +11933,7 @@ mod tests {
             usage: None,
             usage_hourly: None,
             quota: None,
+            provider: None,
             goal: None,
             plan: None,
             todos: Vec::new(),
@@ -11803,6 +12007,7 @@ mod tests {
             usage: Some(usage),
             usage_hourly: None,
             quota: None,
+            provider: None,
             goal: None,
             plan: None,
             todos: Vec::new(),
@@ -11872,6 +12077,7 @@ mod tests {
             usage: Some(usage),
             usage_hourly: None,
             quota: None,
+            provider: None,
             goal: None,
             plan: None,
             todos: Vec::new(),
@@ -11917,6 +12123,7 @@ mod tests {
             usage: None,
             usage_hourly: None,
             quota: None,
+            provider: None,
             goal: None,
             plan: None,
             todos: Vec::new(),
@@ -11991,6 +12198,7 @@ mod tests {
             )),
             usage_hourly: None,
             quota: None,
+            provider: None,
             goal: Some(crate::session::GoalView {
                 status: "active".into(),
                 objective: "ship the release".into(),

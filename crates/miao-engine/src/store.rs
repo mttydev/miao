@@ -6370,6 +6370,64 @@ impl Store {
                     );
                 }
             }
+            // What each provider charged over the window, kept in the currency
+            // it charges in. The totals above answer in US dollars only, while
+            // a DeepSeek account bills in yuan, so a per-provider row must keep
+            // its own unit instead of disappearing from the day. `saved` is the
+            // cache read's discount: the gap between the input and cache-read
+            // rates stored with an estimated charge. A turn the gateway billed
+            // carries no rates, so it contributes no saving and no rated turn:
+            // an unknown saving must not read as one that was zero.
+            let mut provider_spend: std::collections::BTreeMap<(String, String), [u64; 3]> =
+                std::collections::BTreeMap::new();
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT json_extract(data,'$.route'),
+                            lower(COALESCE(json_extract(data,'$.cost.currency'), '')),
+                            COALESCE(SUM(CAST(json_extract(data,'$.cost.amount') AS REAL)), 0.0),
+                            COALESCE(SUM(
+                              CAST(json_extract(data,'$.usage.cacheReadInputTokens') AS REAL)
+                              * (COALESCE(json_extract(data,'$.cost.rates.input'), 0.0)
+                                 - COALESCE(json_extract(data,'$.cost.rates.cacheRead'), 0.0))
+                              / 1000000.0), 0.0),
+                            COALESCE(SUM(CASE
+                              WHEN json_extract(data,'$.cost.rates.input') IS NOT NULL
+                               AND json_extract(data,'$.cost.rates.cacheRead') IS NOT NULL
+                              THEN 1 ELSE 0 END), 0)
+                     FROM engine_event
+                     WHERE kind='usage' AND recorded_at_ms >= ?1
+                       AND json_extract(data,'$.route') IS NOT NULL
+                       AND json_extract(data,'$.cost.amount') IS NOT NULL
+                     GROUP BY 1, 2",
+                )?;
+                let mut rows = stmt.query(params![first])?;
+                while let Some(row) = rows.next()? {
+                    let route: String = row.get(0)?;
+                    let provider = route.split('/').next().unwrap_or(&route).to_string();
+                    let amount: f64 = row.get(2)?;
+                    let saved: f64 = row.get(3)?;
+                    provider_spend.insert(
+                        (provider, row.get(1)?),
+                        [
+                            (amount.max(0.0) * 1_000_000.0).round() as u64,
+                            (saved.max(0.0) * 1_000_000.0).round() as u64,
+                            row.get::<_, i64>(4)?.max(0) as u64,
+                        ],
+                    );
+                }
+            }
+            let providers = provider_spend
+                .into_iter()
+                .map(|((provider, currency), totals)| {
+                    json!({
+                        "provider": provider,
+                        "currency": currency,
+                        "cost_micros": totals[0],
+                        "saved_micros": totals[1],
+                        "rated_turns": totals[2],
+                    })
+                })
+                .collect::<Vec<_>>();
             let truncated: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM engine_retention WHERE created_ms>=?1)",
                 params![first],
@@ -6441,6 +6499,7 @@ impl Store {
                 "hours": hours,
                 "buckets": out,
                 "models": models,
+                "providers": providers,
                 "totals": {
                     "input": totals[0],
                     "output": totals[1],
@@ -7499,6 +7558,76 @@ mod usage_hourly_tests {
         // The totals still count what no model row can claim.
         assert_eq!(report["totals"]["input"], 1_750);
         assert_eq!(report["totals"]["turns"], 4);
+    }
+
+    /// A provider paid per use reports what it charged in its own currency,
+    /// and the saving prompt caching won: the cache read billed at the
+    /// provider's cache rate instead of its input rate. A gateway that billed
+    /// the turn itself carries no rates, so it contributes no saving and no
+    /// rated turn rather than a zero that reads as "caching saved nothing".
+    #[tokio::test]
+    async fn the_window_rollup_prices_each_provider_in_its_own_currency() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Store::open(dir.path().join("engine.db"))
+            .await
+            .expect("store");
+        rusqlite::Connection::open(dir.path().join("engine.db"))
+            .expect("open")
+            .execute("INSERT INTO engine_session(id) VALUES('s')", [])
+            .expect("session");
+        // DeepSeek prices in yuan: 1M cache reads at a 2.0 input and a 0.5
+        // cache-read rate save 1.5 yuan, and the turn cost 2 yuan.
+        store
+            .record(
+                "s",
+                "usage",
+                json!({
+                    "usage": {"inputTokens": 1_000_000, "outputTokens": 1_000, "cacheReadInputTokens": 1_000_000},
+                    "route": "deepseek/deepseek-chat",
+                    "model": "deepseek-chat",
+                    "cost": {"amount": 2.0, "currency": "CNY", "reported": false,
+                             "rates": {"input": 2.0, "output": 8.0, "cacheRead": 0.5, "cacheWrite": 0.0, "perMillion": true}},
+                }),
+            )
+            .await
+            .expect("usage");
+        store
+            .record(
+                "s",
+                "usage",
+                json!({
+                    "usage": {"inputTokens": 10, "cacheReadInputTokens": 10},
+                    "route": "opencode-go/glm-5",
+                    "model": "glm-5",
+                    "cost": {"amount": 0.5, "currency": "USD", "reported": true},
+                }),
+            )
+            .await
+            .expect("reported");
+        let report = store.usage_hourly(24).await.expect("report");
+        let providers = report["providers"].as_array().expect("providers");
+        assert_eq!(providers.len(), 2, "one row per provider and currency");
+        let deepseek = providers
+            .iter()
+            .find(|row| row["provider"] == "deepseek")
+            .expect("deepseek");
+        assert_eq!(deepseek["currency"], "cny");
+        assert_eq!(deepseek["cost_micros"], 2_000_000);
+        assert_eq!(deepseek["saved_micros"], 1_500_000);
+        assert_eq!(deepseek["rated_turns"], 1);
+        let gateway = providers
+            .iter()
+            .find(|row| row["provider"] == "opencode-go")
+            .expect("gateway");
+        assert_eq!(gateway["cost_micros"], 500_000);
+        assert_eq!(gateway["saved_micros"], 0);
+        assert_eq!(
+            gateway["rated_turns"], 0,
+            "a gateway-reported turn has no rates to save against"
+        );
+        // The US-dollar totals keep their own scope: a yuan charge is a
+        // provider row, not a converted part of the day.
+        assert_eq!(report["totals"]["cost_micros"], 500_000);
     }
 }
 
