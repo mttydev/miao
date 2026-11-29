@@ -9,6 +9,20 @@ describe("ModelsOverlay", () => {
     expect(merged.commandcode?.env).toEqual(["CMD_API_KEY", "COMMAND_CODE_API_KEY"])
   })
 
+  it("adds TokenGP as an OpenAI-compatible provider with its five models", () => {
+    const merged = ModelsOverlay.merge({})
+    expect(merged.tokengp?.name).toBe("TokenGP")
+    expect(merged.tokengp?.api).toBe("https://api.tokengp.com/v1")
+    expect(merged.tokengp?.env).toEqual(["TOKENGP_API_KEY"])
+    expect(Object.keys(merged.tokengp?.models ?? {}).sort()).toEqual(
+      ["deepseek-v4.1-flash", "glm-5.3", "glm-5.3-flash", "kimi-k3", "qwen3.8-max"].sort(),
+    )
+    expect(merged.tokengp?.models["glm-5.3"]?.cost).toEqual({
+      input: 0.48955,
+      output: 1.71343,
+    })
+  })
+
   it("lets the overlay win on provider identity while keeping catalog models", () => {
     const catalog: Record<string, ModelsCatalog.Provider> = {
       commandcode: {

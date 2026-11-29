@@ -41,7 +41,7 @@ miao debug routes      # 解析出的路由清单（JSON）
 
 ## 目录从哪来
 
-模型元数据（名称、上下文上限、能力、价格）来自 miao 自己在 `mtty.dev` 提供的目录：以公开的 [models.dev](https://models.dev) 目录为基础，在站点部署时合入 models.dev 尚未收录、由 miao 维护的供应商——目前是 [Command Code](https://commandcode.ai)。miao 运行时只读这一个源，没有 models.dev 回退。构建内打包了一份快照，因此离线也能启动。
+模型元数据（名称、上下文上限、能力、价格）来自 miao 自己在 `mtty.dev` 提供的目录：以公开的 [models.dev](https://models.dev) 目录为基础，合入 models.dev 尚未收录、由 miao 维护的供应商——[Command Code](https://commandcode.ai)、[TokenGP](https://tokengp.com) 与 [mtty 网关](#mtty-网关)。站点目录还没收录某个供应商时，miao 自己的 overlay 会在运行时把它的标识、接入地址和模型列表补进去，因此供应商不必等目录部署就能发布。miao 运行时只读这一个源，没有 models.dev 回退。构建内打包了一份快照，因此离线也能启动。
 
 miao 自己也会在后台拉取这份目录，并缓存到 `$XDG_CACHE_HOME/miao/models.json`：每天重新校验一次，内容没变时响应 `304`，已经是最新的机器不会重复下载。`miao models --refresh` 立即拉取一次。连不上站点的机器继续用安装时打包的快照；连上了但返回的不是目录内容时，磁盘上的目录不会被替换。
 
@@ -68,6 +68,8 @@ miao 自己也会在后台拉取这份目录，并缓存到 `$XDG_CACHE_HOME/mia
 ```
 
 [OpenCode](https://opencode.ai) 的两个入口按计费方式分开：`opencode` 是按量付费的 Console，`opencode-go` 是 Go 订阅。Go / Go Plus / Go Teams 三档都覆盖同一组模型，所以 `opencode-go` 不按套餐过滤；套餐只影响额度，不影响可选模型。
+
+[TokenGP](https://tokengp.com) 是按量付费的 OpenAI 兼容转售商。用 `miao auth login tokengp <key>` 连接，或设置 `TOKENGP_API_KEY`；目录声明了它的五个模型：`deepseek-v4.1-flash`、`qwen3.8-max`、`kimi-k3`、`glm-5.3-flash` 和 `glm-5.3`。价格按 TokenGP 的人民币牌价以 6.7 CNY/USD 折算，这个汇率与目录里其他中国供应商的价格一致，因为目录中的费用字段都是每百万 token 的美元价。
 
 ### mtty 网关
 
