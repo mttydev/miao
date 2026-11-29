@@ -722,6 +722,8 @@ pub struct App {
     auto_effort: bool,
     accounts: Vec<AccountInfo>,
     usage: Option<UsageSummary>,
+    /// `status_line` from `tui.json`: the worker behind the operator's own row.
+    status_line: Option<crate::statusline::Runner>,
     /// The trailing 24 hours the sidebar paints, workspace-wide.
     usage_hourly: Option<crate::status::HourlyUsage>,
     /// The subscription meters behind the stored credentials. Unlike the
@@ -999,6 +1001,7 @@ impl App {
             devices: Vec::new(),
             accounts: Vec::new(),
             usage: None,
+            status_line: None,
             usage_hourly: None,
             quota: None,
             quota_requested_at: None,
@@ -1149,6 +1152,19 @@ impl App {
         self.predict_next = predict_next;
     }
 
+    /// `status_line` from `tui.json`: the operator's own row above the facts.
+    /// A missing block disables it; a configured one starts its worker here so
+    /// the first painted Session frame already carries it.
+    pub fn configure_status_line(&mut self, config: Option<crate::config::StatusLineConfig>) {
+        self.status_line = config.map(|config| crate::statusline::Runner::new(&config));
+        // Reserve the row from the first frame: a script that takes a moment
+        // to answer must not shift the layout under the operator when it
+        // lands.
+        if self.status_line.is_some() {
+            self.shell.set_status_line(Some(String::new()));
+        }
+    }
+
     /// The chrome language resolved at startup (`tui.json`'s `language`,
     /// falling back to the locale when `auto`): the labels paint in it from
     /// the first frame, and `/lang` re-picks it live.
@@ -1202,6 +1218,9 @@ impl App {
     }
 
     pub fn render(&mut self, frame: &mut Frame) {
+        // Refresh the operator's row before the frame is painted, so a result
+        // that landed since the last frame is not one frame late.
+        self.pump_status_line();
         // The status counts elapsed time, so it is recomputed per frame rather
         // than only when the projection changes.
         self.update_status();
@@ -5794,11 +5813,72 @@ impl App {
             poll,
             scroll,
             quota,
+            // The operator's row refreshes on its own clock even when nothing
+            // else on an idle screen changes.
+            self.status_line
+                .as_ref()
+                .map(|runner| runner.remaining().max(Duration::from_millis(1))),
             self.mtty_state.footer_heartbeat(),
         ]
         .into_iter()
         .flatten()
         .min()
+    }
+
+    /// Drive the status-line worker: refresh when its interval is due, then
+    /// take the newest finished row. Called once per painted frame, and
+    /// `next_repaint` wakes for the interval so an idle screen still updates.
+    fn pump_status_line(&mut self) {
+        let Some(runner) = self.status_line.as_ref() else {
+            return;
+        };
+        // Build the snapshot before taking the mutable borrow: the input reads
+        // `self` as a whole, the runner only its own field.
+        let input = runner.due().then(|| self.status_line_input());
+        let Some(runner) = self.status_line.as_mut() else {
+            return;
+        };
+        if let Some(input) = input {
+            runner.refresh(&input);
+        }
+        if let Some(line) = runner.poll() {
+            if self.shell.status_line() != Some(line.as_str()) {
+                self.shell.set_status_line(Some(line));
+            }
+        }
+    }
+
+    /// The public Session facts a status-line command receives. Read-only by
+    /// construction: these are values, not handles the script could use.
+    fn status_line_input(&self) -> String {
+        let usage = self.usage.as_ref();
+        let strip = &self.shell.status;
+        serde_json::json!({
+            "session": self.session_id(),
+            "workspace": self.workspace.display().to_string(),
+            "screen": match self.screen {
+                Screen::Home => "home",
+                Screen::Session => "session",
+            },
+            "state": strip.state,
+            "model": strip.model,
+            "provider": strip.provider,
+            "usage": strip.usage,
+            "turns": usage.map(|usage| usage.turns),
+            "tokens": usage.map(|usage| serde_json::json!({
+                "input": usage.input_tokens,
+                "output": usage.output_tokens,
+                "cache_read": usage.cache_read_tokens,
+            })),
+            "context": usage
+                .and_then(|usage| usage.context_window.zip(usage.context_tokens))
+                .map(|(window, tokens)| serde_json::json!({
+                    "window": window,
+                    "tokens": tokens,
+                    "percent": crate::status::context_percent(window, tokens),
+                })),
+        })
+        .to_string()
     }
 
     /// The approval fact, named in the mode it is in. It stays on screen in
