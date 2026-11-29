@@ -1077,19 +1077,25 @@ impl App {
     /// measured ~1.7s). Ask for it after the model catalog, so the landing
     /// strip and `/model` are not queued behind it; the Sessions dialog asks
     /// again when it opens.
+    ///
+    /// A direct `--session` launch asks for the Session before the catalog:
+    /// the engine serves one request at a time, and the transcript does not
+    /// need the model catalog. A plain launch still asks for the catalog first
+    /// so the landing strip can name the model before the Session list.
     pub fn start(&mut self) {
         let Some(engine) = self.engine.clone() else {
             return;
         };
-        engine.catalog();
         if let Some(session) = self.startup.session.clone() {
             if self.startup.fork {
                 engine.fork_session(&session);
             } else {
                 engine.open(&session);
             }
+            engine.catalog();
             return;
         }
+        engine.catalog();
         if self.startup.prompt.is_some() {
             engine.new_session();
             return;
@@ -8658,13 +8664,15 @@ mod tests {
         let (handle, mut requests) = engine::Handle::recording();
         app.attach_engine(handle);
         app.start();
-        // Every launch asks for the catalog: the landing strip labels the
-        // model with its provider and account only once it answers.
-        assert!(matches!(requests.try_recv(), Ok(engine::Request::Catalog)));
+        // A direct resume asks for the Session first: the engine serves one
+        // request at a time, so the catalog must not hold the transcript.
         assert!(matches!(
             requests.try_recv(),
             Ok(engine::Request::Open(id)) if id == "ses_known"
         ));
+        // Every launch still asks for the catalog: the landing strip labels the
+        // model with its provider and account only once it answers.
+        assert!(matches!(requests.try_recv(), Ok(engine::Request::Catalog)));
         assert!(requests.try_recv().is_err(), "nothing else is requested");
     }
 
@@ -8690,11 +8698,11 @@ mod tests {
         let (handle, mut requests) = engine::Handle::recording();
         app.attach_engine(handle);
         app.start();
-        assert!(matches!(requests.try_recv(), Ok(engine::Request::Catalog)));
         assert!(matches!(
             requests.try_recv(),
             Ok(engine::Request::ForkSession { .. })
         ));
+        assert!(matches!(requests.try_recv(), Ok(engine::Request::Catalog)));
     }
 
     /// A plain launch used to skip the catalog request, leaving the models

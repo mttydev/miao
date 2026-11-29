@@ -4820,18 +4820,30 @@ fn reconcile_tools(tx: &Transaction<'_>, session: &str, run: &str) -> Result<(),
         let rows = stmt.query_map([run], |r| Ok((r.get(0)?, r.get(1)?)))?;
         rows.collect::<Result<_, _>>()?
     };
+    let answered: std::collections::HashSet<String> = {
+        // One pass over the Session's messages answers every pending call.
+        // Asking per call re-parsed the whole transcript: on a 13,612-message
+        // Session that was 1.9 s per call inside the write transaction that
+        // holds the cross-process lock.
+        let mut stmt = tx.prepare(
+            "SELECT json_extract(p.value,'$.tool_use_id') FROM engine_message m, \
+             json_each(m.content) p WHERE m.session_id=?1 \
+               AND json_extract(p.value,'$.type')='tool_result'",
+        )?;
+        let rows = stmt.query_map([session], |row| row.get::<_, Option<String>>(0))?;
+        let mut ids = std::collections::HashSet::new();
+        for row in rows {
+            if let Some(id) = row? {
+                ids.insert(id);
+            }
+        }
+        ids
+    };
     let mut results = Vec::new();
     for (input, state) in inputs {
         let data: Value = serde_json::from_str(&input)?;
         if let Some(id) = data["provider_id"].as_str() {
-            let answered: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM engine_message m, json_each(m.content) p \
-                 WHERE m.session_id=?1 AND json_extract(p.value,'$.type')='tool_result' \
-                   AND json_extract(p.value,'$.tool_use_id')=?2)",
-                params![session, id],
-                |row| row.get(0),
-            )?;
-            if answered {
+            if answered.contains(id) {
                 continue;
             }
             let reason = if state == "planned" {
@@ -7703,6 +7715,85 @@ mod tool_index_tests {
         assert!(
             plan.iter().any(|line| line.contains("engine_tool_run")),
             "a run finish must not scan the whole tool table: {plan:?}"
+        );
+    }
+
+    /// The batched answered-call read keeps the reconciliation outcome: a call
+    /// with a durable result is not answered twice, and an unanswered call gets
+    /// its one-time notice.
+    #[tokio::test]
+    async fn reconcile_tools_answers_only_calls_without_a_result() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let storage = directory.path().join("engine.db");
+        let store = Store::open(&storage).await.expect("store");
+        let connection = rusqlite::Connection::open(&storage).expect("open");
+        connection
+            .execute("INSERT INTO engine_session(id,next_seq) VALUES('s',1)", [])
+            .expect("session");
+        connection
+            .execute(
+                "INSERT INTO engine_run(id,session_id,state) VALUES('r','s','running')",
+                [],
+            )
+            .expect("run");
+        for (id, state) in [("run/1", "dispatched"), ("run/2", "planned")] {
+            connection
+                .execute(
+                    "INSERT INTO engine_tool(id,run_id,name,input,state,fingerprint) \
+                     VALUES(?1,'r','bash',?2,?3,NULL)",
+                    params![
+                        id,
+                        json!({ "provider_id": id.trim_start_matches("run/") }).to_string(),
+                        state
+                    ],
+                )
+                .expect("tool");
+        }
+        connection
+            .execute(
+                "INSERT INTO engine_message(session_id,seq,role,content) VALUES('s',1,'user',?)",
+                [
+                    json!([{ "type": "tool_result", "tool_use_id": "run/1", "content": "ok" }])
+                        .to_string(),
+                ],
+            )
+            .expect("message");
+        connection
+            .execute("UPDATE engine_session SET next_seq=2 WHERE id='s'", [])
+            .expect("cursor");
+        drop(connection);
+        store.recover_session(Some("s")).await.expect("recover");
+        let connection = rusqlite::Connection::open(&storage).expect("open");
+        let state: String = connection
+            .query_row(
+                "SELECT state FROM engine_tool WHERE id='run/2'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("state");
+        assert_eq!(state, "not_executed");
+        let contents: Vec<String> = connection
+            .prepare("SELECT content FROM engine_message WHERE session_id='s' ORDER BY seq")
+            .expect("prepare")
+            .query_map([], |row| row.get(0))
+            .expect("rows")
+            .collect::<Result<_, _>>()
+            .expect("contents");
+        assert_eq!(
+            contents
+                .iter()
+                .filter(|content| content.contains("\"tool_use_id\":\"run/1\""))
+                .count(),
+            1,
+            "the answered call is not answered twice"
+        );
+        assert_eq!(
+            contents
+                .iter()
+                .filter(|content| content.contains("\"tool_use_id\":\"run/2\""))
+                .count(),
+            1,
+            "the unanswered call gets its one-time notice"
         );
     }
 
