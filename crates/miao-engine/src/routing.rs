@@ -8,7 +8,11 @@ use crate::{
 };
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -211,16 +215,113 @@ pub fn build_bedrock(
     Ok(Arc::new(provider.with_prompt_cache(prompt_cache)))
 }
 
+/// Consecutive fallback-eligible failures that open a route, and how long a
+/// skipped route stays out before it is probed again.
+const ROUTE_FAILURE_THRESHOLD: u32 = 3;
+const ROUTE_COOLDOWN: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Default)]
+struct RouteState {
+    failures: u32,
+    open_until: Option<Instant>,
+}
+
+/// Per-engine route health. A provider outage is not per-turn: once a route
+/// has failed enough consecutive retryable attempts, later turns should go
+/// straight to the fallback instead of paying the same restart cost.
+#[derive(Debug)]
+pub(crate) struct RouteHealth {
+    routes: Mutex<HashMap<String, RouteState>>,
+    threshold: u32,
+    cooldown: Duration,
+}
+
+impl Default for RouteHealth {
+    fn default() -> Self {
+        Self::with_policy(ROUTE_FAILURE_THRESHOLD, ROUTE_COOLDOWN)
+    }
+}
+
+impl RouteHealth {
+    pub(crate) fn with_policy(threshold: u32, cooldown: Duration) -> Self {
+        Self {
+            routes: Mutex::new(HashMap::new()),
+            threshold: threshold.max(1),
+            cooldown,
+        }
+    }
+
+    fn key(identity: &Identity) -> String {
+        format!("{}|{}", identity.protocol, identity.model)
+    }
+
+    /// Whether the route is inside its cooldown. An expired window is cleared
+    /// here, so the next attempt probes the route instead of skipping forever.
+    fn is_open(&self, identity: &Identity) -> bool {
+        let now = Instant::now();
+        let mut routes = self
+            .routes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(state) = routes.get_mut(&Self::key(identity)) else {
+            return false;
+        };
+        match state.open_until {
+            Some(until) if until > now => true,
+            Some(_) => {
+                state.failures = 0;
+                state.open_until = None;
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn success(&self, identity: &Identity) {
+        self.routes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&Self::key(identity));
+    }
+
+    /// Record one fallback-eligible failure; returns whether it opened the
+    /// route. A route that is already open is not extended by another failure.
+    fn failure(&self, identity: &Identity) -> bool {
+        let now = Instant::now();
+        let mut routes = self
+            .routes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = routes.entry(Self::key(identity)).or_default();
+        state.failures = state.failures.saturating_add(1);
+        if state.failures >= self.threshold && state.open_until.is_none() {
+            state.open_until = Some(now + self.cooldown);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 pub struct Fallback {
     primary: Arc<dyn Provider>,
     secondary: Arc<dyn Provider>,
     first: Identity,
     second: Identity,
+    health: Arc<RouteHealth>,
 }
 impl Fallback {
     pub fn new(
         primary: Arc<dyn Provider>,
         secondary: Arc<dyn Provider>,
+    ) -> Result<Self, ProviderError> {
+        Self::with_health(primary, secondary, Arc::new(RouteHealth::default()))
+    }
+
+    pub(crate) fn with_health(
+        primary: Arc<dyn Provider>,
+        secondary: Arc<dyn Provider>,
+        health: Arc<RouteHealth>,
     ) -> Result<Self, ProviderError> {
         let first = primary
             .identity()
@@ -241,6 +342,7 @@ impl Fallback {
             secondary,
             first,
             second,
+            health,
         })
     }
 }
@@ -250,9 +352,10 @@ impl Provider for Fallback {
         &self,
         auth: &crate::model_routes::Auth,
     ) -> Result<Arc<dyn Provider>, ProviderError> {
-        Ok(Arc::new(Self::new(
+        Ok(Arc::new(Self::with_health(
             self.primary.with_route_auth(auth)?,
             Arc::clone(&self.secondary),
+            Arc::clone(&self.health),
         )?))
     }
     fn with_request_options(
@@ -261,18 +364,20 @@ impl Provider for Fallback {
     ) -> Result<Arc<dyn Provider>, ProviderError> {
         // The host declared these options for the primary model. A secondary
         // model retains its own route/credential and generation defaults.
-        Ok(Arc::new(Self::new(
+        Ok(Arc::new(Self::with_health(
             self.primary.with_request_options(options)?,
             Arc::clone(&self.secondary),
+            Arc::clone(&self.health),
         )?))
     }
     fn with_input_modalities(
         &self,
         input: Vec<String>,
     ) -> Result<Arc<dyn Provider>, ProviderError> {
-        Ok(Arc::new(Self::new(
+        Ok(Arc::new(Self::with_health(
             self.primary.with_input_modalities(input)?,
             Arc::clone(&self.secondary),
+            Arc::clone(&self.health),
         )?))
     }
     fn for_model(&self, model: &str) -> Option<Arc<dyn Provider>> {
@@ -280,9 +385,13 @@ impl Provider for Fallback {
         if primary.identity() == self.secondary.identity() {
             return Some(primary);
         }
-        Self::new(primary, Arc::clone(&self.secondary))
-            .ok()
-            .map(|provider| Arc::new(provider) as Arc<dyn Provider>)
+        Self::with_health(
+            primary,
+            Arc::clone(&self.secondary),
+            Arc::clone(&self.health),
+        )
+        .ok()
+        .map(|provider| Arc::new(provider) as Arc<dyn Provider>)
     }
     fn identity(&self) -> Option<Identity> {
         Some(self.first.clone())
@@ -366,6 +475,13 @@ impl Provider for Fallback {
                 self.secondary.stream(request, progress, cancel),
             )
             .await;
+            match &result {
+                Ok(_) => self.health.success(&self.second),
+                Err(error) if error.can_fallback() => {
+                    self.health.failure(&self.second);
+                }
+                _ => {}
+            }
             return finish(
                 result,
                 &self.second,
@@ -374,9 +490,37 @@ impl Provider for Fallback {
                 None,
                 budget.used(),
                 self.secondary.as_ref(),
+                None,
             );
         }
         let can_switch = !pinned || self.first == self.second;
+        let primary_open = can_switch && self.health.is_open(&self.first);
+        let secondary_open = self.health.is_open(&self.second);
+        if primary_open && !secondary_open {
+            let result = scoped_shared(
+                budget.clone(),
+                2,
+                self.secondary.stream(request, progress, cancel),
+            )
+            .await;
+            match &result {
+                Ok(_) => self.health.success(&self.second),
+                Err(error) if error.can_fallback() => {
+                    self.health.failure(&self.second);
+                }
+                _ => {}
+            }
+            return finish(
+                result,
+                &self.second,
+                true,
+                pinned,
+                Some("primary route circuit open".into()),
+                budget.used(),
+                self.secondary.as_ref(),
+                Some("skipped_open".into()),
+            );
+        }
         let result = scoped_shared(
             budget.clone(),
             if can_switch { 1 } else { 3 },
@@ -385,7 +529,21 @@ impl Provider for Fallback {
         )
         .await;
         match result {
+            Ok(reply) => {
+                self.health.success(&self.first);
+                finish(
+                    Ok(reply),
+                    &self.first,
+                    false,
+                    pinned,
+                    None,
+                    budget.used(),
+                    self.primary.as_ref(),
+                    None,
+                )
+            }
             Err(error) if can_switch && error.can_fallback() && !cancel.is_cancelled() => {
+                let opened = self.health.failure(&self.first);
                 let reason = error.to_string();
                 let result = scoped_shared(
                     budget.clone(),
@@ -393,6 +551,13 @@ impl Provider for Fallback {
                     self.secondary.stream(request, progress, cancel),
                 )
                 .await;
+                match &result {
+                    Ok(_) => self.health.success(&self.second),
+                    Err(error) if error.can_fallback() => {
+                        self.health.failure(&self.second);
+                    }
+                    _ => {}
+                }
                 finish(
                     result,
                     &self.second,
@@ -401,6 +566,7 @@ impl Provider for Fallback {
                     Some(reason),
                     budget.used(),
                     self.secondary.as_ref(),
+                    opened.then(|| "opened".to_owned()),
                 )
             }
             result => finish(
@@ -411,6 +577,7 @@ impl Provider for Fallback {
                 None,
                 budget.used(),
                 self.primary.as_ref(),
+                None,
             ),
         }
     }
@@ -423,8 +590,9 @@ fn finish(
     reason: Option<String>,
     attempts: usize,
     provider: &dyn Provider,
+    health: Option<String>,
 ) -> Result<Reply, ProviderError> {
-    let mut selection = json!({"identity":identity,"route":if secondary{"fallback"}else{"primary"},"opaque_pinned":pinned,"fallback_reason":reason,"http_attempts":attempts});
+    let mut selection = json!({"identity":identity,"route":if secondary{"fallback"}else{"primary"},"opaque_pinned":pinned,"fallback_reason":reason,"http_attempts":attempts,"health":health});
     match result {
         Ok(mut reply) => {
             selection["identity"] = json!(provider.reply_identity(&reply));
@@ -587,5 +755,55 @@ mod fallback_route_tests {
             ProviderError::Routed { source, .. }
                 if matches!(source.as_ref(), ProviderError::ContinuableTransport { .. })
         ));
+    }
+
+    fn channel() -> mpsc::Sender<Value> {
+        mpsc::channel(8).0
+    }
+
+    /// A provider outage is not per-turn: once the primary has failed enough
+    /// retryable attempts, later turns go straight to the fallback. The route
+    /// is probed again when its cooldown expires instead of staying out.
+    #[tokio::test]
+    async fn an_open_route_is_skipped_until_its_cooldown_ends() {
+        let health = Arc::new(RouteHealth::with_policy(2, Duration::from_millis(60)));
+        let primary_calls = Arc::new(AtomicUsize::new(0));
+        let secondary_calls = Arc::new(AtomicUsize::new(0));
+        let provider = Fallback::with_health(
+            stub("primary", Some(Failure::Silent), primary_calls.clone()),
+            stub("secondary", None, secondary_calls.clone()),
+            Arc::clone(&health),
+        )
+        .unwrap();
+        for _ in 0..2 {
+            let reply = provider
+                .stream(request(), channel(), CancellationToken::new())
+                .await
+                .unwrap();
+            assert_eq!(reply.usage["routing"]["route"], json!("fallback"));
+        }
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 2);
+        let reply = provider
+            .stream(request(), channel(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            primary_calls.load(Ordering::SeqCst),
+            2,
+            "open primary is skipped"
+        );
+        assert_eq!(reply.usage["routing"]["health"], json!("skipped_open"));
+        assert_eq!(secondary_calls.load(Ordering::SeqCst), 3);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let reply = provider
+            .stream(request(), channel(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            primary_calls.load(Ordering::SeqCst),
+            3,
+            "cooldown probes again"
+        );
+        assert_eq!(reply.usage["routing"]["route"], json!("fallback"));
     }
 }
