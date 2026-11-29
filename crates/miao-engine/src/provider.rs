@@ -76,7 +76,12 @@ pub enum ProviderError {
 
 impl ProviderError {
     pub(crate) fn can_fallback(&self) -> bool {
-        matches!(self, Self::Transport(_))
+        // A response transport failure means the stream ended before any
+        // content or tool call was produced: the outcome carries nothing to
+        // replay, so another route can answer the same request. A
+        // `ContinuableTransport` is different — it carries partial output that
+        // only the same history can continue, so it stays on its route.
+        matches!(self, Self::Transport(_) | Self::ResponseTransport)
             || matches!(self, Self::Http(status, _) if retryable_status(*status))
     }
     /// A safety refusal is not a defect in the request: the classifier that
@@ -3250,6 +3255,23 @@ mod retry_status_tests {
             assert!(!retryable_status(status), "{status} must not be retried");
             assert!(!ProviderError::Http(status, String::new()).can_fallback());
         }
+    }
+
+    /// A stream that ended before producing anything has nothing to replay, so
+    /// another route may answer it. A stream that produced partial output is
+    /// the opposite: only its own history can continue it.
+    #[test]
+    fn a_silent_response_transport_failure_falls_back_but_partial_output_does_not() {
+        assert!(ProviderError::ResponseTransport.can_fallback());
+        let partial = ProviderError::ContinuableTransport {
+            partial: Reply {
+                content: json!([{ "type": "text", "text": "half a sentence" }]),
+                usage: Value::Null,
+                needs_tools: false,
+            },
+            unexecuted_calls: 0,
+        };
+        assert!(!partial.can_fallback());
     }
 }
 

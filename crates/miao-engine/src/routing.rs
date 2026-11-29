@@ -451,3 +451,141 @@ fn finish(
         }),
     }
 }
+
+#[cfg(test)]
+mod fallback_route_tests {
+    use super::*;
+    use crate::protocol::ModelRequest;
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    enum Failure {
+        Silent,
+        Partial,
+    }
+
+    struct Stub {
+        identity: Identity,
+        failure: Option<Failure>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Provider for Stub {
+        fn identity(&self) -> Option<Identity> {
+            Some(self.identity.clone())
+        }
+
+        async fn stream(
+            &self,
+            _request: ModelRequest,
+            _progress: mpsc::Sender<Value>,
+            _cancel: CancellationToken,
+        ) -> Result<Reply, ProviderError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            match &self.failure {
+                None => Ok(Reply {
+                    content: json!([{ "type": "text", "text": "ok" }]),
+                    usage: json!({ "inputTokens": 1, "outputTokens": 1 }),
+                    needs_tools: false,
+                }),
+                Some(Failure::Silent) => Err(ProviderError::ResponseTransport),
+                Some(Failure::Partial) => Err(ProviderError::ContinuableTransport {
+                    partial: Reply {
+                        content: json!([{ "type": "text", "text": "half" }]),
+                        usage: Value::Null,
+                        needs_tools: false,
+                    },
+                    unexecuted_calls: 0,
+                }),
+            }
+        }
+    }
+
+    fn stub(role: &str, failure: Option<Failure>, calls: Arc<AtomicUsize>) -> Arc<dyn Provider> {
+        Arc::new(Stub {
+            identity: Identity {
+                protocol: "fixture".into(),
+                model: role.into(),
+            },
+            failure,
+            calls,
+        })
+    }
+
+    fn request() -> ModelRequest {
+        ModelRequest {
+            system: String::new(),
+            messages: vec![],
+            tools: vec![],
+        }
+    }
+
+    async fn run(
+        primary: Arc<dyn Provider>,
+        secondary: Arc<dyn Provider>,
+    ) -> Result<Reply, ProviderError> {
+        let provider = Fallback::new(primary, secondary).unwrap();
+        let (progress, _receiver) = mpsc::channel(8);
+        provider
+            .stream(request(), progress, CancellationToken::new())
+            .await
+    }
+
+    /// Cloudflare and gateways cut a stream after the headers but before any
+    /// frame. The wrapper must spend its fallback on that, not retry a route
+    /// that has already declared it cannot answer.
+    #[tokio::test]
+    async fn a_silent_response_transport_failure_switches_to_the_fallback() {
+        let primary_calls = Arc::new(AtomicUsize::new(0));
+        let secondary_calls = Arc::new(AtomicUsize::new(0));
+        let reply = run(
+            stub("primary", Some(Failure::Silent), primary_calls.clone()),
+            stub("secondary", None, secondary_calls.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(secondary_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(reply.usage["routing"]["route"], json!("fallback"));
+        assert!(reply.usage["routing"]["fallback_reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("response transport failed")));
+    }
+
+    #[tokio::test]
+    async fn a_primary_success_never_calls_the_fallback() {
+        let primary_calls = Arc::new(AtomicUsize::new(0));
+        let secondary_calls = Arc::new(AtomicUsize::new(0));
+        let reply = run(
+            stub("primary", None, primary_calls.clone()),
+            stub("secondary", None, secondary_calls.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(secondary_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(reply.usage["routing"]["route"], json!("primary"));
+    }
+
+    /// Partial output is not a failed attempt; switching models would leave
+    /// text the operator already saw attached to a different branch.
+    #[tokio::test]
+    async fn a_partial_stream_stays_on_its_own_route() {
+        let primary_calls = Arc::new(AtomicUsize::new(0));
+        let secondary_calls = Arc::new(AtomicUsize::new(0));
+        let error = run(
+            stub("primary", Some(Failure::Partial), primary_calls.clone()),
+            stub("secondary", None, secondary_calls.clone()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(secondary_calls.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            error,
+            ProviderError::Routed { source, .. }
+                if matches!(source.as_ref(), ProviderError::ContinuableTransport { .. })
+        ));
+    }
+}
