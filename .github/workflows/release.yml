@@ -241,6 +241,13 @@ jobs:
           workspaces: crates/miao-engine
 
       - name: Test
+        env:
+          # The engine CI job already gives its test workers 16 MiB. The
+          # Windows release validation runs the same lib suite with the default
+          # 1 MiB stack, which the grown drain future now exceeds (a tokio
+          # worker reported STATUS_STACK_OVERFLOW in 0.5.23's first release
+          # attempt). Keep the same ceiling as the per-commit suite.
+          RUST_MIN_STACK: "16777216"
         # SQLite-backed event waits compete for disk on hosted Windows runners.
         # Serialize these tests rather than relax their event deadlines.
         # Nothing is skipped any more. `cancel_authority` passed on a hosted
