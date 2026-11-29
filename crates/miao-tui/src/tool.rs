@@ -94,12 +94,19 @@ pub fn lines(
         "worktree_list" => worktree_rows(&mut out, tool, result.as_ref(), theme, fold),
         "send_message" => receipt(&mut out, tool, &input, raw, theme),
         "list_sessions" => sessions(&mut out, tool, result.as_ref(), theme, fold),
-        "read_session_context" => out.push(header(
-            tool,
-            "read session",
-            &compact(&text(&input, "to")),
-            theme,
-        )),
+        "read_session_context" => {
+            out.push(header(
+                tool,
+                "read session",
+                &compact(&text(&input, "to")),
+                theme,
+            ));
+            // The body is the other Session's transcript; a refusal has none,
+            // so its own explanation is the only truthful line.
+            if let Some(error) = failure(tool, result.as_ref()) {
+                out.push(result_line(&error, theme.palette.error));
+            }
+        }
         "terminal_start" => terminal_started(&mut out, tool, &input, result.as_ref(), theme, fold),
         "terminal_write" | "terminal_resize" => {
             terminal_control(&mut out, tool, name, &input, theme, fold)
@@ -272,6 +279,19 @@ fn parse_json(text: &str) -> Option<Value> {
         return None;
     }
     serde_json::from_str(trimmed).ok()
+}
+
+/// A failed call's own explanation. The typed renderers summarise a successful
+/// result; on failure that summary would describe an empty result instead of
+/// the error the engine returned, which reads as a missing feature.
+fn failure(tool: &ToolPart, result: Option<&Value>) -> Option<String> {
+    if !tool.failed {
+        return None;
+    }
+    result
+        .and_then(|value| value.get("error"))
+        .and_then(Value::as_str)
+        .map(compact)
 }
 
 fn header(tool: &ToolPart, label: &str, detail: &str, theme: &Theme) -> Line<'static> {
@@ -469,12 +489,14 @@ fn sessions(
         .and_then(|value| value.get("note"))
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let summary = match rows {
+    // A failed call is not an empty catalog: the engine's own answer is what
+    // the row must say, not "no peer sessions".
+    let summary = failure(tool, result).unwrap_or_else(|| match rows {
         [] if !note.is_empty() => compact(note),
         [] => "no peer sessions".to_string(),
         [only] => peer_line(only),
         rows => format!("{} sessions: {}", rows.len(), peer_line(&rows[0])),
-    };
+    });
     out.push(header(tool, "sessions", &summary, theme));
     let limit = fold.limit(TOOL_PREVIEW_LINES);
     let body = rows.iter().map(peer_line).collect::<Vec<_>>().join("\n");
@@ -1696,13 +1718,14 @@ fn session_state(
     let goal = result
         .and_then(|value| value.get("goal"))
         .and_then(|value| value.get("value"));
-    let summary = match (todos, goal) {
+    // A failure is not "no durable state": name the engine's answer instead.
+    let summary = failure(tool, result).unwrap_or_else(|| match (todos, goal) {
         // This tool reads only the calling Session's own state; another
         // Session's checklist lives in `session_state` of that Session.
         (None, None) => "no durable state (this session only)".to_string(),
         (Some(todos), _) => format!("{} todos", todos.len()),
         (_, Some(_)) => "goal active".to_string(),
-    };
+    });
     out.push(header(tool, "session state", &summary, theme));
     let mut body = String::new();
     if let Some(goal) = goal {
@@ -1919,6 +1942,35 @@ mod tests {
             failed,
             unreturned: false,
         }
+    }
+
+    /// A refused session call must show the engine's own error. The typed
+    /// renderers summarise a successful result, and the empty-result summary
+    /// ("no durable state", "no peer sessions") read as a missing feature
+    /// while the call had actually failed with `tool is not available`.
+    #[test]
+    fn a_failed_session_call_shows_the_error_not_an_empty_summary() {
+        let theme = theme();
+        let refused = json!({"error": "tool is not available"});
+
+        let state = tool("session_state", json!({}), Some(refused.clone()), true);
+        let text = format!("{:?}", lines(&state, None, &theme, false, None));
+        assert!(text.contains("tool is not available"), "{text}");
+        assert!(!text.contains("no durable state"), "{text}");
+
+        let peers = tool("list_sessions", json!({}), Some(refused.clone()), true);
+        let text = format!("{:?}", lines(&peers, None, &theme, false, None));
+        assert!(text.contains("tool is not available"), "{text}");
+        assert!(!text.contains("no peer sessions"), "{text}");
+
+        let read = tool(
+            "read_session_context",
+            json!({"to": "ses_x"}),
+            Some(json!({"error": "Session does not exist."})),
+            true,
+        );
+        let text = format!("{:?}", lines(&read, None, &theme, false, None));
+        assert!(text.contains("Session does not exist."), "{text}");
     }
 
     /// A completed `read_file` reports its line count on the header row, so a
