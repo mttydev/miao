@@ -582,6 +582,7 @@ impl Provider for Fallback {
         }
     }
 }
+#[allow(clippy::too_many_arguments)]
 fn finish(
     result: Result<Reply, ProviderError>,
     identity: &Identity,
