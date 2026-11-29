@@ -28,6 +28,7 @@ pub mod scroll;
 pub mod session;
 pub mod state;
 pub mod status;
+pub mod statusline;
 pub mod terminal;
 pub mod terminal_title;
 pub mod theme;
@@ -128,6 +129,7 @@ pub fn run(launch: Launch) -> Result<(), Box<dyn Error>> {
     app.configure_animations(config.animations);
     app.configure_auto_effort(config.auto_effort);
     app.configure_predict_next(config.predict_next);
+    app.configure_status_line(config.status_line.clone());
     app.configure_language(language);
     let preferences = terminal::Preferences {
         mouse: config.mouse,

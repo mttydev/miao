@@ -112,6 +112,9 @@ pub struct Shell {
     embedded_footer: bool,
     /// The queued prompts as painted, so a drag can copy the row it covers.
     queued: PaintedCells,
+    /// The operator's status-line script output, already reduced to one line.
+    /// `None` until the first run finishes; the row is not reserved then.
+    status_line: Option<String>,
 }
 
 impl Shell {
@@ -151,7 +154,18 @@ impl Shell {
             footer_hits: Vec::new(),
             embedded_footer: crate::mtty_state::host_footer_active(),
             queued: PaintedCells::default(),
+            status_line: None,
         }
+    }
+
+    /// Paint this text as a row above the facts row. `None` removes the row
+    /// again, so a disabled or failed script leaves no gap.
+    pub fn set_status_line(&mut self, line: Option<String>) {
+        self.status_line = line;
+    }
+
+    pub fn status_line(&self) -> Option<&str> {
+        self.status_line.as_deref()
     }
 
     /// Take the facts row over: nothing painted on it, the hits kept.
@@ -770,49 +784,63 @@ impl Shell {
             composer_column(conversation_area.width),
             frame.area().height,
         ));
+        // A configured status line owns one row above the facts row. The
+        // embedded host already carries the facts itself, so the script row is
+        // a plain-terminal treatment: two footers would say different things.
+        let script_height = u16::from(self.status_line.is_some() && !self.embedded_footer);
         // The embedded host carries the facts on its own row: the terminal
         // reclaims the line for the conversation and the box keeps its bottom
         // edge. A plain terminal keeps the facts row exactly as it has always
         // been — the two layouts are deliberately different treatments.
-        let (body_area, panel_area, queued_area, hint_area, composer_area, status_area) =
-            if self.embedded_footer {
-                let [body_area, panel_area, queued_area, hint_area, composer_area] =
-                    Layout::vertical([
-                        Constraint::Min(1),
-                        Constraint::Length(panel_height),
-                        Constraint::Length(queued_height),
-                        Constraint::Length(hint_height),
-                        composer_constraint,
-                    ])
-                    .areas(conversation_area);
-                (
-                    body_area,
-                    panel_area,
-                    queued_area,
-                    hint_area,
-                    composer_area,
-                    None,
-                )
-            } else {
-                let [body_area, panel_area, queued_area, hint_area, composer_area, status_area] =
-                    Layout::vertical([
-                        Constraint::Min(1),
-                        Constraint::Length(panel_height),
-                        Constraint::Length(queued_height),
-                        Constraint::Length(hint_height),
-                        composer_constraint,
-                        Constraint::Length(1),
-                    ])
-                    .areas(conversation_area);
-                (
-                    body_area,
-                    panel_area,
-                    queued_area,
-                    hint_area,
-                    composer_area,
-                    Some(status_area),
-                )
-            };
+        let (
+            body_area,
+            panel_area,
+            queued_area,
+            hint_area,
+            composer_area,
+            script_area,
+            status_area,
+        ) = if self.embedded_footer {
+            let [body_area, panel_area, queued_area, hint_area, composer_area] =
+                Layout::vertical([
+                    Constraint::Min(1),
+                    Constraint::Length(panel_height),
+                    Constraint::Length(queued_height),
+                    Constraint::Length(hint_height),
+                    composer_constraint,
+                ])
+                .areas(conversation_area);
+            (
+                body_area,
+                panel_area,
+                queued_area,
+                hint_area,
+                composer_area,
+                None,
+                None,
+            )
+        } else {
+            let [body_area, panel_area, queued_area, hint_area, composer_area, script_area, status_area] =
+                Layout::vertical([
+                    Constraint::Min(1),
+                    Constraint::Length(panel_height),
+                    Constraint::Length(queued_height),
+                    Constraint::Length(hint_height),
+                    composer_constraint,
+                    Constraint::Length(script_height),
+                    Constraint::Length(1),
+                ])
+                .areas(conversation_area);
+            (
+                body_area,
+                panel_area,
+                queued_area,
+                hint_area,
+                composer_area,
+                Some(script_area),
+                Some(status_area),
+            )
+        };
         // The landing header is the transcript's first block, not a separate
         // screen. The first answer appends below it and later rows scroll it
         // up, so submitting does not clear the page or replace the welcome.
@@ -858,6 +886,18 @@ impl Shell {
                 self.leader_hint.as_deref(),
                 &mut self.footer_hits,
                 &self.transcript.theme,
+            );
+        }
+        // The operator's own row: one line, plain text, drawn above the facts
+        // so it reads as an addition to the status area rather than a second
+        // composer.
+        if let (Some(area), Some(line)) = (script_area, self.status_line.as_deref()) {
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    line.to_string(),
+                    Style::new().fg(self.transcript.theme.palette.text_muted),
+                ))),
+                area,
             );
         }
         // The rule separates the columns; it is not part of either one. Paint it
@@ -12633,6 +12673,35 @@ mod final_layout_check {
                 &holes[..holes.len().min(10)]
             );
         }
+    }
+
+    #[test]
+    fn a_configured_status_line_paints_one_row_above_the_facts() {
+        let palette =
+            crate::theme::builtin(crate::theme::DEFAULT_THEME, crate::theme::ThemeMode::Dark)
+                .expect("theme");
+        let theme = Theme {
+            name: "t".into(),
+            palette,
+        };
+        let mut shell = Shell::new(std::path::Path::new("."), theme);
+        shell.set_status_line(Some("42% ctx · cache 97%".into()));
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).expect("terminal");
+        terminal.draw(|f| shell.render(f)).expect("draw");
+        let buffer = terminal.backend().buffer();
+        let text: String = (0..24)
+            .flat_map(|y| (0..100).map(move |x| (x, y)))
+            .filter_map(|(x, y)| {
+                buffer
+                    .cell(ratatui::prelude::Position::new(x, y))
+                    .map(|cell| cell.symbol().to_string())
+            })
+            .collect();
+        assert!(
+            text.contains("42% ctx · cache 97%"),
+            "the operator's row is painted"
+        );
     }
 
     /// The rule separates the columns, so the last paint of a frame owns it. A

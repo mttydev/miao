@@ -82,6 +82,20 @@ pub struct Config {
     /// `"auto"` follows the terminal locale; `/lang` persists the operator's
     /// pick here for the next start. Values are `auto`, `en`, or `zh`.
     pub language: String,
+    /// `status_line`: an operator command whose first output line is painted
+    /// above the facts row. Read-only by contract — JSON in, text out — and
+    /// throttled so a slow program cannot own the frame loop.
+    pub status_line: Option<StatusLineConfig>,
+}
+
+/// `status_line` from `tui.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusLineConfig {
+    pub command: String,
+    /// How often the command runs while a Session is open.
+    pub interval_ms: u64,
+    /// How long one run may take before it is killed and its row left alone.
+    pub timeout_ms: u64,
 }
 
 /// `prompt.max_width` from `tui.json`.
@@ -124,6 +138,7 @@ impl Default for Config {
             auto_effort: false,
             predict_next: false,
             language: "auto".to_string(),
+            status_line: None,
         }
     }
 }
@@ -407,6 +422,9 @@ fn merge(text: &str, path: &Path, config: &mut Config, warnings: &mut Vec<String
             )),
         }
     }
+    if let Some(value) = field("status_line") {
+        merge_status_line(value, path, config, warnings);
+    }
     if let Some(value) = field("language") {
         merge_language(value, path, config, warnings);
     }
@@ -494,6 +512,53 @@ fn merge_language(
     }
 }
 
+/// `status_line`: `{ "command": "...", "interval_ms": 3000, "timeout_ms": 800 }`.
+/// A malformed block is ignored whole: a half-configured row would run a
+/// command the operator did not ask for.
+fn merge_status_line(
+    value: &serde_json::Value,
+    path: &Path,
+    config: &mut Config,
+    warnings: &mut Vec<String>,
+) {
+    let Some(object) = value.as_object() else {
+        warnings.push(format!(
+            "tui config {}: status_line must be an object, ignoring",
+            path.display()
+        ));
+        return;
+    };
+    let Some(command) = object
+        .get("command")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|command| !command.is_empty())
+    else {
+        warnings.push(format!(
+            "tui config {}: status_line.command must be a non-empty string, ignoring",
+            path.display()
+        ));
+        return;
+    };
+    // A sub-second interval would spawn a process per frame. The floor keeps
+    // the row a dashboard, not a loop.
+    let interval_ms = object
+        .get("interval_ms")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(3_000)
+        .clamp(250, 60_000);
+    let timeout_ms = object
+        .get("timeout_ms")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(800)
+        .clamp(50, 10_000);
+    config.status_line = Some(StatusLineConfig {
+        command: command.to_string(),
+        interval_ms,
+        timeout_ms,
+    });
+}
+
 /// Top-level `tui.json` fields the TypeScript host understands. The ones this
 /// loader does not read belong to another loader or are not mirrored yet, but
 /// none of them is an unknown field.
@@ -517,6 +582,7 @@ pub(crate) const KNOWN_FIELDS: &[&str] = &[
     "auto_effort",
     "language",
     "predict_next",
+    "status_line",
 ];
 
 /// Names every top-level field neither loader reads, pointing at the known
@@ -833,6 +899,34 @@ mod tests {
         let (config, warnings) = merge_at(r#"{"animations": "nope"}"#, &dir);
         assert!(config.animations, "a bad value keeps the default");
         assert_eq!(warnings.len(), 1, "{warnings:?}");
+    }
+
+    #[test]
+    fn a_status_line_command_is_read_with_its_own_clocks() {
+        let dir = temp_dir("status-line");
+        let (config, warnings) = merge_at(
+            r#"{"status_line": {"command": "printf hi", "interval_ms": 500, "timeout_ms": 100}}"#,
+            &dir,
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let line = config.status_line.expect("status line");
+        assert_eq!(line.command, "printf hi");
+        assert_eq!(line.interval_ms, 500);
+        assert_eq!(line.timeout_ms, 100);
+
+        // A sub-second interval would spawn a process per frame.
+        let (config, _) = merge_at(
+            r#"{"status_line": {"command": "x", "interval_ms": 1}}"#,
+            &dir,
+        );
+        assert_eq!(config.status_line.expect("status line").interval_ms, 250);
+
+        // A block without a command is ignored whole: a half-configured row
+        // must not run something the operator did not name.
+        let (config, warnings) = merge_at(r#"{"status_line": {"command": "  "}}"#, &dir);
+        assert!(config.status_line.is_none());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
