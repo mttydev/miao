@@ -126,7 +126,14 @@ impl Attention {
             },
             TITLE_LIMIT,
         );
-        if self.config.notifications && self.focus == Focus::Blurred {
+        // A terminal that never reports focus leaves `focus` Unknown. Silence
+        // is worst for the two blocking kinds: the run cannot continue until a
+        // person answers, so the notice has to leave the terminal even when we
+        // cannot prove it is unfocused. Done and Error stay quiet without a
+        // real blur signal, because those are reports, not blockers.
+        let blocking = matches!(kind, Kind::Permission | Kind::Question);
+        let unseen = self.focus == Focus::Blurred || (self.focus == Focus::Unknown && blocking);
+        if self.config.notifications && unseen {
             notified.notification = emit(&sequence(&title, &message, &self.terminal));
         }
         if self.config.sound {
@@ -334,6 +341,26 @@ mod tests {
         attention.set_focus(false);
         let notified = attention.notify(Kind::Done, "miao");
         assert!(notified.notification);
+    }
+
+    #[test]
+    fn an_unknown_focus_still_reports_a_blocker() {
+        // Terminals without focus reporting leave this state forever; a
+        // pending approval must still reach the operator.
+        let mut attention = Attention::with_terminal(
+            AttentionConfig {
+                enabled: true,
+                sound: false,
+                ..AttentionConfig::default()
+            },
+            terminal(None),
+        );
+        assert_eq!(attention.focus(), Focus::Unknown);
+        assert!(attention.notify(Kind::Permission, "miao").notification);
+        assert!(attention.notify(Kind::Question, "miao").notification);
+        // Reports wait for a real blur signal.
+        assert!(!attention.notify(Kind::Done, "miao").notification);
+        assert!(!attention.notify(Kind::Error, "miao").notification);
     }
 
     #[test]
