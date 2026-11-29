@@ -64,6 +64,19 @@ impl HourlyModel {
     }
 }
 
+/// One provider's share of the billed window: what it charged, in its own
+/// currency, and what prompt caching kept off the bill. `rated_turns` counts
+/// the turns whose charge came from the rate table; a turn a gateway billed
+/// itself carries no rates, so its saving is unknown rather than zero.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ProviderSpend {
+    pub provider: String,
+    pub currency: String,
+    pub cost: f64,
+    pub saved: f64,
+    pub rated_turns: u64,
+}
+
 /// Billed usage per whole hour for the trailing window the engine answered.
 ///
 /// `cost_turns` says how many turns carried a money figure — the gateway's own
@@ -77,6 +90,10 @@ pub struct HourlyUsage {
     /// name stay only in the totals: attributing them to a name would invent
     /// one.
     pub models: Vec<HourlyModel>,
+    /// Per-provider money over the window, in the currency each provider
+    /// charges in, with the cache read's saving. A provider absent here billed
+    /// nothing inside the window.
+    pub providers: Vec<ProviderSpend>,
     pub input: u64,
     pub output: u64,
     pub cache_read: u64,
@@ -119,6 +136,27 @@ impl HourlyUsage {
                 .get("models")
                 .and_then(Value::as_array)
                 .map(|rows| rows.iter().map(HourlyModel::from_value).collect())
+                .unwrap_or_default(),
+            providers: value
+                .get("providers")
+                .and_then(Value::as_array)
+                .map(|rows| {
+                    rows.iter()
+                        .filter_map(|row| {
+                            Some(ProviderSpend {
+                                provider: row.get("provider").and_then(Value::as_str)?.to_owned(),
+                                currency: row
+                                    .get("currency")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                                cost: number(row.get("cost_micros")) as f64 / 1_000_000.0,
+                                saved: number(row.get("saved_micros")) as f64 / 1_000_000.0,
+                                rated_turns: number(row.get("rated_turns")),
+                            })
+                        })
+                        .collect()
+                })
                 .unwrap_or_default(),
             input: number(totals.and_then(|totals| totals.get("input"))),
             output: number(totals.and_then(|totals| totals.get("output"))),
@@ -704,5 +742,25 @@ mod tests {
         assert_eq!(quota.providers[0].windows[0].percent, 11.9);
         assert_eq!(quota.providers[0].windows[1].resets_at_ms, None);
         assert!(PlanQuota::from_value(&json!({})).is_empty());
+    }
+
+    /// The rollup's provider rows carry money in their own currency and the
+    /// rated-turn count that decides whether a saving is known.
+    #[test]
+    fn provider_spend_reads_money_and_the_rated_turn_count() {
+        let usage = HourlyUsage::from_value(&json!({
+            "providers": [
+                {"provider":"deepseek","currency":"cny","cost_micros":12_345_000,"saved_micros":8_210_000,"rated_turns":3},
+                {"provider":"opencode-go","currency":"usd","cost_micros":500_000,"saved_micros":0,"rated_turns":0}
+            ]
+        }));
+        assert_eq!(usage.providers.len(), 2);
+        assert_eq!(usage.providers[0].provider, "deepseek");
+        assert_eq!(usage.providers[0].currency, "cny");
+        assert_eq!(usage.providers[0].cost, 12.345);
+        assert_eq!(usage.providers[0].saved, 8.21);
+        assert_eq!(usage.providers[0].rated_turns, 3);
+        assert_eq!(usage.providers[1].rated_turns, 0);
+        assert!(HourlyUsage::from_value(&json!({})).providers.is_empty());
     }
 }
