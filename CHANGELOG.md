@@ -16,6 +16,20 @@ at `docs/releases/vX.Y.Z.md` and `docs/releases/vX.Y.Z.zh.md`; both are required
 
 ## [Unreleased]
 
+## [0.5.21] - 2026-11-29
+
+### Added
+- **engine**: read fallback_model from config and audit switches (#3455) (`23ed69c648`)
+- **tui**: paint an operator status line above the facts row (#3452) (`fc74d85a22`)
+- **engine**: account for cache misses and review approvals (#3451) (`68ca7b6be7`)
+
+### Fixed
+- **engine**: index the one-time unknown-call guard (#3454) (`e197db1323`)
+- **tui**: report a blocking ask even when focus is unknown (#3453) (`828508a7df`)
+
+### Performance
+- **engine,tui**: stop opening a Session on avoidable reads (#3456) (`9f29300072`)
+
 ## [0.5.20] - 2026-11-28
 
 ### Fixed
