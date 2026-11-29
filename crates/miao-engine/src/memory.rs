@@ -104,6 +104,81 @@ pub fn context_block(document: &Document) -> Option<String> {
     Some(block)
 }
 
+/// A fact normalized for duplicate comparison: case, repeated whitespace, and
+/// trailing punctuation do not make a second memory.
+pub fn normalized(content: &str) -> String {
+    content
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_end_matches(['.', '。', '!', '！', '?', '？'])
+        .to_lowercase()
+}
+
+/// Active entries ranked against a query: an exact substring outranks term
+/// hits, term hits outrank recency, and a query that matches nothing returns
+/// nothing. With no query the newest facts come first. The store is capped at
+/// 128 KiB, so a scan is cheaper than keeping a separate index in sync; if
+/// that cap grows, this can move to FTS5 without changing the tool contract.
+pub fn search<'a>(document: &'a Document, query: Option<&str>, limit: usize) -> Vec<&'a Entry> {
+    let limit = limit.clamp(1, 20);
+    let query = query.map(str::trim).filter(|query| !query.is_empty());
+    let needle = query.map(str::to_lowercase);
+    let terms = query.map(terms).unwrap_or_default();
+    let mut ranked: Vec<(u64, &Entry)> = document
+        .entries
+        .iter()
+        .filter(|entry| !entry.disabled)
+        .filter_map(|entry| {
+            let Some(needle) = needle.as_deref() else {
+                return Some((0, entry));
+            };
+            let content = entry.content.to_lowercase();
+            let mut score = 0;
+            if content.contains(needle) {
+                score += 1000;
+            }
+            for term in &terms {
+                let hits = content.matches(term).count();
+                if hits > 0 {
+                    score += 10 + hits.min(10) as u64;
+                }
+            }
+            (score > 0).then_some((score, entry))
+        })
+        .collect();
+    ranked.sort_by(|(left_score, left), (right_score, right)| {
+        right_score
+            .cmp(left_score)
+            .then_with(|| right.created_at_ms.cmp(&left.created_at_ms))
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    ranked
+        .into_iter()
+        .take(limit)
+        .map(|(_, entry)| entry)
+        .collect()
+}
+
+fn terms(query: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    let mut current = String::new();
+    for character in query.chars() {
+        if character.is_alphanumeric() {
+            current.extend(character.to_lowercase());
+        } else if !current.is_empty() {
+            terms.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        terms.push(current);
+    }
+    terms.retain(|term| term.chars().count() >= 2);
+    terms.sort();
+    terms.dedup();
+    terms
+}
+
 /// The id for a new memory entry: `mem_<timestamp_ms>_<short_random>`.
 pub fn new_id(now_ms: u64) -> String {
     format!(
@@ -200,11 +275,12 @@ pub fn merge_auto(
             break;
         }
         let content: String = fact.chars().take(FACT_LIMIT).collect();
+        let key = normalized(&content);
         if content.is_empty()
             || document
                 .entries
                 .iter()
-                .any(|entry| entry.content == content)
+                .any(|entry| normalized(&entry.content) == key)
         {
             continue;
         }
@@ -553,5 +629,56 @@ mod tests {
         assert!(block.contains("<memory>"));
         assert!(block.contains("uses bun, not npm"));
         assert!(!block.contains("unreviewed"));
+    }
+
+    fn mem_entry(id: &str, content: &str, created_at_ms: u64, disabled: bool) -> Entry {
+        Entry {
+            id: id.into(),
+            content: content.into(),
+            origin_session: "s".into(),
+            created_at_ms,
+            reviewed: true,
+            disabled,
+            auto: false,
+        }
+    }
+
+    #[test]
+    fn recall_ranks_exact_substring_then_terms_and_recency() {
+        let mut doc = Document::default();
+        doc.entries
+            .push(mem_entry("old", "uses Postgres for storage", 1, false));
+        doc.entries
+            .push(mem_entry("rust", "prefers Rust for new code", 2, false));
+        doc.entries
+            .push(mem_entry("new", "Rust formatting uses rustfmt", 3, false));
+        doc.entries.push(mem_entry("off", "Rust disabled", 4, true));
+        let hits = search(&doc, Some("rust"), 10);
+        let ids: Vec<&str> = hits.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(ids, vec!["new", "rust"]);
+        assert_eq!(search(&doc, Some("postgres"), 10)[0].id, "old");
+        assert!(search(&doc, Some("no such fact"), 10).is_empty());
+    }
+
+    #[test]
+    fn recall_honours_the_limit_and_lists_newest_first_without_a_query() {
+        let mut doc = Document::default();
+        doc.entries.push(mem_entry("a", "one", 1, false));
+        doc.entries.push(mem_entry("b", "two", 2, false));
+        doc.entries.push(mem_entry("c", "three", 3, false));
+        let ids: Vec<&str> = search(&doc, None, 2)
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["c", "b"]);
+    }
+
+    #[test]
+    fn normalization_merges_case_whitespace_and_trailing_punctuation() {
+        assert_eq!(normalized("  Uses   Rust. "), "uses rust");
+        let mut doc = Document::default();
+        doc.entries.push(mem_entry("a", "Uses Rust", 1, false));
+        assert_eq!(merge_auto(&mut doc, "s", 2, vec!["uses rust.".into()]), 0);
+        assert_eq!(doc.entries.len(), 1);
     }
 }
