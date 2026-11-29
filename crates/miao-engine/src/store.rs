@@ -5990,7 +5990,12 @@ impl Store {
                         if let (Some(window), Some(counted)) =
                             (data["context_window"].as_u64(), data["context_tokens"].as_u64())
                         {
-                            context = json!({"window":window,"tokens":counted});
+                            let mut measured = json!({"window":window,"tokens":counted});
+                            if let Some(composition) = data.get("context_parts") {
+                                measured["parts"] = composition["parts"].clone();
+                                measured["images"] = composition["images"].clone();
+                            }
+                            context = measured;
                             context_seq = row.get::<_, u64>(0)?;
                         }
                         for (field, key) in [

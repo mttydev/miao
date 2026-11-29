@@ -7089,12 +7089,38 @@ impl App {
             return;
         };
         let percent = crate::status::context_percent(window, tokens);
-        self.notice(&format!(
+        let parts = self
+            .usage
+            .as_ref()
+            .filter(|usage| !usage.context_parts.is_empty())
+            .map(|usage| {
+                let mut parts = usage
+                    .context_parts
+                    .iter()
+                    .map(|part| {
+                        format!(
+                            "{} {}",
+                            part.kind,
+                            crate::status::compact_tokens(part.tokens)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                if usage.context_images > 0 {
+                    parts.push_str(&format!(" · {} images", usage.context_images));
+                }
+                parts
+            });
+        let mut message = format!(
             "Context {} of {} · {}% of the input ceiling · automatic compaction runs before it is full",
             crate::status::compact_tokens(tokens),
             crate::status::compact_tokens(window),
             percent
-        ));
+        );
+        if let Some(parts) = parts {
+            message.push_str(&format!(" · parts: {parts}"));
+        }
+        self.notice(&message);
     }
 
     /// `/init`: the guidance file the next agent turn reads, written only when
@@ -15063,12 +15089,29 @@ mod tests {
         app.usage = Some(crate::status::UsageSummary {
             context_window: Some(1_000_000),
             context_tokens: Some(630_000),
+            context_parts: vec![
+                crate::status::ContextPart {
+                    kind: "system".into(),
+                    tokens: 1000,
+                },
+                crate::status::ContextPart {
+                    kind: "tool".into(),
+                    tokens: 2000,
+                },
+            ],
+            context_images: 2,
             ..Default::default()
         });
         app.run_builtin(Builtin::Context);
         let notice = app.shell.composer.notice.clone().unwrap_or_default();
         assert!(
             notice.contains("630.0k") && notice.contains("1.0m") && notice.contains("63%"),
+            "{notice}"
+        );
+        assert!(
+            notice.contains("parts: system")
+                && notice.contains("tool")
+                && notice.contains("2 images"),
             "{notice}"
         );
     }

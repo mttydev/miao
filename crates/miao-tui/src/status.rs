@@ -312,6 +312,12 @@ impl PlanQuota {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ContextPart {
+    pub kind: String,
+    pub tokens: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UsageSummary {
     pub turns: u64,
     pub partial_turns: u64,
@@ -376,6 +382,11 @@ pub struct UsageSummary {
     /// differently from an empty context.
     pub context_window: Option<u64>,
     pub context_tokens: Option<u64>,
+    /// The last request's estimated composition, oldest bucket first. Empty
+    /// when the engine has no composition for the session yet.
+    pub context_parts: Vec<ContextPart>,
+    /// Image blocks the last request carried; their size is not a text token.
+    pub context_images: u64,
 }
 
 /// The cache ledger's per-Session rollup: how many turns missed, what those
@@ -516,6 +527,27 @@ impl UsageSummary {
                 .get("context")
                 .and_then(|context| context.get("tokens"))
                 .and_then(Value::as_u64),
+            context_parts: value
+                .get("context")
+                .and_then(|context| context.get("parts"))
+                .and_then(Value::as_array)
+                .map(|parts| {
+                    parts
+                        .iter()
+                        .filter_map(|part| {
+                            Some(ContextPart {
+                                kind: part.get("kind")?.as_str()?.to_owned(),
+                                tokens: part.get("tokens")?.as_u64()?,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            context_images: value
+                .get("context")
+                .and_then(|context| context.get("images"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
         }
     }
 }
@@ -611,13 +643,34 @@ mod tests {
     fn the_report_carries_the_last_turns_context_window() {
         let usage = UsageSummary::from_value(&json!({
             "turns": 1,
-            "context": {"window": 1_048_576, "tokens": 630_000}
+            "context": {
+                "window": 1_048_576,
+                "tokens": 630_000,
+                "parts": [{"kind": "system", "tokens": 1000}, {"kind": "tool", "tokens": 2000}],
+                "images": 2
+            }
         }));
         assert_eq!(usage.context_window, Some(1_048_576));
         assert_eq!(usage.context_tokens, Some(630_000));
+        assert_eq!(
+            usage.context_parts,
+            vec![
+                ContextPart {
+                    kind: "system".into(),
+                    tokens: 1000
+                },
+                ContextPart {
+                    kind: "tool".into(),
+                    tokens: 2000
+                }
+            ]
+        );
+        assert_eq!(usage.context_images, 2);
         let bare = UsageSummary::from_value(&json!({"turns": 1}));
         assert_eq!(bare.context_window, None);
         assert_eq!(bare.context_tokens, None);
+        assert!(bare.context_parts.is_empty());
+        assert_eq!(bare.context_images, 0);
     }
 
     #[test]
