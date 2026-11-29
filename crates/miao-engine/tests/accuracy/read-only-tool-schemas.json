@@ -275,6 +275,12 @@
       "query": {
         "maxLength": 500,
         "type": "string"
+      },
+      "limit": {
+        "default": 20,
+        "maximum": 20,
+        "minimum": 1,
+        "type": "integer"
       }
     },
     "type": "object"
