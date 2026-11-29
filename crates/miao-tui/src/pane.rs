@@ -1278,12 +1278,25 @@ impl TranscriptPane {
                 .started_at_ms
                 .map(|started| Self::subagent_age(now.saturating_sub(started)))
                 .unwrap_or_else(|| "running".into());
-            let live = self
+            let mut live = self
                 .lang
                 .tf("subagents.live", &[&age, &Self::token_count(row.tokens)]);
+            if row.stalled {
+                let idle = row
+                    .idle_ms
+                    .map(Self::subagent_age)
+                    .unwrap_or_else(|| "?".into());
+                live.push_str(&format!(
+                    " · {}",
+                    self.lang.tf("subagents.stalled", &[&idle])
+                ));
+            }
             lines.push(Line::from(Span::styled(
                 format!("  {live}"),
-                Style::new().fg(palette.text_muted),
+                Style::new().fg(match row.stalled {
+                    true => palette.warning,
+                    false => palette.text_muted,
+                }),
             )));
             let start = row.tools.len().saturating_sub(3);
             for tool in &row.tools[start..] {
@@ -9738,6 +9751,8 @@ mod tests {
                 title: "Explore fusion/mapping/nav".into(),
                 busy: true,
                 started_at_ms: Some(now_ms().saturating_sub(73_000)),
+                idle_ms: Some(600_000),
+                stalled: true,
                 messages: 2,
                 explore: true,
                 tokens: 69_600,
@@ -9759,6 +9774,8 @@ mod tests {
                 title: "Explore glasses/AI interaction".into(),
                 busy: true,
                 started_at_ms: Some(now_ms().saturating_sub(55_000)),
+                idle_ms: None,
+                stalled: false,
                 messages: 1,
                 explore: true,
                 tokens: 34_200,
@@ -9804,6 +9821,10 @@ mod tests {
             rows.iter()
                 .any(|row| row.contains("running ") && row.contains("69.6k tokens")),
             "{rows:?}"
+        );
+        assert!(
+            rows.iter().any(|row| row.contains("no progress 10m 00s")),
+            "a stalled child is named as such: {rows:?}"
         );
         assert!(
             rows.iter()
@@ -11910,6 +11931,8 @@ mod tests {
                     title: "handbook 11 个操作".into(),
                     busy: true,
                     started_at_ms: Some(crate::pane::now_ms().saturating_sub(252_000)),
+                    idle_ms: None,
+                    stalled: false,
                     messages: 12,
                     explore: false,
                     tokens: 0,
@@ -11920,6 +11943,8 @@ mod tests {
                     title: "blackbox 4 个操作".into(),
                     busy: false,
                     started_at_ms: None,
+                    idle_ms: None,
+                    stalled: false,
                     messages: 3,
                     explore: false,
                     tokens: 0,

@@ -67,6 +67,10 @@ pub struct SubagentRow {
     /// When the child's current run started, so the row's elapsed time needs no
     /// second read.
     pub started_at_ms: Option<u64>,
+    /// How long the running child has gone without a durable event.
+    pub idle_ms: Option<u64>,
+    /// The child is running but has produced no event for the stall threshold.
+    pub stalled: bool,
     pub messages: u64,
     /// Whether the parent delegated this child as an exploration branch.
     pub explore: bool,

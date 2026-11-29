@@ -2572,6 +2572,8 @@ fn parse_subagents(value: &Value) -> Vec<SubagentRow> {
                             .get("run")
                             .and_then(|run| run.get("started_at_ms"))
                             .and_then(Value::as_u64),
+                        idle_ms: row.get("idle_ms").and_then(Value::as_u64),
+                        stalled: row.get("stalled").and_then(Value::as_bool).unwrap_or(false),
                         messages: row
                             .get("message_count")
                             .and_then(Value::as_u64)

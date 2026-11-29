@@ -15,6 +15,14 @@ use serde_json::{json, Value};
 /// states how many entries it left out instead of growing without bound.
 pub const MAX_CHILDREN: usize = 200;
 
+/// A running child with no durable event for this long reads as stalled. The
+/// dashboard shows it; the parent can then inspect or interrupt the child.
+const SUBAGENT_STALL_MS: u64 = 10 * 60 * 1000;
+
+fn stalled(state: &Value, idle_ms: Option<u64>) -> bool {
+    state == &json!("running") && idle_ms.is_some_and(|idle| idle >= SUBAGENT_STALL_MS)
+}
+
 impl Store {
     /// The Sessions forked from or delegated to by `session`, oldest first.
     ///
@@ -91,6 +99,23 @@ impl Store {
                     .as_i64()
                     .map(|started| json!(now_ms().saturating_sub(started.max(0) as u64)))
                     .unwrap_or(Value::Null);
+                let last_event: Option<i64> = conn
+                    .query_row(
+                        "SELECT MAX(recorded_at_ms) FROM engine_event WHERE session_id=?1",
+                        [&session_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .flatten();
+                let idle_ms = (child["run"]["state"] == json!("running"))
+                    .then(|| {
+                        last_event
+                            .or_else(|| child["run"]["started_at_ms"].as_i64())
+                            .map(|since| now_ms().saturating_sub(since.max(0) as u64))
+                    })
+                    .flatten();
+                child["idle_ms"] = json!(idle_ms);
+                child["stalled"] = json!(stalled(&child["run"]["state"], idle_ms));
             }
             Ok(json!({
                 "session_id": session,
@@ -278,4 +303,17 @@ fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_running_child_is_stalled_only_after_the_idle_threshold() {
+        assert!(stalled(&json!("running"), Some(SUBAGENT_STALL_MS)));
+        assert!(!stalled(&json!("running"), Some(SUBAGENT_STALL_MS - 1)));
+        assert!(!stalled(&json!("completed"), Some(SUBAGENT_STALL_MS * 10)));
+        assert!(!stalled(&json!("running"), None));
+    }
 }

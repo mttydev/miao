@@ -7673,6 +7673,8 @@ mod tests {
             title: "handbook".into(),
             busy: true,
             started_at_ms: Some(crate::pane::now_ms()),
+            idle_ms: None,
+            stalled: false,
             messages: 1,
             explore: false,
             tokens: 0,
