@@ -1626,6 +1626,163 @@ impl Store {
         self.call(Self::session_catalog_rows).await
     }
 
+    /// Peer discovery for `list_sessions`: every Session in this Session's
+    /// project (the checkout its worktrees share) with the signals the tool
+    /// reports. One read-only pass answers it — the per-Session snapshots this
+    /// replaced counted every message of every peer (240 Sessions took a minute
+    /// on the embrix ledger) and ran on the shared work thread, so one listing
+    /// stalled every other Session.
+    pub async fn peer_sessions(&self, session: &str) -> Result<(String, Vec<Value>), Error> {
+        let path = self.path().to_owned();
+        let asked = session.to_owned();
+        let readonly = {
+            let asked = asked.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut conn = rusqlite::Connection::open_with_flags(
+                    &path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .map_err(|error| Error::Invalid(error.to_string()))?;
+                conn.busy_timeout(std::time::Duration::from_secs(2))
+                    .map_err(|error| Error::Invalid(error.to_string()))?;
+                Self::peer_session_rows(&mut conn, &asked)
+            })
+            .await
+            .map_err(|_| Error::Closed)?
+        };
+        if let Ok(rows) = readonly {
+            return Ok(rows);
+        }
+        self.call(move |conn| Self::peer_session_rows(conn, &asked))
+            .await
+    }
+
+    /// The rows behind [`peer_sessions`], on whichever connection the caller
+    /// opened: one catalog pass plus the indexed per-Session state reads.
+    fn peer_session_rows(
+        conn: &mut rusqlite::Connection,
+        session: &str,
+    ) -> Result<(String, Vec<Value>), Error> {
+        let tx = conn.transaction()?;
+        let root: Option<String> = tx
+            .query_row(
+                "SELECT root FROM engine_location WHERE session_id=?1",
+                [session],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(root) = root else {
+            return Ok((String::new(), Vec::new()));
+        };
+        // Discovery spans one project: the checkout every worktree of a
+        // repository shares. A Session placed before that identity existed
+        // falls back to its placement root, the same rule the runtime used
+        // when it read the catalog row by row.
+        let project: Option<String> = tx
+            .query_row(
+                "SELECT project FROM engine_session_project WHERE session_id=?1",
+                [session],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let project = project
+            .filter(|project| !project.is_empty())
+            .unwrap_or_else(|| root.clone());
+        let running: std::collections::HashSet<String> = {
+            let mut statement =
+                tx.prepare("SELECT session_id FROM engine_run WHERE state='running'")?;
+            let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        let jobs: std::collections::HashMap<String, i64> = {
+            let mut statement =
+                tx.prepare("SELECT session_id,count(*) FROM engine_job GROUP BY session_id")?;
+            let rows = statement.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            rows.collect::<Result<_, _>>()?
+        };
+        struct PeerRow {
+            id: String,
+            title: Option<String>,
+            updated_at_ms: Option<i64>,
+            archived_at_ms: Option<i64>,
+            location: Option<String>,
+            parent: Option<String>,
+            project: Option<String>,
+        }
+        let sessions: Vec<PeerRow> = {
+            let mut statement = tx.prepare(
+                "SELECT s.id,s.title,s.updated_at_ms,s.archived_at_ms,l.root,g.parent_session_id,p.project \
+                 FROM engine_session s \
+                 LEFT JOIN engine_location l ON l.session_id=s.id \
+                 LEFT JOIN engine_lineage g ON g.session_id=s.id \
+                 LEFT JOIN engine_session_project p ON p.session_id=s.id",
+            )?;
+            let rows = statement.query_map([], |row| {
+                Ok(PeerRow {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    updated_at_ms: row.get(2)?,
+                    archived_at_ms: row.get(3)?,
+                    location: row.get(4)?,
+                    parent: row.get(5)?,
+                    project: row.get(6)?,
+                })
+            })?;
+            rows.collect::<Result<_, _>>()?
+        };
+        let mut peers = Vec::new();
+        for PeerRow {
+            id,
+            title,
+            updated_at_ms,
+            archived_at_ms,
+            location,
+            parent,
+            project: row_project,
+        } in sessions
+        {
+            let row_project = row_project
+                .filter(|project| !project.is_empty())
+                .or_else(|| location.clone());
+            if id == session
+                || archived_at_ms.is_some()
+                || row_project.as_deref() != Some(project.as_str())
+            {
+                continue;
+            }
+            let latest_value = |kind: &str| -> Result<Option<Value>, Error> {
+                let data: Option<String> = tx
+                    .query_row(
+                        "SELECT data FROM engine_event WHERE session_id=?1 \
+                         AND kind='session.state.updated' AND json_extract(data,'$.kind')=?2 \
+                         ORDER BY seq DESC LIMIT 1",
+                        rusqlite::params![id, kind],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                Ok(data
+                    .and_then(|data| serde_json::from_str::<Value>(&data).ok())
+                    .and_then(|data| data.get("value").cloned()))
+            };
+            let todos = latest_value("todos")?;
+            let goal = latest_value("goal")?;
+            peers.push(json!({
+                "id": id,
+                "title": title.unwrap_or_default(),
+                "parentID": parent,
+                "lastActivity": updated_at_ms,
+                "location": location,
+                "busy": running.contains(&id),
+                "todos": todos,
+                "goal": goal,
+                "backgroundJobs": jobs.get(&id).copied().unwrap_or(0),
+            }));
+        }
+        Ok((project, peers))
+    }
+
     /// The whole Session catalog in one read: identity, lineage, location,
     /// listing metadata, preview and selections. Runs on either a dedicated
     /// read-only connection or the shared work thread, so it touches `conn`

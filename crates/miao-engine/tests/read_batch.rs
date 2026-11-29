@@ -205,6 +205,46 @@ async fn runtime_owned_session_reads_are_barriers_not_local_executor_batch_membe
     assert!(!recalled["matches"].as_array().unwrap().is_empty());
 }
 
+/// `session_state` and `list_sessions` read this engine's ledger, not a file.
+/// Both used to declare a read resource, so a turn that issued them together
+/// batched them into the local executor, which does not know the names and
+/// answered `tool is not available`; the TUI then painted an empty-result
+/// summary over it. They are barriers now and run through the runtime.
+#[tokio::test]
+async fn session_state_and_peer_listing_are_barriers_not_local_executor_batch_members() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a"), "alpha").unwrap();
+    let store = execute(
+        dir.path(),
+        json!([
+            call("state", "session_state", json!({})),
+            call("sessions", "list_sessions", json!({})),
+            call("file-a", "read_file", json!({"path":"a"}))
+        ]),
+        false,
+    )
+    .await;
+    let events = store.events("s", 0, 1000).await.unwrap();
+    assert!(!events
+        .iter()
+        .any(|event| event.kind == "tool.parallel.started"));
+    let history = store.history("s").await.unwrap();
+    let results: Vec<_> = history
+        .iter()
+        .flat_map(|message| message.content.as_array().into_iter().flatten())
+        .filter(|block| block["type"] == "tool_result")
+        .collect();
+    assert_eq!(results.len(), 3);
+    assert!(
+        results.iter().all(|block| block["is_error"] != true),
+        "{results:?}"
+    );
+    let state: Value = serde_json::from_str(results[0]["content"].as_str().unwrap()).unwrap();
+    assert!(state.get("todos").is_some(), "{state}");
+    let peers: Value = serde_json::from_str(results[1]["content"].as_str().unwrap()).unwrap();
+    assert!(peers.get("sessions").is_some(), "{peers}");
+}
+
 #[tokio::test]
 async fn long_read_prefixes_keep_the_bounded_parallel_prefix_and_ordered_remainder() {
     let dir = tempfile::tempdir().unwrap();

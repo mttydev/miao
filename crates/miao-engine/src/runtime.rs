@@ -8600,41 +8600,12 @@ async fn list_peer_sessions(
         .and_then(Value::as_str)
         .map(str::to_lowercase);
     let directory = input.get("directory").and_then(Value::as_str);
-    let me = inner
-        .store
-        .snapshot_with_metadata(session, true)
-        .await
-        .map_err(external)?;
-    let root = me
-        .get("location")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    // Discovery spans one project: the checkout every worktree of a repository
-    // shares. A Session placed before that identity existed falls back to its
-    // placement root.
-    let project = me
-        .get("project")
-        .and_then(Value::as_str)
-        .filter(|project| !project.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| root.clone());
+    let (project, rows) = inner.store.peer_sessions(session).await.map_err(external)?;
     let mut peers: Vec<Value> = Vec::new();
-    for row in inner.store.session_catalog().await.map_err(external)? {
-        let Some(id) = row.get("session_id").and_then(Value::as_str) else {
+    for row in rows {
+        let Some(id) = row.get("id").and_then(Value::as_str) else {
             continue;
         };
-        if id == session {
-            continue;
-        }
-        // Cross-project coordination is out of scope, and an archived Session is
-        // history rather than a peer.
-        if row_project(&row) != Some(project.as_str()) {
-            continue;
-        }
-        if !row.get("archived_at_ms").is_none_or(Value::is_null) {
-            continue;
-        }
         if let Some(directory) = directory {
             let location = row
                 .get("location")
@@ -8655,15 +8626,14 @@ async fn list_peer_sessions(
         {
             continue;
         }
-        let snapshot = inner
-            .store
-            .snapshot_with_metadata(id, true)
-            .await
-            .map_err(external)?;
-        let busy = !snapshot.get("active_run").is_none_or(Value::is_null);
-        let state = inner.store.state(id).await.map_err(external)?;
+        let busy = row.get("busy").and_then(Value::as_bool).unwrap_or(false);
+        // The listing carries the same two state values the projection reads,
+        // so `task_observation` and the objective fallback stay one rule.
+        let state = json!({
+            "todos": {"value": row.get("todos").cloned().unwrap_or(Value::Null)},
+            "goal": {"value": row.get("goal").cloned().unwrap_or(Value::Null)},
+        });
         let task = task_observation(&state);
-        let background = inner.store.jobs(id).await.map_err(external)?.len();
         // "Prioritizing active execution or unfinished work" means idle history
         // stays out of the default answer.
         if !include_history && !busy && task != "unfinished" {
@@ -8685,11 +8655,11 @@ async fn list_peer_sessions(
         peers.push(json!({
             "id": id,
             "title": title,
-            "parentID": row.get("parent_session_id").cloned().unwrap_or(Value::Null),
+            "parentID": row.get("parentID").cloned().unwrap_or(Value::Null),
             "execution": if busy { "busy" } else { "idle" },
             "task": task,
-            "lastActivity": row.get("updated_at_ms").cloned().unwrap_or(Value::Null),
-            "backgroundJobs": background,
+            "lastActivity": row.get("lastActivity").cloned().unwrap_or(Value::Null),
+            "backgroundJobs": row.get("backgroundJobs").cloned().unwrap_or(Value::Null),
             "objective": (!objective.is_empty()).then_some(objective),
         }));
     }
