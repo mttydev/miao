@@ -82,7 +82,7 @@ inventory is updated when a command lands or retires.
 | `models` | `models [provider]` | `models` | rust |
 | `agent` | `agent` | `agent list` | rust |
 | `mcp` | `mcp` | — | rust-todo; the connection-management surface (EXT-03's home) |
-| `skill` | `debug skill` | — | ts-only; the skill catalogue is a TS plugin-layer surface (CAT-04) |
+| `skill` | `debug skill` | `skill distill ...` | rust | write a draft skill from a Session's completed todos |
 | `db` | `db ...` | `db path/stats/vacuum/retention` | rust; see the table below |
 | `doctor` | `doctor` | `doctor` | rust; engine-side WAL/FK/transfer matrix included |
 | `remote` | `remote` | `remote` | rust |

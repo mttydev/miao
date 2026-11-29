@@ -71,6 +71,8 @@ Usage:
   miao doctor [--security]  check storage, schema, and configuration health
   miao providers        list model routes and stored credentials
   miao memory           summarise the workspace knowledge store
+  miao skill distill --session ID --name NAME
+                        write a draft skill from the Session's completed todos (--description, --force)
   miao db path          print the engine and product database paths this directory resolves to
   miao db stats|vacuum  report or reclaim space (--db PATH, --apply for vacuum)
   miao db retention     report events a snapshot-then-truncate could drop (report-only)
@@ -4009,6 +4011,89 @@ fn import_claude(rest: &[String]) -> Result<(), String> {
 
 /// Summarise `.miao/knowledge.json` in the workspace. Advisory notes only; this
 /// never writes, so it stays safe to run anywhere.
+/// Distil a Session's completed todos and plan into a draft skill.
+fn skill_command(rest: &[String]) -> Result<(), String> {
+    if rest.first().map(String::as_str) != Some("distill") {
+        return Err(
+            "usage: miao skill distill --session ID --name NAME [--description TEXT] [--db PATH] [--force]"
+                .into(),
+        );
+    }
+    let mut session: Option<String> = None;
+    let mut name: Option<String> = None;
+    let mut description: Option<String> = None;
+    let mut db: Option<PathBuf> = None;
+    let mut force = false;
+    let mut index = 1;
+    while index < rest.len() {
+        match rest[index].as_str() {
+            "--session" => {
+                session = rest.get(index + 1).cloned();
+                index += 2;
+            }
+            "--name" => {
+                name = rest.get(index + 1).cloned();
+                index += 2;
+            }
+            "--description" => {
+                description = rest.get(index + 1).cloned();
+                index += 2;
+            }
+            "--db" => {
+                db = rest.get(index + 1).map(PathBuf::from);
+                index += 2;
+            }
+            "--force" => {
+                force = true;
+                index += 1;
+            }
+            other => return Err(format!("unknown skill option {other}")),
+        }
+    }
+    let session = session.ok_or_else(|| "--session is required".to_string())?;
+    let name = name.ok_or_else(|| "--name is required".to_string())?;
+    let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let db = db.unwrap_or_else(|| default_db(&workspace));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?;
+    let (state, location) = runtime.block_on(async {
+        let store = miao_engine::store::Store::open(&db)
+            .await
+            .map_err(|error| format!("cannot open the store: {error}"))?;
+        let state = store
+            .state(&session)
+            .await
+            .map_err(|error| format!("cannot read the Session state: {error}"))?;
+        let location = store
+            .location(&session)
+            .await
+            .map_err(|error| format!("cannot locate the Session: {error}"))?;
+        Ok::<_, String>((state, location))
+    })?;
+    let location = location.ok_or_else(|| "this Session has no recorded workspace".to_string())?;
+    let text = miao_engine::skill::draft(&name, description.as_deref(), &session, &state)?;
+    let path = PathBuf::from(location)
+        .join(".miao")
+        .join("skills")
+        .join(&name)
+        .join("SKILL.md");
+    if path.exists() && !force {
+        return Err(format!(
+            "{} already exists; pass --force to replace it",
+            path.display()
+        ));
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("{}: {error}", parent.display()))?;
+    }
+    std::fs::write(&path, text).map_err(|error| format!("{}: {error}", path.display()))?;
+    println!("{}", path.display());
+    Ok(())
+}
+
 fn memory(rest: &[String]) -> Result<(), String> {
     let mut workspace: Option<PathBuf> = None;
     let mut index = 0;
@@ -6618,6 +6703,13 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 std::process::ExitCode::from(1)
             }
         },
+        Some("skill") => match skill_command(&args.collect::<Vec<_>>()) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(message) => {
+                eprintln!("miao skill: {message}");
+                std::process::ExitCode::from(1)
+            }
+        },
         Some("stats") => match stats(&args.collect::<Vec<_>>()) {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(message) => {
@@ -7944,6 +8036,7 @@ mod tests {
             "agent",
             "db",
             "doctor",
+            "skill",
             "remote",
             "runtime",
             "upgrade",
@@ -7962,7 +8055,7 @@ mod tests {
         // The deferrals must stay visible rather than silently absent: the
         // inventory's ts-only and rust-todo rows are the contract for what is
         // NOT here.
-        for deferred in ["config", "mcp", "skill"] {
+        for deferred in ["config", "mcp"] {
             assert!(
                 !usage.iter().any(|line| line.contains(&format!("miao {deferred} "))),
                 "`{deferred}` is deferred in the inventory and must not appear as a Rust command yet"
