@@ -68,7 +68,7 @@ Usage:
   miao stats [--json] [--session ID] [--engine]
                         --engine asks the engine over the protocol instead of reading the database
                         summarise tokens, cache and TTFT (whole database or one session)
-  miao doctor           check storage, schema, and configuration health
+  miao doctor [--security]  check storage, schema, and configuration health
   miao providers        list model routes and stored credentials
   miao memory           summarise the workspace knowledge store
   miao db path          print the engine and product database paths this directory resolves to
@@ -4061,12 +4061,17 @@ fn memory(rest: &[String]) -> Result<(), String> {
 /// it be read? Every line is a fact this process verified, not a guess.
 fn doctor(rest: &[String]) -> Result<(), String> {
     let mut db: Option<PathBuf> = None;
+    let mut security = false;
     let mut index = 0;
     while index < rest.len() {
         match rest[index].as_str() {
             "--db" => {
                 db = rest.get(index + 1).map(PathBuf::from);
                 index += 2;
+            }
+            "--security" => {
+                security = true;
+                index += 1;
             }
             _ => index += 1,
         }
@@ -4181,6 +4186,30 @@ fn doctor(rest: &[String]) -> Result<(), String> {
             .unwrap_or_default();
         println!("leftover  {path}");
         println!("          {note}");
+    }
+    if security {
+        let report = miao_engine::security::scan(&workspace);
+        let findings = report["findings"].as_array().cloned().unwrap_or_default();
+        if findings.is_empty() {
+            println!("security  no findings");
+        } else {
+            println!("security  {} finding(s)", findings.len());
+            for finding in findings.iter().take(20) {
+                let kind = finding["kind"].as_str().unwrap_or("finding");
+                let path = finding["path"].as_str().unwrap_or_default();
+                let note = finding["note"]
+                    .as_str()
+                    .or_else(|| finding["pattern"].as_str())
+                    .unwrap_or_default();
+                match finding["line"].as_u64() {
+                    Some(line) => println!("          {kind} {path}:{line} — {note}"),
+                    None => println!("          {kind} {path} — {note}"),
+                }
+            }
+            if findings.len() > 20 {
+                println!("          … {} more", findings.len() - 20);
+            }
+        }
     }
     Ok(())
 }

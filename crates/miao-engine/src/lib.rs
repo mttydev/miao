@@ -92,6 +92,7 @@ pub mod roles;
 pub mod routing;
 pub mod runtime;
 mod search;
+pub mod security;
 pub mod session_account;
 pub mod session_agent;
 pub mod session_command;
