@@ -2224,6 +2224,9 @@ impl Tools {
         };
         Ok(Prepared {
             // Runtime-owned operations cannot run through the local filesystem/LSP executor.
+            // The session tools read this engine's own ledger, not the workspace:
+            // batching one here would hand it to `Tools::execute`, which does not
+            // know the name, and the model would see "tool is not available".
             batchable_read: access == Access::Read
                 && !matches!(
                     name,
@@ -2241,6 +2244,10 @@ impl Tools {
                         | "worktree_create"
                         | "worktree_remove"
                         | "worktree_enter"
+                        | "session_state"
+                        | "list_sessions"
+                        | "send_message"
+                        | "read_session_context"
                 ),
             access,
             name: name.into(),
