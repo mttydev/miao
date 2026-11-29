@@ -709,11 +709,12 @@ pub async fn configure(args: &[String]) -> Result<Configured, Box<dyn Error + Se
         });
     let mut route_limits = miao_engine::model_routes::RouteLimits::default();
     let mut model_origin = None;
-    // An operator who names a route, a transport, or a credential source has
-    // said exactly what this start serves; the generated manifest is for the
-    // standalone start that only names configuration.
+    // An operator who names a route, a transport, a model, or a credential
+    // source has said exactly what this start serves; the generated manifest
+    // is for the standalone start that only names configuration.
     let operator_named_route = [
         "--model-routes-config",
+        "--model",
         "--provider",
         "--endpoint",
         "--credential-db",
