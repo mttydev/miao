@@ -553,6 +553,19 @@ impl Store {
                 if !has_fingerprint {
                     conn.execute("ALTER TABLE engine_tool ADD COLUMN fingerprint TEXT", [])?;
                 }
+                // The one-time unknown-call guard runs before every tool call and
+                // looks a tool up by (state, fingerprint) inside a write
+                // transaction. Without this index that lookup scanned the whole
+                // tool table while holding the cross-process write lock: on a
+                // 3.6 GB ledger the 98k-row/92 MB scan stalled every other
+                // writer for up to 12 s. The idempotent schema batch cannot
+                // create it because a store written before `fingerprint` existed
+                // has no such column yet, so the index is built right after the
+                // column arrives.
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS engine_tool_unknown_lookup ON engine_tool(state,fingerprint)",
+                    [],
+                )?;
                 let has_owner_pid: bool = conn.query_row(
                     "SELECT EXISTS(SELECT 1 FROM pragma_table_info('engine_lease') WHERE name='owner_pid')",
                     [], |row| row.get(0),
@@ -7582,6 +7595,9 @@ mod upgrade_ownership_tests {
         // has real migration work to refuse.
         let connection = rusqlite::Connection::open(&storage).expect("open");
         connection
+            .execute("DROP INDEX IF EXISTS engine_tool_unknown_lookup", [])
+            .expect("drop index");
+        connection
             .execute("ALTER TABLE engine_tool DROP COLUMN fingerprint", [])
             .expect("drop column");
         connection
@@ -7691,6 +7707,64 @@ mod tool_index_tests {
         let connection = rusqlite::Connection::open(&storage).expect("open");
         connection
             .execute("DROP INDEX engine_tool_run", [])
+            .expect("drop index");
+        assert!(!index_exists(&connection), "the old shape has no index");
+        drop(connection);
+        Store::open(&storage).await.expect("reopen");
+        let connection = rusqlite::Connection::open(&storage).expect("open");
+        assert!(index_exists(&connection), "opening the ledger builds it");
+    }
+
+    /// The one-time unknown-call guard runs before every tool call. Its lookup
+    /// has to use `(state, fingerprint)` instead of scanning the tool table
+    /// inside the write transaction that holds the cross-process lock.
+    #[tokio::test]
+    async fn the_unknown_call_guard_looks_up_through_the_index() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let storage = directory.path().join("engine.db");
+        Store::open(&storage).await.expect("store");
+        let connection = rusqlite::Connection::open(&storage).expect("open");
+        let plan: Vec<String> = connection
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT t.id FROM engine_tool t \
+                 JOIN engine_run r ON r.id=t.run_id \
+                 WHERE r.session_id='session' AND t.state='unknown' \
+                   AND t.fingerprint='fingerprint' ORDER BY t.id LIMIT 1",
+            )
+            .expect("prepare")
+            .query_map([], |row| row.get::<_, String>(3))
+            .expect("plan")
+            .collect::<Result<_, _>>()
+            .expect("rows");
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("engine_tool_unknown_lookup")),
+            "the unknown-call guard must not scan the whole tool table: {plan:?}"
+        );
+    }
+
+    /// A ledger written before this index existed gets it on the next open.
+    /// Like `engine_tool_run`, the index lives on the idempotent path: no
+    /// version bump, so opening while another window still holds the store is
+    /// not refused, and an index build is safe under live readers.
+    #[tokio::test]
+    async fn an_existing_ledger_gets_the_unknown_call_index_on_open() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let storage = directory.path().join("engine.db");
+        Store::open(&storage).await.expect("store");
+        let index_exists = |connection: &rusqlite::Connection| {
+            connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master \
+                     WHERE type='index' AND name='engine_tool_unknown_lookup')",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .expect("index lookup")
+        };
+        let connection = rusqlite::Connection::open(&storage).expect("open");
+        connection
+            .execute("DROP INDEX engine_tool_unknown_lookup", [])
             .expect("drop index");
         assert!(!index_exists(&connection), "the old shape has no index");
         drop(connection);
