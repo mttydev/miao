@@ -1482,6 +1482,14 @@ mod tests {
     }
 
     fn snapshot_database(directory: &Path, accounts: &[(&str, &str)]) -> std::path::PathBuf {
+        snapshot_database_for(directory, "commandcode", accounts)
+    }
+
+    fn snapshot_database_for(
+        directory: &Path,
+        integration: &str,
+        accounts: &[(&str, &str)],
+    ) -> std::path::PathBuf {
         let database = directory.join("credentials.db");
         let connection = rusqlite::Connection::open(&database).unwrap();
         connection
@@ -1493,8 +1501,8 @@ mod tests {
         for (id, label) in accounts {
             connection
                 .execute(
-                    "INSERT INTO credential VALUES (?1, 'commandcode', ?2, '{\"type\":\"key\",\"key\":\"k\"}')",
-                    rusqlite::params![id, label],
+                    "INSERT INTO credential VALUES (?1, ?2, ?3, '{\"type\":\"key\",\"key\":\"k\"}')",
+                    rusqlite::params![id, integration, label],
                 )
                 .unwrap();
         }
@@ -1555,6 +1563,52 @@ mod tests {
             claude["endpoint"],
             "https://api.commandcode.ai/provider/v1/messages"
         );
+    }
+
+    /// A provider the shipped catalog does not name is inserted by the model
+    /// overlay; a stored key must then route every model over plain
+    /// OpenAI-compatible chat completions without any provider-specific code.
+    #[test]
+    fn tokengp_catalog_models_route_as_openai_chat() {
+        let directory = tempfile::tempdir().unwrap();
+        let database =
+            snapshot_database_for(directory.path(), "tokengp", &[("cred_tokengp", "default")]);
+        let snapshot = json!({
+            "tokengp": {
+                "name": "TokenGP",
+                "npm": "@ai-sdk/openai-compatible",
+                "api": "https://api.tokengp.com/v1",
+                "models": {
+                    "deepseek-v4.1-flash": {
+                        "limit": { "context": 1000000, "output": 384000 },
+                        "modalities": { "input": ["text", "image"], "output": ["text"] },
+                    },
+                    "glm-5.3": {
+                        "limit": { "context": 1000000, "output": 131072 },
+                        "modalities": { "input": ["text"], "output": ["text"] },
+                    },
+                },
+            },
+        });
+        let entries = snapshot_key_routes(&snapshot, &serde_json::Map::new(), Some(&database));
+        let ids: Vec<&str> = entries
+            .iter()
+            .filter_map(|entry| entry["id"].as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["tokengp/deepseek-v4.1-flash", "tokengp/glm-5.3"],
+            "{}",
+            serde_json::to_string(&entries).unwrap()
+        );
+        let deepseek = &entries[0];
+        assert_eq!(deepseek["provider"], "openai-chat");
+        assert_eq!(
+            deepseek["endpoint"],
+            "https://api.tokengp.com/v1/chat/completions"
+        );
+        assert_eq!(deepseek["input_modalities"], json!(["text", "image"]));
+        assert_eq!(deepseek["credential"]["integration"], "tokengp");
     }
 
     /// A plan-only provider entry must keep the shipped catalog, and two keys

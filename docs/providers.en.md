@@ -62,9 +62,12 @@ Specialist agents can carry their own model and permissions; see the
 
 Model metadata (names, context limits, capabilities, pricing) comes from
 miao's own catalog served at `mtty.dev`: the public [models.dev](https://models.dev)
-catalog with the provider miao maintains that models.dev does not list —
-currently [Command Code](https://commandcode.ai) — merged in when the site
-deploys. miao reads only this source; there is no models.dev fallback at
+catalog with the providers miao maintains that models.dev does not list —
+[Command Code](https://commandcode.ai), [TokenGP](https://tokengp.com), and the
+[mtty gateway](#the-mtty-gateway) — merged in. When the served catalog does not
+name a provider yet, miao's own overlay inserts it — identity, endpoint, and
+model list — at runtime, so a provider can ship without waiting on a catalog
+deployment. miao reads only this source; there is no models.dev fallback at
 runtime. A snapshot is bundled into the build, so startup works offline.
 
 miao also fetches that catalog itself, in the background, and caches it under
@@ -115,6 +118,13 @@ clients need GOAT or higher.
 subscription. Go, Go Plus, and Go Teams all cover the same models, so
 `opencode-go` does not filter by plan; the plan changes usage limits, not which
 models are selectable.
+
+[TokenGP](https://tokengp.com) is an OpenAI-compatible reseller billed per use.
+Connect it with `miao auth login tokengp <key>` or set `TOKENGP_API_KEY`; the
+catalog declares its five models: `deepseek-v4.1-flash`, `qwen3.8-max`,
+`kimi-k3`, `glm-5.3-flash`, and `glm-5.3`. Costs are TokenGP's CNY list
+converted at 6.7 CNY/USD, the rate the catalog's Chinese-provider prices imply,
+because catalog costs are USD per million tokens.
 
 ### The mtty gateway
 

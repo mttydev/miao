@@ -101,12 +101,28 @@ async fn every_overlay_entry_still_covers_a_gap_in_the_served_catalog() {
             ));
         }
     }
+    let provider_additions = miao_engine::model_catalog::overlay_providers();
+    let caught_up: Vec<&String> = provider_additions
+        .as_object()
+        .expect("provider table")
+        .keys()
+        .filter(|provider_id| providers.contains_key(provider_id.as_str()))
+        .collect();
+    for provider_id in &caught_up {
+        println!(
+            "{provider_id}: the catalog now names it; delete the provider entry from the overlay"
+        );
+    }
     for line in &review {
         println!("REVIEW {line}");
     }
     assert!(
         gone.is_empty(),
         "the catalog no longer names these providers, so their overlay entries can never apply: {gone:?}"
+    );
+    assert!(
+        caught_up.is_empty(),
+        "the catalog now names these overlay providers; delete their provider entries: {caught_up:?}"
     );
     assert!(
         redundant.is_empty(),

@@ -413,12 +413,21 @@ pub async fn refresh_from(
 /// data. That gap is how volcengine/deepseek-v4-1-flash-261017 lost pasted
 /// images on every route built from the snapshot: upstream marks the dated id
 /// text-only while Ark accepts an `image_url` part for it (checked against
-/// the live endpoint). Providers the snapshot does not name stay TS-side:
-/// inserting them is plugin identity and transport, not engine routing.
+/// the live endpoint). A provider the snapshot does not name yet is inserted
+/// whole from [`overlay_providers`]; once the catalog names it, the catalog's
+/// own identity and model list win and only the field patches below apply.
 fn apply_overlay(snapshot: &mut serde_json::Value) {
     let Some(entries) = snapshot.as_object_mut() else {
         return;
     };
+    let providers = overlay_providers();
+    if let Some(providers) = providers.as_object() {
+        for (provider_id, provider) in providers {
+            entries
+                .entry(provider_id.clone())
+                .or_insert_with(|| provider.clone());
+        }
+    }
     let patches = overlay_patches();
     let Some(patches) = patches.as_object() else {
         return;
@@ -449,6 +458,111 @@ fn apply_overlay(snapshot: &mut serde_json::Value) {
             }
         }
     }
+}
+
+/// Providers the served catalog does not carry yet, in the shape the catalog
+/// uses. Mirrored from `packages/engine-ts/core/src/models-overlay.ts`:
+/// TokenGP is an OpenAI-compatible reseller whose ids and capabilities follow
+/// the catalog's canonical entries for the same models. Prices are TokenGP's
+/// CNY list (tokengp.com/models) converted at 6.7 CNY/USD, the rate the
+/// catalog's Chinese-provider costs already imply, because every cost field is
+/// USD per million tokens.
+#[doc(hidden)]
+pub fn overlay_providers() -> serde_json::Value {
+    serde_json::json!({
+        "tokengp": {
+            "id": "tokengp",
+            "name": "TokenGP",
+            "env": ["TOKENGP_API_KEY"],
+            "api": "https://api.tokengp.com/v1",
+            "npm": "@ai-sdk/openai-compatible",
+            "models": {
+                "deepseek-v4.1-flash": {
+                    "name": "DeepSeek V4.1 Flash 1017",
+                    "family": "deepseek-flash",
+                    "release_date": "2026-10-17",
+                    "attachment": true,
+                    "reasoning": true,
+                    "reasoning_options": [
+                        { "type": "toggle" },
+                        { "type": "effort", "values": ["low", "high", "max"] },
+                    ],
+                    "tool_call": true,
+                    "interleaved": { "field": "reasoning_content" },
+                    "temperature": true,
+                    "modalities": { "input": ["text", "image"], "output": ["text"] },
+                    "limit": { "context": 1000000, "output": 384000 },
+                    "cost": { "input": 0.10746, "output": 0.42985, "cache_read": 0.00215 },
+                },
+                "qwen3.8-max": {
+                    "name": "Qwen3.8 Max",
+                    "family": "qwen-max",
+                    "release_date": "2026-08-03",
+                    "attachment": true,
+                    "reasoning": true,
+                    "reasoning_options": [
+                        { "type": "toggle" },
+                        { "type": "effort", "values": ["low", "medium", "xhigh"] },
+                        { "type": "budget_tokens", "min": 0, "max": 262144 },
+                    ],
+                    "tool_call": true,
+                    "interleaved": { "field": "reasoning_content" },
+                    "temperature": true,
+                    "modalities": { "input": ["text", "image", "video", "pdf"], "output": ["text"] },
+                    "limit": { "context": 1000000, "output": 131072 },
+                    "cost": { "input": 1.00299, "output": 3.00896 },
+                },
+                "kimi-k3": {
+                    "name": "Kimi K3",
+                    "family": "kimi",
+                    "release_date": "2026-07-16",
+                    "attachment": true,
+                    "reasoning": true,
+                    "reasoning_options": [
+                        { "type": "effort", "values": ["low", "high", "max"] },
+                    ],
+                    "tool_call": true,
+                    "interleaved": { "field": "reasoning_content" },
+                    "temperature": false,
+                    "modalities": { "input": ["text", "image", "video"], "output": ["text"] },
+                    "limit": { "context": 1048576, "output": 1048576 },
+                    "cost": { "input": 1.67164, "output": 8.35821 },
+                },
+                "glm-5.3-flash": {
+                    "name": "GLM-5.3-Flash",
+                    "family": "glm-flash",
+                    "release_date": "2026-08-26",
+                    "attachment": true,
+                    "reasoning": true,
+                    "reasoning_options": [
+                        { "type": "effort", "values": ["low", "high", "max"] },
+                    ],
+                    "tool_call": true,
+                    "interleaved": { "field": "reasoning_content" },
+                    "temperature": true,
+                    "modalities": { "input": ["text", "image", "video", "pdf"], "output": ["text"] },
+                    "limit": { "context": 1000000, "output": 131072 },
+                    "cost": { "input": 0.06687, "output": 0.23403 },
+                },
+                "glm-5.3": {
+                    "name": "GLM-5.3",
+                    "family": "glm",
+                    "release_date": "2026-08-14",
+                    "attachment": false,
+                    "reasoning": true,
+                    "reasoning_options": [
+                        { "type": "effort", "values": ["low", "high", "max"] },
+                    ],
+                    "tool_call": true,
+                    "interleaved": { "field": "reasoning_content" },
+                    "temperature": true,
+                    "modalities": { "input": ["text"], "output": ["text"] },
+                    "limit": { "context": 1000000, "output": 131072 },
+                    "cost": { "input": 0.48955, "output": 1.71343 },
+                },
+            },
+        },
+    })
 }
 
 /// The patch table [`apply_overlay`] merges. Exposed for the scheduled drift
@@ -1029,13 +1143,54 @@ mod window_tests {
     }
 
     #[test]
-    fn the_overlay_skips_providers_the_snapshot_does_not_name() {
+    fn the_overlay_inserts_a_provider_the_catalog_does_not_name() {
         let mut snapshot = serde_json::json!({ "zhipuai": { "models": {} } });
         apply_overlay(&mut snapshot);
         assert!(snapshot.get("volcengine").is_none());
-        let mut empty = serde_json::json!({});
-        apply_overlay(&mut empty);
-        assert_eq!(empty, serde_json::json!({}));
+        let provider = &snapshot["tokengp"];
+        assert_eq!(
+            provider["api"],
+            serde_json::json!("https://api.tokengp.com/v1")
+        );
+        assert_eq!(
+            provider["npm"],
+            serde_json::json!("@ai-sdk/openai-compatible")
+        );
+        assert_eq!(
+            provider["models"].as_object().map(|models| models.len()),
+            Some(5)
+        );
+        assert_eq!(
+            provider["models"]["kimi-k3"]["limit"]["context"],
+            serde_json::json!(1048576)
+        );
+    }
+
+    #[test]
+    fn the_overlay_keeps_the_identity_of_a_provider_the_catalog_now_names() {
+        let mut snapshot = serde_json::json!({
+            "tokengp": {
+                "name": "TokenGP (catalog)",
+                "api": "https://catalog.example/v1",
+                "models": { "glm-5.3": { "name": "Catalog GLM" } },
+            },
+        });
+        apply_overlay(&mut snapshot);
+        assert_eq!(
+            snapshot["tokengp"]["name"],
+            serde_json::json!("TokenGP (catalog)")
+        );
+        assert_eq!(
+            snapshot["tokengp"]["api"],
+            serde_json::json!("https://catalog.example/v1")
+        );
+        assert_eq!(
+            snapshot["tokengp"]["models"]
+                .as_object()
+                .map(|models| models.len()),
+            Some(1),
+            "the catalog's model list is authoritative once it names the provider"
+        );
     }
 
     #[test]
