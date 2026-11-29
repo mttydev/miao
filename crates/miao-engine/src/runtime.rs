@@ -4441,6 +4441,9 @@ async fn execute(
     let mut context_claim_corrections = 0u32;
     // Consecutive failed completion checks for the configured verification.
     let mut verification_failures = 0;
+    // Independent verify-role reviews spent on this run. The role is opt-in
+    // and a review costs a provider call, so one review per run is the bound.
+    let mut model_verifications = 0u32;
     // One continuation, then a classified stop: an active goal forbids a
     // text-only end, but a model that will not deliver must park visibly
     // instead of being re-prompted forever.
@@ -7423,6 +7426,12 @@ command: None,
         // budget turns a persistent failure into a classified closure.
         if !reply.needs_tools && !text_only && promoted.is_empty() && !goal_stopped_this_turn {
             let command = inner.verification.lock().await.clone();
+            let verify_binding = inner
+                .roles
+                .lock()
+                .await
+                .binding("verify")
+                .map(str::to_owned);
             // Read once, at the boundary that decides whether this turn may end:
             // the goal's own record is the only authority on whether the
             // operator's outcome is still open.
@@ -7547,6 +7556,107 @@ command: None,
                         )
                         .await?;
                 }
+            } else if model_verifications == 0 && !goal_active {
+                if let Some(binding) = verify_binding {
+                    model_verifications += 1;
+                    let state = inner.store.state(session).await?;
+                    let body = format!(
+                        "Goal:\n{}\n\nTask state:\n{}\n\nReview whether the task is finished.",
+                        goal_objective.chars().take(2_000).collect::<String>(),
+                        serde_json::to_string(&state)
+                            .unwrap_or_default()
+                            .chars()
+                            .take(6_000)
+                            .collect::<String>()
+                    );
+                    let (provider, resolution) =
+                        crate::roles::resolve(&inner.provider(), Some(binding.as_str()));
+                    let settlement = crate::roles::Settlement {
+                        store: &inner.store,
+                        session,
+                        run,
+                    };
+                    let reviewed =
+                        crate::roles::review_with(&provider, &settlement, &cancel, &body).await;
+                    let (verdict, mut reason) = match &reviewed {
+                        Ok(text) => crate::roles::verdict(text),
+                        Err(error) => ("unverified", error.chars().take(500).collect()),
+                    };
+                    if verdict == "fail" && reason.trim().is_empty() {
+                        reason = "the verifier did not name the open work".into();
+                    }
+                    let accepted = verdict == "pass" && !cancel.is_cancelled();
+                    let review = match verdict {
+                        "pass" => "verified",
+                        "fail" => "found",
+                        _ => "unverified",
+                    };
+                    let receipt = inner
+                        .store
+                        .record(
+                            session,
+                            "verification.completed",
+                            json!({
+                                "run_id":run,
+                                "attempt":model_verifications,
+                                "mode":"model",
+                                "binding":resolution.to_evidence(),
+                                "identity":provider.identity(),
+                                "review":{"state":review,"reason":reason.clone()},
+                                "verdict":verdict,
+                            }),
+                        )
+                        .await?;
+                    if cancel.is_cancelled() {
+                        return Ok(());
+                    }
+                    if accepted {
+                        inner
+                            .store
+                            .record(
+                                session,
+                                "verification.passed",
+                                json!({"run_id":run,"receipt_seq":receipt.seq,"mode":"model"}),
+                            )
+                            .await?;
+                    } else if verdict == "fail" {
+                        verification_failures += 1;
+                        inner
+                            .store
+                            .record(
+                                session,
+                                "verification.failed",
+                                json!({"run_id":run,"attempt":verification_failures,"receipt_seq":receipt.seq,"mode":"model"}),
+                            )
+                            .await?;
+                        let input_id = format!("verify:{run}:model");
+                        let admission = inner
+                            .store
+                            .admit(Input {
+                                agent_references: Default::default(),
+                                command: None,
+                                session_id: session.into(),
+                                input_id: input_id.clone(),
+                                prompt: format!(
+                                    "The independent verify model found the task incomplete:\n{}\nFinish the remaining work or correct the evidence, then stop.",
+                                    reason.chars().take(500).collect::<String>()
+                                ),
+                                delivery: crate::protocol::Delivery::Steer,
+                            })
+                            .await?;
+                        internal_inputs.insert(input_id);
+                        inner
+                            .store
+                            .record(
+                                session,
+                                "loop.continuation",
+                                json!({"run_id":run,"admitted_seq":admission.admitted_seq,"reason":"model-verification-failed"}),
+                            )
+                            .await?;
+                        promoted = inner.store.promote_fenced(session, true, lease).await?;
+                        record_promotions(inner, session, run, &promoted, lease).await?;
+                    }
+                }
             } else if goal_active && goal_open_continuations == 0 {
                 // The operator asked for an outcome and the goal is still
                 // active: a text-only turn is not the end of it. This is the
@@ -7649,6 +7759,7 @@ command: None,
                 empty_completions = 0;
                 context_claim_corrections = 0;
                 verification_failures = 0;
+                model_verifications = 0;
                 repeats.clear();
                 // The refusal count is the other half of the same leash: an
                 // operator prompt asks for a different approach, so a call that

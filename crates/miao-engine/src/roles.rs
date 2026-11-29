@@ -95,7 +95,7 @@ async fn summarize_with(
         }],
         tools: vec![],
     };
-    request_summary(provider, stop, request, false, settlement).await
+    request_summary(provider, stop, request, false, settlement, "summarize").await
 }
 
 async fn request_summary(
@@ -104,13 +104,14 @@ async fn request_summary(
     request: crate::protocol::ModelRequest,
     without_tools: bool,
     settlement: Option<&Settlement<'_>>,
+    role: &str,
 ) -> Result<String, String> {
     // Progress must be drained even though only the final text is consumed.
     let (tx, mut rx) = tokio::sync::mpsc::channel(16);
     tokio::spawn(async move { while rx.recv().await.is_some() {} });
     let path = if without_tools { "prefix" } else { "cold" };
     let started_seq = if let Some(owner) = settlement {
-        Some(owner.store.record(owner.session,"role.provider.started",json!({"run_id":owner.run,"role":"summarize","path":path,"identity":provider.identity()})).await.map_err(|error|error.to_string())?.seq)
+        Some(owner.store.record(owner.session,"role.provider.started",json!({"run_id":owner.run,"role":role,"path":path,"identity":provider.identity()})).await.map_err(|error|error.to_string())?.seq)
     } else {
         None
     };
@@ -142,7 +143,7 @@ async fn request_summary(
         } else {
             "unknown"
         };
-        owner.store.record(owner.session,"role.provider.completed",json!({"run_id":owner.run,"startedSeq":started_seq,"role":"summarize","path":path,"providerSuccess":result.is_ok(),"accepted":summary.is_ok(),"reason":summary.as_ref().err(),"identity":reply_identity.or_else(||provider.identity()),"identitySource":identity_source,"usage":observed.map(|reply|&reply.usage)})).await.map_err(|error|error.to_string())?;
+        owner.store.record(owner.session,"role.provider.completed",json!({"run_id":owner.run,"startedSeq":started_seq,"role":role,"path":path,"providerSuccess":result.is_ok(),"accepted":summary.is_ok(),"reason":summary.as_ref().err(),"identity":reply_identity.or_else(||provider.identity()),"identitySource":identity_source,"usage":observed.map(|reply|&reply.usage)})).await.map_err(|error|error.to_string())?;
     }
     summary
 }
@@ -174,6 +175,25 @@ fn summary_text(reply: &crate::provider::Reply) -> Result<String, String> {
     }
 }
 
+/// Read the verifier's answer. Only its first word decides; an unrecognized
+/// answer is unverified rather than a silent pass, so a malformed reply cannot
+/// end a task the model was asked to check.
+pub fn verdict(text: &str) -> (&'static str, String) {
+    let trimmed = text.trim();
+    let upper = trimmed.to_ascii_uppercase();
+    if upper.starts_with("PASS") {
+        return ("pass", String::new());
+    }
+    if upper.starts_with("FAIL") {
+        let reason = trimmed[4..]
+            .trim_start_matches([':', '-', ' '])
+            .trim()
+            .to_owned();
+        return ("fail", reason);
+    }
+    ("unverified", trimmed.chars().take(500).collect())
+}
+
 pub(crate) async fn summarize_prefix(
     provider: &Arc<dyn Provider>,
     settlement: &Settlement<'_>,
@@ -194,7 +214,30 @@ pub(crate) async fn summarize_prefix(
         checkpoint: None,
         recorded_at_ms: None,
     });
-    request_summary(provider, stop, request, true, Some(settlement)).await
+    request_summary(provider, stop, request, true, Some(settlement), "summarize").await
+}
+
+/// One independent verification attempt: the verify role judges only whether
+/// the goal and task state are consistent with a finished task. It never
+/// edits, executes, or does new work; its answer is PASS or FAIL: reason.
+pub(crate) async fn review_with(
+    provider: &Arc<dyn Provider>,
+    settlement: &Settlement<'_>,
+    stop: &tokio_util::sync::CancellationToken,
+    body: &str,
+) -> Result<String, String> {
+    use crate::protocol::{Message, ModelRequest};
+    let request = ModelRequest {
+        system: "You are an independent verifier. Judge only whether the goal and task state are consistent with a finished task: every completed todo has evidence recorded in the state, and no open todo or active goal remains. Do not use tools, do not do new work, and do not judge code correctness. Reply with exactly PASS, or with FAIL: followed by one sentence naming the open work.".into(),
+        messages: vec![Message {
+            role: "user".into(),
+            content: json!([{"type": "text", "text": body}]),
+            checkpoint: None,
+            recorded_at_ms: None,
+        }],
+        tools: vec![],
+    };
+    request_summary(provider, stop, request, false, Some(settlement), "verify").await
 }
 
 /// The `summarize` role's attempt with ADR-14's single escalation: the bound
@@ -521,5 +564,18 @@ mod tests {
         assert_eq!(bindings.binding("retrieve"), None);
         assert_eq!(bindings.binding("verify"), Some("c"));
         assert_eq!(bindings.binding("primary"), None);
+    }
+
+    #[test]
+    fn verdict_reads_pass_fail_and_unknown() {
+        assert_eq!(verdict("PASS"), ("pass", String::new()));
+        assert_eq!(
+            verdict("FAIL: two todos are still open"),
+            ("fail", "two todos are still open".into())
+        );
+        assert_eq!(
+            verdict("I think it is fine"),
+            ("unverified", "I think it is fine".into())
+        );
     }
 }
