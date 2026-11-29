@@ -16,6 +16,15 @@ at `docs/releases/vX.Y.Z.md` and `docs/releases/vX.Y.Z.zh.md`; both are required
 
 ## [Unreleased]
 
+## [0.5.24] - 2026-11-29
+
+### Added
+- **cli**: add a native headless browser over CDP (#3479) (`135a6ebe01`)
+- **cli**: distil a session into a draft skill (#3478) (`9b086f9941`)
+
+### Fixed
+- **ci**: give the Windows release tests the engine stack ceiling (#3477) (`934e613fb4`)
+
 ## [0.5.23] - 2026-11-29
 
 ### Added
