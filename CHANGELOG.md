@@ -18,6 +18,9 @@ at `docs/releases/vX.Y.Z.md` and `docs/releases/vX.Y.Z.zh.md`; both are required
 
 ## [0.5.22] - 2026-11-29
 
+### Added
+- **tui**: bill pay-per-use providers in the sidebar's quota slot (#3461) (`ce49f3885`)
+
 ### Fixed
 - **engine**: serve peer sessions in one read and keep session tools off the batch (#3462) (`3841de22a4`)
 
