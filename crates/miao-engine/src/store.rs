@@ -5642,6 +5642,10 @@ impl Store {
             let mut last_miss: Option<(u64, String, u64)> = None;
             let mut rebuilds = 0u64;
             let mut warm_turns = 0u64;
+            // Turns a configured fallback served, and what failed first.
+            let mut fallbacks = 0u64;
+            let mut fallback_causes = std::collections::BTreeMap::<String, u64>::new();
+            let mut last_fallback: Option<(u64, String, String)> = None;
             while let Some(row) = rows.next()? {
                 let kind: String = row.get(1)?;
                 let data: Value = serde_json::from_str(&row.get::<_, String>(2)?)?;
@@ -5792,6 +5796,19 @@ impl Store {
                             }
                             if cache.get("expectedRebuild").and_then(Value::as_bool) == Some(true) {
                                 rebuilds += 1;
+                            }
+                        }
+                        if let Some(fallback) = data.get("fallback").filter(|value| !value.is_null()) {
+                            fallbacks += 1;
+                            let reason = fallback["fallback_reason"].as_str().unwrap_or_default();
+                            let cause = crate::usage::fallback_cause(reason);
+                            *fallback_causes.entry(cause.to_owned()).or_default() += 1;
+                            if let Some(at) = at {
+                                let served = fallback["identity"]["model"]
+                                    .as_str()
+                                    .unwrap_or_default()
+                                    .to_owned();
+                                last_fallback = Some((at, cause.to_owned(), served));
                             }
                         }
                         provider_usage.observe(usage);
@@ -6142,6 +6159,11 @@ impl Store {
                     "failedAttempts": failed_attempts,
                     "replayedTurns": retried_turns.len(),
                     "details": retry_detail,
+                },
+                "fallbacks": {
+                    "turns": fallbacks,
+                    "byCause": fallback_causes,
+                    "last": last_fallback.map(|(at,cause,model)| json!({"at_ms":at,"cause":cause,"model":model})),
                 },
                 "ttftMs": ttft_stats,
                 "lineage": lineage,

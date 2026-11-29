@@ -5742,6 +5742,14 @@ command: None,
             );
             crate::usage::cache_ledger(&reply.usage, warm, expected_rebuild)
         };
+        // A configured fallback that served the turn leaves its own routing
+        // record on the usage object. Lift it onto the event so the report can
+        // count switches without re-deriving them from identities.
+        let fallback = reply
+            .usage
+            .get("routing")
+            .filter(|routing| routing.get("route").and_then(Value::as_str) == Some("fallback"))
+            .cloned();
         inner
             .store
             .record(
@@ -5753,7 +5761,7 @@ command: None,
                 // estimate: right after a compaction the estimate still holds
                 // the pre-pass history, and a client showing it read as though
                 // the pass had freed nothing.
-                json!({"run_id":run,"step":step,"usage":reply.usage,"model":model.as_deref(),"route":route,"cost":cost,"cache":cache,"context_message_seq":inner.store.max_message_seq(session).await?,"context_window":context_window,"context_tokens":prompt_tokens}),
+                json!({"run_id":run,"step":step,"usage":reply.usage,"model":model.as_deref(),"route":route,"cost":cost,"cache":cache,"fallback":fallback,"context_message_seq":inner.store.max_message_seq(session).await?,"context_window":context_window,"context_tokens":prompt_tokens}),
             )
             .await?;
         billed_tokens_spent =

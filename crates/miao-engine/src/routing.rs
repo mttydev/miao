@@ -428,7 +428,20 @@ fn finish(
     match result {
         Ok(mut reply) => {
             selection["identity"] = json!(provider.reply_identity(&reply));
-            reply.usage = json!({"reported":reply.usage,"routing":selection});
+            // Merge, do not replace: the billed axes have to stay at the top
+            // level, or every priced turn behind a configured fallback reads
+            // as zero usage and zero cost.
+            let routing = selection.clone();
+            reply.usage = match reply.usage {
+                serde_json::Value::Object(mut usage) => {
+                    usage.insert("routing".into(), routing);
+                    serde_json::Value::Object(usage)
+                }
+                // A provider that answered something other than an object is
+                // kept whole rather than dropped; the wrapper is the only
+                // honest shape left.
+                other => json!({"reported":other,"routing":routing}),
+            };
             Ok(reply)
         }
         Err(ProviderError::Interrupted) => Err(ProviderError::Interrupted),
