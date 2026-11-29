@@ -7741,11 +7741,7 @@ mod tool_index_tests {
                 .execute(
                     "INSERT INTO engine_tool(id,run_id,name,input,state,fingerprint) \
                      VALUES(?1,'r','bash',?2,?3,NULL)",
-                    params![
-                        id,
-                        json!({ "provider_id": id.trim_start_matches("run/") }).to_string(),
-                        state
-                    ],
+                    params![id, json!({ "provider_id": id }).to_string(), state],
                 )
                 .expect("tool");
         }
