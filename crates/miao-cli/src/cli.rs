@@ -73,6 +73,8 @@ Usage:
   miao memory           summarise the workspace knowledge store
   miao skill distill --session ID --name NAME
                         write a draft skill from the Session's completed todos (--description, --force)
+  miao browser open URL | screenshot URL [--out PATH] | eval URL EXPRESSION
+                        drive the installed Chrome/Chromium headlessly (--chrome, --profile, --timeout)
   miao db path          print the engine and product database paths this directory resolves to
   miao db stats|vacuum  report or reclaim space (--db PATH, --apply for vacuum)
   miao db retention     report events a snapshot-then-truncate could drop (report-only)
@@ -4012,6 +4014,96 @@ fn import_claude(rest: &[String]) -> Result<(), String> {
 /// Summarise `.miao/knowledge.json` in the workspace. Advisory notes only; this
 /// never writes, so it stays safe to run anywhere.
 /// Distil a Session's completed todos and plan into a draft skill.
+fn browser_command(rest: &[String]) -> Result<(), String> {
+    let usage = "usage: miao browser open URL | screenshot URL [--out PATH] | eval URL EXPRESSION [--chrome PATH] [--profile DIR] [--timeout MS]";
+    let Some(action) = rest.first().map(String::as_str) else {
+        return Err(usage.into());
+    };
+    let (url, expression) = match action {
+        "open" | "screenshot" => (
+            rest.get(1)
+                .cloned()
+                .ok_or_else(|| format!("usage: miao browser {action} URL"))?,
+            None,
+        ),
+        "eval" => (
+            rest.get(1)
+                .cloned()
+                .ok_or("usage: miao browser eval URL EXPRESSION")?,
+            Some(
+                rest.get(2)
+                    .cloned()
+                    .ok_or("usage: miao browser eval URL EXPRESSION")?,
+            ),
+        ),
+        other => return Err(format!("unknown browser action {other}")),
+    };
+    let mut chrome: Option<String> = None;
+    let mut profile: Option<PathBuf> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut timeout_ms = 60_000u64;
+    let mut index = if action == "eval" { 3 } else { 2 };
+    while index < rest.len() {
+        match rest[index].as_str() {
+            "--chrome" => {
+                chrome = rest.get(index + 1).cloned();
+                index += 2;
+            }
+            "--profile" => {
+                profile = rest.get(index + 1).map(PathBuf::from);
+                index += 2;
+            }
+            "--out" => {
+                out = rest.get(index + 1).map(PathBuf::from);
+                index += 2;
+            }
+            "--timeout" => {
+                timeout_ms = rest
+                    .get(index + 1)
+                    .and_then(|value| value.parse().ok())
+                    .ok_or("--timeout needs milliseconds")?;
+                index += 2;
+            }
+            other => return Err(format!("unknown browser option {other}")),
+        }
+    }
+    let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let action = match action {
+        "open" => miao_engine::browser::Action::Open(url),
+        "screenshot" => miao_engine::browser::Action::Screenshot {
+            url,
+            path: out.unwrap_or_else(|| workspace.join(".miao/screenshots/browser.png")),
+        },
+        _ => miao_engine::browser::Action::Eval {
+            url,
+            expression: expression.unwrap_or_default(),
+        },
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?;
+    let result = runtime.block_on(miao_engine::browser::execute(
+        action,
+        &workspace,
+        chrome.as_deref(),
+        profile.as_deref(),
+        std::time::Duration::from_millis(timeout_ms),
+    ))?;
+    match rest[0].as_str() {
+        "open" => {
+            println!("{}", result["title"].as_str().unwrap_or_default());
+            println!("{}", result["text"].as_str().unwrap_or_default());
+        }
+        "screenshot" => println!("{}", result["path"].as_str().unwrap_or_default()),
+        _ => println!(
+            "{}",
+            serde_json::to_string_pretty(&result).unwrap_or_default()
+        ),
+    }
+    Ok(())
+}
+
 fn skill_command(rest: &[String]) -> Result<(), String> {
     if rest.first().map(String::as_str) != Some("distill") {
         return Err(
@@ -6710,6 +6802,13 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 std::process::ExitCode::from(1)
             }
         },
+        Some("browser") => match browser_command(&args.collect::<Vec<_>>()) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(message) => {
+                eprintln!("miao browser: {message}");
+                std::process::ExitCode::from(1)
+            }
+        },
         Some("stats") => match stats(&args.collect::<Vec<_>>()) {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(message) => {
@@ -8037,6 +8136,7 @@ mod tests {
             "db",
             "doctor",
             "skill",
+            "browser",
             "remote",
             "runtime",
             "upgrade",

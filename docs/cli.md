@@ -83,6 +83,7 @@ inventory is updated when a command lands or retires.
 | `agent` | `agent` | `agent list` | rust |
 | `mcp` | `mcp` | — | rust-todo; the connection-management surface (EXT-03's home) |
 | `skill` | `debug skill` | `skill distill ...` | rust | write a draft skill from a Session's completed todos |
+| `browser` | — | `browser open/screenshot/eval` | rust | native headless Chrome/Chromium over CDP |
 | `db` | `db ...` | `db path/stats/vacuum/retention` | rust; see the table below |
 | `doctor` | `doctor` | `doctor` | rust; engine-side WAL/FK/transfer matrix included |
 | `remote` | `remote` | `remote` | rust |
