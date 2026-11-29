@@ -440,6 +440,26 @@ pub fn invalidation_cause(change: &str) -> &'static str {
     }
 }
 
+/// Why a configured fallback served the turn, in one word a report can group
+/// by. The stored reason is the provider error's display text, so this reads
+/// it rather than inventing a second classification.
+pub fn fallback_cause(reason: &str) -> &'static str {
+    let reason = reason.to_ascii_lowercase();
+    if reason.contains("429") || reason.contains("rate limit") || reason.contains("quota") {
+        "rate-limit"
+    } else if reason.contains("timeout") || reason.contains("timed out") {
+        "timeout"
+    } else if reason.contains("http 5") || reason.contains("server error") {
+        "server-error"
+    } else if reason.contains("http 4") {
+        "client-error"
+    } else if reason.contains("transport") || reason.contains("connect") {
+        "transport"
+    } else {
+        "other"
+    }
+}
+
 /// The combined spend of a delegation: the child's usage added to the
 /// delegating Session's own (AGT-03). Both sides are `providerUsage` shapes
 /// (`tokens` beside `coverage`). An axis either side never observed stays
@@ -636,6 +656,22 @@ mod tests {
         assert_eq!(invalidation_cause("version-changed"), "upgrade");
         // An unfamiliar change stays visible instead of being dropped.
         assert_eq!(invalidation_cause("something-new"), "other");
+    }
+
+    #[test]
+    fn a_fallback_is_named_by_what_failed_first() {
+        assert_eq!(
+            fallback_cause("provider HTTP 429 Too Many Requests"),
+            "rate-limit"
+        );
+        assert_eq!(fallback_cause("provider HTTP 503"), "server-error");
+        assert_eq!(
+            fallback_cause("provider HTTP 400 bad request"),
+            "client-error"
+        );
+        assert_eq!(fallback_cause("request timed out"), "timeout");
+        assert_eq!(fallback_cause("transport closed"), "transport");
+        assert_eq!(fallback_cause("something else"), "other");
     }
 
     #[test]

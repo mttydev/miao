@@ -170,6 +170,30 @@ fn endpoint_for(url: &str, transport: &str) -> String {
     }
 }
 
+/// `fallback_model` from the same configuration chain the route plan reads.
+/// The CLI flag wins when both are present; a configuration that names none
+/// leaves the provider unwrapped.
+fn configured_fallback(
+    options: &std::collections::HashMap<String, String>,
+) -> Result<Option<String>, Box<dyn std::error::Error + Send + Sync>> {
+    if options.contains_key("--fallback-model") {
+        return Ok(None);
+    }
+    let Some(sources) = config_sources(options)? else {
+        return Ok(None);
+    };
+    let documents = miao_engine::config_derive::load(&sources)?;
+    Ok(documents.iter().rev().find_map(|document| {
+        document
+            .value
+            .get("fallback_model")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .map(str::to_owned)
+    }))
+}
+
 /// The full model list the configuration names, as a generated routes
 /// manifest. A standalone start answers the model picker the way the product
 /// host answers: every provider entry that carries a transport and an
@@ -1341,7 +1365,13 @@ async fn resolve_provider(
             websocket_contract,
         )?
     };
-    let provider: Arc<dyn Provider> = if let Some(model) = options.get("--fallback-model") {
+    // The flag wins; a configuration file may name the same model so the
+    // fallback survives a launcher that only forwards files.
+    let fallback_model = options
+        .get("--fallback-model")
+        .cloned()
+        .or(configured_fallback(options)?);
+    let provider: Arc<dyn Provider> = if let Some(model) = fallback_model {
         let endpoint = options.get("--fallback-endpoint").or_else(|| {
             if provider_name == "gemini" {
                 None
