@@ -16,6 +16,21 @@ at `docs/releases/vX.Y.Z.md` and `docs/releases/vX.Y.Z.zh.md`; both are required
 
 ## [Unreleased]
 
+## [0.5.23] - 2026-11-29
+
+### Added
+- **doctor**: scan workspace instructions and secret files (#3473) (`674dcbb406`)
+- **engine**: let the verify role review a finished task (#3472) (`0f3c41b4f5`)
+- **engine,tui**: mark a running child that has gone quiet (#3471) (`565d9b18e7`)
+- **engine**: skip a route that keeps failing transport (#3470) (`8f8dcda14b`)
+- **engine**: rank memory recall and merge normalized duplicates (#3469) (`d180aa984d`)
+- **engine,tui**: show what the context is made of (#3468) (`f43945c454`)
+- **models**: add TokenGP as an OpenAI-compatible provider (#3466) (`604b3d4eff`)
+
+### Fixed
+- **engine**: treat --model as an explicit route selection (#3475) (`992f9574b7`)
+- **engine**: fall back when a response transport produces nothing (#3467) (`faafbd2fd5`)
+
 ## [0.5.22] - 2026-11-29
 
 ### Added
