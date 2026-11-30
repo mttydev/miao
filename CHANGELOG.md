@@ -16,6 +16,16 @@ at `docs/releases/vX.Y.Z.md` and `docs/releases/vX.Y.Z.zh.md`; both are required
 
 ## [Unreleased]
 
+## [0.5.25] - 2026-11-30
+
+### Added
+- **tui**: name what a compaction pass is reading (#3484) (`9922142699`)
+- **session**: show parked sessions in the list (#3483) (`909d20df7a`)
+
+### Fixed
+- **engine**: report parked peer work instead of unfinished (#3482) (`3d3219b861`)
+- **tui**: leave held work to the checklist panel (#3481) (`1d191963fd`)
+
 ## [0.5.24] - 2026-11-29
 
 ### Added
