@@ -2882,7 +2882,7 @@ impl Tools {
         if !self.is_product("list_sessions") {
             definitions.push(ToolDefinition {
             name: "list_sessions".into(),
-            description: "Discover other Sessions in the same project, prioritizing active execution and unfinished work rather than open tabs. Execution status is observed from this engine's durable run state. Unfinished goals/todos may be stale and are not proof that a resource is in use; a related title alone is not a reason to wake an idle Session. Use includeHistory: true to include idle historical Sessions.".into(),
+            description: "Discover other Sessions in the same project, prioritizing active execution, unfinished work, and parked checklists rather than open tabs. Execution status is observed from this engine's durable run state. Unfinished goals/todos may be stale and are not proof that a resource is in use; a related title alone is not a reason to wake an idle Session. Use includeHistory: true to include idle historical Sessions.".into(),
                 input_schema: json!({"type":"object","properties":{"includeHistory":{"type":"boolean","default":false},"search":{"type":"string"},"directory":{"type":"string"}},"additionalProperties":false}),
             });
         }

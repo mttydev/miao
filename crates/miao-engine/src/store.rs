@@ -1695,8 +1695,9 @@ impl Store {
             rows.collect::<Result<_, _>>()?
         };
         let jobs: std::collections::HashMap<String, i64> = {
-            let mut statement =
-                tx.prepare("SELECT session_id,count(*) FROM engine_job GROUP BY session_id")?;
+            let mut statement = tx.prepare(
+                "SELECT session_id,count(*) FROM engine_job WHERE state IN ('queued','running') GROUP BY session_id",
+            )?;
             let rows = statement.query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
             })?;

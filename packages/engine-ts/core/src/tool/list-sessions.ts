@@ -12,7 +12,7 @@ export const Summary = Schema.Struct({
   title: Schema.String,
   parentID: Schema.optional(Schema.String),
   execution: Schema.Literals(["busy", "idle", "unknown"]),
-  task: Schema.Literals(["unfinished", "completed", "unknown"]),
+  task: Schema.Literals(["unfinished", "parked", "completed", "unknown"]),
   lastActivity: Schema.Number,
   backgroundJobs: Schema.Number,
   objective: Schema.optional(Schema.String),
@@ -22,7 +22,7 @@ export type Summary = typeof Summary.Type
 export const Input = Schema.Struct({
   includeHistory: Schema.optional(Schema.Boolean).annotate({
     description:
-      "Include idle historical Sessions. Default lists Sessions with active execution or unfinished work only.",
+      "Include idle historical Sessions. Default lists Sessions with active execution, unfinished work, or a parked checklist.",
   }),
   search: Schema.optional(Schema.String).annotate({
     description: "Only Sessions whose title contains this text, case-insensitive.",
