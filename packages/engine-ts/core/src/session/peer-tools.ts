@@ -38,7 +38,7 @@ export interface PeerRow {
 /** The live peer facts `list_sessions` and `send_message` act on. */
 export interface Work {
   readonly execution: "busy" | "idle" | "unknown"
-  readonly task: "unfinished" | "completed" | "unknown"
+  readonly task: "unfinished" | "parked" | "completed" | "unknown"
   readonly backgroundJobs: number
   readonly objective?: string
   readonly active: boolean
@@ -310,16 +310,21 @@ export const makePeers = (input: Sources): Peers => {
         ? (yield* input.jobs.list()).filter((job) => job.status === "running" && job.metadata?.sessionID === sessionID)
             .length
         : 0
-      const unfinished =
-        list.some((todo) => todo.status !== "completed" && todo.status !== "cancelled") ||
-        (goal !== undefined && goal.status !== "done")
+      const open = list.filter((todo) => todo.status !== "completed" && todo.status !== "cancelled")
+      const parked =
+        goal?.status === "blocked" ||
+        goal?.status === "paused" ||
+        (open.length > 0 && open.every((todo) => todo.status === "waiting" || todo.status === "blocked"))
+      const unfinished = !parked && (open.length > 0 || (goal !== undefined && goal.status !== "done"))
       return {
         execution: local ? ("busy" as const) : owned ? ("idle" as const) : ("unknown" as const),
-        task: unfinished
-          ? ("unfinished" as const)
-          : list.length > 0 || goal?.status === "done"
-            ? ("completed" as const)
-            : ("unknown" as const),
+        task: parked
+          ? ("parked" as const)
+          : unfinished
+            ? ("unfinished" as const)
+            : list.length > 0 || goal?.status === "done"
+              ? ("completed" as const)
+              : ("unknown" as const),
         backgroundJobs,
         objective:
           goal?.objective ?? list.find((todo) => todo.status !== "completed" && todo.status !== "cancelled")?.content,

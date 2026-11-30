@@ -8312,16 +8312,29 @@ fn task_observation(state: &Value) -> &'static str {
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
-    let goal = state["goal"]["value"]["status"].as_str() == Some("active");
-    let unfinished = goal
-        || todos
-            .iter()
-            .any(|todo| todo["status"].as_str() != Some("completed"));
-    match (unfinished, todos.is_empty() && !goal) {
-        (true, _) => "unfinished",
-        (false, true) => "unknown",
-        (false, false) => "completed",
+    match state["goal"]["value"]["status"].as_str() {
+        Some("active") => return "unfinished",
+        Some("blocked" | "paused") => return "parked",
+        _ => {}
     }
+    let open = todos
+        .iter()
+        .filter(|todo| !matches!(todo["status"].as_str(), Some("completed" | "cancelled")))
+        .collect::<Vec<_>>();
+    if open.is_empty() {
+        return if todos.is_empty() {
+            "unknown"
+        } else {
+            "completed"
+        };
+    }
+    if open
+        .iter()
+        .all(|todo| matches!(todo["status"].as_str(), Some("waiting" | "blocked")))
+    {
+        return "parked";
+    }
+    "unfinished"
 }
 
 /// A store failure inside a coordination tool reads as an external fault: the
@@ -8395,13 +8408,19 @@ async fn resolve_peer(inner: &Arc<Inner>, scope: &str, to: &str) -> Result<Strin
 ///
 /// The same observations `list_sessions` reports, so the two tools cannot
 /// disagree about a peer: live execution, unfinished recorded work, or a
-/// background job still registered.
+/// background job still queued or running.
 async fn peer_is_working(inner: &Arc<Inner>, peer: &str) -> Result<bool, Error> {
     let snapshot = inner.store.snapshot_with_metadata(peer, true).await?;
     if !snapshot.get("active_run").is_none_or(Value::is_null) {
         return Ok(true);
     }
-    if !inner.store.jobs(peer).await?.is_empty() {
+    if inner
+        .store
+        .jobs(peer)
+        .await?
+        .iter()
+        .any(|job| matches!(job["state"].as_str(), Some("queued" | "running")))
+    {
         return Ok(true);
     }
     Ok(task_observation(&inner.store.state(peer).await?) == "unfinished")
@@ -8746,9 +8765,10 @@ async fn list_peer_sessions(
             "goal": {"value": row.get("goal").cloned().unwrap_or(Value::Null)},
         });
         let task = task_observation(&state);
-        // "Prioritizing active execution or unfinished work" means idle history
-        // stays out of the default answer.
-        if !include_history && !busy && task != "unfinished" {
+        // "Prioritizing active execution or unfinished work" means idle
+        // history stays out of the default answer. A parked checklist is still
+        // worth seeing, labeled as parked rather than as unfinished work.
+        if !include_history && !busy && !matches!(task, "unfinished" | "parked") {
             continue;
         }
         let objective = state["goal"]["value"]["objective"]
@@ -8759,7 +8779,9 @@ async fn list_peer_sessions(
                     .map(Vec::as_slice)
                     .unwrap_or_default()
                     .iter()
-                    .find(|todo| todo["status"].as_str() != Some("completed"))
+                    .find(|todo| {
+                        !matches!(todo["status"].as_str(), Some("completed" | "cancelled"))
+                    })
                     .and_then(|todo| todo["content"].as_str())
             })
             .unwrap_or_default()
@@ -11588,17 +11610,40 @@ mod peer_tests {
     }
 
     #[test]
-    fn a_waiting_todo_or_an_active_goal_keeps_a_peer_unfinished() {
+    fn a_waiting_todo_is_parked_and_an_active_goal_is_unfinished() {
         let waiting = json!({"todos":{"value":{"todos":[
             {"content":"first","status":"completed"},
             {"content":"second","status":"waiting"}
         ]}},"goal":null});
-        assert_eq!(task_observation(&waiting), "unfinished");
+        assert_eq!(task_observation(&waiting), "parked");
         let goal = json!({
             "todos":{"value":{"todos":[{"content":"only","status":"completed"}]}},
             "goal":{"value":{"objective":"ship it","status":"active"}}
         });
         assert_eq!(task_observation(&goal), "unfinished");
+    }
+
+    #[test]
+    fn cancelled_work_and_a_blocked_goal_are_not_unfinished() {
+        // A cancelled item is history, not a task the peer still owes. A list
+        // that only has cancelled items is completed, not unfinished.
+        let cancelled = json!({"todos":{"value":{"todos":[
+            {"content":"first","status":"cancelled"}
+        ]}},"goal":null});
+        assert_eq!(task_observation(&cancelled), "completed");
+        // An externally blocked goal parks the Session even when the checklist
+        // has not been rewritten yet.
+        let blocked = json!({
+            "todos":{"value":{"todos":[{"content":"only","status":"pending"}]}},
+            "goal":{"value":{"objective":"ship it","status":"blocked"}}
+        });
+        assert_eq!(task_observation(&blocked), "parked");
+        // One runnable item is still work, even beside a held one.
+        let mixed = json!({"todos":{"value":{"todos":[
+            {"content":"first","status":"waiting"},
+            {"content":"second","status":"pending"}
+        ]}},"goal":null});
+        assert_eq!(task_observation(&mixed), "unfinished");
     }
 
     #[test]
