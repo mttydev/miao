@@ -1409,6 +1409,15 @@ impl Dialog {
                         }
                         detail.push_str(format!("todo {open}").as_str());
                     }
+                    // A parked list is not making progress, so the row says so
+                    // beside the count instead of leaving the operator to open
+                    // the Session and read the panel.
+                    if row.task.as_deref() == Some("parked") {
+                        if !detail.is_empty() {
+                            detail.push_str(" · ");
+                        }
+                        detail.push_str("parked");
+                    }
                     Row {
                         id: row.id.clone(),
                         label,
@@ -3294,6 +3303,7 @@ mod tests {
                 preview: None,
                 active_run: None,
                 todos_open: None,
+                task: None,
                 goal_armed: None,
             },
             SessionSummary {
@@ -3309,6 +3319,7 @@ mod tests {
                 preview: None,
                 active_run: None,
                 todos_open: None,
+                task: None,
                 goal_armed: None,
             },
         ];
@@ -3335,6 +3346,7 @@ mod tests {
             preview: None,
             active_run: None,
             todos_open: None,
+            task: None,
             goal_armed: None,
         };
         let mut dialog = Dialog::sessions(&[row]);
@@ -3355,6 +3367,30 @@ mod tests {
             dialog.handle_key(key(KeyCode::Char('d'))),
             Action::Remove(id) if id == "ses_a"
         ));
+    }
+
+    #[test]
+    fn a_parked_session_row_says_so_beside_its_todo_count() {
+        let row = SessionSummary {
+            id: "ses_parked".into(),
+            title: Some("Parked".into()),
+            parent_id: None,
+            updated_at_ms: None,
+            archived_at_ms: None,
+            pinned_at_ms: None,
+            directory: Some("/repo".into()),
+            model: None,
+            credential_id: None,
+            preview: None,
+            active_run: None,
+            todos_open: Some(1),
+            task: Some("parked".into()),
+            goal_armed: None,
+        };
+        let dialog = Dialog::sessions(&[row]);
+        let detail = &dialog.list().expect("list").rows[0].detail;
+        assert!(detail.contains("todo 1"), "{detail}");
+        assert!(detail.contains("parked"), "{detail}");
     }
 
     #[test]
@@ -3717,6 +3753,7 @@ mod tests {
             preview: None,
             active_run: None,
             todos_open: None,
+            task: None,
             goal_armed: None,
         }
     }

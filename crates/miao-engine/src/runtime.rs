@@ -8308,33 +8308,10 @@ async fn start_wakeup(
 /// checklist says nothing about whether it finished, and the spec is explicit
 /// that a peer's task record is not proof of live work either way.
 fn task_observation(state: &Value) -> &'static str {
-    let todos = state["todos"]["value"]["todos"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    match state["goal"]["value"]["status"].as_str() {
-        Some("active") => return "unfinished",
-        Some("blocked" | "paused") => return "parked",
-        _ => {}
-    }
-    let open = todos
-        .iter()
-        .filter(|todo| !matches!(todo["status"].as_str(), Some("completed" | "cancelled")))
-        .collect::<Vec<_>>();
-    if open.is_empty() {
-        return if todos.is_empty() {
-            "unknown"
-        } else {
-            "completed"
-        };
-    }
-    if open
-        .iter()
-        .all(|todo| matches!(todo["status"].as_str(), Some("waiting" | "blocked")))
-    {
-        return "parked";
-    }
-    "unfinished"
+    crate::state::observation(
+        state.get("todos").and_then(|value| value.get("value")),
+        state.get("goal").and_then(|value| value.get("value")),
+    )
 }
 
 /// A store failure inside a coordination tool reads as an external fault: the
@@ -8798,10 +8775,17 @@ async fn list_peer_sessions(
         }));
     }
     // The caller is looking for someone to coordinate with, so live work sorts
-    // ahead of idle work and recency breaks the ties.
+    // ahead of actionable work, which sorts ahead of parked work; recency
+    // breaks the ties. A parked peer still appears, but does not outrank a peer
+    // whose checklist has something to run.
     peers.sort_by(|a, b| {
-        let live = |row: &Value| (row["execution"].as_str() != Some("busy")) as u8;
-        live(a).cmp(&live(b)).then_with(|| {
+        let rank = |row: &Value| match (row["execution"].as_str(), row["task"].as_str()) {
+            (Some("busy"), _) => 0,
+            (_, Some("unfinished")) => 1,
+            (_, Some("parked")) => 2,
+            _ => 3,
+        };
+        rank(a).cmp(&rank(b)).then_with(|| {
             b["lastActivity"]
                 .as_u64()
                 .unwrap_or(0)

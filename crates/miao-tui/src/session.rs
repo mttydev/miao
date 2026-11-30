@@ -35,6 +35,9 @@ pub struct SessionSummary {
     /// Todo entries that are neither completed nor cancelled. `None` when the
     /// catalog ran before this field existed.
     pub todos_open: Option<u64>,
+    /// The engine's peer-facing task observation: unfinished, parked,
+    /// completed, or unknown. `None` when the catalog ran before this field.
+    pub task: Option<String>,
     /// Whether the Session's goal is still armed.
     pub goal_armed: Option<bool>,
 }
@@ -118,6 +121,10 @@ impl SessionSummary {
                 .and_then(Value::as_str)
                 .map(str::to_string),
             todos_open: snapshot.get("todos_open").and_then(Value::as_u64),
+            task: snapshot
+                .get("task")
+                .and_then(Value::as_str)
+                .map(str::to_string),
             goal_armed: snapshot.get("goal_armed").and_then(Value::as_bool),
         })
     }
