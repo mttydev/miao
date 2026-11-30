@@ -97,7 +97,7 @@
 		4EA0BBFB4641B4E941FBF077 = { isa = PBXNativeTarget; buildConfigurationList = 3DA41B28AE8CC11ED1C9F917; buildPhases = (760DD443C1DF2461277A1FDF,); buildRules = (); dependencies = (8DA290C1E75835394B937A40,); name = MiaoUITests; productName = MiaoUITests; productReference = 93E46A602338E07A8524AEF6; productType = "com.apple.product-type.bundle.ui-testing"; };
 		244210E48437B6556980A702 = { isa = PBXProject; attributes = { BuildIndependentTargetsInParallel = YES; LastUpgradeCheck = 1500; };
     buildConfigurationList = B4E10CAA9C5E22150B71559C; compatibilityVersion = "Xcode 14.0";
-    developmentRegion = en; hasScannedForEncodings = 0; knownRegions = (en, Base, "zh-Hans");
+    developmentRegion = "zh-Hans"; hasScannedForEncodings = 0; knownRegions = (en, Base, "zh-Hans");
     mainGroup = 19F479106CE8C3BA8C106518; packageReferences = (BC4A71180870F7945155FBB0, 28AADED629975F8A6DDF9F78, 9F916E792E37E60968812A64, 7A77825BE029F5AB8FB2462A, 7317F4D2DC4286994688826E,);
     productRefGroup = 0A3E27B8CA818264D75C8D81; projectDirPath = ""; projectRoot = ""; targets = (34A04005BCAF206EEC990BD9, 4EA0BBFB4641B4E941FBF077,); };
 	};
