@@ -1849,9 +1849,13 @@ impl Store {
                     |row| row.get::<_, String>(0),
                 )
                 .optional()?;
-            let todos_open = todos_value
-                .and_then(|value| serde_json::from_str::<Value>(&value).ok())
-                .and_then(|value| value.get("todos").and_then(Value::as_array).cloned())
+            let todos = todos_value
+                .as_deref()
+                .and_then(|value| serde_json::from_str::<Value>(value).ok());
+            let todos_open = todos
+                .as_ref()
+                .and_then(|value| value.get("todos"))
+                .and_then(Value::as_array)
                 .map(|todos| {
                     todos
                         .iter()
@@ -1864,16 +1868,24 @@ impl Store {
                         .count()
                 })
                 .unwrap_or(0) as u64;
-            let goal_armed = tx
+            let goal_value: Option<String> = tx
                 .query_row(
-                    "SELECT json_extract(data,'$.value.status')='active' FROM engine_event \
+                    "SELECT json_extract(data,'$.value') FROM engine_event \
                      WHERE session_id=?1 AND kind='session.state.updated' \
                        AND json_extract(data,'$.kind')='goal' ORDER BY seq DESC LIMIT 1",
                     [&session],
-                    |row| row.get::<_, bool>(0),
+                    |row| row.get::<_, String>(0),
                 )
-                .optional()?
-                .unwrap_or(false);
+                .optional()?;
+            let goal = goal_value
+                .as_deref()
+                .and_then(|value| serde_json::from_str::<Value>(value).ok());
+            let goal_armed = goal
+                .as_ref()
+                .and_then(|value| value.get("status"))
+                .and_then(Value::as_str)
+                == Some("active");
+            let task = crate::state::observation(todos.as_ref(), goal.as_ref());
             catalog.push(json!({
                 "session_id": session,
                 "parent_session_id": parent,
@@ -1889,6 +1901,7 @@ impl Store {
                 "active_run": active_run,
                 "todos_open": todos_open,
                 "goal_armed": goal_armed,
+                "task": task,
             }));
         }
         tx.commit()?;

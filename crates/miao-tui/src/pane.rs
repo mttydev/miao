@@ -7026,6 +7026,7 @@ mod tests {
             preview: None,
             active_run: None,
             todos_open: None,
+            task: None,
             goal_armed: None,
         }));
         shell.set_goal(Some(&crate::session::GoalView {
@@ -7100,6 +7101,7 @@ mod tests {
             preview: None,
             active_run: None,
             todos_open: None,
+            task: None,
             goal_armed: None,
         }));
         shell.set_lang(Lang::Zh);
@@ -7158,6 +7160,7 @@ mod tests {
             preview: None,
             active_run: None,
             todos_open: None,
+            task: None,
             goal_armed: None,
         }));
         shell.set_goal(Some(&crate::session::GoalView {
@@ -7374,6 +7377,7 @@ mod tests {
             preview: None,
             active_run: None,
             todos_open: None,
+            task: None,
             goal_armed: None,
         }));
         shell.set_todos(&[
@@ -12081,6 +12085,7 @@ mod tests {
             preview: preview.map(str::to_string),
             active_run: None,
             todos_open: None,
+            task: None,
             goal_armed: None,
         }
     }

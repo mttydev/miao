@@ -361,6 +361,34 @@ async fn a_catalog_row_carries_the_live_state_the_agent_view_reads() {
     assert_eq!(row["active_run"], "run-1", "the row is marked alive");
     assert_eq!(row["todos_open"], 1, "only the open todo counts");
     assert_eq!(row["goal_armed"], true, "the armed goal rides the row");
+    assert_eq!(row["task"], "unfinished", "an active goal is unfinished");
+
+    // A list whose only open item is held is parked, not unfinished: the
+    // dialog can label it without opening the Session.
+    store
+        .initialize("ses_parked", "Parked", "/work/parked")
+        .await
+        .unwrap();
+    store
+        .record_at(
+            "ses_parked",
+            "session.state.updated",
+            json!({"operation_id":"p1","kind":"todos","value":{"todos":[
+                {"content":"wait for CI","status":"waiting","priority":"high"}
+            ]}}),
+            3,
+        )
+        .await
+        .unwrap();
+    let parked = store
+        .session_catalog()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row["session_id"] == "ses_parked")
+        .expect("ses_parked is listed");
+    assert_eq!(parked["todos_open"], 1);
+    assert_eq!(parked["task"], "parked");
 }
 
 async fn stored_preview(store: &Store, session: &str) -> serde_json::Value {

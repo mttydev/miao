@@ -7728,6 +7728,7 @@ mod tests {
             preview: None,
             active_run: None,
             todos_open: None,
+            task: None,
             goal_armed: None,
         }
     }
@@ -10451,6 +10452,7 @@ mod tests {
             preview: None,
             active_run: None,
             todos_open: None,
+            task: None,
             goal_armed: None,
         }];
         app.update_status();
@@ -10499,6 +10501,7 @@ mod tests {
             preview: None,
             active_run: None,
             todos_open: None,
+            task: None,
             goal_armed: None,
         });
         let model = app

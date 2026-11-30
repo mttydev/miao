@@ -304,6 +304,46 @@ pub enum NextWork {
     Nothing,
 }
 
+/// The durable work summary shared by peer coordination and the Session list.
+///
+/// `parked` is deliberately distinct from `unfinished`: the only open items
+/// are held on an outside event or on the operator, so waking the Session
+/// would not move them. The goal's own status carries the same fact for a
+/// project-level wait.
+pub fn observation(todos: Option<&Value>, goal: Option<&Value>) -> &'static str {
+    let todos = todos
+        .and_then(|value| value.get("todos"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    match goal
+        .and_then(|value| value.get("status"))
+        .and_then(Value::as_str)
+    {
+        Some("active") => return "unfinished",
+        Some("blocked" | "paused") => return "parked",
+        _ => {}
+    }
+    let open = todos
+        .iter()
+        .filter(|todo| !matches!(todo["status"].as_str(), Some("completed" | "cancelled")))
+        .collect::<Vec<_>>();
+    if open.is_empty() {
+        return if todos.is_empty() {
+            "unknown"
+        } else {
+            "completed"
+        };
+    }
+    if open
+        .iter()
+        .all(|todo| matches!(todo["status"].as_str(), Some("waiting" | "blocked")))
+    {
+        return "parked";
+    }
+    "unfinished"
+}
+
 /// The next move this checklist implies, read with the engine's own readiness
 /// rules.
 ///
