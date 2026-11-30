@@ -409,15 +409,41 @@ impl Shell {
     }
 
     /// Name the compaction pass the run is inside; `None` clears it.
-    pub fn set_running_compaction(&mut self, phase: Option<(u64, u64)>) {
-        self.transcript.running_compaction = phase;
+    pub fn set_running_compaction(&mut self, view: Option<CompactionView>) {
+        self.transcript.running_compaction = view;
+    }
+
+    /// Advance the segment without losing the start time or the scale the pass
+    /// started with.
+    pub fn update_running_compaction(&mut self, segment: u64, total: u64) {
+        match &mut self.transcript.running_compaction {
+            Some(view) => {
+                view.segment = segment.clamp(1, total.max(1));
+                view.total = total.max(1);
+            }
+            None => {
+                self.transcript.running_compaction =
+                    Some(CompactionView::new(segment, total, String::new()));
+            }
+        }
+    }
+
+    /// How long the pass has been running; `None` when no pass is named.
+    pub fn compaction_elapsed(&self) -> Option<Duration> {
+        self.transcript
+            .running_compaction
+            .as_ref()
+            .map(|view| view.since.elapsed())
     }
 
     /// The pass the run is inside, for a test that asserts a frame set or
     /// cleared it rather than reading the painted row.
     #[cfg(test)]
     pub fn transcript_compaction(&self) -> Option<(u64, u64)> {
-        self.transcript.running_compaction
+        self.transcript
+            .running_compaction
+            .as_ref()
+            .map(|view| (view.segment, view.total))
     }
 
     /// Where the transcript is scrolled to, in rows from the oldest one. A test
@@ -1048,6 +1074,28 @@ impl Pane for TitlePane {
     }
 }
 
+/// A compaction pass the run is inside. The tail row needs the scale, the start
+/// time and the payload the engine reported so a long summary says what it is
+/// reading instead of only that something is running.
+#[derive(Debug, Clone)]
+pub struct CompactionView {
+    pub segment: u64,
+    pub total: u64,
+    pub since: Instant,
+    pub detail: String,
+}
+
+impl CompactionView {
+    pub fn new(segment: u64, total: u64, detail: String) -> Self {
+        Self {
+            segment: segment.max(1),
+            total: total.max(1),
+            since: Instant::now(),
+            detail,
+        }
+    }
+}
+
 pub struct TranscriptPane {
     theme: Theme,
     /// The chrome language a streamed draft's Thinking line paints in. The
@@ -1106,10 +1154,10 @@ pub struct TranscriptPane {
     /// Delegated Sessions still working, one block each. They ride the tail
     /// while the operator follows it, above the single running-tool row.
     subagents: Vec<crate::event::SubagentRow>,
-    /// A compaction pass the run is inside, as `(segment, total)`. It has no
-    /// tool call to name, and a pass visible only in the status strip left a
-    /// reader watching a transcript that never moved.
-    running_compaction: Option<(u64, u64)>,
+    /// A compaction pass the run is inside. It has no tool call to name, and a
+    /// pass visible only in the status strip left a reader watching a
+    /// transcript that never moved.
+    running_compaction: Option<CompactionView>,
     /// Tool results render at their folded budget unless this is on.
     expanded: bool,
     /// The transcript's inner area from the last frame, in screen coordinates.
@@ -1514,16 +1562,21 @@ impl Pane for TranscriptPane {
         // A compaction pass is the other work with no tool call to name: the
         // summary runs on its own model calls, and a transcript that never
         // moved while it happened read as a stalled turn.
-        if let Some((segment, total)) = self.running_compaction.filter(|_| self.follow) {
+        if let Some(view) = self.running_compaction.as_ref().filter(|_| self.follow) {
             if visible.len() == viewport {
                 visible.remove(0);
                 visible_meta.remove(0);
             }
             let frame = SPINNER_FRAMES[(now_ms() / 160) as usize % SPINNER_FRAMES.len()];
-            let label = match total > 1 {
-                true => format!("compacting context {segment}/{total}"),
-                false => "compacting context".to_string(),
-            };
+            let elapsed = duration_ms(view.since.elapsed().as_millis() as u64);
+            let mut label = format!(
+                "compacting context {}/{} · {elapsed}",
+                view.segment, view.total
+            );
+            if !view.detail.is_empty() {
+                label.push_str(" · ");
+                label.push_str(&view.detail);
+            }
             let label = fit(&label, (content.width as usize).saturating_sub(2));
             visible.push(Line::from(Span::styled(
                 format!("{frame} {label}"),
@@ -9357,7 +9410,7 @@ mod tests {
             ..Transcript::default()
         };
         shell.set_transcript(&transcript);
-        shell.set_running_compaction(Some((2, 3)));
+        shell.set_running_compaction(Some(CompactionView::new(2, 3, String::new())));
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 12)).expect("terminal");
         terminal
@@ -9399,6 +9452,44 @@ mod tests {
             "{:?}",
             rows(&terminal)
         );
+    }
+
+    /// The tail row names the scale and how long the pass has been running, so
+    /// a six-minute summary reads as progress instead of a stalled turn.
+    #[test]
+    fn a_compacting_pass_names_its_scale_and_elapsed_time() {
+        let mut shell = Shell::new(Path::new("/tmp/pane-test"), home_theme());
+        let mut view = CompactionView::new(
+            1,
+            1,
+            "240 messages · 910.0k/934.0k tokens · threshold".into(),
+        );
+        view.since = Instant::now() - Duration::from_secs(366);
+        shell.set_running_compaction(Some(view));
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 12)).expect("terminal");
+        terminal
+            .draw(|frame| shell.transcript.render(frame, frame.area()))
+            .expect("draw");
+        let text = (0..12)
+            .map(|y| {
+                (0..120)
+                    .map(|x| {
+                        terminal
+                            .backend()
+                            .buffer()
+                            .cell(ratatui::prelude::Position::new(x, y))
+                            .map(|cell| cell.symbol().to_string())
+                            .unwrap_or_default()
+                    })
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("compacting context 1/1"), "{text}");
+        assert!(text.contains("6m"), "{text}");
+        assert!(text.contains("240 messages"), "{text}");
+        assert!(text.contains("910.0k/934.0k tokens"), "{text}");
     }
 
     /// A finished answer must not disappear under a reader who is in history.
