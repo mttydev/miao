@@ -8,6 +8,7 @@ struct RemoteView: View {
     @Bindable var model: AppModel
     @Environment(\.scenePhase) private var phase
     @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var sceneID = UUID()
     @State private var hostID: UUID?
     /// Scene-scoped so a cold launch or a second iPad window returns to the
@@ -159,7 +160,7 @@ struct RemoteView: View {
                 CreateSessionView(client: client) { created in
                     self.hostID = client.record.id
                     sessionID = created
-                    withAnimation(.easeInOut(duration: 0.25)) { sidebarVisible = false }
+                    setSidebar(false)
                 }
             }
         }
@@ -179,21 +180,47 @@ struct RemoteView: View {
         }
     }
 
+    /// The drawer's one motion: the scrim, the panel and the hairline on its
+    /// edge share this curve, so nothing leaves the screen ahead of the text.
+    private var sidebarAnimation: Animation? {
+        reduceMotion ? nil : .timingCurve(0.22, 1, 0.36, 1, duration: 0.3)
+    }
+
+    private func setSidebar(_ visible: Bool) {
+        withAnimation(sidebarAnimation) { sidebarVisible = visible }
+    }
+
     /// iPhone keeps the overlay drawer; regular-width layouts (iPad) get a real
     /// leading column so the session area is not covered.
     @ViewBuilder private var layout: some View {
         if sizeClass == .regular {
             HStack(spacing: 0) {
-                if sidebarVisible { sidebarPanel }
+                if sidebarVisible {
+                    sidebarPanel
+                        .transition(.opacity)
+                }
                 mainContent
             }
-            .animation(.easeInOut(duration: 0.25), value: sidebarVisible)
+            .animation(sidebarAnimation, value: sidebarVisible)
         } else {
-            ZStack {
+            ZStack(alignment: .leading) {
                 mainContent
                     .accessibilityHidden(sidebarVisible)
-                if sidebarVisible { sidebar }
+                if sidebarVisible {
+                    Color.black.opacity(0.35)
+                        .ignoresSafeArea()
+                        .transition(.opacity)
+                        .onTapGesture { setSidebar(false) }
+                    sidebarPanel
+                        .transition(
+                            .asymmetric(
+                                insertion: .move(edge: .leading).combined(with: .opacity),
+                                removal: .move(edge: .leading).combined(with: .opacity)
+                            )
+                        )
+                }
             }
+            .animation(sidebarAnimation, value: sidebarVisible)
         }
     }
 
@@ -223,7 +250,7 @@ struct RemoteView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
-                        withAnimation(.easeInOut(duration: 0.25)) { sidebarVisible = true }
+                        setSidebar(true)
                     } label: {
                         Image(systemName: "line.3.horizontal")
                     }.keyboardShortcut("[", modifiers: .command)
@@ -280,14 +307,6 @@ struct RemoteView: View {
         client.lists.values.reduce(0) { $0 + $1.count }
     }
 
-    private var sidebar: some View {
-        ZStack(alignment: .leading) {
-            Color.black.opacity(0.35).ignoresSafeArea()
-                .onTapGesture { withAnimation(.easeInOut(duration: 0.25)) { sidebarVisible = false } }
-            sidebarPanel
-        }
-    }
-
     private var sidebarPanel: some View {
         Group {
             if let hostID, let client = model.clients[hostID] {
@@ -299,7 +318,12 @@ struct RemoteView: View {
         .frame(maxWidth: 330)
         .frame(maxHeight: .infinity)
         .background(.background)
-        .transition(.move(edge: .leading))
+        .overlay(alignment: .trailing) {
+            Rectangle()
+                .fill(.separator)
+                .frame(width: 0.5)
+        }
+        .shadow(color: .black.opacity(0.16), radius: 24, x: 8, y: 0)
     }
 
     @ViewBuilder private func sidebarContent(_ client: HostClient) -> some View {
@@ -308,7 +332,7 @@ struct RemoteView: View {
                 HStack {
                     Text("电脑与会话").font(.headline)
                     Spacer()
-                    Button { withAnimation(.easeInOut(duration: 0.25)) { sidebarVisible = false } } label: {
+                    Button { setSidebar(false) } label: {
                         Image(systemName: "xmark")
                     }.accessibilityLabel("关闭侧栏").buttonStyle(.plain)
                 }
@@ -585,14 +609,14 @@ struct RemoteView: View {
 
     private func select(_ session: SessionSummary) {
         sessionID = session.id
-        withAnimation(.easeInOut(duration: 0.25)) { sidebarVisible = false }
+        setSidebar(false)
     }
 
     /// Opens a Session straight from the inbox: set the target first, then let the
     /// list catch up, because the entry may sit on a page that is not loaded yet.
     private func open(_ entry: InboxEntry, client: HostClient) {
         sessionID = entry.sessionID
-        withAnimation(.easeInOut(duration: 0.25)) { sidebarVisible = false }
+        setSidebar(false)
         Task { await client.refreshLists() }
     }
 
@@ -619,7 +643,7 @@ struct RemoteView: View {
                 HStack {
                     Text("miao").font(.headline)
                     Spacer()
-                    Button { withAnimation(.easeInOut(duration: 0.25)) { sidebarVisible = false } } label: {
+                    Button { setSidebar(false) } label: {
                         Image(systemName: "xmark")
                     }.accessibilityLabel("关闭侧栏").buttonStyle(.plain)
                 }
@@ -641,7 +665,7 @@ struct RemoteView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                Button { withAnimation(.easeInOut(duration: 0.25)) { sidebarVisible = false } } label: { Image(systemName: "xmark") }
+                Button { setSidebar(false) } label: { Image(systemName: "xmark") }
             }
         }
     }
@@ -674,7 +698,7 @@ struct RemoteView: View {
         hostID = record.id
         sessionID = target.sessionID
         pendingDeepLink = nil
-        withAnimation(.easeInOut(duration: 0.25)) { sidebarVisible = false }
+        setSidebar(false)
     }
 
     @MainActor private func attach() async {
