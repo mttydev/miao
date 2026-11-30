@@ -167,7 +167,15 @@
     "移除附件 %@" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Remove attachment %@" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "移除附件 %@" } } } },
     "展开全部（%lld 字符）" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Expand all (%lld characters)" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "展开全部（%lld 字符）" } } } },
     "已录音 %lld 秒" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Recorded %lld seconds" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "已录音 %lld 秒" } } } },
-    "移除电脑：%@" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Remove computer: %@" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "移除电脑：%@" } } } }
+    "移除电脑：%@" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Remove computer: %@" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "移除电脑：%@" } } } },
+    "设置" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Settings" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "设置" } } } },
+    "语言" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Language" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "语言" } } } },
+    "跟随系统" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Follow System" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "跟随系统" } } } },
+    "简体中文" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Simplified Chinese" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "简体中文" } } } },
+    "浅色" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Light" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "浅色" } } } },
+    "深色" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Dark" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "深色" } } } },
+    "显示已归档" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Show archived" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "显示已归档" } } } },
+    "只改变这台手机上的界面，不改动电脑上的会话。" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Changes only this phone's interface, never the Sessions on your computer." } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "只改变这台手机上的界面，不改动电脑上的会话。" } } } }
   },
   "version" : "1.0"
 }

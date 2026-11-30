@@ -9,6 +9,8 @@ struct MiaoApp: App {
     // install should not open on the on-device provider form. The last choice
     // still wins after the first switch.
     @AppStorage("miao.selectedTab") private var selectedTab = 1
+    @AppStorage("miao.language") private var language = ""
+    @AppStorage("miao.appearance") private var appearance = ""
 
     var body: some Scene {
         WindowGroup {
@@ -22,6 +24,8 @@ struct MiaoApp: App {
                     .tag(1)
                     .onAppear { AppNotifications.shared.bind(model) }
             }
+            .environment(\.locale, language.isEmpty ? Locale.autoupdatingCurrent : Locale(identifier: language))
+            .preferredColorScheme(appearance == "light" ? .light : appearance == "dark" ? .dark : nil)
         }
     }
 }
