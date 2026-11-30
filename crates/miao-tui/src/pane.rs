@@ -773,13 +773,6 @@ impl Shell {
             false => body_columns(frame.area()),
         };
         let queued_height = queued_rows(&self.transcript.pending_prompts) as u16;
-        // Held work names itself on its own row above the box. The row keys
-        // off the checklist, not the editor: typing must not shift the
-        // layout, and the state outlives one empty-input moment.
-        let hint_height = u16::from(matches!(
-            self.composer.hint,
-            ComposerHint::Waiting(_) | ComposerHint::Blocked(_)
-        ));
         let composer_constraint = Constraint::Length(composer_height(
             &self.composer,
             composer_column(conversation_area.width),
@@ -793,55 +786,43 @@ impl Shell {
         // reclaims the line for the conversation and the box keeps its bottom
         // edge. A plain terminal keeps the facts row exactly as it has always
         // been — the two layouts are deliberately different treatments.
-        let (
-            body_area,
-            panel_area,
-            queued_area,
-            hint_area,
-            composer_area,
-            script_area,
-            status_area,
-        ) = if self.embedded_footer {
-            let [body_area, panel_area, queued_area, hint_area, composer_area] =
-                Layout::vertical([
+        let (body_area, panel_area, queued_area, composer_area, script_area, status_area) =
+            if self.embedded_footer {
+                let [body_area, panel_area, queued_area, composer_area] = Layout::vertical([
                     Constraint::Min(1),
                     Constraint::Length(panel_height),
                     Constraint::Length(queued_height),
-                    Constraint::Length(hint_height),
                     composer_constraint,
                 ])
                 .areas(conversation_area);
-            (
-                body_area,
-                panel_area,
-                queued_area,
-                hint_area,
-                composer_area,
-                None,
-                None,
-            )
-        } else {
-            let [body_area, panel_area, queued_area, hint_area, composer_area, script_area, status_area] =
-                Layout::vertical([
-                    Constraint::Min(1),
-                    Constraint::Length(panel_height),
-                    Constraint::Length(queued_height),
-                    Constraint::Length(hint_height),
-                    composer_constraint,
-                    Constraint::Length(script_height),
-                    Constraint::Length(1),
-                ])
-                .areas(conversation_area);
-            (
-                body_area,
-                panel_area,
-                queued_area,
-                hint_area,
-                composer_area,
-                Some(script_area),
-                Some(status_area),
-            )
-        };
+                (
+                    body_area,
+                    panel_area,
+                    queued_area,
+                    composer_area,
+                    None,
+                    None,
+                )
+            } else {
+                let [body_area, panel_area, queued_area, composer_area, script_area, status_area] =
+                    Layout::vertical([
+                        Constraint::Min(1),
+                        Constraint::Length(panel_height),
+                        Constraint::Length(queued_height),
+                        composer_constraint,
+                        Constraint::Length(script_height),
+                        Constraint::Length(1),
+                    ])
+                    .areas(conversation_area);
+                (
+                    body_area,
+                    panel_area,
+                    queued_area,
+                    composer_area,
+                    Some(script_area),
+                    Some(status_area),
+                )
+            };
         // The landing header is the transcript's first block, not a separate
         // screen. The first answer appends below it and later rows scroll it
         // up, so submitting does not clear the page or replace the welcome.
@@ -874,7 +855,6 @@ impl Shell {
             self.queued.snapshot(frame, queued_area);
             self.queued.paint(frame);
         }
-        render_hint_status(frame, hint_area, &self.composer, &self.transcript.theme);
         self.composer_text =
             render_composer(frame, composer_area, &self.composer, &self.transcript.theme);
         // The facts get their own row under the box: the state is the box's
@@ -3462,45 +3442,6 @@ fn render_queued(frame: &mut Frame, area: Rect, prompts: &[String], theme: &Them
     );
 }
 
-/// The held work a checklist names, on its own row above the box: a wait or a
-/// block used to sit in the input's first line, where a warning-coloured hint
-/// read as typed content. Waiting keeps the muted tone of a Session still
-/// moving; blocked keeps the warning tone, which is the one signal that asks
-/// for the operator.
-fn render_hint_status(frame: &mut Frame, area: Rect, composer: &Composer, theme: &Theme) {
-    if area.height == 0 {
-        return;
-    }
-    let (label, text, tone) = match &composer.hint {
-        ComposerHint::Waiting(text) => (
-            composer.lang.t("composer.waiting"),
-            text.as_str(),
-            theme.palette.text_muted,
-        ),
-        ComposerHint::Blocked(text) => (
-            composer.lang.t("composer.blocked"),
-            text.as_str(),
-            theme.palette.warning,
-        ),
-        _ => return,
-    };
-    // A held step is not a dead end: the answer goes in the box directly
-    // below, and a Session that only says what it waits for reads as stuck.
-    let text = format!("{text} · {}", composer.lang.t("composer.hint.continue"));
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(format!(" {label}: "), Style::new().fg(tone)),
-            Span::styled(
-                fit(&text, area.width.saturating_sub(4) as usize),
-                Style::new().fg(tone),
-            ),
-        ]))
-        .style(Style::new().bg(theme.palette.background))
-        .block(Block::new().padding(ratatui::widgets::Padding::left(2))),
-        area,
-    );
-}
-
 /// A painted band of rows a pointer can select from. Read-only text — the
 /// queued prompts above the input — has no editing model, so the cells this
 /// frame drew are both what the highlight covers and what a copy returns.
@@ -3846,15 +3787,6 @@ fn render_composer_body(
             // beside live work is an invitation to start something else.
             // codex and Claude Code paint their idle hints only while idle.
             (ComposerHint::Busy, false) => Line::default(),
-            // A step held by a wait or a block is the operator's turn: the box
-            // asks for the answer instead of rotating an example for work the
-            // checklist says is not the next step.
-            (ComposerHint::Waiting(_) | ComposerHint::Blocked(_), false) => {
-                Line::from(Span::styled(
-                    format!(" {}", composer.lang.t("composer.reply")),
-                    Style::new().fg(palette.text_muted),
-                ))
-            }
             (_, true) | (ComposerHint::None, false) => {
                 // An empty composer offers the example the TS prompt cycles
                 // through: one quiet sentence, `Run a command…` on a `!` line.
@@ -5417,22 +5349,41 @@ impl Pane for SidebarPane {
                 .iter()
                 .filter(|todo| todo.status == "completed")
                 .count();
-            lines.push(section_header(
-                // A list whose items are all completed is history, not the
-                // work in front of the Session. "TODO 5/5" beside a new
-                // instruction read as current progress; the header says what
-                // it is, until the next list replaces it.
-                &match (done, self.todos.len()) {
-                    (0, len) => self.lang.tf("todo.zero", &[&len.to_string()]),
-                    (done, len) if done == len => self
-                        .lang
-                        .tf("todo.done", &[&done.to_string(), &len.to_string()]),
-                    (done, len) => self
-                        .lang
-                        .tf("todo.progress", &[&done.to_string(), &len.to_string()]),
-                },
-                palette.syntax.number,
-            ));
+            let waiting = self
+                .todos
+                .iter()
+                .filter(|todo| todo.status == "waiting")
+                .count();
+            let blocked = self
+                .todos
+                .iter()
+                .filter(|todo| todo.status == "blocked")
+                .count();
+            // A list whose items are all completed is history, not the work in
+            // front of the Session. "TODO 5/5" beside a new instruction read
+            // as current progress; the header says what it is, until the next
+            // list replaces it. Held items stay in this panel rather than in
+            // the composer, so the header carries their count.
+            let header = match (done, self.todos.len()) {
+                (0, len) => self.lang.tf("todo.zero", &[&len.to_string()]),
+                (done, len) if done == len => self
+                    .lang
+                    .tf("todo.done", &[&done.to_string(), &len.to_string()]),
+                (done, len) => self
+                    .lang
+                    .tf("todo.progress", &[&done.to_string(), &len.to_string()]),
+            };
+            let held = [(waiting, "todo.waiting"), (blocked, "todo.blocked")]
+                .into_iter()
+                .filter(|(count, _)| *count > 0)
+                .map(|(count, key)| self.lang.tf(key, &[&count.to_string()]))
+                .collect::<Vec<_>>();
+            let header = if held.is_empty() {
+                header
+            } else {
+                format!("{header} · {}", held.join(" · "))
+            };
+            lines.push(section_header(&header, palette.syntax.number));
             if self.todos.is_empty() {
                 lines.push(Line::from(Span::styled(
                     format!("  {}", self.lang.t("todo.empty")),
@@ -7759,48 +7710,6 @@ mod tests {
         assert!(!text.contains("Next: cover"), "{text}");
     }
 
-    /// Held work no longer paints in the box: a warning-coloured hint read as
-    /// typed content, so the hint moved to its own row above the box (the
-    /// shell-level tests pin that placement). The empty box asks for the
-    /// answer instead of rotating an example for work the list says is not
-    /// next.
-    #[test]
-    fn a_held_list_asks_for_the_answer_in_the_box() {
-        let theme = home_theme();
-        for hint in [
-            crate::editor::ComposerHint::Waiting("watch CI 45021791396".into()),
-            crate::editor::ComposerHint::Blocked("decide the pricing tier".into()),
-        ] {
-            let mut composer = crate::editor::Composer::new(Path::new("."));
-            composer.lang = crate::lang::Lang::En;
-            composer.set_hint(hint);
-            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 6))
-                .expect("terminal");
-            terminal
-                .draw(|frame| {
-                    let _ = super::render_composer(
-                        frame,
-                        ratatui::layout::Rect::new(0, 0, 80, 6),
-                        &composer,
-                        &theme,
-                    );
-                })
-                .expect("draw");
-            let text = terminal
-                .backend()
-                .buffer()
-                .content
-                .iter()
-                .map(|cell| cell.symbol().to_string())
-                .collect::<String>();
-            assert!(text.contains("Reply to continue"), "{text}");
-            assert!(!text.contains("Ask anything"), "{text}");
-            assert!(!text.contains("(tab)"), "{text}");
-            assert!(!text.contains("Waiting:"), "{text}");
-            assert!(!text.contains("Blocked:"), "{text}");
-        }
-    }
-
     /// An empty composer hints at what it accepts, the way the agent CLIs do;
     /// a draft replaces the hint instead of stacking on it.
     #[test]
@@ -8917,129 +8826,6 @@ mod tests {
             .position(|row| row.trim_start().starts_with('┌'))
             .expect("the input is painted");
         assert!(queued < input, "the queue sits above the input");
-    }
-
-    /// Held work names itself on its own row above the box: a blocked or a
-    /// waiting checklist used to sit in the input's first line, where the
-    /// warning tone read as typed content.
-    #[test]
-    fn a_blocked_todo_names_itself_on_a_row_above_the_box() {
-        let theme = home_theme();
-        let palette = theme.palette;
-        let mut shell = Shell::new(Path::new("."), theme);
-        shell.composer.lang = crate::lang::Lang::En;
-        shell
-            .composer
-            .set_hint(ComposerHint::Blocked("decide the pricing tier".into()));
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 24)).expect("terminal");
-        terminal.draw(|frame| shell.render(frame)).expect("draw");
-        let rows = terminal
-            .backend()
-            .buffer()
-            .content
-            .chunks(120)
-            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
-            .collect::<Vec<_>>();
-        let status = rows
-            .iter()
-            .position(|row| row.contains("Blocked: decide the pricing tier"))
-            .expect("the blocked item is painted");
-        let input = rows
-            .iter()
-            .position(|row| row.trim_start().starts_with('┌'))
-            .expect("the input is painted");
-        assert!(status < input, "the blocked row sits above the box");
-        assert_eq!(
-            rows.iter().filter(|row| row.contains("Blocked:")).count(),
-            1,
-            "the hint paints once, never as draft text in the box"
-        );
-        let cell = terminal
-            .backend()
-            .buffer()
-            .cell(ratatui::prelude::Position::new(2, status as u16))
-            .expect("the status row's first cell");
-        assert_eq!(cell.fg, palette.warning, "blocked is the asking tone");
-    }
-
-    #[test]
-    fn a_waiting_todo_names_itself_muted_above_the_box() {
-        let theme = home_theme();
-        let palette = theme.palette;
-        let mut shell = Shell::new(Path::new("."), theme);
-        shell.composer.lang = crate::lang::Lang::En;
-        shell
-            .composer
-            .set_hint(ComposerHint::Waiting("land the release".into()));
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 24)).expect("terminal");
-        terminal.draw(|frame| shell.render(frame)).expect("draw");
-        let rows = terminal
-            .backend()
-            .buffer()
-            .content
-            .chunks(120)
-            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
-            .collect::<Vec<_>>();
-        let status = rows
-            .iter()
-            .position(|row| row.contains("Waiting: land the release"))
-            .expect("the waiting item is painted");
-        let input = rows
-            .iter()
-            .position(|row| row.trim_start().starts_with('┌'))
-            .expect("the input is painted");
-        assert!(status < input, "the waiting row sits above the box");
-        let cell = terminal
-            .backend()
-            .buffer()
-            .cell(ratatui::prelude::Position::new(2, status as u16))
-            .expect("the status row's first cell");
-        assert_eq!(
-            cell.fg, palette.text_muted,
-            "a wait is a Session still moving, not an alarm"
-        );
-    }
-
-    #[test]
-    fn typing_leaves_the_status_row_and_its_height_alone() {
-        let theme = home_theme();
-        let mut shell = Shell::new(Path::new("."), theme);
-        shell.composer.lang = crate::lang::Lang::En;
-        shell
-            .composer
-            .set_hint(ComposerHint::Blocked("decide the pricing tier".into()));
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 24)).expect("terminal");
-        let paint =
-            |shell: &mut Shell, terminal: &mut ratatui::Terminal<ratatui::backend::TestBackend>| {
-                terminal.draw(|frame| shell.render(frame)).expect("draw");
-                terminal
-                    .backend()
-                    .buffer()
-                    .content
-                    .chunks(120)
-                    .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
-                    .collect::<Vec<String>>()
-            };
-        let before = paint(&mut shell, &mut terminal);
-        let input_before = before
-            .iter()
-            .position(|row| row.trim_start().starts_with('┌'))
-            .expect("the input is painted");
-        shell.composer.editor.insert_str("a draft");
-        let after = paint(&mut shell, &mut terminal);
-        let input_after = after
-            .iter()
-            .position(|row| row.trim_start().starts_with('┌'))
-            .expect("the input is painted");
-        assert_eq!(input_before, input_after, "typing must not shift the box");
-        assert!(
-            after.iter().any(|row| row.contains("Blocked:")),
-            "the status row outlives the empty-input moment"
-        );
-        assert!(after.iter().any(|row| row.contains("a draft")));
     }
 
     #[test]

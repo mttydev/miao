@@ -951,13 +951,12 @@ pub enum ComposerHint {
     Busy,
     /// The turn the engine would pick up next. `Tab` promotes it into the
     /// draft because it is real work, not a guess.
+    ///
+    /// Held work — a wait on an outside event or a block the operator must
+    /// answer — is not offered here. The checklist panel names it; the
+    /// composer is for input, and a permanent warning beside it reads as a
+    /// dead end rather than as something to type.
     Next(String),
-    /// Nothing is runnable because the list waits on an outside event: a
-    /// background job, CI, a device that has to come back. Shown, not typed.
-    Waiting(String),
-    /// Nothing is runnable because the list needs a human decision. Shown,
-    /// not typed.
-    Blocked(String),
 }
 
 impl ComposerHint {
@@ -966,9 +965,7 @@ impl ComposerHint {
         use miao_engine::state::NextWork;
         match work {
             NextWork::Runnable(text) => ComposerHint::Next(text),
-            NextWork::Waiting(text) => ComposerHint::Waiting(text),
-            NextWork::Blocked(text) => ComposerHint::Blocked(text),
-            NextWork::Nothing => ComposerHint::None,
+            NextWork::Waiting(_) | NextWork::Blocked(_) | NextWork::Nothing => ComposerHint::None,
         }
     }
 }
@@ -2907,14 +2904,14 @@ mod tests {
         composer.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &keys);
         assert_eq!(composer.editor.text(), "half a thought  ");
 
-        // A wait or a block is not work, so Tab must not type one into the
-        // draft: the operator has nothing to run until the event lands.
-        for hint in [
-            ComposerHint::Waiting("watch CI".into()),
-            ComposerHint::Blocked("decide the tier".into()),
+        // Held work is not work: waiting and blocked map to the idle state,
+        // so Tab has nothing to type until the event lands.
+        for work in [
+            miao_engine::state::NextWork::Waiting("watch CI".into()),
+            miao_engine::state::NextWork::Blocked("decide the tier".into()),
         ] {
             composer.editor.clear();
-            composer.set_hint(hint);
+            composer.set_hint(ComposerHint::from_next_work(work));
             composer.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &keys);
             assert_eq!(composer.editor.text(), "  ", "only Next is typed");
         }
