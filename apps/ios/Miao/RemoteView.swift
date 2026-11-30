@@ -21,7 +21,8 @@ struct RemoteView: View {
     @State private var providersHost: UUID?
     @State private var search = ""
     @State private var deleteTarget: SessionSummary?
-    @State private var showArchived = false
+    @AppStorage("miao.showArchived") private var showArchived = false
+    @State private var settingsPresented = false
     @State private var invitation = ""
     @State private var attached: UUID?
     @State private var attachEpoch = 0
@@ -155,6 +156,7 @@ struct RemoteView: View {
             if !invitation.isEmpty, model.accountSignedIn { pairing = true }
         }) { HubAccountView(model: model) }
         .sheet(isPresented: $pairing, onDismiss: { invitation = "" }) { PairingView(model: model, initialURI: $invitation) }
+        .sheet(isPresented: $settingsPresented) { RemoteSettingsView() }
         .sheet(isPresented: $creating) {
             if let hostID, let client = model.clients[hostID] {
                 CreateSessionView(client: client) { created in
@@ -318,12 +320,16 @@ struct RemoteView: View {
         .frame(maxWidth: 330)
         .frame(maxHeight: .infinity)
         .background(.background)
-        .overlay(alignment: .trailing) {
-            Rectangle()
-                .fill(.separator)
-                .frame(width: 0.5)
-        }
-        .shadow(color: .black.opacity(0.16), radius: 24, x: 8, y: 0)
+        .clipShape(
+            UnevenRoundedRectangle(
+                topLeadingRadius: 0,
+                bottomLeadingRadius: 0,
+                bottomTrailingRadius: 18,
+                topTrailingRadius: 18,
+                style: .continuous
+            )
+        )
+        .shadow(color: .black.opacity(0.10), radius: 30, x: 10, y: 0)
     }
 
     @ViewBuilder private func sidebarContent(_ client: HostClient) -> some View {
@@ -344,8 +350,11 @@ struct RemoteView: View {
                 }
             }
             Section {
-                Toggle("显示已归档", isOn: $showArchived)
-                    .accessibilityIdentifier("showArchived")
+                Button { settingsPresented = true } label: {
+                    Label("设置", systemImage: "gearshape")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .accessibilityIdentifier("sidebarSettings")
             }
             if !pendingOperations(client).isEmpty {
                 Section("待核对操作") {
@@ -656,6 +665,11 @@ struct RemoteView: View {
                 }
                 if let error = model.error { Text(error).foregroundStyle(.red).font(.footnote) }
                 if let error = model.accountError { Text(error).foregroundStyle(.red).font(.footnote) }
+                Button { settingsPresented = true } label: {
+                    Label("设置", systemImage: "gearshape")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .accessibilityIdentifier("sidebarSettings")
             } header: { Text("我的电脑") } footer: {
                 Text("在电脑上打开 /remote-control 并登录同一账号，或扫描配对码。")
             }
@@ -1987,5 +2001,50 @@ private struct QueuedPromptsView: View {
         }
         .padding(8)
         .background(.background, in: RoundedRectangle(cornerRadius: 12))
+    }
+}
+
+/// The drawer's settings: the interface language, the appearance, and whether
+/// archived sessions stay hidden. The choices live at the root, so both tabs
+/// follow the same language and scheme.
+private struct RemoteSettingsView: View {
+    @Environment(\.dismiss) private var dismiss
+    @AppStorage("miao.language") private var language = ""
+    @AppStorage("miao.appearance") private var appearance = ""
+    @AppStorage("miao.showArchived") private var showArchived = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Picker("语言", selection: $language) {
+                        Text("跟随系统").tag("")
+                        Text("简体中文").tag("zh-Hans")
+                        Text("English").tag("en")
+                    }
+                } footer: {
+                    Text("只改变这台手机上的界面，不改动电脑上的会话。")
+                }
+                Section {
+                    Picker("外观", selection: $appearance) {
+                        Text("跟随系统").tag("")
+                        Text("浅色").tag("light")
+                        Text("深色").tag("dark")
+                    }
+                }
+                Section {
+                    Toggle("显示已归档", isOn: $showArchived)
+                        .accessibilityIdentifier("showArchived")
+                }
+            }
+            .navigationTitle("设置")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium])
     }
 }
