@@ -279,6 +279,31 @@ fn spent_label(spent: Duration) -> String {
     }
 }
 
+/// One line for a compaction pass: how much history it is reading and why the
+/// trigger fired. An older engine sends only `segments`, so every part is
+/// optional.
+fn compaction_detail(frame: &Value) -> String {
+    let mut parts = Vec::new();
+    if let Some(messages) = frame.get("messages").and_then(Value::as_u64) {
+        parts.push(format!("{messages} messages"));
+    }
+    let counted = frame
+        .get("counted_tokens")
+        .or_else(|| frame.get("context_tokens"))
+        .and_then(Value::as_u64);
+    if let Some(counted) = counted {
+        let counted = compact_tokens(counted);
+        match frame.get("window").and_then(Value::as_u64) {
+            Some(window) => parts.push(format!("{counted}/{} tokens", compact_tokens(window))),
+            None => parts.push(format!("{counted} tokens")),
+        }
+    }
+    if let Some(reason) = frame.get("reason").and_then(Value::as_str) {
+        parts.push(reason.to_string());
+    }
+    parts.join(" · ")
+}
+
 fn retry_detail(frame: &Value) -> String {
     let cause = match frame.get("cause").and_then(Value::as_str) {
         Some("vendor_rate_limit") => Some("rate limit"),
@@ -5327,7 +5352,12 @@ impl App {
                 // The transcript keeps the pass as a tail row: the strip alone
                 // was easy to miss, and a pass showed nothing at all where the
                 // conversation is.
-                self.shell.set_running_compaction(Some((1, total)));
+                self.shell
+                    .set_running_compaction(Some(crate::pane::CompactionView::new(
+                        1,
+                        total,
+                        compaction_detail(&frame),
+                    )));
                 LivePhase::Compacting { segment: 1, total }
             }
             "compaction.progress" => {
@@ -5341,7 +5371,7 @@ impl App {
                     .and_then(Value::as_u64)
                     .unwrap_or(1)
                     .clamp(1, total);
-                self.shell.set_running_compaction(Some((segment, total)));
+                self.shell.update_running_compaction(segment, total);
                 LivePhase::Compacting { segment, total }
             }
             // The pass stopped because the turn was interrupted. The summary it
@@ -5381,7 +5411,14 @@ impl App {
             // The summary landed, and the turn continues: the next provider
             // frame names what it is doing now.
             "compaction.finished" => {
+                let elapsed = self.shell.compaction_elapsed();
                 self.shell.set_running_compaction(None);
+                if let Some(elapsed) = elapsed {
+                    self.notice(&format!(
+                        "Compaction finished · {}",
+                        crate::pane::duration_ms(elapsed.as_millis() as u64)
+                    ));
+                }
                 LivePhase::Waiting
             }
             // A failed pass used to clear the phase in silence. The operator
@@ -11752,6 +11789,17 @@ mod tests {
         assert_eq!(app.shell.transcript_compaction(), Some((2, 3)));
         app.handle(provider_frame("compaction.finished"));
         assert_eq!(app.shell.transcript_compaction(), None);
+    }
+
+    #[test]
+    fn a_compaction_frame_names_its_scale() {
+        let detail = compaction_detail(&serde_json::json!({
+            "messages": 240,
+            "counted_tokens": 910_000,
+            "window": 934_000,
+            "reason": "threshold",
+        }));
+        assert_eq!(detail, "240 messages · 910.0k/934.0k tokens · threshold");
     }
 
     /// Escape during a pass cancels it, and the summary that was never built

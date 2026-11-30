@@ -665,21 +665,36 @@ where
     } else {
         plan_summary(messages.len(), per_pass)
     };
-    notify(json!({
+    let reason = if forced {
+        "manual"
+    } else if trimmed {
+        "trimmed"
+    } else if folding {
+        "fold"
+    } else {
+        "threshold"
+    };
+    let mut started = json!({
         "session_id": session, "run_id": run,
         "kind": "compaction.started", "segments": plan.segments.len(),
-    }));
+        "messages": messages.len(),
+        "context_tokens": context,
+        "pending_tokens": pending_tokens,
+        "counted_tokens": measured,
+        "window": budget.window,
+        "threshold": budget.threshold(),
+        "reason": reason,
+    });
+    notify(started.clone());
+    if let Some(object) = started.as_object_mut() {
+        object.remove("session_id");
+        object.remove("kind");
+    }
     // A pass can take minutes over a long history, and its outcome lands in the
     // store only on success (`compaction.settled`) or on a summarizer failure
     // (`compaction.rejected`); the start itself was progress-only, so a pass the
     // turn abandoned mid-flight left no trace at all.
-    let _ = store
-        .record(
-            session,
-            "compaction.started",
-            json!({"run_id": run, "segments": plan.segments.len()}),
-        )
-        .await;
+    let _ = store.record(session, "compaction.started", started).await;
     let mut parts = Vec::new();
     // The prefix path retains the exact last provider request, which describes
     // one particular cut. A scoped request names its own range and target, so it
