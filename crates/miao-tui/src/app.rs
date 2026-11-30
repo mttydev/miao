@@ -6476,16 +6476,19 @@ impl App {
     ///
     /// The engine owns this answer: `state::next_work` applies the same
     /// readiness rule continuation does, so a `pending` item whose prerequisite
-    /// is still open is not offered as the next step, and a list held by a wait
-    /// or a block says so instead of falling back to an unrelated example.
+    /// is still open is not offered as the next step. A list held by a wait or
+    /// a block keeps the composer idle: the checklist panel names it.
     /// Nothing is decided while a turn runs or prompts are queued — then the
     /// composer belongs to steering the work in flight.
     fn refresh_suggestion(&mut self) {
         let idle = self.state.active_run.is_none() && self.state.pending == 0;
+        let next = miao_engine::state::next_work(&self.state.todos_state);
+        let held = matches!(
+            &next,
+            miao_engine::state::NextWork::Waiting(_) | miao_engine::state::NextWork::Blocked(_)
+        );
         let hint = match idle {
-            true => {
-                ComposerHint::from_next_work(miao_engine::state::next_work(&self.state.todos_state))
-            }
+            true => ComposerHint::from_next_work(next),
             false => ComposerHint::Busy,
         };
         // The checklist names the next step when it can; a model prediction only
@@ -6496,6 +6499,7 @@ impl App {
         // while the operator is already typing something.
         let wants_prediction = self.predict_next
             && idle
+            && !held
             && matches!(hint, ComposerHint::None)
             && self.prediction_pending.is_none()
             && self.shell.composer.editor.is_empty();
@@ -6507,12 +6511,6 @@ impl App {
                 self.prediction_pending = Some(session_id.clone());
                 engine.predict(&session_id, None);
             }
-        }
-        // A blocked step is the owner's turn. The row above the box says so,
-        // and a blurred window is notified once per item: a step waiting on a
-        // person must not sit silent while they look at another window.
-        if let ComposerHint::Blocked(text) = &hint {
-            self.announce(attention::Kind::Question, Some(format!("blocked:{text}")));
         }
         self.shell.composer.set_hint(hint);
     }
@@ -11100,8 +11098,8 @@ mod tests {
         // not appear beside a run in flight.
         assert_eq!(app.shell.composer.hint, ComposerHint::Busy);
 
-        // A wait is not nothing: the composer says what the Session is waiting
-        // on instead of falling back to an example unrelated to the Session.
+        // Held work belongs to the checklist panel: the composer keeps its
+        // normal idle state instead of naming a wait the operator cannot type.
         app.handle(AppEvent::SessionOpened {
             summary: None,
             transcript: Box::new(Transcript::default()),
@@ -11109,10 +11107,7 @@ mod tests {
                 {"id": "a", "content": "land the release", "status": "waiting", "priority": "high"},
             ]))),
         });
-        assert_eq!(
-            app.shell.composer.hint,
-            ComposerHint::Waiting("land the release".into())
-        );
+        assert_eq!(app.shell.composer.hint, ComposerHint::None);
     }
 
     /// The hint must name the work the next turn would pick up, so an item
@@ -11136,7 +11131,7 @@ mod tests {
         );
 
         // Only the held item is left: that is a wait on this Session's own
-        // work, not a finished list, and not an invitation to guess a prompt.
+        // work, not a finished list, so the composer offers nothing.
         app.handle(AppEvent::SessionOpened {
             summary: None,
             transcript: Box::new(Transcript::default()),
@@ -11145,15 +11140,13 @@ mod tests {
                 {"id": "b", "content": "cover it with tests", "status": "pending", "priority": "high", "depends_on": ["a"]},
             ]))),
         });
-        assert_eq!(
-            app.shell.composer.hint,
-            ComposerHint::Waiting("wire the parser".into())
-        );
+        assert_eq!(app.shell.composer.hint, ComposerHint::None);
     }
 
-    /// A block is a human decision, not a wait, and neither is typed by Tab.
+    /// A block stays in the checklist panel: it is not a prompt the composer
+    /// offers, and Tab must not type it.
     #[test]
-    fn a_blocked_list_says_so_and_tab_does_not_type_it() {
+    fn a_blocked_list_stays_in_the_panel_and_tab_does_not_type_it() {
         let mut app = session_app();
         app.handle(AppEvent::SessionOpened {
             summary: None,
@@ -11162,37 +11155,9 @@ mod tests {
                 {"id": "a", "content": "decide the pricing tier", "status": "blocked", "priority": "high"},
             ]))),
         });
-        assert_eq!(
-            app.shell.composer.hint,
-            ComposerHint::Blocked("decide the pricing tier".into())
-        );
+        assert_eq!(app.shell.composer.hint, ComposerHint::None);
         assert_eq!(app.shell.composer.next_offer(), None);
     }
-
-    /// A step the checklist holds for the owner is the owner's turn: it is
-    /// announced once per item, so a window left in the background still says
-    /// somebody is waiting on them.
-    #[test]
-    fn a_blocked_step_is_announced_once_per_item() {
-        let mut app = session_app();
-        app.handle(AppEvent::SessionOpened {
-            summary: None,
-            transcript: Box::new(Transcript::default()),
-            state: Box::new(state_with(serde_json::json!([
-                {"id": "a", "content": "deploy needs your window", "status": "blocked", "priority": "high"},
-            ]))),
-        });
-        assert!(
-            app.notified
-                .contains(&"blocked:deploy needs your window".to_string()),
-            "{:?}",
-            app.notified
-        );
-        let seen = app.notified.len();
-        app.refresh_suggestion();
-        assert_eq!(app.notified.len(), seen, "the same item is announced once");
-    }
-
     /// A run can be admitted and moving before any `provider.*` frame arrives.
     /// The status used to fall back to a bare, colourless "Working" for that
     /// whole window, which reads exactly like a wedged turn: no clock, no tone,
