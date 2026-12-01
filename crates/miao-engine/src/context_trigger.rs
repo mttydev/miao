@@ -53,9 +53,10 @@ impl Budget {
     /// The later of the explicit headroom and the configured window ratio. An
     /// unknown window degrades to the explicit headroom alone.
     pub fn threshold(&self) -> u64 {
-        // A negative ratio is the wire parser's disabled sentinel (`auto:
-        // false`): keep the window for the request bound but schedule no pass.
-        if self.ratio < 0.0 {
+        // A negative-infinity ratio is the wire parser's disabled sentinel
+        // (`auto: false`): keep the window for the request bound but schedule
+        // no pass. A finite negative ratio is still clamped to zero below.
+        if self.ratio == f64::NEG_INFINITY {
             return 0;
         }
         // A window this process never resolved stays a gap the runtime closes
@@ -227,8 +228,9 @@ pub fn estimate_tokens(chars: usize) -> u64 {
 pub struct ContextLimits {
     /// Effective context window for the provider.
     pub window: u64,
-    /// Fraction of the window at which compaction triggers. A negative value is
-    /// the internal disabled sentinel the wire parser writes for `auto: false`.
+    /// Fraction of the window at which compaction triggers. Negative infinity
+    /// is the internal disabled sentinel the wire parser writes for `auto:
+    /// false`.
     pub ratio: f64,
     /// Explicit token headroom: trim protection + summary output + slack.
     pub headroom: u64,
@@ -266,9 +268,10 @@ fn default_true() -> bool {
 ///
 /// The two trigger-policy keys the product exposes are folded into the
 /// normalized `ratio`/`headroom` here, so the runtime struct keeps the layout
-/// it had before they existed. `auto: false` becomes the negative-ratio
-/// sentinel; `autoCompactTokens` becomes a ratio (with a half-token bias so the
-/// integer floor is exact). The headroom stays the request-bound reserve.
+/// it had before they existed. `auto: false` becomes the negative-infinity
+/// sentinel; `autoCompactTokens` becomes a ratio (with a half-token
+/// bias so the integer floor is exact). The headroom stays the request-bound
+/// reserve.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ContextLimitsWire {
@@ -301,7 +304,7 @@ impl<'de> Deserialize<'de> for ContextLimits {
     {
         let wire = ContextLimitsWire::deserialize(deserializer)?;
         let (ratio, headroom, fold_ratio) = if !wire.auto {
-            (-1.0, wire.headroom, 0.0)
+            (f64::NEG_INFINITY, wire.headroom, 0.0)
         } else if let Some(tokens) = wire.auto_compact_tokens.filter(|tokens| *tokens > 0) {
             let ratio = match wire.window {
                 0 => 0.0,
@@ -385,7 +388,7 @@ impl ContextLimits {
     /// `None` when folding is off. A watermark past the window would never be
     /// reached, so a ratio above one is clamped here too.
     pub fn fold_threshold(&self) -> Option<u64> {
-        if self.ratio < 0.0 || self.fold_ratio <= 0.0 || self.window == 0 {
+        if self.ratio == f64::NEG_INFINITY || self.fold_ratio <= 0.0 || self.window == 0 {
             return None;
         }
         let ratio = self.fold_ratio.clamp(0.0, 1.0);
