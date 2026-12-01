@@ -19,6 +19,7 @@ at `docs/releases/vX.Y.Z.md` and `docs/releases/vX.Y.Z.zh.md`; both are required
 ## [0.5.26] - 2026-12-01
 
 ### Added
+- **engine**: honor `engine.context_limits` and add an absolute compaction trigger
 - **ios**: bring the remote chat surface onto the same card (#3499) (`2ac6be3c5`)
 - **ios**: redesign the local chat surface after ChatGPT mobile (#3498) (`e41e835f3`)
 - **ios**: soften the drawer edge and add its settings (#3492) (`364b9c92c`)
