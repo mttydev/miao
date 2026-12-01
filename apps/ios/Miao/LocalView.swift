@@ -16,6 +16,7 @@ struct LocalView: View {
     @State private var attachments: [UIImage] = []
     @State private var speech = SpeechInput()
     @State private var appearance = false
+    @State private var settingsPresented = false
     @State private var viewing: String?
     @AppStorage("localAccent") private var accent = 0
 
@@ -29,6 +30,13 @@ struct LocalView: View {
     }
     @FocusState private var focused: Bool
     @Environment(\.scenePhase) private var phase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    /// One motion for the drawer, matching the remote tab's: the scrim fades
+    /// while the panel slides from the leading edge and fades with it.
+    private var drawerAnimation: Animation? {
+        reduceMotion ? nil : .timingCurve(0.22, 1, 0.36, 1, duration: 0.3)
+    }
 
     var body: some View {
         NavigationStack {
@@ -49,16 +57,33 @@ struct LocalView: View {
                 })
                 if sidebarVisible {
                     Color.black.opacity(0.3).ignoresSafeArea()
+                        .transition(.opacity)
                         .onTapGesture { close() }
-                    SessionDrawer(agent: agent, close: close)
+                    SessionDrawer(agent: agent, close: close, onSettings: { settingsPresented = true })
                         .frame(maxWidth: 300, maxHeight: .infinity)
                         .background(.background)
-                        .transition(.move(edge: .leading))
+                        .clipShape(
+                            UnevenRoundedRectangle(
+                                topLeadingRadius: 0,
+                                bottomLeadingRadius: 0,
+                                bottomTrailingRadius: 18,
+                                topTrailingRadius: 18,
+                                style: .continuous
+                            )
+                        )
+                        .shadow(color: .black.opacity(0.10), radius: 30, x: 10, y: 0)
+                        .transition(
+                            .asymmetric(
+                                insertion: .move(edge: .leading).combined(with: .opacity),
+                                removal: .move(edge: .leading).combined(with: .opacity)
+                            )
+                        )
                         .gesture(DragGesture().onEnded { value in
                             if value.translation.width < -60 { close() }
                         })
                 }
             }
+            .animation(drawerAnimation, value: sidebarVisible)
             .tint(tint)
             .navigationTitle(agent.provider.model.isEmpty ? "本机" : agent.provider.model)
             .navigationBarTitleDisplayMode(.inline)
@@ -106,6 +131,9 @@ struct LocalView: View {
             }
             .sheet(isPresented: $configuring) {
                 LocalConfigView(agent: agent)
+            }
+            .sheet(isPresented: $settingsPresented) {
+                MiaoSettingsView(showsArchived: false)
             }
             .sheet(item: Binding(get: { viewing.map(ViewedImage.init) }, set: { viewing = $0?.encoded })) { item in
                 ZStack {
@@ -168,8 +196,8 @@ struct LocalView: View {
         proxy.scrollTo(bottom, anchor: .bottom)
     }
 
-    private func open() { withAnimation(.easeInOut(duration: 0.22)) { sidebarVisible = true } }
-    private func close() { withAnimation(.easeInOut(duration: 0.22)) { sidebarVisible = false } }
+    private func open() { withAnimation(drawerAnimation) { sidebarVisible = true } }
+    private func close() { withAnimation(drawerAnimation) { sidebarVisible = false } }
 
     private var setup: some View {
         VStack(spacing: 14) {
@@ -550,6 +578,7 @@ private struct ToolRow: View {
 private struct SessionDrawer: View {
     @Bindable var agent: LocalAgent
     var close: () -> Void
+    var onSettings: () -> Void
     @State private var renaming: LocalSession?
     @State private var title = ""
     @State private var query = ""
@@ -568,6 +597,10 @@ private struct SessionDrawer: View {
             HStack {
                 Text("会话").font(.headline)
                 Spacer()
+                Button { onSettings() } label: { Image(systemName: "gearshape") }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("设置")
+                    .accessibilityIdentifier("sidebarSettings")
                 Button { close() } label: { Image(systemName: "xmark") }
                     .buttonStyle(.plain)
                     .accessibilityLabel("关闭会话列表")

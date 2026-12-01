@@ -156,7 +156,7 @@ struct RemoteView: View {
             if !invitation.isEmpty, model.accountSignedIn { pairing = true }
         }) { HubAccountView(model: model) }
         .sheet(isPresented: $pairing, onDismiss: { invitation = "" }) { PairingView(model: model, initialURI: $invitation) }
-        .sheet(isPresented: $settingsPresented) { RemoteSettingsView() }
+        .sheet(isPresented: $settingsPresented) { MiaoSettingsView() }
         .sheet(isPresented: $creating) {
             if let hostID, let client = model.clients[hostID] {
                 CreateSessionView(client: client) { created in
@@ -2001,7 +2001,9 @@ private struct QueuedPromptsView: View {
 /// The drawer's settings: the interface language, the appearance, and whether
 /// archived sessions stay hidden. The choices live at the root, so both tabs
 /// follow the same language and scheme.
-private struct RemoteSettingsView: View {
+struct MiaoSettingsView: View {
+    /// The archived-session filter is a remote idea; the local drawer omits it.
+    var showsArchived = true
     @Environment(\.dismiss) private var dismiss
     @AppStorage("miao.language") private var language = ""
     @AppStorage("miao.appearance") private var appearance = ""
@@ -2026,9 +2028,11 @@ private struct RemoteSettingsView: View {
                         Text("深色").tag("dark")
                     }
                 }
-                Section {
-                    Toggle("显示已归档", isOn: $showArchived)
-                        .accessibilityIdentifier("showArchived")
+                if showsArchived {
+                    Section {
+                        Toggle("显示已归档", isOn: $showArchived)
+                            .accessibilityIdentifier("showArchived")
+                    }
                 }
             }
             .navigationTitle("设置")
