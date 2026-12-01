@@ -8939,7 +8939,12 @@ async fn ask_question(
     let id = request["question_id"]
         .as_str()
         .ok_or_else(|| Error::Invalid("question id missing".into()))?;
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout);
+    // A question without an explicit timeout waits for the operator, as the
+    // request documents; only a positive `timeout_ms` arms a local deadline,
+    // and a request that names no expiry must not read as one that expired at
+    // the epoch.
+    let deadline = (timeout > 0)
+        .then(|| tokio::time::Instant::now() + std::time::Duration::from_millis(timeout));
     loop {
         if cancel.is_cancelled() {
             return Ok(None);
@@ -8947,8 +8952,10 @@ async fn ask_question(
         if let Some(resolved) = inner.store.question_resolution(session, id).await? {
             return Ok(Some(resolved));
         }
-        if tokio::time::Instant::now() >= deadline
-            || now_ms() >= request["expires_at_ms"].as_u64().unwrap_or(0)
+        if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+            || request["expires_at_ms"]
+                .as_u64()
+                .is_some_and(|expires| now_ms() >= expires)
         {
             inner.store.expire_question(session, id).await?;
             continue;
