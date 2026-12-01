@@ -1171,7 +1171,6 @@ private struct SessionView: View {
                 HStack {
                     if !speech.active {
                         SpeechMicButton(speech: speech, identifier: "remoteDictate", action: startDictation)
-                        SpeechLanguageMenu(speech: speech)
                     }
                     if client.record.grant.permissions.contains(.sessionSelection) {
                         Button { selectionPresented = true } label: {
