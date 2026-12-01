@@ -175,7 +175,11 @@
     "浅色" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Light" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "浅色" } } } },
     "深色" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Dark" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "深色" } } } },
     "显示已归档" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Show archived" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "显示已归档" } } } },
-    "只改变这台手机上的界面，不改动电脑上的会话。" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Changes only this phone's interface, never the Sessions on your computer." } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "只改变这台手机上的界面，不改动电脑上的会话。" } } } }
+    "只改变这台手机上的界面，不改动电脑上的会话。" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Changes only this phone's interface, never the Sessions on your computer." } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "只改变这台手机上的界面，不改动电脑上的会话。" } } } },
+    "今天" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Today" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "今天" } } } },
+    "近 7 天" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Previous 7 days" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "近 7 天" } } } },
+    "更早" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Earlier" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "更早" } } } },
+    "搜索会话" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Search chats" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "搜索会话" } } } }
   },
   "version" : "1.0"
 }
