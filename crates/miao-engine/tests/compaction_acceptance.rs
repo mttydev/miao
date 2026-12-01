@@ -195,6 +195,7 @@ async fn a_crossed_limit_compacts_in_one_call_and_the_next_turn_starts_from_it()
             protect_turns: 2,
             prefix_scope: Default::default(),
             retention: None,
+            ..ContextLimits::default()
         }))
         .await;
     let mut progress = runtime.progress();
@@ -402,6 +403,7 @@ async fn the_first_request_after_a_checkpoint_carries_the_restore_budget_note() 
             protect_turns: 2,
             prefix_scope: Default::default(),
             retention: None,
+            ..ContextLimits::default()
         }))
         .await;
 
@@ -521,6 +523,7 @@ async fn a_tool_continuation_compacts_at_its_settled_boundary() {
             protect_turns: 2,
             prefix_scope: Default::default(),
             retention: None,
+            ..ContextLimits::default()
         }))
         .await;
     let mut progress = runtime.progress();

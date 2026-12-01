@@ -150,6 +150,7 @@ async fn claim_runtime(
             protect_turns: 2,
             prefix_scope: Default::default(),
             retention: None,
+            ..ContextLimits::default()
         }))
         .await;
     (runtime, store, provider, receiver)

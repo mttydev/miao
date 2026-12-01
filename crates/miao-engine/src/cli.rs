@@ -533,6 +533,33 @@ fn context_limits_from(
         .map_err(|error| error.into())
 }
 
+/// The operator's `engine.context_limits` from the merged configuration, used
+/// when neither `--context-limits` nor `MIAO_CONTEXT_LIMITS` named one. The
+/// engine reads the same sources it already uses for routes and agents, so a
+/// configuration-only start honors the compaction trigger instead of silently
+/// ignoring it.
+fn configured_context_limits(
+    options: &HashMap<String, String>,
+) -> Result<
+    Option<miao_engine::context_trigger::ContextLimits>,
+    Box<dyn std::error::Error + Send + Sync>,
+> {
+    let Some(sources) = config_sources(options)? else {
+        return Ok(None);
+    };
+    let normalized = miao_engine::config_derive::normalized_from_sources(&sources)?;
+    let Some(value) = normalized
+        .get("engine")
+        .and_then(|engine| engine.get("context_limits"))
+    else {
+        return Ok(None);
+    };
+    let json = serde_json::to_string(value)?;
+    miao_engine::context_trigger::ContextLimits::from_wire(&json)
+        .map(Some)
+        .map_err(|error| format!("engine.context_limits: {error}").into())
+}
+
 /// VAL-04: the mechanisms this start keeps. Absent configuration is the
 /// baseline — every mechanism enabled — so only an ablation arm names anything.
 fn optimizations_from(
@@ -928,10 +955,13 @@ pub async fn configure(args: &[String]) -> Result<Configured, Box<dyn Error + Se
             miao_engine::tool_replay::ToolReplay::load(std::path::Path::new(file))
         })
         .transpose()?;
-    let context_limits = context_limits_from(
+    let context_limits = match context_limits_from(
         options.get("--context-limits").map(String::as_str),
         std::env::var("MIAO_CONTEXT_LIMITS").ok().as_deref(),
-    )?;
+    )? {
+        Some(limits) => Some(limits),
+        None => configured_context_limits(&options)?,
+    };
     let default_agent = options
         .get("--agent-config")
         .map(|file| {
@@ -1839,6 +1869,33 @@ mod tests {
         assert_eq!(limits.window, 4_000);
         let error = context_limits_from(Some("{"), None).unwrap_err();
         assert!(error.to_string().contains("invalid --context-limits"));
+    }
+
+    // The one path that used to be missing: a configuration-only start has to
+    // honor `engine.context_limits`, or the product's documented knob is a
+    // no-op for every Rust entry point.
+    #[test]
+    fn configured_context_limits_come_from_the_merged_config() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("miao.jsonc"),
+            r#"{"engine":{"context_limits":{"window":1000,"ratio":0.5,"headroom":10,"perPass":0,"autoCompactTokens":400}}}"#,
+        )
+        .unwrap();
+        let options =
+            HashMap::from([("--config-dir".to_string(), dir.path().display().to_string())]);
+        let limits = configured_context_limits(&options).unwrap().unwrap();
+        assert_eq!(limits.auto_compact_tokens, Some(400));
+        assert_eq!(limits.budget().threshold(), 400);
+
+        std::fs::write(
+            dir.path().join("miao.jsonc"),
+            r#"{"engine":{"context_limits":{"window":1000,"ratio":0.5,"headroom":10,"perPass":0,"auto":false}}}"#,
+        )
+        .unwrap();
+        let limits = configured_context_limits(&options).unwrap().unwrap();
+        assert!(!limits.auto);
+        assert_eq!(limits.budget().threshold(), 0);
     }
 
     // A valueless flag followed by a valued one must not pair the next flag

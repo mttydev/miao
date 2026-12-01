@@ -252,10 +252,43 @@ pub struct ContextLimits {
     /// state block is retained regardless.
     #[serde(default)]
     pub retention: Option<String>,
+    /// Whether automatic compaction is armed. `false` keeps the resolved
+    /// window for the request bound and the painted percentage but never
+    /// schedules an automatic pass. Mirrors Claude Code's auto-compact switch.
+    #[serde(default = "default_true")]
+    pub auto: bool,
+    /// An absolute token count at which compaction triggers, independent of
+    /// the window ratio. Mirrors Claude Code's auto-compact window and Codex's
+    /// `model_auto_compact_token_limit`. Absent (or zero) keeps the ratio.
+    #[serde(default)]
+    pub auto_compact_tokens: Option<u64>,
 }
 
 fn default_protect_turns() -> usize {
     2
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for ContextLimits {
+    fn default() -> Self {
+        Self {
+            window: 0,
+            ratio: 0.0,
+            headroom: 0,
+            per_pass: 0,
+            fold_ratio: 0.0,
+            prune_chars: None,
+            prune_total_chars: None,
+            protect_turns: default_protect_turns(),
+            prefix_scope: PrefixScope::Total,
+            retention: None,
+            auto: true,
+            auto_compact_tokens: None,
+        }
+    }
 }
 
 /// Which tokens a checkpoint's carried summary accounts for when the next
@@ -286,16 +319,8 @@ impl ContextLimits {
     /// belongs to the automatic feature rather than to the operator's request.
     pub fn operator_requested() -> Self {
         Self {
-            window: 0,
-            ratio: 0.0,
-            headroom: 0,
-            fold_ratio: 0.0,
-            per_pass: 0,
-            prune_chars: None,
-            prune_total_chars: None,
-            protect_turns: default_protect_turns(),
-            prefix_scope: PrefixScope::Total,
-            retention: None,
+            auto: false,
+            ..Self::default()
         }
     }
 
@@ -306,8 +331,33 @@ impl ContextLimits {
     }
 
     pub fn budget(&self) -> Budget {
+        let window = Some(self.window);
+        // A disabled trigger keeps the window for the request bound and the
+        // painted percentage, but reports no threshold so no pass is scheduled.
+        if !self.auto {
+            return Budget {
+                window,
+                ratio: 0.0,
+                headroom: 0,
+            };
+        }
+        if let Some(tokens) = self.auto_compact_tokens.filter(|tokens| *tokens > 0) {
+            // Encode an absolute trigger in the ratio the budget already reads.
+            // The half-token bias keeps the integer floor from turning an exact
+            // token limit into one less; the clamp keeps a past-the-window
+            // request unreachable, as the ratio path already does.
+            let ratio = match self.window {
+                0 => 0.0,
+                window => ((tokens as f64 + 0.5) / window as f64).clamp(0.0, 1.0),
+            };
+            return Budget {
+                window,
+                ratio,
+                headroom: 0,
+            };
+        }
         Budget {
-            window: Some(self.window),
+            window,
             ratio: self.ratio,
             headroom: self.headroom,
         }
@@ -317,7 +367,7 @@ impl ContextLimits {
     /// `None` when folding is off. A watermark past the window would never be
     /// reached, so a ratio above one is clamped here too.
     pub fn fold_threshold(&self) -> Option<u64> {
-        if self.fold_ratio <= 0.0 || self.window == 0 {
+        if !self.auto || self.fold_ratio <= 0.0 || self.window == 0 {
             return None;
         }
         let ratio = self.fold_ratio.clamp(0.0, 1.0);
@@ -2206,6 +2256,62 @@ mod tests {
             headroom: 50_000,
         };
         assert_eq!(budget.threshold(), 50_000);
+    }
+
+    /// Claude Code's `autoCompactEnabled` / Codex's turn-end switch: a disabled
+    /// trigger keeps the window for the request bound but reports no threshold.
+    #[test]
+    fn a_disabled_trigger_reports_no_threshold() {
+        let limits = ContextLimits {
+            window: 1_000_000,
+            ratio: 0.95,
+            headroom: 60_000,
+            auto: false,
+            ..Default::default()
+        };
+        assert_eq!(limits.budget().threshold(), 0);
+        assert!(!limits.budget().should_compact(Some(999_999), 999_999));
+        assert_eq!(limits.fold_threshold(), None);
+    }
+
+    /// Claude Code's auto-compact window / Codex's absolute token limit: the
+    /// configured count wins over the ratio, and is clamped to the window so the
+    /// trigger stays reachable.
+    #[test]
+    fn an_absolute_trigger_overrides_the_ratio() {
+        let limits = ContextLimits {
+            window: 1_000_000,
+            ratio: 0.95,
+            headroom: 60_000,
+            auto_compact_tokens: Some(350_000),
+            ..Default::default()
+        };
+        assert_eq!(limits.budget().threshold(), 350_000);
+
+        let past = ContextLimits {
+            window: 100_000,
+            auto_compact_tokens: Some(900_000),
+            ..Default::default()
+        };
+        assert_eq!(past.budget().threshold(), 100_000);
+    }
+
+    /// The wire form carries the two new keys without changing the existing
+    /// fields, so an older configuration keeps its behavior.
+    #[test]
+    fn the_wire_form_reads_the_auto_keys() {
+        let off = ContextLimits::from_wire(
+            r#"{"window":1000,"ratio":0.5,"headroom":10,"perPass":0,"auto":false}"#,
+        )
+        .unwrap();
+        assert!(!off.auto);
+
+        let absolute = ContextLimits::from_wire(
+            r#"{"window":1000,"ratio":0.5,"headroom":10,"perPass":0,"autoCompactTokens":400}"#,
+        )
+        .unwrap();
+        assert_eq!(absolute.auto_compact_tokens, Some(400));
+        assert_eq!(absolute.budget().threshold(), 400);
     }
 
     /// Configuration is not trusted to be reachable arithmetic: a ratio above

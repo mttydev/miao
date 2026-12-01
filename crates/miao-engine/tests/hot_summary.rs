@@ -172,6 +172,7 @@ async fn run_compaction(reject_prefix: bool) {
             protect_turns: 2,
             prefix_scope: Default::default(),
             retention: None,
+            ..ContextLimits::default()
         }))
         .await;
     runtime
