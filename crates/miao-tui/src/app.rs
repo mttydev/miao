@@ -5946,8 +5946,10 @@ impl App {
     }
 
     /// The plan meters for the account the current model spends. A provider
-    /// with several stored accounts shows the bound one; without a binding the
-    /// default account stands in, because that is what the engine resolves.
+    /// with several stored accounts shows the bound one; when that account's
+    /// meter did not answer, the block paints nothing rather than another
+    /// login's numbers. Without a binding the default account stands in,
+    /// because that is what the engine resolves.
     fn quota_view(&self) -> Option<crate::status::PlanQuota> {
         let quota = self.quota.as_ref()?;
         let provider =
@@ -5974,14 +5976,18 @@ impl App {
             .cloned()
             .collect();
         if let Some(credential) = self.active_credential_id() {
-            let exact: Vec<_> = rows
-                .iter()
-                .filter(|row| row.credential_id == credential)
-                .cloned()
-                .collect();
-            if !exact.is_empty() {
-                rows = exact;
-            }
+            // The bound account's meter is the only row this block may paint.
+            // When the engine answered for another login of the same provider
+            // but not for this one — a failed round trip, or an account the
+            // endpoint has no windows for yet — showing that row would put one
+            // plan's percentages under the account the Session actually
+            // spends. An empty block is the honest answer until it lands.
+            return Some(crate::status::PlanQuota {
+                providers: rows
+                    .into_iter()
+                    .filter(|row| row.credential_id == credential)
+                    .collect(),
+            });
         }
         // Two accounts on one provider and no binding: the engine spends the
         // default, so that is the row worth painting.
@@ -7571,6 +7577,30 @@ mod tests {
         app.shell.status.provider = None;
         let view = app.quota_view().expect("view");
         assert_eq!(view.providers.len(), 3);
+    }
+
+    /// A meter that did not answer for the bound account must not borrow
+    /// another login's numbers: the row would sit under the account the
+    /// Session spends and carry a different plan's percentages.
+    #[test]
+    fn a_missing_row_for_the_bound_account_paints_nothing_instead() {
+        let mut app = app();
+        app.quota = Some(crate::status::PlanQuota::from_value(&serde_json::json!({
+            "providers": [
+                {"provider":"opencode-go","label":"default","credential_id":"cred_default","windows":[{"id":"5h","percent":1.0}]},
+                {"provider":"commandcode","label":"default","credential_id":"cred_cc","windows":[{"id":"5h","percent":3.0}]}
+            ]
+        })));
+        app.shell.status.provider = Some("opencode-go · openai-chat".into());
+        let mut pinned = summary("ses_missing", 1);
+        pinned.credential_id = Some("cred_dtee".into());
+        app.session = Some(pinned);
+
+        let view = app.quota_view().expect("view");
+        assert!(
+            view.providers.is_empty(),
+            "another login of the provider must not stand in for the bound account"
+        );
     }
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> AppEvent {
