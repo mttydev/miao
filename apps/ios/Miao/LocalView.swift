@@ -314,10 +314,13 @@ struct LocalView: View {
                 }
             }
         case .assistant:
-            LocalMarkdown(text: message.text)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.vertical, 4)
-                .contextMenu {
+            HStack(alignment: .top, spacing: 0) {
+                LocalMarkdown(text: message.text)
+                    .padding(12)
+                    .background(Color.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                Spacer(minLength: 40)
+            }
+            .contextMenu {
                     Button { UIPasteboard.general.string = message.text } label: {
                         Label("复制回答", systemImage: "doc.on.doc")
                     }
