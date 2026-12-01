@@ -165,6 +165,30 @@ async fn answers_are_bound_validated_durable_and_exact_retries_are_idempotent() 
         .unwrap()
         .contains("answered"));
 }
+/// A question that names no timeout waits for the operator: the request
+/// documents "no default deadline", and reading the zero as an instant
+/// deadline expired every such question before its panel could open.
+#[tokio::test]
+async fn a_question_without_a_timeout_stays_pending_until_it_is_answered() {
+    let dir = tempfile::tempdir().unwrap();
+    let (runtime, store, done) = setup(dir.path(), 0).await;
+    let request = requested(&store).await;
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    assert_eq!(
+        store.questions("s").await.unwrap().len(),
+        1,
+        "a zero timeout must not expire the question"
+    );
+    runtime
+        .answer_question(&runtime.controller(), "s", answer(&request, "A"))
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), done.notified())
+        .await
+        .unwrap();
+    runtime.shutdown().await;
+}
+
 #[tokio::test]
 async fn cancellation_closes_pending_question_and_historical_fork_has_no_pending_requests() {
     let dir = tempfile::tempdir().unwrap();
