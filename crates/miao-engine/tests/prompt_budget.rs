@@ -283,7 +283,6 @@ async fn a_billed_allowance_pause_prints_the_window_beside_the_tally() {
             protect_turns: 2,
             prefix_scope: Default::default(),
             retention: None,
-            ..ContextLimits::default()
         }))
         .await;
     runtime.set_agent("s", manifest(100)).await.unwrap();

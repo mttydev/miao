@@ -1,6 +1,5 @@
 use async_trait::async_trait;
 use miao_engine::{
-    context_trigger::ContextLimits,
     protocol::{Delivery, Input, Message, ModelRequest},
     provider::{Provider, ProviderError, Reply},
     runtime::Runtime,
@@ -401,7 +400,6 @@ async fn configured_context_limits_compact_at_the_settled_boundary() {
             protect_turns: 2,
             prefix_scope: Default::default(),
             retention: None,
-            ..ContextLimits::default()
         }))
         .await;
     runtime

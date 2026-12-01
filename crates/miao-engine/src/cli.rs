@@ -1885,7 +1885,6 @@ mod tests {
         let options =
             HashMap::from([("--config-dir".to_string(), dir.path().display().to_string())]);
         let limits = configured_context_limits(&options).unwrap().unwrap();
-        assert_eq!(limits.auto_compact_tokens, Some(400));
         assert_eq!(limits.budget().threshold(), 400);
 
         std::fs::write(
@@ -1894,7 +1893,6 @@ mod tests {
         )
         .unwrap();
         let limits = configured_context_limits(&options).unwrap().unwrap();
-        assert!(!limits.auto);
         assert_eq!(limits.budget().threshold(), 0);
     }
 

@@ -349,7 +349,6 @@ async fn pruned_request(optimizations: Optimizations) -> String {
             protect_turns: 0,
             prefix_scope: Default::default(),
             retention: None,
-            ..ContextLimits::default()
         }))
         .await;
     runtime.set_optimizations(optimizations);
@@ -464,7 +463,6 @@ async fn compaction(optimizations: Optimizations) -> (usize, Vec<String>) {
             protect_turns: 2,
             prefix_scope: Default::default(),
             retention: None,
-            ..ContextLimits::default()
         }))
         .await;
     runtime.set_optimizations(optimizations);

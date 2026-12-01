@@ -91,7 +91,6 @@ async fn run(prune_chars: Option<usize>) -> (String, Store) {
             protect_turns: 0,
             prefix_scope: Default::default(),
             retention: None,
-            ..ContextLimits::default()
         }))
         .await;
     runtime

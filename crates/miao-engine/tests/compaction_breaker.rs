@@ -124,7 +124,6 @@ async fn an_explicit_compact_restarts_the_tripped_breaker() {
             protect_turns: 2,
             prefix_scope: Default::default(),
             retention: None,
-            ..ContextLimits::default()
         }))
         .await;
 
@@ -267,7 +266,6 @@ async fn a_tripped_breaker_stays_with_the_session_whose_summarizer_failed() {
             protect_turns: 2,
             prefix_scope: Default::default(),
             retention: None,
-            ..ContextLimits::default()
         }))
         .await;
 
@@ -328,7 +326,6 @@ async fn stuck_passes_and_an_open_breaker_reach_the_store() {
             protect_turns: 2,
             prefix_scope: Default::default(),
             retention: None,
-            ..ContextLimits::default()
         }))
         .await;
 
@@ -462,7 +459,6 @@ async fn partial_progress_never_trips_the_breaker() {
             protect_turns: 2,
             prefix_scope: Default::default(),
             retention: None,
-            ..ContextLimits::default()
         }))
         .await;
 

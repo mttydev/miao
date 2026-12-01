@@ -11,6 +11,7 @@
 use crate::protocol::{Error, Message};
 use crate::store::Store;
 use rusqlite::OptionalExtension;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::future::Future;
 use std::time::Duration;
@@ -52,6 +53,11 @@ impl Budget {
     /// The later of the explicit headroom and the configured window ratio. An
     /// unknown window degrades to the explicit headroom alone.
     pub fn threshold(&self) -> u64 {
+        // A negative ratio is the wire parser's disabled sentinel (`auto:
+        // false`): keep the window for the request bound but schedule no pass.
+        if self.ratio < 0.0 {
+            return 0;
+        }
         // A window this process never resolved stays a gap the runtime closes
         // before it asks: it names the model that will answer and reads the
         // host's window for it. Inventing a default window here would make the
@@ -217,12 +223,12 @@ pub fn estimate_tokens(chars: usize) -> u64 {
 /// One run's compaction knobs at the checkpoint boundary.
 /// Effective context limits from the product configuration. `None` keeps
 /// automatic compaction off entirely.
-#[derive(Debug, Clone, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct ContextLimits {
     /// Effective context window for the provider.
     pub window: u64,
-    /// Fraction of the window at which compaction triggers.
+    /// Fraction of the window at which compaction triggers. A negative value is
+    /// the internal disabled sentinel the wire parser writes for `auto: false`.
     pub ratio: f64,
     /// Explicit token headroom: trim protection + summary output + slack.
     pub headroom: u64,
@@ -231,37 +237,21 @@ pub struct ContextLimits {
     pub per_pass: usize,
     /// A low watermark, as a fraction of the window, that starts a pass before
     /// the threshold is reached. Zero keeps the threshold as the only trigger.
-    #[serde(default)]
     pub fold_ratio: f64,
     /// Serialized chars one tool-result payload may keep in the outgoing request
     /// before it is elided. Absent leaves tool output whole (pruning off).
-    #[serde(default)]
     pub prune_chars: Option<usize>,
     /// Serialized chars the elidable tool results may keep in total. Absent
     /// leaves selection per-payload, which elides every candidate.
-    #[serde(default)]
     pub prune_total_chars: Option<usize>,
     /// Newest user-role messages whose tool output is never elided.
-    #[serde(default = "default_protect_turns")]
     pub protect_turns: usize,
     /// Which tokens count toward the threshold once a checkpoint stands.
-    #[serde(default)]
     pub prefix_scope: PrefixScope,
     /// What every automatic pass must keep, in the operator's own words.
     /// Carried into the summarizer prompt as a retention target; the durable
     /// state block is retained regardless.
-    #[serde(default)]
     pub retention: Option<String>,
-    /// Whether automatic compaction is armed. `false` keeps the resolved
-    /// window for the request bound and the painted percentage but never
-    /// schedules an automatic pass. Mirrors Claude Code's auto-compact switch.
-    #[serde(default = "default_true")]
-    pub auto: bool,
-    /// An absolute token count at which compaction triggers, independent of
-    /// the window ratio. Mirrors Claude Code's auto-compact window and Codex's
-    /// `model_auto_compact_token_limit`. Absent (or zero) keeps the ratio.
-    #[serde(default)]
-    pub auto_compact_tokens: Option<u64>,
 }
 
 fn default_protect_turns() -> usize {
@@ -272,22 +262,67 @@ fn default_true() -> bool {
     true
 }
 
-impl Default for ContextLimits {
-    fn default() -> Self {
-        Self {
-            window: 0,
-            ratio: 0.0,
-            headroom: 0,
-            per_pass: 0,
-            fold_ratio: 0.0,
-            prune_chars: None,
-            prune_total_chars: None,
-            protect_turns: default_protect_turns(),
-            prefix_scope: PrefixScope::Total,
-            retention: None,
-            auto: true,
-            auto_compact_tokens: None,
-        }
+/// The wire form the product spawner passes as `--context-limits <json>`.
+///
+/// The two trigger-policy keys the product exposes are folded into the
+/// normalized `ratio`/`headroom` here, so the runtime struct keeps the layout
+/// it had before they existed. `auto: false` becomes the negative-ratio
+/// sentinel; `autoCompactTokens` becomes a ratio (with a half-token bias so the
+/// integer floor is exact). The headroom stays the request-bound reserve.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ContextLimitsWire {
+    window: u64,
+    ratio: f64,
+    headroom: u64,
+    per_pass: usize,
+    #[serde(default)]
+    fold_ratio: f64,
+    #[serde(default)]
+    prune_chars: Option<usize>,
+    #[serde(default)]
+    prune_total_chars: Option<usize>,
+    #[serde(default = "default_protect_turns")]
+    protect_turns: usize,
+    #[serde(default)]
+    prefix_scope: PrefixScope,
+    #[serde(default)]
+    retention: Option<String>,
+    #[serde(default = "default_true")]
+    auto: bool,
+    #[serde(default)]
+    auto_compact_tokens: Option<u64>,
+}
+
+impl<'de> Deserialize<'de> for ContextLimits {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = ContextLimitsWire::deserialize(deserializer)?;
+        let (ratio, headroom, fold_ratio) = if !wire.auto {
+            (-1.0, wire.headroom, 0.0)
+        } else if let Some(tokens) = wire.auto_compact_tokens.filter(|tokens| *tokens > 0) {
+            let ratio = match wire.window {
+                0 => 0.0,
+                window => ((tokens as f64 + 0.5) / window as f64).clamp(0.0, 1.0),
+            };
+            (ratio, wire.headroom, wire.fold_ratio)
+        } else {
+            (wire.ratio, wire.headroom, wire.fold_ratio)
+        };
+        Ok(Self {
+            window: wire.window,
+            ratio,
+            headroom,
+            per_pass: wire.per_pass,
+            fold_ratio,
+            prune_chars: wire.prune_chars,
+            prune_total_chars: wire.prune_total_chars,
+            protect_turns: wire.protect_turns,
+            prefix_scope: wire.prefix_scope,
+            retention: wire.retention,
+        })
     }
 }
 
@@ -319,8 +354,16 @@ impl ContextLimits {
     /// belongs to the automatic feature rather than to the operator's request.
     pub fn operator_requested() -> Self {
         Self {
-            auto: false,
-            ..Self::default()
+            window: 0,
+            ratio: 0.0,
+            headroom: 0,
+            fold_ratio: 0.0,
+            per_pass: 0,
+            prune_chars: None,
+            prune_total_chars: None,
+            protect_turns: default_protect_turns(),
+            prefix_scope: PrefixScope::Total,
+            retention: None,
         }
     }
 
@@ -331,33 +374,8 @@ impl ContextLimits {
     }
 
     pub fn budget(&self) -> Budget {
-        let window = Some(self.window);
-        // A disabled trigger keeps the window for the request bound and the
-        // painted percentage, but reports no threshold so no pass is scheduled.
-        if !self.auto {
-            return Budget {
-                window,
-                ratio: 0.0,
-                headroom: 0,
-            };
-        }
-        if let Some(tokens) = self.auto_compact_tokens.filter(|tokens| *tokens > 0) {
-            // Encode an absolute trigger in the ratio the budget already reads.
-            // The half-token bias keeps the integer floor from turning an exact
-            // token limit into one less; the clamp keeps a past-the-window
-            // request unreachable, as the ratio path already does.
-            let ratio = match self.window {
-                0 => 0.0,
-                window => ((tokens as f64 + 0.5) / window as f64).clamp(0.0, 1.0),
-            };
-            return Budget {
-                window,
-                ratio,
-                headroom: 0,
-            };
-        }
         Budget {
-            window,
+            window: Some(self.window),
             ratio: self.ratio,
             headroom: self.headroom,
         }
@@ -367,7 +385,7 @@ impl ContextLimits {
     /// `None` when folding is off. A watermark past the window would never be
     /// reached, so a ratio above one is clamped here too.
     pub fn fold_threshold(&self) -> Option<u64> {
-        if !self.auto || self.fold_ratio <= 0.0 || self.window == 0 {
+        if self.ratio < 0.0 || self.fold_ratio <= 0.0 || self.window == 0 {
             return None;
         }
         let ratio = self.fold_ratio.clamp(0.0, 1.0);
@@ -2262,13 +2280,10 @@ mod tests {
     /// trigger keeps the window for the request bound but reports no threshold.
     #[test]
     fn a_disabled_trigger_reports_no_threshold() {
-        let limits = ContextLimits {
-            window: 1_000_000,
-            ratio: 0.95,
-            headroom: 60_000,
-            auto: false,
-            ..Default::default()
-        };
+        let limits = ContextLimits::from_wire(
+            r#"{"window":1000000,"ratio":0.95,"headroom":60000,"perPass":0,"auto":false}"#,
+        )
+        .unwrap();
         assert_eq!(limits.budget().threshold(), 0);
         assert!(!limits.budget().should_compact(Some(999_999), 999_999));
         assert_eq!(limits.fold_threshold(), None);
@@ -2279,20 +2294,16 @@ mod tests {
     /// trigger stays reachable.
     #[test]
     fn an_absolute_trigger_overrides_the_ratio() {
-        let limits = ContextLimits {
-            window: 1_000_000,
-            ratio: 0.95,
-            headroom: 60_000,
-            auto_compact_tokens: Some(350_000),
-            ..Default::default()
-        };
+        let limits = ContextLimits::from_wire(
+            r#"{"window":1000000,"ratio":0.95,"headroom":0,"perPass":0,"autoCompactTokens":350000}"#,
+        )
+        .unwrap();
         assert_eq!(limits.budget().threshold(), 350_000);
 
-        let past = ContextLimits {
-            window: 100_000,
-            auto_compact_tokens: Some(900_000),
-            ..Default::default()
-        };
+        let past = ContextLimits::from_wire(
+            r#"{"window":100000,"ratio":0.5,"headroom":0,"perPass":0,"autoCompactTokens":900000}"#,
+        )
+        .unwrap();
         assert_eq!(past.budget().threshold(), 100_000);
     }
 
@@ -2304,13 +2315,12 @@ mod tests {
             r#"{"window":1000,"ratio":0.5,"headroom":10,"perPass":0,"auto":false}"#,
         )
         .unwrap();
-        assert!(!off.auto);
+        assert_eq!(off.budget().threshold(), 0);
 
         let absolute = ContextLimits::from_wire(
             r#"{"window":1000,"ratio":0.5,"headroom":10,"perPass":0,"autoCompactTokens":400}"#,
         )
         .unwrap();
-        assert_eq!(absolute.auto_compact_tokens, Some(400));
         assert_eq!(absolute.budget().threshold(), 400);
     }
 

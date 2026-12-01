@@ -625,8 +625,6 @@ fn window_limits(window: u64) -> ContextLimits {
         // measurement stays the operator's choice.
         prefix_scope: crate::context_trigger::PrefixScope::Total,
         retention: None,
-        auto: true,
-        auto_compact_tokens: None,
     }
 }
 
