@@ -338,6 +338,9 @@ struct RemoteView: View {
                 HStack {
                     Text("电脑与会话").font(.headline)
                     Spacer()
+                    Button { settingsPresented = true } label: {
+                        Image(systemName: "gearshape")
+                    }.accessibilityLabel("设置").accessibilityIdentifier("sidebarSettings").buttonStyle(.plain)
                     Button { setSidebar(false) } label: {
                         Image(systemName: "xmark")
                     }.accessibilityLabel("关闭侧栏").buttonStyle(.plain)
@@ -348,13 +351,6 @@ struct RemoteView: View {
                     Section { sidebarHeader(host) }
                     accountSessionSections(host)
                 }
-            }
-            Section {
-                Button { settingsPresented = true } label: {
-                    Label("设置", systemImage: "gearshape")
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .accessibilityIdentifier("sidebarSettings")
             }
             if !pendingOperations(client).isEmpty {
                 Section("待核对操作") {
@@ -652,6 +648,9 @@ struct RemoteView: View {
                 HStack {
                     Text("miao").font(.headline)
                     Spacer()
+                    Button { settingsPresented = true } label: {
+                        Image(systemName: "gearshape")
+                    }.accessibilityLabel("设置").accessibilityIdentifier("sidebarSettings").buttonStyle(.plain)
                     Button { setSidebar(false) } label: {
                         Image(systemName: "xmark")
                     }.accessibilityLabel("关闭侧栏").buttonStyle(.plain)
@@ -665,11 +664,6 @@ struct RemoteView: View {
                 }
                 if let error = model.error { Text(error).foregroundStyle(.red).font(.footnote) }
                 if let error = model.accountError { Text(error).foregroundStyle(.red).font(.footnote) }
-                Button { settingsPresented = true } label: {
-                    Label("设置", systemImage: "gearshape")
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .accessibilityIdentifier("sidebarSettings")
             } header: { Text("我的电脑") } footer: {
                 Text("在电脑上打开 /remote-control 并登录同一账号，或扫描配对码。")
             }
