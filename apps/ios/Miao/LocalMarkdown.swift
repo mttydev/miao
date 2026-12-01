@@ -12,6 +12,9 @@ struct LocalMarkdown: View {
     var body: some View {
         Markdown(text)
             .markdownTheme(.gitHub)
+            // The GitHub theme sets a text background, which reads as a box
+            // behind every reply; the conversation supplies its own surface.
+            .markdownTextStyle { BackgroundColor(nil) }
             .textSelection(.enabled)
     }
 }

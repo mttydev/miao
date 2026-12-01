@@ -59,7 +59,13 @@ struct LocalView: View {
                     Color.black.opacity(0.3).ignoresSafeArea()
                         .transition(.opacity)
                         .onTapGesture { close() }
-                    SessionDrawer(agent: agent, close: close, onSettings: { settingsPresented = true })
+                    SessionDrawer(
+                        agent: agent,
+                        close: close,
+                        onSettings: { settingsPresented = true },
+                        onProviders: { configuring = true },
+                        onAppearance: { appearance = true }
+                    )
                         .frame(maxWidth: 300, maxHeight: .infinity)
                         .background(drawerSurface)
                         .clipShape(
@@ -495,6 +501,9 @@ struct LocalView: View {
         picked = []
         tap()
         agent.send(text, images: images)
+        // A focused field can commit its keyboard composition after the button
+        // action and write the text back; clear again once that lands.
+        DispatchQueue.main.async { draft = "" }
     }
 }
 
@@ -603,20 +612,16 @@ private struct ToolRow: View {
     }
 }
 
-/// One date bucket of the drawer's chat list, the way a chat app groups them.
-private struct SessionGroup: Identifiable {
-    let label: String
-    let items: [LocalSession]
-    var id: String { label }
-}
-
 private struct SessionDrawer: View {
     @Bindable var agent: LocalAgent
     var close: () -> Void
     var onSettings: () -> Void
+    var onProviders: () -> Void
+    var onAppearance: () -> Void
     @State private var renaming: LocalSession?
     @State private var title = ""
     @State private var query = ""
+    @State private var searching = false
 
     private var shown: [LocalSession] {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -627,100 +632,130 @@ private struct SessionDrawer: View {
         }
     }
 
-    /// Today, the last week, then everything older — the buckets a chat app's
-    /// history reads in, busiest first.
-    private var groups: [SessionGroup] {
-        let calendar = Calendar.current
-        let weekAgo = calendar.date(byAdding: .day, value: -7, to: Date()) ?? Date()
-        var today: [LocalSession] = []
-        var recent: [LocalSession] = []
-        var earlier: [LocalSession] = []
-        for session in shown {
-            if calendar.isDateInToday(session.updated) { today.append(session) }
-            else if session.updated >= weekAgo { recent.append(session) }
-            else { earlier.append(session) }
-        }
-        return [("今天", today), ("近 7 天", recent), ("更早", earlier)]
-            .filter { !$0.1.isEmpty }
-            .map { SessionGroup(label: $0.0, items: $0.1) }
-    }
-
     var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text("会话").font(.headline)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .center) {
+                Text("miao")
+                    .font(.system(size: 30, weight: .bold))
                 Spacer()
-                Button { onSettings() } label: { Image(systemName: "gearshape") }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("设置")
-                    .accessibilityIdentifier("sidebarSettings")
-                Button { close() } label: { Image(systemName: "xmark") }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("关闭会话列表")
+                Button {
+                    withAnimation(.snappy(duration: 0.2)) { searching.toggle() }
+                } label: {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 17, weight: .semibold))
+                        .frame(width: 40, height: 40)
+                        .background(Color.primary.opacity(0.08), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("搜索会话")
             }
-            .padding(.horizontal).padding(.top, 14).padding(.bottom, 10)
+            .padding(.horizontal, 20)
+            .padding(.top, 10)
+            .padding(.bottom, 14)
 
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                TextField("搜索会话", text: $query)
-                    .textFieldStyle(.plain)
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
+            if searching {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    TextField("搜索会话", text: $query)
+                        .textFieldStyle(.plain)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                    if !query.isEmpty {
+                        Button { query = "" } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .padding(.horizontal, 20)
+                .padding(.bottom, 12)
             }
-            .padding(.horizontal, 10).padding(.vertical, 8)
-            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .padding(.horizontal).padding(.bottom, 10)
 
+            VStack(spacing: 0) {
+                drawerRow("服务商与模型", "key.horizontal") {
+                    close()
+                    onProviders()
+                }
+                drawerRow("外观", "paintbrush") {
+                    close()
+                    onAppearance()
+                }
+                drawerRow("设置", "gearshape") {
+                    close()
+                    onSettings()
+                }
+            }
+            .padding(.horizontal, 8)
+
+            Divider()
+                .padding(.horizontal, 20)
+                .padding(.vertical, 10)
+
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    ForEach(shown) { item in
+                        Button {
+                            agent.selectSession(item.id)
+                            close()
+                        } label: {
+                            HStack(spacing: 8) {
+                                Text(item.title.isEmpty ? "新会话" : item.title)
+                                    .lineLimit(1)
+                                Spacer(minLength: 8)
+                                if item.id == agent.currentID {
+                                    Image(systemName: "checkmark")
+                                        .foregroundStyle(Color.blue)
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 11)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(
+                                item.id == agent.currentID ? Color.primary.opacity(0.08) : .clear,
+                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .contextMenu {
+                            Button { renaming = item; title = item.title } label: {
+                                Label("重命名", systemImage: "pencil")
+                            }
+                            Button(role: .destructive) { agent.deleteSession(item.id) } label: {
+                                Label("删除", systemImage: "trash")
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.bottom, 110)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(drawerSurface)
+        .overlay(alignment: .bottomLeading) {
             Button {
                 agent.newSession()
                 close()
             } label: {
-                Label("新会话", systemImage: "plus").frame(maxWidth: .infinity, alignment: .leading)
+                Label("新会话", systemImage: "square.and.pencil")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .background(Color.blue, in: Capsule())
             }
-            .padding(.horizontal).padding(.bottom, 10)
+            .buttonStyle(.plain)
+            .padding(.leading, 20)
+            .padding(.bottom, 20)
             .accessibilityIdentifier("localNewSession")
-
-            List {
-                ForEach(groups) { group in
-                    Section {
-                        ForEach(group.items) { item in
-                            Button {
-                                agent.selectSession(item.id)
-                                close()
-                            } label: {
-                                HStack(spacing: 8) {
-                                    Text(item.title.isEmpty ? "新会话" : item.title)
-                                        .lineLimit(1)
-                                        .foregroundStyle(.primary)
-                                    Spacer(minLength: 8)
-                                    if item.id == agent.currentID {
-                                        Image(systemName: "checkmark").foregroundStyle(Color.accentColor)
-                                    }
-                                }
-                            }
-                            .contextMenu {
-                                Button { renaming = item; title = item.title } label: {
-                                    Label("重命名", systemImage: "pencil")
-                                }
-                            }
-                            .listRowBackground(Color.clear)
-                        }
-                        .onDelete { offsets in
-                            for offset in offsets { agent.deleteSession(group.items[offset].id) }
-                        }
-                    } header: {
-                        Text(group.label).font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-            }
-            .listStyle(.plain)
-            .scrollContentBackground(.hidden)
-            .background(drawerSurface)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .background(drawerSurface)
         .alert("重命名会话", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
             TextField("名称", text: $title)
             Button("保存") {
@@ -729,6 +764,18 @@ private struct SessionDrawer: View {
             }
             Button("取消", role: .cancel) { renaming = nil }
         }
+    }
+
+    private func drawerRow(_ label: String, _ icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(label, systemImage: icon)
+                .font(.system(size: 16))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 11)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }
 
