@@ -16,6 +16,23 @@ at `docs/releases/vX.Y.Z.md` and `docs/releases/vX.Y.Z.zh.md`; both are required
 
 ## [Unreleased]
 
+## [0.5.26] - 2026-12-01
+
+### Added
+- **ios**: bring the remote chat surface onto the same card (#3499) (`2ac6be3c5`)
+- **ios**: redesign the local chat surface after ChatGPT mobile (#3498) (`e41e835f3`)
+- **ios**: soften the drawer edge and add its settings (#3492) (`364b9c92c`)
+
+### Fixed
+- **engine**: let a question without a timeout wait for the operator (#3501) (`d4a825958`)
+- **ios**: drop the composer's globe and paint the drawer rows (#3496) (`7f0d2c12e`)
+- **ios**: give the drawer its own surface and plain language pickers (#3495) (`bb8a84126`)
+- **ios**: give the local drawer the same settings and motion (#3494) (`42b734de1`)
+- **ios**: put the drawer settings in its header (#3493) (`294b3d925`)
+- **ios**: move the session drawer on one curve (#3490) (`8d6887881`)
+- **ios**: ship the Chinese localization table (#3488) (`c808c94a5`)
+- **ios**: make the project's development language the catalog's source (#3487) (`e7022e80d`)
+
 ## [0.5.25] - 2026-11-30
 
 ### Added
