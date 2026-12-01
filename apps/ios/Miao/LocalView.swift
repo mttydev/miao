@@ -39,59 +39,24 @@ struct LocalView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        GeometryReader { geo in
+            let drawerWidth = min(geo.size.width * 0.82, 360)
             ZStack(alignment: .leading) {
-                VStack(spacing: 0) {
-                    if !agent.ready {
-                        setup
-                    } else {
-                        transcript
+                NavigationStack {
+                    VStack(spacing: 0) {
+                        if !agent.ready {
+                            setup
+                        } else {
+                            transcript
+                        }
+                        if let approval = agent.approval { approvalCard(approval) }
+                        composer
                     }
-                    if let approval = agent.approval { approvalCard(approval) }
-                    composer
-                }
-                .accessibilityHidden(sidebarVisible)
-                .simultaneousGesture(DragGesture(minimumDistance: 24).onEnded { value in
-                    // Only a drag that starts at the left edge opens the drawer.
-                    if !sidebarVisible, value.startLocation.x < 28, value.translation.width > 60 { open() }
-                })
-                if sidebarVisible {
-                    Color.black.opacity(0.3).ignoresSafeArea()
-                        .transition(.opacity)
-                        .onTapGesture { close() }
-                    SessionDrawer(
-                        agent: agent,
-                        close: close,
-                        onSettings: { settingsPresented = true },
-                        onProviders: { configuring = true },
-                        onAppearance: { appearance = true }
-                    )
-                        .frame(maxWidth: 300, maxHeight: .infinity)
-                        .background(drawerSurface)
-                        .clipShape(
-                            UnevenRoundedRectangle(
-                                topLeadingRadius: 0,
-                                bottomLeadingRadius: 0,
-                                bottomTrailingRadius: 18,
-                                topTrailingRadius: 18,
-                                style: .continuous
-                            )
-                        )
-                        .shadow(color: .black.opacity(0.10), radius: 30, x: 10, y: 0)
-                        .transition(
-                            .asymmetric(
-                                insertion: .move(edge: .leading).combined(with: .opacity),
-                                removal: .move(edge: .leading).combined(with: .opacity)
-                            )
-                        )
-                        .gesture(DragGesture().onEnded { value in
-                            if value.translation.width < -60 { close() }
-                        })
-                }
-            }
-            .animation(drawerAnimation, value: sidebarVisible)
-            .tint(tint)
-            .navigationTitle(agent.provider.model.isEmpty ? "本机" : agent.provider.model)
+                    .simultaneousGesture(DragGesture(minimumDistance: 24).onEnded { value in
+                        // Only a drag that starts at the left edge opens the drawer.
+                        if !sidebarVisible, value.startLocation.x < 28, value.translation.width > 60 { open() }
+                    })
+                    .navigationTitle(agent.provider.model.isEmpty ? "本机" : agent.provider.model)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .principal) {
@@ -176,9 +141,52 @@ struct LocalView: View {
                 }
                 .presentationDetents([.medium])
             }
-            .onDisappear { speech.stop() }
-            .onChange(of: phase) { _, value in if value == .background { speech.stop() } }
+                    .onDisappear { speech.stop() }
+                    .onChange(of: phase) { _, value in if value == .background { speech.stop() } }
+                }
+                .offset(x: sidebarVisible ? drawerWidth : 0)
+                .allowsHitTesting(!sidebarVisible)
+                .accessibilityHidden(sidebarVisible)
 
+                if sidebarVisible {
+                    HStack(spacing: 0) {
+                        Spacer().frame(width: drawerWidth)
+                        Color.clear.contentShape(Rectangle()).onTapGesture { close() }
+                    }
+                    .frame(maxHeight: .infinity)
+                    SessionDrawer(
+                        agent: agent,
+                        close: close,
+                        onSettings: { settingsPresented = true },
+                        onProviders: { configuring = true },
+                        onAppearance: { appearance = true }
+                    )
+                        .frame(width: drawerWidth)
+                        .frame(maxHeight: .infinity)
+                        .background(drawerSurface)
+                        .clipShape(
+                            UnevenRoundedRectangle(
+                                topLeadingRadius: 0,
+                                bottomLeadingRadius: 0,
+                                bottomTrailingRadius: 18,
+                                topTrailingRadius: 18,
+                                style: .continuous
+                            )
+                        )
+                        .shadow(color: .black.opacity(0.10), radius: 30, x: 10, y: 0)
+                        .transition(
+                            .asymmetric(
+                                insertion: .move(edge: .leading),
+                                removal: .move(edge: .leading)
+                            )
+                        )
+                        .gesture(DragGesture().onEnded { value in
+                            if value.translation.width < -60 { close() }
+                        })
+                }
+            }
+            .animation(drawerAnimation, value: sidebarVisible)
+            .tint(tint)
         }
     }
 

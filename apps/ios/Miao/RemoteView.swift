@@ -209,24 +209,32 @@ struct RemoteView: View {
             }
             .animation(sidebarAnimation, value: sidebarVisible)
         } else {
-            ZStack(alignment: .leading) {
-                mainContent
-                    .accessibilityHidden(sidebarVisible)
-                if sidebarVisible {
-                    Color.black.opacity(0.35)
-                        .ignoresSafeArea()
-                        .transition(.opacity)
-                        .onTapGesture { setSidebar(false) }
-                    sidebarPanel
-                        .transition(
-                            .asymmetric(
-                                insertion: .move(edge: .leading).combined(with: .opacity),
-                                removal: .move(edge: .leading).combined(with: .opacity)
+            GeometryReader { geo in
+                let panelWidth = min(geo.size.width * 0.82, 330)
+                ZStack(alignment: .leading) {
+                    mainContent
+                        .offset(x: sidebarVisible ? panelWidth : 0)
+                        .allowsHitTesting(!sidebarVisible)
+                        .accessibilityHidden(sidebarVisible)
+                    if sidebarVisible {
+                        HStack(spacing: 0) {
+                            Spacer().frame(width: panelWidth)
+                            Color.clear.contentShape(Rectangle()).onTapGesture { setSidebar(false) }
+                        }
+                        .frame(maxHeight: .infinity)
+                        sidebarPanel
+                            .frame(width: panelWidth)
+                            .frame(maxHeight: .infinity)
+                            .transition(
+                                .asymmetric(
+                                    insertion: .move(edge: .leading),
+                                    removal: .move(edge: .leading)
+                                )
                             )
-                        )
+                    }
                 }
+                .animation(sidebarAnimation, value: sidebarVisible)
             }
-            .animation(sidebarAnimation, value: sidebarVisible)
         }
     }
 
