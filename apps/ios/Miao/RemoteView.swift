@@ -1368,9 +1368,12 @@ private struct MessageView: View, Equatable {
                         .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                 }
             } else {
-                content
-                    .padding(.vertical, 2)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                HStack(alignment: .top, spacing: 0) {
+                    content
+                        .padding(12)
+                        .background(Color.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    Spacer(minLength: 40)
+                }
             }
         }
         .contextMenu {
