@@ -366,7 +366,6 @@ struct LocalView: View {
                 .accessibilityLabel("添加图片")
                 if !speech.active {
                     SpeechMicButton(speech: speech, identifier: "localDictate", action: startDictation)
-                    SpeechLanguageMenu(speech: speech)
                 }
                 TextField("说点什么…", text: $draft, axis: .vertical)
                 .lineLimit(1...5)
@@ -639,6 +638,7 @@ private struct SessionDrawer: View {
                             Label("重命名", systemImage: "pencil")
                         }
                     }
+                    .listRowBackground(drawerSurface)
                 }
                 .onDelete { offsets in
                     for offset in offsets { agent.deleteSession(agent.sessions[offset].id) }
@@ -646,6 +646,8 @@ private struct SessionDrawer: View {
             }
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
+            .background(drawerSurface)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .searchable(text: $query, prompt: "搜索会话")
         }
         .background(drawerSurface)
