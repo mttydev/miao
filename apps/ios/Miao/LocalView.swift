@@ -161,7 +161,8 @@ struct LocalView: View {
                         onProviders: { configuring = true },
                         onAppearance: { appearance = true }
                     )
-                        .frame(width: drawerWidth, maxHeight: .infinity)
+                        .frame(width: drawerWidth)
+                        .frame(maxHeight: .infinity)
                         .background(drawerSurface)
                         .clipShape(
                             UnevenRoundedRectangle(

@@ -223,7 +223,8 @@ struct RemoteView: View {
                         }
                         .frame(maxHeight: .infinity)
                         sidebarPanel
-                            .frame(width: panelWidth, maxHeight: .infinity)
+                            .frame(width: panelWidth)
+                            .frame(maxHeight: .infinity)
                             .transition(
                                 .asymmetric(
                                     insertion: .move(edge: .leading),
