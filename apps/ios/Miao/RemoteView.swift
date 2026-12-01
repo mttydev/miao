@@ -3,6 +3,10 @@ import UIKit
 import PhotosUI
 import MiaoCore
 
+/// The drawer reads as its own surface: one system step away from the page
+/// behind it, so the conversation and the list never merge into one plane.
+let drawerSurface = Color(uiColor: .secondarySystemBackground)
+
 @MainActor
 struct RemoteView: View {
     @Bindable var model: AppModel
@@ -319,7 +323,7 @@ struct RemoteView: View {
         }
         .frame(maxWidth: 330)
         .frame(maxHeight: .infinity)
-        .background(.background)
+        .background(drawerSurface)
         .clipShape(
             UnevenRoundedRectangle(
                 topLeadingRadius: 0,
@@ -366,6 +370,7 @@ struct RemoteView: View {
             Section { sidebarActions(client) }
         }
         .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
         .onAppear {
             Task { await client.refreshLists() }
             Task { await client.loadInbox() }
@@ -2018,6 +2023,7 @@ struct MiaoSettingsView: View {
                         Text("简体中文").tag("zh-Hans")
                         Text("English").tag("en")
                     }
+                    .pickerStyle(.segmented)
                 } footer: {
                     Text("只改变这台手机上的界面，不改动电脑上的会话。")
                 }
@@ -2027,6 +2033,7 @@ struct MiaoSettingsView: View {
                         Text("浅色").tag("light")
                         Text("深色").tag("dark")
                     }
+                    .pickerStyle(.segmented)
                 }
                 if showsArchived {
                     Section {

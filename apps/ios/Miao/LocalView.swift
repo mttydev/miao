@@ -61,7 +61,7 @@ struct LocalView: View {
                         .onTapGesture { close() }
                     SessionDrawer(agent: agent, close: close, onSettings: { settingsPresented = true })
                         .frame(maxWidth: 300, maxHeight: .infinity)
-                        .background(.background)
+                        .background(drawerSurface)
                         .clipShape(
                             UnevenRoundedRectangle(
                                 topLeadingRadius: 0,
@@ -645,9 +645,10 @@ private struct SessionDrawer: View {
                 }
             }
             .listStyle(.plain)
+            .scrollContentBackground(.hidden)
             .searchable(text: $query, prompt: "搜索会话")
         }
-        .background(.background)
+        .background(drawerSurface)
         .alert("重命名会话", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
             TextField("名称", text: $title)
             Button("保存") {
