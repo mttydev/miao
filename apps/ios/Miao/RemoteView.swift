@@ -1164,79 +1164,100 @@ private struct SessionView: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                TextField("给 miao 的消息", text: Binding(get: { session.draft }, set: { session.edit($0) }), axis: .vertical)
-                    .focused($composing)
-                    .lineLimit(2...8).padding(10).background(.background, in: RoundedRectangle(cornerRadius: 12))
-                    .disabled(speech.active).accessibilityIdentifier("messageDraft")
-                HStack {
-                    if !speech.active {
-                        SpeechMicButton(speech: speech, identifier: "remoteDictate", action: startDictation)
-                    }
-                    if client.record.grant.permissions.contains(.sessionSelection) {
-                        Button { selectionPresented = true } label: {
-                            Image(systemName: "cpu")
+                VStack(spacing: 8) {
+                    TextField("给 miao 的消息", text: Binding(get: { session.draft }, set: { session.edit($0) }), axis: .vertical)
+                        .focused($composing)
+                        .lineLimit(2...8)
+                        .textFieldStyle(.plain)
+                        .disabled(speech.active)
+                        .accessibilityIdentifier("messageDraft")
+                    HStack(spacing: 12) {
+                        if client.capabilities.supportsAttachments, !speech.active {
+                            PhotosPicker(selection: $pickedPhotos, maxSelectionCount: 4, matching: .images) {
+                                Image(systemName: "plus")
+                                    .font(.system(size: 17, weight: .medium))
+                                    .frame(width: 30, height: 30)
+                            }
+                            .accessibilityLabel("添加图片")
+                            .accessibilityIdentifier("attachImage")
                         }
-                        .accessibilityLabel("切换 Agent 或模型")
-                    }
-                    if client.capabilities.supportsAttachments, !speech.active {
-                        PhotosPicker(selection: $pickedPhotos, maxSelectionCount: 4, matching: .images) {
-                            Image(systemName: "photo.on.rectangle")
+                        if client.record.grant.permissions.contains(.sessionSelection) {
+                            Button { selectionPresented = true } label: {
+                                Image(systemName: "cpu")
+                            }
+                            .accessibilityLabel("切换 Agent 或模型")
                         }
-                        .accessibilityLabel("添加图片")
-                        .accessibilityIdentifier("attachImage")
-                    }
-                    if !client.capabilities.commands.isEmpty, !speech.active {
-                        Menu {
-                            ForEach(client.capabilities.commands) { command in
-                                Button {
-                                    let prefix = session.draft.isEmpty || session.draft.hasSuffix(" ") ? "" : " "
-                                    session.edit(session.draft + prefix + "/" + command.name + " ")
-                                } label: {
-                                    Text("/" + command.name + (command.description.isEmpty ? "" : " · " + command.description))
+                        if !client.capabilities.commands.isEmpty, !speech.active {
+                            Menu {
+                                ForEach(client.capabilities.commands) { command in
+                                    Button {
+                                        let prefix = session.draft.isEmpty || session.draft.hasSuffix(" ") ? "" : " "
+                                        session.edit(session.draft + prefix + "/" + command.name + " ")
+                                    } label: {
+                                        Text("/" + command.name + (command.description.isEmpty ? "" : " · " + command.description))
+                                    }
                                 }
+                            } label: {
+                                Image(systemName: "slash.circle")
                             }
-                        } label: {
-                            Image(systemName: "slash.circle")
+                            .accessibilityLabel("插入命令")
                         }
-                        .accessibilityLabel("插入命令")
-                    }
-                    Spacer()
-                    if running {
-                        Toggle("排队", isOn: $queue).toggleStyle(.button).font(.caption)
-                            .accessibilityIdentifier("queueInput")
-                    }
-                    Button("发送", systemImage: "arrow.up") {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        speech.stop()
-                        // Queueing is a per-message choice, not a mode: a sticky
-                        // toggle silently queued every later message.
-                        let queued = running && queue
-                        queue = false
-                        notice = queued ? "已排队：这一轮结束后发送" : nil
-                        let sendingAttachments = attachments
-                        attachments = []
-                        Task {
-                            await session.send(queue: queued, attachments: sendingAttachments)
-                            if queued {
-                                try? await Task.sleep(for: .seconds(3))
-                                if notice?.hasPrefix("已排队") == true { notice = nil }
+                        Spacer()
+                        if running {
+                            Toggle("排队", isOn: $queue).toggleStyle(.button).font(.caption)
+                                .accessibilityIdentifier("queueInput")
+                        }
+                        if !speech.active {
+                            if session.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, attachments.isEmpty {
+                                SpeechMicButton(speech: speech, identifier: "remoteDictate", action: startDictation)
+                            } else {
+                                sendButton(session: session, client: client, running: running)
                             }
                         }
                     }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(!client.ready || client.sending(session.summary.id)
-                            || (session.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.isEmpty)
-                            || session.draft.utf16.count > (client.capabilities.maxPromptCharacters ?? 65_536))
-                        .keyboardShortcut(.return, modifiers: .command)
-                        .accessibilityIdentifier("sendMessage")
                 }
+                .padding(10)
+                .background(drawerSurface, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 24, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.06))
+                )
             } else { Text("此设备拥有只读会话权限").font(.footnote).foregroundStyle(.secondary) }
-        }.padding().background(.bar)
+        }.padding(.horizontal, 12).padding(.vertical, 8)
             .animation(.snappy(duration: 0.22), value: speech.active)
             .onChange(of: pickedPhotos) { _, items in
                 guard !items.isEmpty else { return }
                 Task { await loadPhotos(items) }
             }
+    }
+
+    @ViewBuilder private func sendButton(session: RemoteSession, client: HostClient, running: Bool) -> some View {
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            speech.stop()
+            // Queueing is a per-message choice, not a mode: a sticky toggle
+            // silently queued every later message.
+            let queued = running && queue
+            queue = false
+            notice = queued ? "已排队：这一轮结束后发送" : nil
+            let sendingAttachments = attachments
+            attachments = []
+            Task {
+                await session.send(queue: queued, attachments: sendingAttachments)
+                if queued {
+                    try? await Task.sleep(for: .seconds(3))
+                    if notice?.hasPrefix("已排队") == true { notice = nil }
+                }
+            }
+        } label: {
+            Image(systemName: "arrow.up.circle.fill").font(.title2)
+        }
+        .disabled(!client.ready || client.sending(session.summary.id)
+            || (session.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.isEmpty)
+            || session.draft.utf16.count > (client.capabilities.maxPromptCharacters ?? 65_536))
+        .keyboardShortcut(.return, modifiers: .command)
+        .accessibilityIdentifier("sendMessage")
+        .accessibilityLabel("发送")
     }
 
     private func startDictation() {
@@ -1301,7 +1322,7 @@ private struct OutboxView: View {
             VStack(alignment: .trailing, spacing: 4) {
                 Text(item.text)
                     .padding(12)
-                    .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 16))
+                    .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                 HStack(spacing: 8) {
                     switch item.status {
                     case .sending:
@@ -1344,7 +1365,7 @@ private struct MessageView: View, Equatable {
                     Spacer(minLength: 56)
                     content
                         .padding(12)
-                        .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 16))
+                        .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                 }
             } else {
                 content
