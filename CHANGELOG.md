@@ -16,6 +16,11 @@ at `docs/releases/vX.Y.Z.md` and `docs/releases/vX.Y.Z.zh.md`; both are required
 
 ## [Unreleased]
 
+## [0.5.27] - 2026-12-01
+
+### Fixed
+- **tui**: keep another account's plan meter off the sidebar (#3510) (`30d4534355`)
+
 ## [0.5.26] - 2026-12-01
 
 ### Added
