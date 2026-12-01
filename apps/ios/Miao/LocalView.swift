@@ -249,7 +249,9 @@ struct LocalView: View {
                         })
                 }
                 .padding(.horizontal).padding(.vertical, 12)
+                .animation(.spring(response: 0.34, dampingFraction: 0.8), value: agent.messages.count)
             }
+            .background(Color(.systemBackground))
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .coordinateSpace(name: "transcript")
             .scrollDismissesKeyboard(.interactively)
@@ -301,7 +303,8 @@ struct LocalView: View {
                     }
                     if !message.text.isEmpty {
                         Text(message.text).padding(10)
-                            .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .foregroundStyle(.white)
+                            .background(Color.blue, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                             .contextMenu {
                                 Button {
                                     if let text = agent.rewind(before: message.id) {
@@ -313,13 +316,24 @@ struct LocalView: View {
                     }
                 }
             }
+            .background(Color(.systemBackground))
+            .transition(
+                .asymmetric(
+                    insertion: .scale(scale: 0.55, anchor: .bottomTrailing)
+                        .combined(with: .opacity)
+                        .combined(with: .move(edge: .bottom)),
+                    removal: .opacity
+                )
+            )
         case .assistant:
             HStack(alignment: .top, spacing: 0) {
                 LocalMarkdown(text: message.text)
                     .padding(12)
-                    .background(Color.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                 Spacer(minLength: 40)
             }
+            .background(Color(.systemBackground))
+            .transition(.opacity)
             .contextMenu {
                     Button { UIPasteboard.general.string = message.text } label: {
                         Label("复制回答", systemImage: "doc.on.doc")

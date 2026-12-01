@@ -1322,7 +1322,8 @@ private struct OutboxView: View {
             VStack(alignment: .trailing, spacing: 4) {
                 Text(item.text)
                     .padding(12)
-                    .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .foregroundStyle(.white)
+                    .background(Color.blue, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                 HStack(spacing: 8) {
                     switch item.status {
                     case .sending:
@@ -1365,7 +1366,16 @@ private struct MessageView: View, Equatable {
                     Spacer(minLength: 56)
                     content
                         .padding(12)
-                        .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .foregroundStyle(.white)
+                        .background(Color.blue, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                        .transition(
+                            .asymmetric(
+                                insertion: .scale(scale: 0.55, anchor: .bottomTrailing)
+                                    .combined(with: .opacity)
+                                    .combined(with: .move(edge: .bottom)),
+                                removal: .opacity
+                            )
+                        )
                 }
             } else {
                 HStack(alignment: .top, spacing: 0) {
