@@ -301,7 +301,7 @@ struct LocalView: View {
                     }
                     if !message.text.isEmpty {
                         Text(message.text).padding(10)
-                            .background(Color.accentColor.opacity(0.15), in: RoundedRectangle(cornerRadius: 12))
+                            .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                             .contextMenu {
                                 Button {
                                     if let text = agent.rewind(before: message.id) {
@@ -315,8 +315,8 @@ struct LocalView: View {
             }
         case .assistant:
             LocalMarkdown(text: message.text)
-                .padding(10).frame(maxWidth: .infinity, alignment: .leading)
-                .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 12))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 4)
                 .contextMenu {
                     Button { UIPasteboard.general.string = message.text } label: {
                         Label("复制回答", systemImage: "doc.on.doc")
@@ -358,37 +358,49 @@ struct LocalView: View {
                     .padding(.horizontal, 12)
                 }
             }
-            HStack(spacing: 8) {
+            HStack(alignment: .bottom, spacing: 8) {
                 PhotosPicker(selection: $picked, maxSelectionCount: 4, matching: .images) {
-                    Image(systemName: "photo.on.rectangle").font(.title3)
+                    Image(systemName: "plus")
+                        .font(.system(size: 17, weight: .medium))
+                        .frame(width: 30, height: 30)
                 }
                 .accessibilityIdentifier("localAttach")
                 .accessibilityLabel("添加图片")
-                if !speech.active {
-                    SpeechMicButton(speech: speech, identifier: "localDictate", action: startDictation)
-                }
+
                 TextField("说点什么…", text: $draft, axis: .vertical)
-                .lineLimit(1...5)
-                .textFieldStyle(.plain)
-                .padding(.horizontal, 10).padding(.vertical, 8)
-                .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
-                .focused($focused)
-                .disabled(!agent.ready || speech.active)
-                .accessibilityIdentifier("localInput")
-            if agent.busy {
-                Button { tap(); agent.stop() } label: { Image(systemName: "stop.circle.fill").font(.title2) }
+                    .lineLimit(1...5)
+                    .textFieldStyle(.plain)
+                    .focused($focused)
+                    .disabled(!agent.ready || speech.active)
+                    .accessibilityIdentifier("localInput")
+
+                if agent.busy {
+                    Button { tap(); agent.stop() } label: {
+                        Image(systemName: "stop.circle.fill").font(.title2)
+                    }
                     .accessibilityIdentifier("localStop")
                     .accessibilityLabel("停止生成")
-            } else {
-                Button { send() } label: { Image(systemName: "arrow.up.circle.fill").font(.title2) }
-                    .disabled(!agent.ready || (draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.isEmpty))
+                } else if !speech.active,
+                          draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                          attachments.isEmpty {
+                    SpeechMicButton(speech: speech, identifier: "localDictate", action: startDictation)
+                } else if !speech.active {
+                    Button { send() } label: {
+                        Image(systemName: "arrow.up.circle.fill").font(.title2)
+                    }
+                    .disabled(!agent.ready)
                     .accessibilityIdentifier("localSend")
                     .accessibilityLabel("发送")
+                }
             }
-            }
+            .padding(8)
+            .background(drawerSurface, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.06))
+            )
         }
-        .padding(.horizontal, 12).padding(.vertical, 6)
-        .background(.bar)
+        .padding(.horizontal, 12).padding(.vertical, 8)
         .animation(.snappy(duration: 0.22), value: speech.active)
         .onChange(of: picked) { _, items in
             Task {
@@ -574,6 +586,13 @@ private struct ToolRow: View {
     }
 }
 
+/// One date bucket of the drawer's chat list, the way a chat app groups them.
+private struct SessionGroup: Identifiable {
+    let label: String
+    let items: [LocalSession]
+    var id: String { label }
+}
+
 private struct SessionDrawer: View {
     @Bindable var agent: LocalAgent
     var close: () -> Void
@@ -591,6 +610,24 @@ private struct SessionDrawer: View {
         }
     }
 
+    /// Today, the last week, then everything older — the buckets a chat app's
+    /// history reads in, busiest first.
+    private var groups: [SessionGroup] {
+        let calendar = Calendar.current
+        let weekAgo = calendar.date(byAdding: .day, value: -7, to: Date()) ?? Date()
+        var today: [LocalSession] = []
+        var recent: [LocalSession] = []
+        var earlier: [LocalSession] = []
+        for session in shown {
+            if calendar.isDateInToday(session.updated) { today.append(session) }
+            else if session.updated >= weekAgo { recent.append(session) }
+            else { earlier.append(session) }
+        }
+        return [("今天", today), ("近 7 天", recent), ("更早", earlier)]
+            .filter { !$0.1.isEmpty }
+            .map { SessionGroup(label: $0.0, items: $0.1) }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack {
@@ -606,6 +643,19 @@ private struct SessionDrawer: View {
             }
             .padding(.horizontal).padding(.top, 14).padding(.bottom, 10)
 
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                TextField("搜索会话", text: $query)
+                    .textFieldStyle(.plain)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+            }
+            .padding(.horizontal, 10).padding(.vertical, 8)
+            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .padding(.horizontal).padding(.bottom, 10)
+
             Button {
                 agent.newSession()
                 close()
@@ -616,39 +666,42 @@ private struct SessionDrawer: View {
             .accessibilityIdentifier("localNewSession")
 
             List {
-                ForEach(shown) { item in
-                    Button {
-                        agent.selectSession(item.id)
-                        close()
-                    } label: {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(item.title.isEmpty ? "新会话" : item.title).foregroundStyle(.primary)
-                                Text(verbatim: "\(item.messages.count) 条 · " + item.updated.formatted(date: .abbreviated, time: .shortened))
-                                    .font(.caption).foregroundStyle(.secondary)
+                ForEach(groups) { group in
+                    Section {
+                        ForEach(group.items) { item in
+                            Button {
+                                agent.selectSession(item.id)
+                                close()
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Text(item.title.isEmpty ? "新会话" : item.title)
+                                        .lineLimit(1)
+                                        .foregroundStyle(.primary)
+                                    Spacer(minLength: 8)
+                                    if item.id == agent.currentID {
+                                        Image(systemName: "checkmark").foregroundStyle(Color.accentColor)
+                                    }
+                                }
                             }
-                            Spacer()
-                            if item.id == agent.currentID {
-                                Image(systemName: "checkmark").foregroundStyle(Color.accentColor)
+                            .contextMenu {
+                                Button { renaming = item; title = item.title } label: {
+                                    Label("重命名", systemImage: "pencil")
+                                }
                             }
+                            .listRowBackground(Color.clear)
                         }
-                    }
-                    .contextMenu {
-                        Button { renaming = item; title = item.title } label: {
-                            Label("重命名", systemImage: "pencil")
+                        .onDelete { offsets in
+                            for offset in offsets { agent.deleteSession(group.items[offset].id) }
                         }
+                    } header: {
+                        Text(group.label).font(.caption).foregroundStyle(.secondary)
                     }
-                    .listRowBackground(drawerSurface)
-                }
-                .onDelete { offsets in
-                    for offset in offsets { agent.deleteSession(agent.sessions[offset].id) }
                 }
             }
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
             .background(drawerSurface)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .searchable(text: $query, prompt: "搜索会话")
         }
         .background(drawerSurface)
         .alert("重命名会话", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
