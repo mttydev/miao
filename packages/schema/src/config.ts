@@ -109,10 +109,42 @@ export class Engine extends Schema.Class<Engine>("Config.Engine")({
     ratio: Schema.Finite,
     headroom: Schema.Finite,
     perPass: Schema.Finite,
+    auto: optional(Schema.Boolean).annotate({
+      description:
+        "Whether automatic compaction is armed (default true). false keeps the window for request bounds but never schedules a pass",
+    }),
+    autoCompactTokens: optional(Schema.Finite).annotate({
+      description:
+        "Absolute token count that triggers compaction, overriding ratio. Mirrors Claude Code's auto-compact window",
+    }),
+    foldRatio: optional(Schema.Finite).annotate({
+      description:
+        "Fraction of the window that starts an early summary pass; zero keeps the threshold as the only trigger",
+    }),
+    pruneChars: optional(Schema.Finite).annotate({
+      description:
+        "Serialized characters one tool result may keep in the outgoing request before it is elided",
+    }),
+    pruneTotalChars: optional(Schema.Finite).annotate({
+      description:
+        "Serialized characters all elidable tool results may keep in the outgoing request",
+    }),
+    protectTurns: optional(Schema.Finite).annotate({
+      description: "Newest user turns whose tool output is never elided (default 2)",
+    }),
+    prefixScope: optional(Schema.Literals(["total", "bodyAfterPrefix"])).annotate({
+      description:
+        "Whether the threshold counts the whole request or only growth after the carried summary",
+    }),
+    retention: optional(Schema.String).annotate({
+      description:
+        "What every automatic compaction pass must keep, in the operator's words",
+    }),
   })
     .pipe(Schema.optional)
     .annotate({
-      description: "Automatic compaction trigger (roadmap §2.13); absent keeps it off",
+      description:
+        "Automatic compaction trigger (roadmap §2.13); absent derives it from the model's window",
     }),
 }) {}
 
