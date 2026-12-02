@@ -1018,7 +1018,10 @@ capability family. A write approval is answered through the product's native
 permission endpoint and remains bound to the original Session, input hash and
 policy revision.
 
-`packages/miao/test/engine/native-coding-http.test.ts` exercises the production
+The HTTP acceptance test that exercised this flow, formerly
+`packages/miao/test/engine/native-coding-http.test.ts`, no longer exists in the
+repository; the coverage it described is historical until an equivalent
+crate-level test is added. It exercised the production
 CLI and HTTP API: create, submit a prompt, await and approve a native write once,
 observe the final history, and verify the file. Its read-only case uses an
 explicit policy and verifies that the same request does not write a file;
