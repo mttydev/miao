@@ -1,5 +1,7 @@
 # V2 项目工作树（取代 V1 `/experimental/worktree`）
 
+> 状态：**部分被取代**。本文描述的 `<data>/worktree/<projectID>/` 目录模型与 `/api/worktree` 路由是 2026-10-03 的实现快照。Session 的 worktree placement 已改为 `.miao-worktrees/<name>`（真实分支 `miao/<name>`，显式 `worktree_enter`），默认不再自动建树。当前设计见 [session-worktree-placement.md](session-worktree-placement.md)；下文保留为历史记录。
+
 状态：已实现，2026-10-03（`c55e8b36e`）。P7 剩余项：app 的"新建工作区 / 删除 / 重置"仍走 V1 `worktree.create/remove/reset`
 与 `instance.dispose`。本方案是 V1 行为的平移，不改变用户可见语义。
 

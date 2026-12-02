@@ -311,8 +311,8 @@ policy could drop and never deletes them.
 ```bash
 bun install
 bun run dev                     # run from source (same as miao-dev)
-bun --cwd packages/miao typecheck
-bun --cwd packages/miao test
+bun --cwd packages/engine-ts/core typecheck
+bun --cwd packages/engine-ts/core test
 ./script/install-local.sh --binary /path/to/prebuilt/miao  # install build-host artifact
 ```
 

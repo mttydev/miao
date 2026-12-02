@@ -1,9 +1,9 @@
 # CLI inventory
 
 The product is the single Rust binary (`crates/miao-cli`, command `miao`).
-The TypeScript CLI under `packages/miao/src/cli/` is the compatibility path
-that rides with the product database until the S4 rollback window ends; it is
-not a second product surface to keep feature-parity with forever.
+The TypeScript CLI has been removed from the repository. The `TS` column below
+records the retired twin for comparison only; it is no longer a surface to keep
+at feature parity.
 
 ## Release identity
 
@@ -14,15 +14,17 @@ the installer writes only `miao`. The `engine-artifacts` workflow still builds
 `miao-engine` archives on `engine-v*` tags for development and testing; those are
 Actions artifacts, not release assets, and no product install consumes them.
 
-Two files decide which crate is packaged — `packages/miao/script/build.ts`
-(`PRODUCT`) and `.github/workflows/engine-artifacts.yml` (job `native`).
-`packages/miao/test/installation/product-binary.test.ts` fails when either drifts
-from this document, because a release built from the wrong crate ships a binary
-that answers `--version` but not the commands listed below.
+The packaged crate is decided by the `PRODUCT` constant in
+`script/build-native-cli.ts` (`crate: "miao-cli"`, `binary: "miao"`); the
+`native` job of `.github/workflows/engine-artifacts.yml` builds the engine
+archives separately. Keep this document in step with both when either changes,
+because a release built from the wrong crate ships a binary that answers
+`--version` but not the commands listed below.
 
 This is the RUS-04 inventory of every visible root command, with its
-disposition. The two sides are compared at `main` as of 2026-11-02; the
-inventory is updated when a command lands or retires.
+disposition. It is updated when a command lands or retires. The main root
+commands were spot-checked against the `crates/miao-cli` dispatch table at
+0.5.28; the `TS` column is not re-verified.
 
 ## Dispositions
 

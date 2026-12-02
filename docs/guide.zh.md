@@ -286,8 +286,8 @@ MIAO_CONFIG=/path/miao.jsonc miao  # 指定配置
 ```bash
 bun install
 bun run dev                     # 源码运行（等价 miao-dev）
-bun --cwd packages/miao typecheck
-bun --cwd packages/miao test
+bun --cwd packages/engine-ts/core typecheck
+bun --cwd packages/engine-ts/core test
 ./script/install-local.sh --binary /path/to/prebuilt/miao  # 安装构建机产物
 ```
 
