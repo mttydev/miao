@@ -281,6 +281,7 @@ pub struct Tools {
     /// Session. Unset means the removal refuses rather than guessing.
     ledger: Option<PathBuf>,
     mcp: Option<Arc<mcp::Registry>>,
+    acp: Option<Arc<crate::acp_client::Registry>>,
     web: Arc<StdRwLock<Option<Arc<crate::web::Client>>>>,
     worker: Option<Arc<crate::worker::Registry>>,
     lsp: Option<Arc<crate::lsp::Registry>>,
@@ -411,6 +412,7 @@ impl Tools {
             private_store: None,
             ledger: None,
             mcp: None,
+            acp: None,
             web: Arc::new(StdRwLock::new(None)),
             worker: None,
             lsp: None,
@@ -840,6 +842,11 @@ impl Tools {
         if let Some(web) = self.web() {
             *self.web_mut() = Some(Arc::new(self.catalogue((*web).clone())));
         }
+        self
+    }
+
+    pub fn with_acp(mut self, registry: Arc<crate::acp_client::Registry>) -> Self {
+        self.acp = Some(registry);
         self
     }
 
@@ -1815,6 +1822,45 @@ impl Tools {
                 });
             }
         }
+        if name == "acp_delegate" {
+            let Some(registry) = self.acp.as_ref().filter(|reg| !reg.is_empty()) else {
+                return Err(ToolError::Unsupported);
+            };
+            let agent = input
+                .get("agent")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| ToolError::InvalidArgs("agent is required".into()))?;
+            if registry.get(agent).is_none() {
+                return Err(ToolError::InvalidArgs(format!(
+                    "unknown acp agent '{agent}'; configured: {}",
+                    registry.names().join(", ")
+                )));
+            }
+            let prompt = input
+                .get("prompt")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| ToolError::InvalidArgs("prompt is required".into()))?;
+            let _ = prompt;
+            let resource = format!("acp:{agent}");
+            let cwd = match input.get("cwd").and_then(Value::as_str) {
+                Some(rel) if !rel.trim().is_empty() => self.contained(rel).await?,
+                _ => self.root.clone(),
+            };
+            return Ok(Prepared {
+                name: name.into(),
+                input,
+                path: cwd,
+                resource,
+                targets: Vec::new(),
+                access: Access::External,
+                batchable_read: false,
+                select,
+            });
+        }
         if invocation.is_some() {
             return Err(ToolError::Unsupported);
         }
@@ -2505,7 +2551,32 @@ impl Tools {
                 .await;
         }
         if prepared.access() == Access::External {
-            let output = if crate::worker::owns(prepared.name()) {
+            let output = if prepared.name() == "acp_delegate" {
+                let registry = self.acp.as_ref().ok_or(ToolError::Unsupported)?;
+                let agent_name = prepared
+                    .input
+                    .get("agent")
+                    .and_then(Value::as_str)
+                    .ok_or(ToolError::InvalidInput)?;
+                let prompt = prepared
+                    .input
+                    .get("prompt")
+                    .and_then(Value::as_str)
+                    .ok_or(ToolError::InvalidInput)?;
+                let agent = registry.get(agent_name).ok_or_else(|| {
+                    ToolError::InvalidArgs(format!("unknown acp agent '{agent_name}'"))
+                })?;
+                let result = crate::acp_client::run(agent, &prepared.path, prompt, cancel)
+                    .await
+                    .map_err(|error| {
+                        if error == "cancelled" {
+                            ToolError::Interrupted
+                        } else {
+                            ToolError::External(error)
+                        }
+                    })?;
+                serde_json::to_value(result).map_err(|e| ToolError::External(e.to_string()))?
+            } else if crate::worker::owns(prepared.name()) {
                 self.worker
                     .as_ref()
                     .ok_or(ToolError::Unsupported)?
@@ -3061,7 +3132,50 @@ impl Tools {
                     .iter()
                     .flat_map(|registry| registry.definitions()),
             )
+            .chain(self.acp_definitions())
             .collect()
+    }
+
+    fn acp_definitions(&self) -> Vec<ToolDefinition> {
+        let Some(registry) = self.acp.as_ref().filter(|reg| !reg.is_empty()) else {
+            return Vec::new();
+        };
+        let names = registry.names();
+        let summary = registry
+            .list()
+            .into_iter()
+            .map(|agent| match &agent.description {
+                Some(desc) => format!("{} ({desc})", agent.name),
+                None => agent.name.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        vec![ToolDefinition {
+            name: "acp_delegate".into(),
+            description: format!(
+                "Delegate a self-contained task to a configured external ACP agent over stdio. Available agents: {summary}."
+            ),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "agent": {
+                        "type": "string",
+                        "enum": names,
+                        "description": "Name of the configured external ACP agent."
+                    },
+                    "prompt": {
+                        "type": "string",
+                        "description": "Self-contained prompt or task to send to the external ACP agent."
+                    },
+                    "cwd": {
+                        "type": "string",
+                        "description": "Optional working directory relative to the workspace root."
+                    }
+                },
+                "required": ["agent", "prompt"],
+                "additionalProperties": false
+            }),
+        }]
     }
 
     async fn contained(&self, path: &str) -> Result<PathBuf, ToolError> {

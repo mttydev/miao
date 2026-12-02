@@ -3065,9 +3065,18 @@ fn lsp_servers(layers: &[PathBuf]) -> Result<Vec<serde_json::Value>, String> {
     Ok(servers)
 }
 
-/// Serve ACP over stdio: the editor-facing protocol, backed by the same engine
-/// `run` and `serve` use.
+/// Serve ACP over stdio (`miao acp`), list configured external ACP agents
+/// (`miao acp list`), or run a one-shot delegated prompt against a configured
+/// external ACP agent (`miao acp run <agent> <prompt...>`).
 fn acp_serve(rest: &[String]) -> Result<(), String> {
+    if let Some(sub) = rest.first().map(String::as_str) {
+        if sub == "list" {
+            return acp_list();
+        }
+        if sub == "run" {
+            return acp_run(&rest[1..]);
+        }
+    }
     let mut db: Option<PathBuf> = None;
     let mut workspace: Option<PathBuf> = None;
     let mut model: Option<String> = None;
@@ -3120,6 +3129,63 @@ fn acp_serve(rest: &[String]) -> Result<(), String> {
             .await
             .map_err(|error| error.to_string())
     })
+}
+
+fn acp_config_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = miao_engine::config_scope::managed_dir()
+        .into_iter()
+        .collect();
+    if let Some(dir) = product_config_dir(None) {
+        dirs.push(dir);
+    }
+    dirs
+}
+
+fn acp_list() -> Result<(), String> {
+    let registry = miao_engine::acp_client::Registry::load_dirs(&acp_config_dirs());
+    if registry.is_empty() {
+        println!("no external ACP agents configured (add an \"acp\" section in miao.jsonc)");
+        return Ok(());
+    }
+    for agent in registry.list() {
+        let cmd = agent.command.join(" ");
+        match &agent.description {
+            Some(desc) => println!("{}\t{}\t({})", agent.name, cmd, desc),
+            None => println!("{}\t{}", agent.name, cmd),
+        }
+    }
+    Ok(())
+}
+
+fn acp_run(args: &[String]) -> Result<(), String> {
+    let Some(name) = args.first() else {
+        return Err("usage: miao acp run <agent> <prompt...>".into());
+    };
+    let prompt = args[1..].join(" ");
+    if prompt.trim().is_empty() {
+        return Err("usage: miao acp run <agent> <prompt...>".into());
+    }
+    let registry = miao_engine::acp_client::Registry::load_dirs(&acp_config_dirs());
+    let agent = registry.get(name).ok_or_else(|| {
+        if registry.is_empty() {
+            format!("unknown acp agent '{name}'; no external ACP agents configured in miao.jsonc")
+        } else {
+            format!(
+                "unknown acp agent '{name}'; configured: {}",
+                registry.names().join(", ")
+            )
+        }
+    })?;
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?;
+    let result = runtime.block_on(miao_engine::acp_client::run_once(agent, &cwd, &prompt))?;
+    if !result.text.is_empty() {
+        println!("{}", result.text);
+    }
+    Ok(())
 }
 
 /// Read-only diagnostics. Only what this process can verify: no probing of
