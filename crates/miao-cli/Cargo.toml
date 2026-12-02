@@ -26,3 +26,10 @@ miao-tui = { path = "../miao-tui" }
 
 [build-dependencies]
 serde_json = "1"
+
+# Pending crossterm-rs/crossterm#1030: preserve Windows bracketed paste boundaries.
+# Cargo ignores `[patch]` in path dependencies (`crates/miao-tui/Cargo.toml`), so
+# the product manifest must carry it for `miao` to link the patched crate.
+# Pin exact source; do not resolve an unversioned branch at build time.
+[patch.crates-io]
+crossterm = { git = "https://github.com/eitsupi/crossterm.git", rev = "e2bc49e52a0f5813f5c15ceaa37b673b6b8414a7" }
