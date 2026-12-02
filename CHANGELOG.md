@@ -16,6 +16,15 @@ at `docs/releases/vX.Y.Z.md` and `docs/releases/vX.Y.Z.zh.md`; both are required
 
 ## [Unreleased]
 
+## [0.5.28] - 2026-12-02
+
+### Added
+- **engine**: add ACP client for delegating tasks to external ACP agents (#3515) (`27f76848fb`)
+- **tui**: show active background tasks tray above the composer (#3514) (`939b139c7a`)
+
+### Fixed
+- **ios**: clear the markdown block fill inside assistant bubbles (#3513) (`fabdf6e7f5`)
+
 ## [0.5.27] - 2026-12-01
 
 ### Fixed
