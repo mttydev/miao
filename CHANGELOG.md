@@ -16,6 +16,11 @@ at `docs/releases/vX.Y.Z.md` and `docs/releases/vX.Y.Z.zh.md`; both are required
 
 ## [Unreleased]
 
+## [0.5.29] - 2026-12-02
+
+### Fixed
+- **cli**: apply crossterm#1030 patch to miao-cli for Windows bracketed paste (#3518) (`f598465930`)
+
 ## [0.5.28] - 2026-12-02
 
 ### Added
