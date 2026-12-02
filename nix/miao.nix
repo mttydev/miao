@@ -32,7 +32,12 @@ rustPlatform.buildRustPackage {
   # the TUI as path dependencies. Each crate keeps its own manifest and lock
   # file, so this build names the one it installs.
   cargoRoot = "crates/miao-cli";
-  cargoLock.lockFile = ../crates/miao-cli/Cargo.lock;
+  cargoLock = {
+    lockFile = ../crates/miao-cli/Cargo.lock;
+    outputHashes = {
+      "crossterm-0.29.0" = "sha256-s1+Cdl4FRl37Ues+kGw8yT0fNk7nvUvb4EFHHapaw4Q=";
+    };
+  };
 
   # The crates own extensive suites, and CI runs them per shard against a
   # toolchain and fixtures this build does not provide.
