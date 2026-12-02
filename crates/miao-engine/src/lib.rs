@@ -3,6 +3,7 @@
 extern crate self as miao_engine;
 
 pub mod acp;
+pub mod acp_client;
 pub mod agent_classifier;
 pub mod agent_policy;
 pub mod approval;

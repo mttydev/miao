@@ -944,6 +944,16 @@ pub async fn configure(args: &[String]) -> Result<Configured, Box<dyn Error + Se
     if let Some(registry) = lsp_registry {
         tools = tools.with_lsp(registry);
     }
+    let mut acp_dirs: Vec<std::path::PathBuf> = miao_engine::config_scope::managed_dir()
+        .into_iter()
+        .collect();
+    if let Some(dir) = options.get("--config-dir") {
+        acp_dirs.push(std::path::PathBuf::from(dir));
+    }
+    let acp_registry = miao_engine::acp_client::Registry::load_dirs(&acp_dirs);
+    if !acp_registry.is_empty() {
+        tools = tools.with_acp(Arc::new(acp_registry));
+    }
     let replay = options
         .get("--tool-replay")
         .map(|file| {
