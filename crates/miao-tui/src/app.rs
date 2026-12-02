@@ -693,6 +693,15 @@ pub struct App {
     /// sequence it was reported at, so a new pause starts a new cycle without
     /// the rows of the previous one having to be cleared first.
     job_poll_pause: Option<u64>,
+    /// The open Session's active scheduled wakeups and cron jobs, rendered in
+    /// the active tasks tray below the composer.
+    schedules: Vec<crate::event::ScheduleRow>,
+    /// When the engine last answered with `schedules`, so stale timers expire
+    /// if the engine goes quiet.
+    schedules_read_at: Option<Instant>,
+    /// When the next quiet schedule read is due. `None` when idle with no
+    /// active schedules.
+    schedule_poll: Option<Instant>,
     dialog: Option<Dialog>,
     /// The theme in effect when the `/theme` picker opened. Every row the
     /// cursor lands on is painted at once; Esc puts this one back and Enter
@@ -996,6 +1005,9 @@ impl App {
             jobs_read_at: None,
             job_poll: None,
             job_poll_pause: None,
+            schedules: Vec::new(),
+            schedules_read_at: None,
+            schedule_poll: None,
             older: None,
             older_loading: false,
             dialog: None,
@@ -1692,6 +1704,11 @@ impl App {
             AppEvent::Schedule(rows) => {
                 self.open_dialog(Dialog::schedule(&rows));
             }
+            AppEvent::ScheduleStatus(rows) => {
+                self.schedules = rows.unwrap_or_default();
+                self.schedules_read_at = Some(Instant::now());
+                self.schedule_schedule_poll();
+            }
             AppEvent::SessionMoved => {
                 self.dialog = None;
                 self.shell.composer.notice = Some("session moved".into());
@@ -1814,6 +1831,10 @@ impl App {
                     self.jobs.clear();
                     self.job_poll = None;
                     self.job_poll_pause = None;
+                    self.schedules.clear();
+                    self.schedules_read_at = None;
+                    self.schedule_poll = None;
+                    self.shell.set_active_tasks(Vec::new());
                 }
                 // The TS prompt re-rolls its placeholder example when a
                 // different Session opens; the same Session refreshing must
@@ -2323,6 +2344,10 @@ impl App {
                         }
                         Some(FooterSegment::Model | FooterSegment::Provider) => {
                             self.open_models_dialog();
+                            return;
+                        }
+                        Some(FooterSegment::Tasks) => {
+                            self.open_jobs();
                             return;
                         }
                         None => {}
@@ -5561,6 +5586,7 @@ impl App {
         self.poll_subagents();
         self.start_job_poll_on_pause();
         self.poll_jobs();
+        self.poll_schedules();
     }
 
     /// Start the job clock when a pause on background work is what put the
@@ -5633,6 +5659,55 @@ impl App {
         self.job_poll = Some(Instant::now() + JOB_POLL);
     }
 
+    /// One quiet read of the Session's scheduled wakeups and cron jobs, when
+    /// one is due.
+    fn poll_schedules(&mut self) {
+        let due = self.schedule_poll.is_some_and(|at| Instant::now() >= at);
+        if !due {
+            return;
+        }
+        let Some(session_id) = self.session_id() else {
+            return;
+        };
+        let Some(engine) = self.engine.as_ref() else {
+            return;
+        };
+        engine.schedule_status(&session_id);
+        let interval = match self.has_active_schedules() {
+            true => JOB_POLL,
+            false => SUBAGENT_DISCOVER,
+        };
+        self.schedule_poll = Some(Instant::now() + interval);
+    }
+
+    fn has_active_schedules(&self) -> bool {
+        self.schedules
+            .iter()
+            .any(|row| matches!(row.state.as_str(), "scheduled" | "pending"))
+    }
+
+    fn watching_schedules(&self) -> bool {
+        self.has_active_schedules() || self.busy() || self.paused_on_jobs()
+    }
+
+    fn schedule_schedule_poll(&mut self) {
+        self.schedule_poll = match self.watching_schedules() {
+            true => Some(
+                Instant::now()
+                    + match self.has_active_schedules() {
+                        true => JOB_POLL,
+                        false => SUBAGENT_DISCOVER,
+                    },
+            ),
+            false => None,
+        };
+    }
+
+    fn schedule_rows_fresh(&self) -> bool {
+        self.schedules_read_at
+            .is_none_or(|read| read.elapsed() <= JOB_READ_TTL)
+    }
+
     /// The next read, decided by what the last answer showed: a working child
     /// keeps the block on the fast interval, and a turn that delegated nothing
     /// yet keeps looking at the slow one.
@@ -5673,6 +5748,7 @@ impl App {
             .iter()
             .any(|row| !row.subagent && !job_finished(&row.state) && !job_overdue(row, now))
             || (self.jobs.is_empty() && self.paused_on_jobs())
+            || self.busy()
     }
 
     /// Whether the cached job rows are recent enough to draw a wait from.
@@ -5700,6 +5776,15 @@ impl App {
         match (self.job_poll.is_some(), self.watching_jobs()) {
             (false, true) => self.schedule_job_poll(),
             (true, false) => self.schedule_job_poll(),
+            _ => {}
+        }
+        if !self.schedules.is_empty() && !self.schedule_rows_fresh() {
+            self.schedules.clear();
+            self.schedules_read_at = None;
+        }
+        match (self.schedule_poll.is_some(), self.watching_schedules()) {
+            (false, true) => self.schedule_schedule_poll(),
+            (true, false) => self.schedule_schedule_poll(),
             _ => {}
         }
     }
@@ -5778,6 +5863,106 @@ impl App {
         Some(parts.join(" · "))
     }
 
+    /// Build the live rows for the active tasks tray below the composer:
+    /// pending timers/crons, running background jobs, and busy subagents.
+    /// Visible both while the main turn is active and while the Session sits
+    /// idle waiting on background work.
+    fn active_task_rows(&self) -> Vec<crate::pane::ActiveTaskRow> {
+        let lang = self.shell.lang();
+        let now = crate::pane::now_ms();
+        let mut rows = Vec::new();
+        for sched in &self.schedules {
+            if !matches!(sched.state.as_str(), "scheduled" | "pending") {
+                continue;
+            }
+            let status = match sched.due_at_ms {
+                Some(due) if due <= now => {
+                    format!("{} · {}", lang.t("tasks.running"), lang.t("tasks.due_now"))
+                }
+                Some(due) => format!(
+                    "{} · {}",
+                    lang.t("tasks.running"),
+                    lang.tf("tasks.due_in", &[&crate::pane::duration_ms(due - now)])
+                ),
+                None => lang.t("tasks.scheduled").to_string(),
+            };
+            rows.push(crate::pane::ActiveTaskRow {
+                timestamp: sched.created_at_ms.and_then(crate::pane::clock_hms),
+                label: sched.label.clone(),
+                status,
+                warning: false,
+            });
+        }
+        for job in &self.jobs {
+            if job.subagent || job_finished(&job.state) || job_overdue(job, now) {
+                continue;
+            }
+            let elapsed = job.started_at_ms.map(|started| now.saturating_sub(started));
+            let mut parts = vec![lang.t("tasks.running").to_string()];
+            if let Some(elapsed) = elapsed {
+                parts.push(crate::pane::duration_ms(elapsed));
+            }
+            let mut warning = false;
+            match (job.eta_ms, elapsed) {
+                (Some(eta), elapsed) => match elapsed.and_then(|ran| eta.checked_sub(ran)) {
+                    Some(left) => parts
+                        .push(lang.tf("status.waiting_left", &[&crate::pane::duration_ms(left)])),
+                    None => {
+                        warning = true;
+                        parts
+                            .push(lang.tf("status.waiting_over", &[&crate::pane::duration_ms(eta)]))
+                    }
+                },
+                (None, _) => {
+                    if let Some(quiet) = job
+                        .last_output_at_ms
+                        .map(|at| now.saturating_sub(at))
+                        .filter(|quiet| *quiet >= 60_000)
+                    {
+                        parts.push(
+                            lang.tf("status.waiting_output", &[&crate::pane::duration_ms(quiet)]),
+                        );
+                    }
+                }
+            }
+            let label = command_excerpt(&job.command).unwrap_or_else(|| job.detail.clone());
+            rows.push(crate::pane::ActiveTaskRow {
+                timestamp: job.started_at_ms.and_then(crate::pane::clock_hms),
+                label,
+                status: parts.join(" · "),
+                warning,
+            });
+        }
+        for child in &self.subagents {
+            if !child.busy {
+                continue;
+            }
+            let elapsed = child
+                .started_at_ms
+                .map(|started| crate::pane::duration_ms(now.saturating_sub(started)));
+            let state = match child.stalled {
+                true => lang.t("tasks.stalled"),
+                false => lang.t("tasks.running"),
+            };
+            let status = match elapsed {
+                Some(elapsed) => format!("{state} · {elapsed}"),
+                None => state.to_string(),
+            };
+            let title = if child.title.trim().is_empty() {
+                child.id.clone()
+            } else {
+                child.title.clone()
+            };
+            rows.push(crate::pane::ActiveTaskRow {
+                timestamp: child.started_at_ms.and_then(crate::pane::clock_hms),
+                label: format!("{} · {title}", lang.t("tasks.subagent")),
+                status,
+                warning: child.stalled,
+            });
+        }
+        rows
+    }
+
     /// How long the painted relative timestamps stay true, so an idle TUI wakes
     /// when a label would actually change instead of once a minute. `None` means
     /// nothing on screen is time-relative, so the loop may wait for events alone.
@@ -5829,6 +6014,7 @@ impl App {
             .subagent_poll
             .into_iter()
             .chain(self.job_poll)
+            .chain(self.schedule_poll)
             .map(|due| {
                 due.saturating_duration_since(Instant::now())
                     .min(Duration::from_secs(1))
@@ -6093,6 +6279,7 @@ impl App {
             // bare build marker whenever the catalog was empty, and the input
             // box carried no state at all.
             self.shell.composer.idle = Some(ready);
+            self.shell.set_active_tasks(Vec::new());
             self.shell.status.hints.clear();
             // The launch policy holds before any Session opens, so the strip
             // names it on the launcher too: a person starting work under
@@ -6503,6 +6690,22 @@ impl App {
                 warning: false,
                 success: false,
                 segment: None,
+            });
+        }
+        let active_tasks = self.active_task_rows();
+        let active_task_count = active_tasks.len();
+        self.shell.set_active_tasks(active_tasks);
+        if active_task_count > 0 {
+            let lang = self.shell.lang();
+            let text = match active_task_count {
+                1 => lang.t("status.tasks_one").to_string(),
+                count => lang.tf("status.tasks", &[&count.to_string()]),
+            };
+            hints.push(StatusHint {
+                text,
+                warning: false,
+                success: false,
+                segment: Some(FooterSegment::Tasks),
             });
         }
         // The row's leading fact is the state the box title already names:
@@ -11017,6 +11220,63 @@ mod tests {
             app.waiting_line().is_none(),
             "the next Session starts without a wait"
         );
+    }
+
+    #[test]
+    fn active_tasks_tray_combines_timers_jobs_and_subagents_even_while_busy() {
+        let mut app = session_app();
+        app.state.active_run = Some("run_live".into());
+        let now = crate::pane::now_ms();
+        app.handle(AppEvent::ScheduleStatus(Some(vec![
+            crate::event::ScheduleRow {
+                id: "t1".into(),
+                kind: "wakeup".into(),
+                state: "scheduled".into(),
+                label: "1m 30s timer".into(),
+                created_at_ms: Some(now.saturating_sub(30_000)),
+                due_at_ms: Some(now + 60_000),
+            },
+        ])));
+        app.jobs = vec![running_job(90_000, None)];
+        app.subagents = vec![crate::event::SubagentRow {
+            id: "sub_1".into(),
+            title: "verify build".into(),
+            busy: true,
+            started_at_ms: Some(now.saturating_sub(45_000)),
+            idle_ms: None,
+            stalled: false,
+            messages: 2,
+            explore: false,
+            tokens: 500,
+            tools: Vec::new(),
+        }];
+        app.update_status();
+        let rows = app.shell.active_tasks();
+        assert_eq!(rows.len(), 3, "timer + job + subagent all appear: {rows:?}");
+        assert!(rows[0].label.contains("1m 30s timer"), "{rows:?}");
+        assert!(rows[1].label.contains("kf_render.py"), "{rows:?}");
+        assert!(rows[2].label.contains("verify build"), "{rows:?}");
+        let hint_texts: Vec<&str> = app
+            .shell
+            .status
+            .hints
+            .iter()
+            .map(|hint| hint.text.as_str())
+            .collect();
+        assert!(
+            app.shell
+                .status
+                .hints
+                .iter()
+                .any(|hint| hint.segment == Some(FooterSegment::Tasks)
+                    && hint.text.contains("3 tasks")),
+            "status strip advertises the active task count: {hint_texts:?}"
+        );
+
+        app.state.active_run = None;
+        app.handle(AppEvent::ScheduleStatus(None));
+        assert!(app.schedules.is_empty());
+        assert!(app.schedule_poll.is_none());
     }
 
     /// The state is the box's own title: an idle Session names itself there, a
