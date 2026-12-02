@@ -21,6 +21,7 @@ test = false
 [dependencies]
 miao-engine = { path = "../miao-engine" }
 base64 = "0.22"
+chrono = "0.4"
 crossterm = "0.29"
 ratatui = "0.30"
 serde = { version = "1", features = ["derive"] }

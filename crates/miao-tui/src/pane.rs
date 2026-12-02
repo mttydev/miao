@@ -115,6 +115,10 @@ pub struct Shell {
     /// The operator's status-line script output, already reduced to one line.
     /// `None` until the first run finishes; the row is not reserved then.
     status_line: Option<String>,
+    /// Live background jobs, timers, and running subagents painted directly
+    /// above the composer so ongoing work stays visible without moving the
+    /// bottom-anchored input box.
+    active_tasks: Vec<ActiveTaskRow>,
 }
 
 impl Shell {
@@ -156,7 +160,18 @@ impl Shell {
             embedded_footer: crate::mtty_state::host_footer_active(),
             queued: PaintedCells::default(),
             status_line: None,
+            active_tasks: Vec::new(),
         }
+    }
+
+    /// Update the active background tasks tray painted below the composer.
+    /// An empty list reserves zero rows.
+    pub fn set_active_tasks(&mut self, tasks: Vec<ActiveTaskRow>) {
+        self.active_tasks = tasks;
+    }
+
+    pub fn active_tasks(&self) -> &[ActiveTaskRow] {
+        &self.active_tasks
     }
 
     /// Paint this text as a row above the facts row. `None` removes the row
@@ -804,6 +819,7 @@ impl Shell {
             composer_column(conversation_area.width),
             frame.area().height,
         ));
+        let tasks_height = active_tasks_rows(&self.active_tasks) as u16;
         // A configured status line owns one row above the facts row. The
         // embedded host already carries the facts itself, so the script row is
         // a plain-terminal treatment: two footers would say different things.
@@ -812,43 +828,55 @@ impl Shell {
         // reclaims the line for the conversation and the box keeps its bottom
         // edge. A plain terminal keeps the facts row exactly as it has always
         // been — the two layouts are deliberately different treatments.
-        let (body_area, panel_area, queued_area, composer_area, script_area, status_area) =
-            if self.embedded_footer {
-                let [body_area, panel_area, queued_area, composer_area] = Layout::vertical([
+        let (
+            body_area,
+            panel_area,
+            queued_area,
+            tasks_area,
+            composer_area,
+            script_area,
+            status_area,
+        ) = if self.embedded_footer {
+            let [body_area, panel_area, queued_area, tasks_area, composer_area] =
+                Layout::vertical([
                     Constraint::Min(1),
                     Constraint::Length(panel_height),
                     Constraint::Length(queued_height),
+                    Constraint::Length(tasks_height),
                     composer_constraint,
                 ])
                 .areas(conversation_area);
-                (
-                    body_area,
-                    panel_area,
-                    queued_area,
-                    composer_area,
-                    None,
-                    None,
-                )
-            } else {
-                let [body_area, panel_area, queued_area, composer_area, script_area, status_area] =
-                    Layout::vertical([
-                        Constraint::Min(1),
-                        Constraint::Length(panel_height),
-                        Constraint::Length(queued_height),
-                        composer_constraint,
-                        Constraint::Length(script_height),
-                        Constraint::Length(1),
-                    ])
-                    .areas(conversation_area);
-                (
-                    body_area,
-                    panel_area,
-                    queued_area,
-                    composer_area,
-                    Some(script_area),
-                    Some(status_area),
-                )
-            };
+            (
+                body_area,
+                panel_area,
+                queued_area,
+                tasks_area,
+                composer_area,
+                None,
+                None,
+            )
+        } else {
+            let [body_area, panel_area, queued_area, tasks_area, composer_area, script_area, status_area] =
+                Layout::vertical([
+                    Constraint::Min(1),
+                    Constraint::Length(panel_height),
+                    Constraint::Length(queued_height),
+                    Constraint::Length(tasks_height),
+                    composer_constraint,
+                    Constraint::Length(script_height),
+                    Constraint::Length(1),
+                ])
+                .areas(conversation_area);
+            (
+                body_area,
+                panel_area,
+                queued_area,
+                tasks_area,
+                composer_area,
+                Some(script_area),
+                Some(status_area),
+            )
+        };
         // The landing header is the transcript's first block, not a separate
         // screen. The first answer appends below it and later rows scroll it
         // up, so submitting does not clear the page or replace the welcome.
@@ -881,6 +909,13 @@ impl Shell {
             self.queued.snapshot(frame, queued_area);
             self.queued.paint(frame);
         }
+        render_active_tasks(
+            frame,
+            tasks_area,
+            &self.active_tasks,
+            self.lang,
+            &self.transcript.theme,
+        );
         self.composer_text =
             render_composer(frame, composer_area, &self.composer, &self.transcript.theme);
         // The facts get their own row under the box: the state is the box's
@@ -3092,6 +3127,8 @@ pub enum FooterSegment {
     Model,
     /// The provider · protocol tail: clicking opens the same picker.
     Provider,
+    /// The active tasks count hint: clicking opens the jobs dialog.
+    Tasks,
 }
 
 /// One clickable range on the strip's row, in absolute terminal cells.
@@ -3116,6 +3153,7 @@ impl FooterSegment {
             FooterSegment::ApprovalMode => "approval",
             FooterSegment::Model => "model",
             FooterSegment::Provider => "provider",
+            FooterSegment::Tasks => "tasks",
         }
     }
 }
@@ -3172,26 +3210,26 @@ fn wire_from_status(status: &StatusStrip) -> Option<Vec<FooterWireSeg>> {
             tone: None,
         });
     }
-    segs.extend(
-        status
-            .hints
-            .iter()
-            .filter(|hint| hint.segment == Some(FooterSegment::ApprovalMode))
-            .map(|hint| FooterWireSeg {
-                id: FooterSegment::ApprovalMode.id(),
-                text: hint_label(hint),
-                row: 0,
-                start: 0,
-                end: 0,
-                chord: None,
-                // The strip paints a blocking approval in the warning tone and
-                // a settled policy muted; the merged row keeps that distinction.
-                tone: Some(match hint.warning {
-                    true => "warning",
-                    false => "muted",
-                }),
+    segs.extend(status.hints.iter().filter_map(|hint| {
+        let segment = hint.segment?;
+        if !matches!(segment, FooterSegment::ApprovalMode | FooterSegment::Tasks) {
+            return None;
+        }
+        Some(FooterWireSeg {
+            id: segment.id(),
+            text: hint_label(hint),
+            row: 0,
+            start: 0,
+            end: 0,
+            chord: None,
+            // The strip paints a blocking approval in the warning tone and
+            // a settled policy muted; the merged row keeps that distinction.
+            tone: Some(match hint.warning {
+                true => "warning",
+                false => "muted",
             }),
-    );
+        })
+    }));
     if let Some(model) = &status.model {
         segs.push(FooterWireSeg {
             id: FooterSegment::Model.id(),
@@ -3487,6 +3525,104 @@ fn render_queued(frame: &mut Frame, area: Rect, prompts: &[String], theme: &Them
             Span::styled(fit(prompt, room), Style::new().fg(palette.text)),
         ])
     }));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(Style::new().bg(palette.background))
+            .block(Block::new().padding(ratatui::widgets::Padding::left(2))),
+        area,
+    );
+}
+
+/// Maximum rows the active tasks tray renders above the composer before
+/// folding the rest into a `+N more tasks` overflow line.
+const ACTIVE_TASKS_MAX_ROWS: usize = 4;
+
+/// One live entry in the active tasks tray above the composer: a running
+/// background job, a pending timer/cron, or a running subagent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveTaskRow {
+    /// Local wall-clock timestamp (`HH:MM:SS`), when known.
+    pub timestamp: Option<String>,
+    /// Concise task label (command, timer description, or subagent title).
+    pub label: String,
+    /// Live state + timing tail (e.g. `running · 2m 15s`, `scheduled · in 42s`).
+    pub status: String,
+    /// Render the indicator dot and status in warning tone (e.g. stalled).
+    pub warning: bool,
+}
+
+/// Format an epoch millisecond timestamp as local `HH:MM:SS`.
+pub fn clock_hms(ms: u64) -> Option<String> {
+    let dt = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms as i64)?;
+    Some(
+        dt.with_timezone(&chrono::Local)
+            .format("%H:%M:%S")
+            .to_string(),
+    )
+}
+
+/// Rows the active tasks tray above the composer needs. An empty tray reserves
+/// nothing, so an idle screen stays identical to before.
+pub fn active_tasks_rows(tasks: &[ActiveTaskRow]) -> usize {
+    if tasks.is_empty() {
+        return 0;
+    }
+    tasks.len().min(ACTIVE_TASKS_MAX_ROWS) + usize::from(tasks.len() > ACTIVE_TASKS_MAX_ROWS)
+}
+
+/// Render live background jobs, timers, and running subagents directly above
+/// the composer so ongoing work is visible at a glance without shifting the
+/// bottom-anchored input box.
+fn render_active_tasks(
+    frame: &mut Frame,
+    area: Rect,
+    tasks: &[ActiveTaskRow],
+    lang: Lang,
+    theme: &Theme,
+) {
+    if area.height == 0 || tasks.is_empty() {
+        return;
+    }
+    let palette = theme.palette;
+    let visible = tasks.len().min(ACTIVE_TASKS_MAX_ROWS);
+    let hidden = tasks.len().saturating_sub(visible);
+    let mut lines = Vec::with_capacity(visible + usize::from(hidden > 0));
+    let total_width = area.width.saturating_sub(2) as usize;
+    for task in tasks.iter().take(visible) {
+        let dot_color = match task.warning {
+            true => palette.error,
+            false => palette.warning,
+        };
+        let status_color = match task.warning {
+            true => palette.error,
+            false => palette.warning,
+        };
+        let stamp = task
+            .timestamp
+            .as_deref()
+            .map(|ts| format!("[{ts}] "))
+            .unwrap_or_default();
+        let prefix_w = 2 + UnicodeWidthStr::width(stamp.as_str()); // "• " + stamp
+        let status_part = format!(" {}", task.status);
+        let status_w = UnicodeWidthStr::width(status_part.as_str());
+        let label_room = total_width.saturating_sub(prefix_w + status_w).max(8);
+        let mut spans = vec![Span::styled("• ", Style::new().fg(dot_color))];
+        if !stamp.is_empty() {
+            spans.push(Span::styled(stamp, Style::new().fg(palette.text_muted)));
+        }
+        spans.push(Span::styled(
+            fit(&task.label, label_room),
+            Style::new().fg(palette.primary),
+        ));
+        spans.push(Span::styled(status_part, Style::new().fg(status_color)));
+        lines.push(Line::from(spans));
+    }
+    if hidden > 0 {
+        lines.push(Line::from(Span::styled(
+            format!("  {}", lang.tf("tasks.more", &[&hidden.to_string()])),
+            Style::new().fg(palette.text_muted),
+        )));
+    }
     frame.render_widget(
         Paragraph::new(lines)
             .style(Style::new().bg(palette.background))
@@ -13261,5 +13397,57 @@ mod title_branch_tests {
         for dir in [&checkout, &workspace, &git_dir, &plain] {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+}
+
+#[cfg(test)]
+mod active_tasks_tests {
+    use super::{
+        active_tasks_rows, render_active_tasks, ActiveTaskRow, Lang, Theme, ACTIVE_TASKS_MAX_ROWS,
+    };
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    #[test]
+    fn active_tasks_tray_renders_rows_and_caps_overflow() {
+        assert_eq!(active_tasks_rows(&[]), 0);
+        let tasks = (0..6)
+            .map(|i| ActiveTaskRow {
+                timestamp: Some(format!("14:15:0{i}")),
+                label: format!("gh pr checks 170{i} --watch"),
+                status: "running · 1m 20s".into(),
+                warning: false,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(active_tasks_rows(&tasks[..2]), 2);
+        assert_eq!(active_tasks_rows(&tasks), ACTIVE_TASKS_MAX_ROWS + 1);
+
+        let backend = TestBackend::new(80, 6);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let theme = Theme {
+            name: crate::theme::DEFAULT_THEME.to_string(),
+            palette: crate::theme::builtin(
+                crate::theme::DEFAULT_THEME,
+                crate::theme::ThemeMode::Dark,
+            )
+            .unwrap(),
+        };
+        terminal
+            .draw(|frame| {
+                render_active_tasks(frame, frame.area(), &tasks, Lang::En, &theme);
+            })
+            .unwrap();
+        let rendered = (0..6)
+            .map(|y| {
+                (0..80)
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("[14:15:00]"), "{rendered}");
+        assert!(rendered.contains("gh pr checks 1700 --watch"), "{rendered}");
+        assert!(rendered.contains("running · 1m 20s"), "{rendered}");
+        assert!(rendered.contains("+2 more tasks"), "{rendered}");
     }
 }

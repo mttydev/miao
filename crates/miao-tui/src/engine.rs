@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use crate::dialogs::{AccountInfo, ModelInfo};
-use crate::event::{AppEvent, Bus, JobRow, SubagentRow, SubagentTool};
+use crate::event::{AppEvent, Bus, JobRow, ScheduleRow, SubagentRow, SubagentTool};
 
 use crate::platform::attention;
 use crate::session::{
@@ -222,6 +222,11 @@ pub enum Request {
     },
     /// The Session's scheduled wakeups and cron jobs.
     Schedule {
+        session_id: String,
+    },
+    /// The Session's active wakeups and cron jobs, for the active tasks tray
+    /// rather than the schedule panel.
+    ScheduleStatus {
         session_id: String,
     },
     /// Cancel one scheduled wakeup or cron, named `kind:id`.
@@ -598,6 +603,14 @@ impl Handle {
     /// List this Session's scheduled wakeups and cron jobs.
     pub fn schedule(&self, session_id: &str) {
         let _ = self.tx.send(Request::Schedule {
+            session_id: session_id.into(),
+        });
+    }
+
+    /// Re-read the open Session's scheduled wakeups and cron jobs for the
+    /// active tasks tray without opening the schedule dialog.
+    pub fn schedule_status(&self, session_id: &str) {
+        let _ = self.tx.send(Request::ScheduleStatus {
             session_id: session_id.into(),
         });
     }
@@ -1837,6 +1850,9 @@ async fn run(
                 Request::Schedule { session_id } => {
                     refresh_schedule(client, &bus, &session_id).await
                 }
+                Request::ScheduleStatus { session_id } => {
+                    refresh_schedule_status(client, &bus, &session_id).await
+                }
                 Request::CancelSchedule {
                     session_id,
                     kind,
@@ -2734,6 +2750,118 @@ async fn refresh_schedule(client: &EngineClient, bus: &Bus, session_id: &str) {
         }
     };
     bus.send(AppEvent::Schedule(schedule_rows(&wakeups, &crons)));
+}
+
+/// Ask the engine for the Session's active wakeups and cron jobs and hand them
+/// to the active tasks tray. Quiet on failure, matching `refresh_job_status`.
+async fn refresh_schedule_status(client: &EngineClient, bus: &Bus, session_id: &str) {
+    let wakeups = client
+        .request("wakeups", json!({ "session_id": session_id }))
+        .await;
+    let crons = client
+        .request("crons", json!({ "session_id": session_id }))
+        .await;
+    let rows = match (wakeups, crons) {
+        (Ok(wakeups), Ok(crons)) => Some(parse_schedule_status(&wakeups, &crons)),
+        _ => None,
+    };
+    bus.send(AppEvent::ScheduleStatus(rows));
+}
+
+/// Active wakeups and cron jobs for the tray below the composer. Only rows
+/// still waiting to fire are kept; terminal rows belong to history, not live
+/// tasks.
+fn parse_schedule_status(wakeups: &Value, crons: &Value) -> Vec<ScheduleRow> {
+    let mut rows = Vec::new();
+    for row in wakeups.as_array().into_iter().flatten() {
+        let Some(id) = row.get("timer_id").and_then(Value::as_str) else {
+            continue;
+        };
+        let state = row
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("scheduled");
+        if !matches!(state, "scheduled" | "pending") {
+            continue;
+        }
+        let due_at_ms = row.get("due_at_ms").and_then(Value::as_u64);
+        let delay_secs = row
+            .get("input")
+            .and_then(|input| input.get("delaySeconds"))
+            .and_then(Value::as_u64);
+        let created_at_ms = due_at_ms
+            .zip(delay_secs)
+            .and_then(|(due, secs)| due.checked_sub(secs.saturating_mul(1000)));
+        let prompt = row
+            .get("input")
+            .and_then(|input| input.get("prompt"))
+            .and_then(Value::as_str)
+            .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|text| !text.is_empty());
+        let base = match delay_secs {
+            Some(secs) if secs > 0 => {
+                format!(
+                    "{} timer",
+                    crate::pane::duration_ms(secs.saturating_mul(1000))
+                )
+            }
+            _ => format!("timer {id}"),
+        };
+        let label = match prompt {
+            Some(prompt) => format!("{base} · {prompt}"),
+            None => base,
+        };
+        rows.push(ScheduleRow {
+            id: id.to_string(),
+            kind: "wakeup".into(),
+            state: state.to_string(),
+            label,
+            created_at_ms,
+            due_at_ms,
+        });
+    }
+    for row in crons.as_array().into_iter().flatten() {
+        let Some(id) = row.get("cron_id").and_then(Value::as_str) else {
+            continue;
+        };
+        let state = row
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("scheduled");
+        if !matches!(state, "scheduled" | "pending") {
+            continue;
+        }
+        let expression = row
+            .get("cron")
+            .or_else(|| row.get("input").and_then(|input| input.get("cron")))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let prompt = row
+            .get("input")
+            .and_then(|input| input.get("prompt"))
+            .and_then(Value::as_str)
+            .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|text| !text.is_empty());
+        let base = if expression.is_empty() {
+            format!("cron {id}")
+        } else {
+            format!("cron {expression}")
+        };
+        let label = match prompt {
+            Some(prompt) => format!("{base} · {prompt}"),
+            None => base,
+        };
+        rows.push(ScheduleRow {
+            id: id.to_string(),
+            kind: "cron".into(),
+            state: state.to_string(),
+            label,
+            created_at_ms: None,
+            due_at_ms: row.get("next_occurrence_ms").and_then(Value::as_u64),
+        });
+    }
+    rows
 }
 
 /// The schedule panel's rows: `kind:id`, the line that names the row, and the
@@ -3640,5 +3768,46 @@ mod storage_held_tests {
         assert!(!storage_held(
             "cannot start the engine: invalid default model route"
         ));
+    }
+
+    #[test]
+    fn parse_schedule_status_keeps_active_timers_and_crons_only() {
+        let wakeups = serde_json::json!([
+            {
+                "timer_id": "t1",
+                "state": "scheduled",
+                "due_at_ms": 1_700_000_090_000u64,
+                "input": { "delaySeconds": 90, "prompt": "check build" }
+            },
+            {
+                "timer_id": "t2",
+                "state": "fired",
+                "due_at_ms": 1_700_000_000_000u64,
+                "input": { "delaySeconds": 30, "prompt": "done" }
+            }
+        ]);
+        let crons = serde_json::json!([
+            {
+                "cron_id": "c1",
+                "state": "scheduled",
+                "cron": "*/5 * * * *",
+                "next_occurrence_ms": 1_700_000_300_000u64,
+                "input": { "prompt": "poll ci" }
+            },
+            {
+                "cron_id": "c2",
+                "state": "cancelled",
+                "cron": "0 * * * *"
+            }
+        ]);
+        let rows = super::parse_schedule_status(&wakeups, &crons);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].kind, "wakeup");
+        assert_eq!(rows[0].created_at_ms, Some(1_700_000_000_000));
+        assert!(rows[0].label.contains("1m 30s timer"), "{}", rows[0].label);
+        assert!(rows[0].label.contains("check build"), "{}", rows[0].label);
+        assert_eq!(rows[1].kind, "cron");
+        assert!(rows[1].label.contains("*/5 * * * *"), "{}", rows[1].label);
+        assert!(rows[1].label.contains("poll ci"), "{}", rows[1].label);
     }
 }

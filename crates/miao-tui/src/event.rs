@@ -80,6 +80,22 @@ pub struct SubagentRow {
     pub tools: Vec<SubagentTool>,
 }
 
+/// One scheduled wakeup or cron job of the open Session, as the active tasks
+/// tray renders it below the composer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScheduleRow {
+    pub id: String,
+    /// `"wakeup"` or `"cron"`.
+    pub kind: String,
+    pub state: String,
+    /// Concise description: e.g. `"1m 30s timer"` or cron expression + prompt.
+    pub label: String,
+    /// When the schedule was created, if derivable from the engine payload.
+    pub created_at_ms: Option<u64>,
+    /// Next firing time in epoch milliseconds, if pending.
+    pub due_at_ms: Option<u64>,
+}
+
 #[derive(Debug)]
 pub enum AppEvent {
     Key(KeyEvent),
@@ -204,6 +220,9 @@ pub enum AppEvent {
     /// The Session's scheduled wakeups and cron jobs, as
     /// `(kind:id, label, detail)` newest first.
     Schedule(Vec<(String, String, String)>),
+    /// The open Session's scheduled wakeups and cron jobs, re-read quietly for
+    /// the active tasks tray below the composer. `None` is a read that failed.
+    ScheduleStatus(Option<Vec<ScheduleRow>>),
     /// One background job's detail, for the row the operator selected.
     /// The open Session moved to another workspace.
     SessionMoved,
