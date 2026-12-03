@@ -194,6 +194,24 @@ fn transport_reason(error: &reqwest::Error) -> String {
         _ => kind.to_string(),
     }
 }
+
+/// Separate short retry cap for pre-connection network-unreachable failures
+/// (DNS resolution failure, no route to host, connection refused, offline).
+/// Survives brief VPN/Wi-Fi flaps without burning the full turn retry window.
+const MAX_UNREACHABLE_RETRIES: u32 = 3;
+
+pub(crate) fn is_network_unreachable(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    lower.contains("dns error")
+        || lower.contains("failed to lookup address")
+        || lower.contains("network is unreachable")
+        || lower.contains("no route to host")
+        || lower.contains("host is down")
+        || lower.contains("connection refused")
+        || lower.contains("enetunreach")
+        || lower.contains("ehostunreach")
+        || lower.contains("econnrefused")
+}
 /// Unavailable arguments remain explicit null in history; raw malformed JSON
 /// is not retained in a completed local call or its error result.
 pub(crate) fn decode_tool_call(
@@ -1528,6 +1546,7 @@ pub(crate) async fn request_with_retry(
     // other decision below is bounded by the turn's retry window, so the
     // attempt cap is only a runaway guard that the window normally wins.
     let mut self_healed = false;
+    let mut unreachable_attempts = 0u32;
     for attempt in 0..scope.requests {
         if scope.budget.expired() || !scope.budget.take(scope.cap) {
             return Err(scope.budget.spent());
@@ -1682,6 +1701,14 @@ pub(crate) async fn request_with_retry(
                 continue;
             }
             return Err(error);
+        }
+        if let ProviderError::Transport(ref msg) = error {
+            if is_network_unreachable(msg) {
+                unreachable_attempts += 1;
+                if unreachable_attempts > MAX_UNREACHABLE_RETRIES {
+                    return Err(error);
+                }
+            }
         }
         if scope.budget.expired()
             || attempt + 1 >= scope.requests
@@ -3327,6 +3354,24 @@ mod stop_reason_tests {
         let reply = parsed(Some("model_context_window_exceeded"), false).expect("a complete reply");
         assert!(!reply.needs_tools);
         assert_eq!(reply.content[0]["text"], "hello");
+    }
+
+    #[test]
+    fn network_unreachable_classification_distinguishes_offline_from_transient() {
+        assert!(is_network_unreachable(
+            "connect failed: dns error: failed to lookup address"
+        ));
+        assert!(is_network_unreachable(
+            "connect failed: Network is unreachable (os error 101)"
+        ));
+        assert!(is_network_unreachable(
+            "connect failed: Connection refused (os error 61)"
+        ));
+        assert!(is_network_unreachable("connect failed: No route to host"));
+        assert!(!is_network_unreachable("timed out"));
+        assert!(!is_network_unreachable(
+            "body failed: connection reset by peer"
+        ));
     }
 
     /// A call the reason would have authorised is the one case an unknown value
