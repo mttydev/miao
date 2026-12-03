@@ -255,7 +255,7 @@ impl State {
         {
             return Err(invalid());
         }
-        Ok(Reply {
+        let reply = Reply {
             content: Value::Array(
                 self.blocks
                     .into_values()
@@ -264,7 +264,14 @@ impl State {
             ),
             usage: crate::usage::bedrock(&self.usage.unwrap_or_else(|| json!({}))),
             needs_tools,
-        })
+        };
+        if self.stop.as_deref() == Some("max_tokens") {
+            return Err(ProviderError::ContinuableTransport {
+                partial: reply,
+                unexecuted_calls: 0,
+            });
+        }
+        Ok(reply)
     }
 }
 fn invalid() -> ProviderError {

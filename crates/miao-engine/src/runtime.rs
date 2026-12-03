@@ -7411,6 +7411,9 @@ command: None,
                         .is_none_or(|text| text.trim().is_empty())
             })
         });
+        if reply.needs_tools || !reply_text_empty {
+            empty_completions = 0;
+        }
         if !reply.needs_tools
             && !text_only
             && promoted.is_empty()
