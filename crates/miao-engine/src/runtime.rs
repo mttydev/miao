@@ -10617,8 +10617,9 @@ async fn start_monitor(
     let description = input.description.clone();
     let output_description = description.clone();
     let mut jobs = inner.jobs.lock().await;
-    if jobs.len() >= 32 {
-        return Err(ToolError::InvalidInput);
+    let session_running = jobs.values().filter(|job| job.session == session).count();
+    if let Err(reason) = crate::jobs::check_running_quota(jobs.len(), session_running) {
+        return Ok(json!({"error": reason, "quota_exceeded": true}));
     }
     let admission = inner
         .store
@@ -11026,8 +11027,9 @@ async fn start_background(
         return Err(ToolError::Interrupted);
     }
     let mut jobs = inner.jobs.lock().await;
-    if jobs.len() >= 32 {
-        return Err(ToolError::InvalidInput);
+    let session_running = jobs.values().filter(|job| job.session == session).count();
+    if let Err(reason) = crate::jobs::check_running_quota(jobs.len(), session_running) {
+        return Ok(json!({"error": reason, "quota_exceeded": true}));
     }
     let admission = inner
         .store

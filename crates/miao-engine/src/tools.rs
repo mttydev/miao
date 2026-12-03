@@ -311,6 +311,7 @@ pub struct Tools {
     lsp_diagnostics: bool,
     codegraph: bool,
     compact_disclosure: bool,
+    disclosure_escalation: Arc<std::sync::Mutex<crate::tool_catalog::EscalationTracker>>,
     mcp_disclosure: crate::mcp::Disclosure,
     mcp_disclosure_allowlist: std::collections::BTreeSet<String>,
 }
@@ -433,6 +434,9 @@ impl Tools {
             lsp_diagnostics: true,
             codegraph: false,
             compact_disclosure: false,
+            disclosure_escalation: Arc::new(std::sync::Mutex::new(
+                crate::tool_catalog::EscalationTracker::default(),
+            )),
             mcp_disclosure: crate::mcp::Disclosure::default(),
             mcp_disclosure_allowlist: std::collections::BTreeSet::new(),
             product_tools: Arc::new(StdRwLock::new(Vec::new())),
@@ -2623,8 +2627,16 @@ impl Tools {
                 .into_iter()
                 .map(|tool| tool.name)
                 .collect();
+            let mut tracker = self
+                .disclosure_escalation
+                .lock()
+                .unwrap_or_else(|held| held.into_inner());
             return Ok(
-                crate::tool_catalog::Search::parse(prepared.input)?.run_with_native(tools, &native)
+                crate::tool_catalog::Search::parse(prepared.input)?.run_with_escalation(
+                    tools,
+                    &native,
+                    &mut tracker,
+                ),
             );
         }
         if prepared.access() == Access::Execute {
