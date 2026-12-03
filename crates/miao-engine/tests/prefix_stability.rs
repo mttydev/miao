@@ -54,13 +54,9 @@ fn first_byte_diff(left: &str, right: &str) -> Option<(usize, String, String)> {
     let lb = left.as_bytes();
     let rb = right.as_bytes();
     let min_len = lb.len().min(rb.len());
-    let offset = (0..min_len).find(|&i| lb[i] != rb[i]).or_else(|| {
-        if lb.len() != rb.len() {
-            Some(min_len)
-        } else {
-            None
-        }
-    })?;
+    let offset = (0..min_len)
+        .find(|&i| lb[i] != rb[i])
+        .or((lb.len() != rb.len()).then_some(min_len))?;
     let start = offset.saturating_sub(24);
     let l_end = (offset + 40).min(lb.len());
     let r_end = (offset + 40).min(rb.len());
