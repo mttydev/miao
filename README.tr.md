@@ -1,4 +1,10 @@
 <p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/mark-dark.png?v=20261203">
+    <img src="docs/images/mark.png?v=20261203" alt="miao" width="72">
+  </picture>
+</p>
+<p align="center">
   <strong>miao</strong>
 </p>
 <p align="center">Kendi modelleriniz. Kendi iş akışınız. Daha az boşa harcanan bağlam.</p>
@@ -19,17 +25,17 @@ miao, modelin etrafındaki mühendisliğe odaklanır: **bağlam verimliliği, ka
 
 ## Çalışırken görün
 
-![Güncel miao terminal arayüzü: satır içi düzenleme diff'i, yanıt ve bağlam telemetrisi](docs/images/miao.png?v=20261004)
+![Güncel miao terminal arayüzü: satır içi düzenleme diff'i, yanıt ve bağlam telemetrisi](docs/images/miao.png?v=20261203)
 
-Aşağıdaki terminal ve tarayıcı ekran görüntüleri, bir model isteği olmadan gerçek uygulamaya aktarılan aynı **örnek oturumu** kullanır. 2026-10-04 tarihinde miao v0.1.0 ile yakalanmıştır; isteğe bağlı mini arayüz güncel v0.1.1 geliştirme derlemesindendir ve yerleşik demo modunu kullanır.
+Aşağıdaki terminal ve tarayıcı ekran görüntüleri [mtty.dev](https://mtty.dev/miao#screens) üzerinden senkronize edilmiştir (2026-12-03 güncellendi) ve model isteği olmadan gerçek uygulamaya aktarılan bir **örnek oturumu** kullanır.
 
 | Sağlayıcınızı seçin                                                                              | Tarayıcıda inceleyin                                                                                              |
 | ------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------- |
-| ![Sağlayıcı seçicide mevcut servislere göz atma](docs/images/miao-providers.gif?v=20261004) | ![Genişletilmiş bir kod diff'i ve taslak takip istemiyle tarayıcı çalışma alanı](docs/images/miao-web.png?v=20261004) |
+| ![Sağlayıcı seçicide mevcut servislere göz atma](docs/images/miao-providers.gif?v=20261203) | ![Genişletilmiş bir kod diff'i ve taslak takip istemiyle tarayıcı çalışma alanı](docs/images/miao-web.png?v=20261203) |
 
 | Kompakt etkileşimli mod · geliştirme önizlemesi                                                                  | Bir düzenlemeye izin vermeden önce inceleyin · geliştirme önizlemesi                                                                        |
 | --------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| ![Görev ilerlemesi, bir düzenleme diff'i ve çoktan seçmeli bir soru içeren mini demo](docs/images/miao-mini.gif?v=20261004) | ![Diff'i ve Allow once, Allow always ve Reject seçeneklerini gösteren mini düzenleme izni istemi](docs/images/miao-permission.png?v=20261004) |
+| ![Görev ilerlemesi, bir düzenleme diff'i ve çoktan seçmeli bir soru içeren mini demo](docs/images/miao-mini.gif?v=20261203) | ![Diff'i ve Allow once, Allow always ve Reject seçeneklerini gösteren mini düzenleme izni istemi](docs/images/miao-permission.png?v=20261203) |
 
 Daha fazla kısa, kontrol edilebilir demo: **[mtty.dev üzerinde miao](https://mtty.dev/miao#screens)**.
 
