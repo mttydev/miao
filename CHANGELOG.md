@@ -16,6 +16,26 @@ at `docs/releases/vX.Y.Z.md` and `docs/releases/vX.Y.Z.zh.md`; both are required
 
 ## [Unreleased]
 
+## [0.5.30] - 2026-12-03
+
+### Added
+- **engine**: add speculative background compaction off the critical path (#3526) (`ff3905a373`)
+- **engine**: support non-prefix parallel read waves and configurable pool concurrency (#3525) (`1ef40b9ba3`)
+- **engine**: graduate Code Mode composition tool for MCP and extension tools (#3528) (`3d4c4ada27`)
+- **engine**: add engine-level auto-effort selection and virtual model routing (#3529) (`4d1216be61`)
+- **engine**: wire lifecycle hooks with on_failure policy and stderr block reasons (#3523) (`2fdf7c6c41`)
+- **engine**: record per-turn critical-path timing breakdown (#3520) (`4de9827843`)
+- **tui**: add /fork and /edit-last commands for branching and prompt rewind (#3527) (`73b741899a`)
+- **tui**: add /copy and /whats-new release highlights commands (#3530) (`83a3a50b60`)
+
+### Fixed
+- **engine**: escalate repeated tool_search misses and enforce running-only job quota (#3522) (`e469c0c0e9`)
+- **engine**: cap network-unreachable retries, continue Bedrock max_tokens, and reset empty-completion streak (#3524) (`c24a7de961`)
+
+### Documentation & Tests
+- **docs**: sync latest miao brand marks and screenshots from mtty.dev (#3531) (`0400cafd6e`)
+- **engine**: add byte-diff prompt cache prefix-stability guard (#3521) (`e5401a1df2`)
+
 ## [0.5.29] - 2026-12-02
 
 ### Fixed
