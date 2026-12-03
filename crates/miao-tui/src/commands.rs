@@ -47,6 +47,8 @@ pub enum Builtin {
     Stash,
     StashDraft,
     Timeline,
+    Fork,
+    EditLast,
     Undo,
     UndoFiles,
     Redo,
@@ -72,7 +74,7 @@ pub enum Builtin {
 }
 
 impl Builtin {
-    pub const ALL: [Builtin; 35] = [
+    pub const ALL: [Builtin; 37] = [
         Builtin::Models,
         Builtin::Permissions,
         Builtin::Sandbox,
@@ -96,6 +98,8 @@ impl Builtin {
         Builtin::Stash,
         Builtin::StashDraft,
         Builtin::Timeline,
+        Builtin::Fork,
+        Builtin::EditLast,
         Builtin::Undo,
         Builtin::UndoFiles,
         Builtin::Redo,
@@ -136,6 +140,8 @@ impl Builtin {
             Builtin::Stash => "stash",
             Builtin::StashDraft => "stash-draft",
             Builtin::Timeline => "timeline",
+            Builtin::Fork => "fork",
+            Builtin::EditLast => "edit-last",
             Builtin::Undo => "undo",
             Builtin::UndoFiles => "undo-files",
             Builtin::Redo => "redo",
@@ -167,6 +173,8 @@ impl Builtin {
             Builtin::Status => &["cost"],
             Builtin::Accounts => &["login", "logout"],
             Builtin::Lang => &["language"],
+            Builtin::Fork => &["branch"],
+            Builtin::EditLast => &["rewind"],
             _ => &[],
         }
     }
@@ -196,6 +204,8 @@ impl Builtin {
             Builtin::Stash => "Restore a stashed prompt",
             Builtin::StashDraft => "Stash the current prompt",
             Builtin::Timeline => "Rewind to an earlier message",
+            Builtin::Fork => "Fork this session into an independent branch",
+            Builtin::EditLast => "Recall the last user message into the composer and rewind",
             Builtin::Undo => "Undo the last turn",
             Builtin::UndoFiles => "Restore the files the last turn changed, keep the transcript",
             Builtin::Redo => "Restore the last undone turn",
@@ -249,6 +259,8 @@ impl Builtin {
             Builtin::Stash => Some(Action::Stash),
             Builtin::StashDraft => Some(Action::StashDraft),
             Builtin::Timeline => None,
+            Builtin::Fork => None,
+            Builtin::EditLast => None,
             Builtin::Undo => None,
             Builtin::UndoFiles => None,
             Builtin::Redo => None,
