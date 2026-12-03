@@ -62,6 +62,8 @@ pub enum Builtin {
     /// clipboard then sends the app nothing, so the stroke must stay
     /// reachable by name.
     Paste,
+    Copy,
+    Highlights,
     Help,
     /// Switch or inspect the chrome language.
     Lang,
@@ -74,7 +76,7 @@ pub enum Builtin {
 }
 
 impl Builtin {
-    pub const ALL: [Builtin; 37] = [
+    pub const ALL: [Builtin; 39] = [
         Builtin::Models,
         Builtin::Permissions,
         Builtin::Sandbox,
@@ -109,6 +111,8 @@ impl Builtin {
         Builtin::TerminalTitle,
         Builtin::Recall,
         Builtin::Paste,
+        Builtin::Copy,
+        Builtin::Highlights,
         Builtin::Help,
         Builtin::Lang,
         Builtin::Quit,
@@ -151,6 +155,8 @@ impl Builtin {
             Builtin::TerminalTitle => "terminal-title",
             Builtin::Recall => "recall",
             Builtin::Paste => "paste",
+            Builtin::Copy => "copy",
+            Builtin::Highlights => "whats-new",
             Builtin::Help => "help",
             Builtin::Lang => "lang",
             Builtin::Quit => "quit",
@@ -175,6 +181,7 @@ impl Builtin {
             Builtin::Lang => &["language"],
             Builtin::Fork => &["branch"],
             Builtin::EditLast => &["rewind"],
+            Builtin::Highlights => &["highlights", "release-notes"],
             _ => &[],
         }
     }
@@ -215,6 +222,8 @@ impl Builtin {
             Builtin::TerminalTitle => "Toggle terminal title",
             Builtin::Recall => "Restore an archived tool output by handle",
             Builtin::Paste => "Paste the clipboard (image or text)",
+            Builtin::Copy => "Copy the last assistant response to clipboard",
+            Builtin::Highlights => "Show release highlights for this version",
             Builtin::Help => "Keys and commands",
             Builtin::Lang => "Switch the interface language",
             Builtin::Quit => "Quit miao",
@@ -273,6 +282,8 @@ impl Builtin {
             Builtin::Recall => None,
             // Pasting is asked for by name: /paste, no chord.
             Builtin::Paste => None,
+            Builtin::Copy => Some(Action::CopyMessage),
+            Builtin::Highlights => None,
             Builtin::Help => Some(Action::Help),
             Builtin::Lang => None,
             Builtin::Quit => Some(Action::AppExit),

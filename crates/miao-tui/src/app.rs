@@ -2670,6 +2670,13 @@ impl App {
             Builtin::Init => self.write_agents_md(),
             Builtin::Mcp => self.open_mcp(),
             Builtin::Paste => self.read_clipboard(true),
+            Builtin::Copy => self.copy_last_response(),
+            Builtin::Highlights => {
+                let version = env!("CARGO_PKG_VERSION");
+                self.notice(&format!(
+                    "miao v{version} · see https://github.com/mttydev/miao/releases/tag/v{version}"
+                ));
+            }
             Builtin::Quit => self.quit = true,
         }
     }
