@@ -4557,6 +4557,7 @@ async fn execute(
     // that history.
     let mut request_cap: Option<(u64, u64)> = inner.store.latest_trim_bound(session).await?;
     loop {
+        let assembly_started = std::time::Instant::now();
         if cancel.is_cancelled() {
             return Ok(());
         }
@@ -5266,6 +5267,7 @@ async fn execute(
         let mut ttft_ms: Option<u64> = None;
         // When this provider step began, so the settle row carries how long it
         // took rather than when it happened.
+        let assembly_ms = assembly_started.elapsed().as_millis() as u64;
         let step_started = std::time::Instant::now();
         let mut attempts = 0;
         let mut refusal_replays = 0;
@@ -5796,14 +5798,11 @@ command: None,
         // The billed step's wall time rides the timing side table. It is a
         // duration, not a wall-clock stamp: the status dialog renders it as
         // seconds, and an epoch value read as a duration is off by decades.
+        let inference_ms = step_started.elapsed().as_millis() as u64;
+        let stream_ms = ttft_ms.map(|ttft| inference_ms.saturating_sub(ttft));
         let _ = inner
             .store
-            .record_turn_time(
-                session,
-                run,
-                step as u64,
-                step_started.elapsed().as_millis() as u64,
-            )
+            .record_turn_time(session, run, step as u64, inference_ms)
             .await;
         if let Some(ttft_ms) = ttft_ms {
             let _ = inner
@@ -5870,6 +5869,9 @@ command: None,
             input_corrections += 1;
         }
         let mut tools_started: Option<std::time::Instant> = None;
+        let mut approval_ms = 0u64;
+        let mut hook_ms = 0u64;
+        let mut step_tool_ms: Option<u64> = None;
         if reply.needs_tools && !text_only {
             tools_started = Some(std::time::Instant::now());
             let mut reads = execute_read_batch(
@@ -6059,6 +6061,7 @@ command: None,
                             true,
                         ),
                         Ok(prepared) => {
+                            let auth_started = std::time::Instant::now();
                             let allowed = authorize(
                                 inner,
                                 session,
@@ -6075,68 +6078,74 @@ command: None,
                                 },
                             )
                             .await?;
+                            approval_ms = approval_ms
+                                .saturating_add(auth_started.elapsed().as_millis() as u64);
                             if cancel.is_cancelled() {
                                 return Ok(());
                             }
                             if !allowed {
                                 (json!({"error":"permission denied"}), true)
-                            } else if let Some(blocked) = run_hooks(
-                                inner,
-                                session,
-                                crate::events::Lifecycle::PreToolUse,
-                                effective_name,
-                                cancel.child_token(),
-                            )
-                            .await?
-                            {
-                                (json!({"error":blocked}), true)
                             } else {
-                                inner
-                                    .store
-                                    .mark_dispatched_fenced(session, run, id, lease)
-                                    .await?;
-                                verification_scope.observe(&prepared);
-                                // Snapshot the same normalized resources that passed
-                                // workspace containment and permission checks. Raw
-                                // tool input may contain an absolute path.
-                                let touched = match name {
-                                    "write_file" | "edit_file" => {
-                                        vec![prepared.resource().to_owned()]
-                                    }
-                                    "apply_patch" => prepared.targets().to_vec(),
-                                    _ => Vec::new(),
-                                };
-                                let prepared_external =
-                                    prepared.access() == crate::permission::Access::External;
-                                let replayed = if let Some(replay) = &inner.tool_replay {
-                                    Some(
-                                        replay
-                                            .take(
-                                                session,
-                                                name,
-                                                if name == "tool_call" {
-                                                    &block["input"]
-                                                } else {
-                                                    prepared.input()
-                                                },
-                                            )
-                                            .await?,
-                                    )
+                                let hook_started = std::time::Instant::now();
+                                let pre_hook = run_hooks(
+                                    inner,
+                                    session,
+                                    crate::events::Lifecycle::PreToolUse,
+                                    effective_name,
+                                    cancel.child_token(),
+                                )
+                                .await?;
+                                hook_ms = hook_ms
+                                    .saturating_add(hook_started.elapsed().as_millis() as u64);
+                                if let Some(blocked) = pre_hook {
+                                    (json!({"error":blocked}), true)
                                 } else {
-                                    None
-                                };
-                                let (executed, replay_error) = if let Some((output, is_error)) =
-                                    replayed
-                                {
-                                    replayed_call = true;
-                                    (Ok(output), Some(is_error))
-                                } else {
-                                    inner.progress.send(json!({
-                                        "session_id": session, "run_id": run, "step": step,
-                                        "kind": "tool.started", "tool": name,
-                                        "resource": prepared.resource(),
-                                    }));
-                                    (                                match name {
+                                    inner
+                                        .store
+                                        .mark_dispatched_fenced(session, run, id, lease)
+                                        .await?;
+                                    verification_scope.observe(&prepared);
+                                    // Snapshot the same normalized resources that passed
+                                    // workspace containment and permission checks. Raw
+                                    // tool input may contain an absolute path.
+                                    let touched = match name {
+                                        "write_file" | "edit_file" => {
+                                            vec![prepared.resource().to_owned()]
+                                        }
+                                        "apply_patch" => prepared.targets().to_vec(),
+                                        _ => Vec::new(),
+                                    };
+                                    let prepared_external =
+                                        prepared.access() == crate::permission::Access::External;
+                                    let replayed = if let Some(replay) = &inner.tool_replay {
+                                        Some(
+                                            replay
+                                                .take(
+                                                    session,
+                                                    name,
+                                                    if name == "tool_call" {
+                                                        &block["input"]
+                                                    } else {
+                                                        prepared.input()
+                                                    },
+                                                )
+                                                .await?,
+                                        )
+                                    } else {
+                                        None
+                                    };
+                                    let (executed, replay_error) = if let Some((output, is_error)) =
+                                        replayed
+                                    {
+                                        replayed_call = true;
+                                        (Ok(output), Some(is_error))
+                                    } else {
+                                        inner.progress.send(json!({
+                                            "session_id": session, "run_id": run, "step": step,
+                                            "kind": "tool.started", "tool": name,
+                                            "resource": prepared.resource(),
+                                        }));
+                                        (                                match name {
                                 "cron_create" => {
                                     start_cron(inner, session, run, id, &prepared).await?
                                 }
@@ -6440,11 +6449,11 @@ command: None,
                                         .await
                                 }
                             }, None)
-                                };
-                                match executed {
-                                    Ok(output) => {
-                                        let is_error = replay_error.unwrap_or(
-                                            (prepared_external && output["isError"] == true)
+                                    };
+                                    match executed {
+                                        Ok(output) => {
+                                            let is_error = replay_error.unwrap_or(
+                                                (prepared_external && output["isError"] == true)
                                                 || (name == "question"
                                                     && output["state"] != "answered")
                                                 // Native tools signal rejection through a
@@ -6454,19 +6463,20 @@ command: None,
                                                     && output
                                                         .get("error")
                                                         .is_some_and(Value::is_string)),
-                                        );
-                                        if !is_error {
-                                            for path in &touched {
-                                                inner
-                                                    .store
-                                                    .record_file_touch(session, path)
-                                                    .await?;
+                                            );
+                                            if !is_error {
+                                                for path in &touched {
+                                                    inner
+                                                        .store
+                                                        .record_file_touch(session, path)
+                                                        .await?;
+                                                }
                                             }
+                                            (output, is_error)
                                         }
-                                        (output, is_error)
+                                        Err(ToolError::Interrupted) => return Ok(()),
+                                        Err(error) => (json!({"error":error.to_string()}), true),
                                     }
-                                    Err(ToolError::Interrupted) => return Ok(()),
-                                    Err(error) => (json!({"error":error.to_string()}), true),
                                 }
                             }
                         }
@@ -6490,6 +6500,7 @@ command: None,
                         )
                         .await?;
                 }
+                let post_hook_started = std::time::Instant::now();
                 run_hooks(
                     inner,
                     session,
@@ -6498,6 +6509,7 @@ command: None,
                     cancel.child_token(),
                 )
                 .await?;
+                hook_ms = hook_ms.saturating_add(post_hook_started.elapsed().as_millis() as u64);
                 if polling_terminal {
                     continue;
                 }
@@ -6526,14 +6538,11 @@ command: None,
             }
         }
         if let Some(started) = tools_started {
+            let elapsed = started.elapsed().as_millis() as u64;
+            step_tool_ms = Some(elapsed);
             let _ = inner
                 .store
-                .record_tool_time(
-                    session,
-                    run,
-                    step as u64,
-                    started.elapsed().as_millis() as u64,
-                )
+                .record_tool_time(session, run, step as u64, elapsed)
                 .await;
         }
         // A moved product-tool reply (the worktree bridge) means the Session's
@@ -6681,6 +6690,7 @@ command: None,
         // switch only governs the automatic checkpoint.
         let compaction = requested.is_some()
             || inner.optimization(crate::optimization::Mechanism::AutoCompaction);
+        let mut compact_ms = 0u64;
         if let Some(limits) = limits.filter(|_| settled.is_some() && compaction) {
             let primary = Arc::clone(&provider);
             let bindings = inner.roles.lock().await.clone();
@@ -6830,6 +6840,7 @@ command: None,
             if requested.is_some() {
                 breaker.reset();
             }
+            let compact_started = std::time::Instant::now();
             let pre_compact_blocked = Box::pin(run_hooks(
                 inner,
                 session,
@@ -6867,6 +6878,7 @@ command: None,
                 .await
                 .unwrap_or(false)
             };
+            compact_ms = compact_started.elapsed().as_millis() as u64;
             if compacted {
                 breaker.committed();
                 let _ = Box::pin(run_hooks(
@@ -6907,6 +6919,23 @@ command: None,
                     .await;
             }
         }
+        Box::pin(record_step_timing(
+            inner,
+            session,
+            run,
+            step as u64,
+            crate::store::TimingPhases {
+                assembly_ms: Some(assembly_ms),
+                stream_ms,
+                approval_ms: Some(approval_ms),
+                hook_ms: Some(hook_ms),
+                compact_ms: Some(compact_ms),
+            },
+            ttft_ms,
+            inference_ms,
+            step_tool_ms,
+        ))
+        .await;
         let mut promoted = inner
             .store
             .promote_fenced(session, !reply.needs_tools, lease)
@@ -9001,6 +9030,38 @@ async fn ask_question(
         }
         tokio::select! {_=cancel.cancelled()=>return Ok(None),_=tokio::time::sleep(std::time::Duration::from_millis(25))=>{}}
     }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+async fn record_step_timing(
+    inner: &Inner,
+    session: &str,
+    run: &str,
+    step: u64,
+    phases: crate::store::TimingPhases,
+    ttft_ms: Option<u64>,
+    turn_ms: u64,
+    tool_ms: Option<u64>,
+) {
+    let _ = inner
+        .store
+        .record_timing_phases(session, run, step, phases)
+        .await;
+    inner.progress.send(json!({
+        "session_id": session,
+        "run_id": run,
+        "step": step,
+        "kind": "turn.timing",
+        "assembly_ms": phases.assembly_ms,
+        "ttft_ms": ttft_ms,
+        "stream_ms": phases.stream_ms,
+        "turn_ms": turn_ms,
+        "tool_ms": tool_ms,
+        "approval_ms": phases.approval_ms,
+        "hook_ms": phases.hook_ms,
+        "compact_ms": phases.compact_ms,
+    }));
 }
 
 async fn run_hooks(

@@ -27,6 +27,16 @@ pub(crate) const APPLICATION_ID: u32 = 0x4d494145;
 // the combined phases the default already names).
 pub const SCHEMA_VERSION: u32 = 28;
 
+/// Critical-path sub-phase durations for one settled step, in milliseconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TimingPhases {
+    pub assembly_ms: Option<u64>,
+    pub stream_ms: Option<u64>,
+    pub approval_ms: Option<u64>,
+    pub hook_ms: Option<u64>,
+    pub compact_ms: Option<u64>,
+}
+
 /// How long a second engine waits for whoever holds the migration lock before
 /// giving up. The host times an engine request out at 60 s, so a wait that long
 /// only reports a timeout with no hint about the cause; this leaves room for a
@@ -518,6 +528,25 @@ impl Store {
                     [],|r|r.get(0))?;
                 if !has_tool_ms {
                     conn.execute("ALTER TABLE engine_timing ADD COLUMN tool_ms INTEGER", [])?;
+                }
+                for column in [
+                    "assembly_ms",
+                    "stream_ms",
+                    "approval_ms",
+                    "hook_ms",
+                    "compact_ms",
+                ] {
+                    let has_phase: bool = conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('engine_timing') WHERE name=?1)",
+                        [column],
+                        |r| r.get(0),
+                    )?;
+                    if !has_phase {
+                        conn.execute(
+                            &format!("ALTER TABLE engine_timing ADD COLUMN {column} INTEGER"),
+                            [],
+                        )?;
+                    }
                 }
                 let has_checkpoint:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('engine_message') WHERE name='checkpoint')",[],|r|r.get(0))?;
                 if !has_checkpoint {
@@ -5390,6 +5419,49 @@ impl Store {
         .await
     }
 
+    /// Critical-path sub-phase durations for one step, recorded in the
+    /// `engine_timing` side table alongside TTFT, turn and tool durations so
+    /// replayed event payloads stay free of wall-clock stamps.
+    pub async fn record_timing_phases(
+        &self,
+        session: &str,
+        run: &str,
+        step: u64,
+        phases: TimingPhases,
+    ) -> Result<(), Error> {
+        let cache_key = session.to_owned();
+        let (session, run) = (session.to_owned(), run.to_owned());
+        self.call(move |conn| {
+            conn.execute(
+                "INSERT INTO engine_timing(session_id,run_id,step,ttft_ms,assembly_ms,stream_ms,approval_ms,hook_ms,compact_ms)
+                 VALUES(?1,?2,?3,0,?4,?5,?6,?7,?8)
+                 ON CONFLICT(session_id,run_id,step) DO UPDATE SET
+                   assembly_ms=COALESCE(excluded.assembly_ms,engine_timing.assembly_ms),
+                   stream_ms=COALESCE(excluded.stream_ms,engine_timing.stream_ms),
+                   approval_ms=COALESCE(excluded.approval_ms,engine_timing.approval_ms),
+                   hook_ms=COALESCE(excluded.hook_ms,engine_timing.hook_ms),
+                   compact_ms=COALESCE(excluded.compact_ms,engine_timing.compact_ms)",
+                params![
+                    session,
+                    run,
+                    step,
+                    phases.assembly_ms,
+                    phases.stream_ms,
+                    phases.approval_ms,
+                    phases.hook_ms,
+                    phases.compact_ms,
+                ],
+            )?;
+            Ok(())
+        })
+        .await?;
+        self.usage_cache
+            .lock()
+            .expect("usage cache lock")
+            .remove(&cache_key);
+        Ok(())
+    }
+
     /// Cache lineage and latency evidence for one session: billed token
     /// totals across every recorded turn, time-to-first-token stats, and the
     /// provider/model that served each turn (roadmap A5). Tokens and lineage
@@ -5755,6 +5827,26 @@ impl Store {
                 }
                 values
             };
+            let timing_phases: std::collections::HashMap<(String, String), TimingPhases> = {
+                let mut stmt = conn.prepare(
+                    "SELECT run_id,step,assembly_ms,stream_ms,approval_ms,hook_ms,compact_ms FROM engine_timing WHERE session_id=?1",
+                )?;
+                let mut rows = stmt.query(params![session])?;
+                let mut values = std::collections::HashMap::new();
+                while let Some(row) = rows.next()? {
+                    values.insert(
+                        (row.get::<_, String>(0)?, row.get::<_, u64>(1)?.to_string()),
+                        TimingPhases {
+                            assembly_ms: row.get::<_, Option<u64>>(2)?,
+                            stream_ms: row.get::<_, Option<u64>>(3)?,
+                            approval_ms: row.get::<_, Option<u64>>(4)?,
+                            hook_ms: row.get::<_, Option<u64>>(5)?,
+                            compact_ms: row.get::<_, Option<u64>>(6)?,
+                        },
+                    );
+                }
+                values
+            };
             let mut identity: std::collections::HashMap<(String, String), (String, String)> =
                 std::collections::HashMap::new();
             let mut per_identity: std::collections::HashMap<(String, String), u64> =
@@ -6076,6 +6168,23 @@ impl Store {
                             if let Some(value) = ttft_by_turn.get(&key) {
                                 detail["ttftMs"] = json!(value);
                             }
+                            if let Some(phases) = timing_phases.get(&key) {
+                                if let Some(value) = phases.assembly_ms {
+                                    detail["assemblyMs"] = json!(value);
+                                }
+                                if let Some(value) = phases.stream_ms {
+                                    detail["streamMs"] = json!(value);
+                                }
+                                if let Some(value) = phases.approval_ms {
+                                    detail["approvalMs"] = json!(value);
+                                }
+                                if let Some(value) = phases.hook_ms {
+                                    detail["hookMs"] = json!(value);
+                                }
+                                if let Some(value) = phases.compact_ms {
+                                    detail["compactMs"] = json!(value);
+                                }
+                            }
                             provider_detail.push(detail.clone());
                             if data["partial"] != true { turn_detail.push(detail); }
                         }
@@ -6358,6 +6467,16 @@ impl Store {
                 "context": context,
                 "tools": {"calls": tool_calls, "failures": tool_failures},
                 "turnsDetail": turn_detail,
+                "timingBreakdown": {
+                    "assemblyMs": timing_phases.values().filter_map(|p| p.assembly_ms).sum::<u64>(),
+                    "ttftMs": ttft_by_turn.values().sum::<u64>(),
+                    "streamMs": timing_phases.values().filter_map(|p| p.stream_ms).sum::<u64>(),
+                    "turnMs": turn_ms.values().sum::<u64>(),
+                    "toolMs": tool_ms.values().sum::<u64>(),
+                    "approvalMs": timing_phases.values().filter_map(|p| p.approval_ms).sum::<u64>(),
+                    "hookMs": timing_phases.values().filter_map(|p| p.hook_ms).sum::<u64>(),
+                    "compactMs": timing_phases.values().filter_map(|p| p.compact_ms).sum::<u64>(),
+                },
                 // COST-02: the newest budget evaluation the run recorded, so a
                 // client paints the remaining amount from the same report it
                 // already reads for spend instead of replaying the gate.
