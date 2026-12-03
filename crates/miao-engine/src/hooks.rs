@@ -5,6 +5,14 @@ use serde_json::json;
 /// Hooks are configured against the frozen lifecycle vocabulary.
 pub use crate::events::Lifecycle as Event;
 
+/// What the engine does when a hook exits non-zero, times out, or errors.
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OnFailure {
+    Block,
+    Warn,
+}
+
 /// Host-configured lifecycle hooks. They run under the same workspace sandbox
 /// as run_command; hooks are a guard/observation surface, not an escape hatch.
 #[derive(Deserialize, Clone, PartialEq)]
@@ -20,6 +28,10 @@ pub struct Hook {
     /// written before this field existed still fires.
     #[serde(default = "enabled")]
     pub enabled: bool,
+    /// Optional explicit failure policy. Absent defaults to `block` for
+    /// gate phases (`pre_tool_use`, `pre_compact`) and `warn` otherwise.
+    #[serde(default)]
+    pub on_failure: Option<OnFailure>,
 }
 fn enabled() -> bool {
     true
@@ -40,6 +52,14 @@ impl Hook {
             self.tool == "*"
         }
     }
+    pub(crate) fn blocks_on_failure(&self) -> bool {
+        match self.on_failure {
+            Some(OnFailure::Block) => true,
+            Some(OnFailure::Warn) => false,
+            None => matches!(self.event, Event::PreToolUse | Event::PreCompact),
+        }
+    }
+
     pub(crate) fn input(&self) -> Result<process::Input, ToolError> {
         process::Input::parse(json!({
             "argv": self.argv,

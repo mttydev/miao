@@ -436,6 +436,7 @@ async fn runtime_permission_denial_prevents_wire_dispatch_and_allowed_error_is_d
                     ],
                     timeout_ms: 30000,
                     enabled: true,
+                    on_failure: None,
                 }])
                 .unwrap()
         } else {
