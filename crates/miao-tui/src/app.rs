@@ -2658,6 +2658,8 @@ impl App {
             Builtin::Stash => self.open_stash(),
             Builtin::StashDraft => self.stash_current(),
             Builtin::Timeline => self.open_timeline(),
+            Builtin::Fork => self.fork_current_session(),
+            Builtin::EditLast => self.edit_last_turn(),
             Builtin::Undo => self.undo(),
             Builtin::UndoFiles => self.undo_files(),
             Builtin::Redo => self.redo(),
@@ -4409,6 +4411,35 @@ impl App {
         }
         rows.truncate(50);
         self.open_dialog(Dialog::timeline(rows));
+    }
+
+    /// Fork the currently open Session into a new branch copy and switch to it.
+    fn fork_current_session(&mut self) {
+        let Some(session_id) = self.session_id() else {
+            self.notice("open a Session to fork it");
+            return;
+        };
+        let Some(engine) = self.engine.as_ref() else {
+            self.notice("Engine is not connected");
+            return;
+        };
+        engine.fork_session(&session_id);
+        self.notice("Forking session into a new branch…");
+    }
+
+    /// Pull the last user message back into the composer and stage a revert
+    /// preview so the operator can edit and re-send from that turn boundary.
+    fn edit_last_turn(&mut self) {
+        let Some(transcript) = self.shell.transcript() else {
+            self.notice("open a Session to edit the last turn");
+            return;
+        };
+        let Some((boundary_seq, text)) = transcript.boundaries().last().cloned() else {
+            self.notice("this Session has no message to edit");
+            return;
+        };
+        self.shell.composer.editor.set_text(&text);
+        self.preview_revert(boundary_seq, true);
     }
 
     /// Undo the last turn by rewinding to its user message, which removes that
