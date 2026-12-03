@@ -154,3 +154,4 @@ pub mod permission_source_transaction;
 pub mod shared_permission_request;
 
 pub mod shared_permission_events;
+pub mod virtual_routing;
