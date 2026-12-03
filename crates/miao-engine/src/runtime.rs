@@ -354,6 +354,7 @@ struct Inner {
     config_changes: broadcast::Sender<Value>,
     product: Arc<std::sync::RwLock<crate::product::State>>,
     context: Mutex<Option<ContextLimits>>,
+    speculative_compaction: crate::speculative_compaction::SpeculativeCompaction,
     /// Which optimization mechanisms this run keeps (VAL-04). Copy and read
     /// once per gate, so an ablation arm removes exactly one mechanism.
     optimization: StdRwLock<crate::optimization::Optimizations>,
@@ -1248,6 +1249,7 @@ impl Runtime {
                 config_changes,
                 product: Arc::new(std::sync::RwLock::new(crate::product::State::default())),
                 context: Mutex::new(None),
+                speculative_compaction: crate::speculative_compaction::SpeculativeCompaction::new(),
                 optimization: StdRwLock::new(crate::optimization::Optimizations::defaults()),
                 memory_auto_extract: StdRwLock::new(crate::memory::AutoExtract::default()),
                 roles: Mutex::new(crate::roles::Bindings::default()),
@@ -4074,6 +4076,7 @@ async fn drain(
         Err(error) => Some(error.to_string()),
         Ok(_) => None,
     };
+    inner.speculative_compaction.cancel_session(&session);
     inner
         .store
         .finish_run_fenced_with_message(&session, &run, reason, message.as_deref(), &lease)
@@ -6701,6 +6704,7 @@ command: None,
             let bindings = inner.roles.lock().await.clone();
             let (role_provider, resolution) =
                 crate::roles::resolve(&primary, bindings.binding("summarize"));
+            let spec_role_provider = Arc::clone(&role_provider);
             // A binding whose model cannot hold the retention slice is checked
             // against the host-declared capacity before the doomed request. The
             // capacity is the summarizer's input ceiling, not its raw window:
@@ -6806,9 +6810,40 @@ command: None,
                 // call: an `async move` inside an `FnMut` cannot take it out of
                 // the closure's capture.
                 let retention = limits.retention.clone();
+                let speculative = inner.speculative_compaction.clone();
+                let spec_progress = inner.progress.clone();
+                let spec_key = crate::speculative_compaction::Key {
+                    session: session.to_owned(),
+                    cut_seq: settled.unwrap_or(assistant_boundary),
+                    context_epoch,
+                    model: binding
+                        .as_ref()
+                        .map(|b| b.model.clone())
+                        .unwrap_or_default(),
+                };
                 async move {
                     if !prefix_allowed {
                         return None;
+                    }
+                    let (cached, outcome) = speculative.take(&spec_key);
+                    if let Some(result) = cached {
+                        spec_progress.send(json!({
+                            "session_id": session,
+                            "run_id": run,
+                            "kind": "compaction.speculative",
+                            "outcome": "hit",
+                            "cut_seq": spec_key.cut_seq,
+                        }));
+                        return Some(result);
+                    }
+                    if outcome != crate::speculative_compaction::TakeOutcome::Miss {
+                        spec_progress.send(json!({
+                            "session_id": session,
+                            "run_id": run,
+                            "kind": "compaction.speculative",
+                            "outcome": format!("{outcome:?}").to_ascii_lowercase(),
+                            "cut_seq": spec_key.cut_seq,
+                        }));
                     }
                     let tail = match store
                         .pending_context(session, prefix_through.unwrap_or(0))
@@ -6894,6 +6929,75 @@ command: None,
                     cancel.child_token(),
                 ))
                 .await;
+                inner.speculative_compaction.cancel_session(session);
+            } else if !cancel.is_cancelled() && requested.is_none() {
+                if let Some(window) = limits.budget().window {
+                    if let Ok(Some((context_tokens, _))) = inner.store.context_anchor(session).await
+                    {
+                        if context_tokens.saturating_mul(100) >= window.saturating_mul(70) {
+                            let spec_key = crate::speculative_compaction::Key {
+                                session: session.to_owned(),
+                                cut_seq: settled.unwrap_or(assistant_boundary),
+                                context_epoch,
+                                model: binding
+                                    .as_ref()
+                                    .map(|b| b.model.clone())
+                                    .unwrap_or_default(),
+                            };
+                            let spec_store = inner.store.clone();
+                            let spec_session = session.to_owned();
+                            let spec_run = run.to_owned();
+                            let spec_provider = Arc::clone(&spec_role_provider);
+                            let spec_snapshot = request.clone();
+                            let spec_retention = limits.retention.clone();
+                            let spec_headroom = limits.headroom;
+                            let spec_permissions = permissions.clone();
+                            let spec_window = role_capacity.unwrap_or(window);
+                            let spec_prefix_through = settled;
+                            inner.speculative_compaction.maybe_start(spec_key, move |stop| {
+                                Box::pin(async move {
+                                    let mut snapshot = spec_snapshot;
+                                    let tail = spec_store
+                                        .pending_context(&spec_session, spec_prefix_through.unwrap_or(0))
+                                        .await
+                                        .map(|(messages, _)| messages)
+                                        .map_err(|error| error.to_string())?;
+                                    snapshot.messages.extend(tail);
+                                    if !crate::context_trigger::fit_request(
+                                        &mut snapshot.messages,
+                                        spec_window,
+                                        spec_headroom,
+                                    ) {
+                                        return Err("speculative request exceeds summarizer window".into());
+                                    }
+                                    crate::runtime_profile::scoped(
+                                        crate::runtime_profile::Scope {
+                                            store: spec_store.clone(),
+                                            session: spec_session.clone(),
+                                            run: spec_run.clone(),
+                                            step,
+                                            context_epoch,
+                                            agent: json!({"name":"native-summary","semantics":"speculative-prefix-summary-v1"}),
+                                            permissions: spec_permissions,
+                                        },
+                                        crate::roles::summarize_prefix(
+                                            &spec_provider,
+                                            &crate::roles::Settlement {
+                                                store: &spec_store,
+                                                session: &spec_session,
+                                                run: &spec_run,
+                                            },
+                                            &stop,
+                                            snapshot,
+                                            spec_retention.as_deref(),
+                                        ),
+                                    )
+                                    .await
+                                })
+                            });
+                        }
+                    }
+                }
             }
             inner.keep_breaker(session, breaker).await;
             if compacted {

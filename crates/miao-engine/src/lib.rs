@@ -104,6 +104,7 @@ pub mod session_shell;
 pub mod session_synthetic;
 pub mod skill;
 mod snapshot;
+mod speculative_compaction;
 pub mod state;
 pub mod store;
 pub mod transfer;
