@@ -52,6 +52,7 @@ fn hook(event: Event, tool: &str, code: i32) -> Hook {
         ],
         timeout_ms: 30000,
         enabled: true,
+        on_failure: None,
     }
 }
 fn timeout_hook(event: Event, tool: &str) -> Hook {
@@ -65,6 +66,7 @@ fn timeout_hook(event: Event, tool: &str) -> Hook {
         ],
         timeout_ms: 400,
         enabled: true,
+        on_failure: None,
     }
 }
 fn policy() -> Policy {
@@ -212,6 +214,7 @@ fn hook_configuration_is_bounded_and_unambiguous() {
             argv: vec!["true".into()],
             timeout_ms: 1000,
             enabled: true,
+            on_failure: None,
         }],
         vec![Hook {
             event: Event::PreToolUse,
@@ -219,6 +222,7 @@ fn hook_configuration_is_bounded_and_unambiguous() {
             argv: vec!["true".into()],
             timeout_ms: 1000,
             enabled: true,
+            on_failure: None,
         }],
         vec![Hook {
             event: Event::PreToolUse,
@@ -226,6 +230,7 @@ fn hook_configuration_is_bounded_and_unambiguous() {
             argv: vec![],
             timeout_ms: 1000,
             enabled: true,
+            on_failure: None,
         }],
         vec![Hook {
             event: Event::PreToolUse,
@@ -233,6 +238,7 @@ fn hook_configuration_is_bounded_and_unambiguous() {
             argv: vec!["true".into()],
             timeout_ms: 0,
             enabled: true,
+            on_failure: None,
         }],
         vec![
             hook(Event::PreToolUse, "*", 0),
@@ -253,6 +259,7 @@ fn hook_configuration_is_bounded_and_unambiguous() {
         argv: vec!["true".into()],
         timeout_ms: 0,
         enabled: true,
+        on_failure: None,
     }]) else {
         panic!("a zero hook timeout must be rejected with a reason");
     };
@@ -286,6 +293,7 @@ async fn cancellation_stops_inflight_hooks_and_their_processes() {
                 ],
                 timeout_ms: 30000,
                 enabled: true,
+                on_failure: None,
             }])
             .unwrap();
         let runtime = Runtime::with_policy(store.clone(), Arc::new(Executor), tools, policy())

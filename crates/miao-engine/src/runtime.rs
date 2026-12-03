@@ -4008,6 +4008,14 @@ async fn drain(
                 json!({"run_id":run}),
             )
             .await?;
+        Box::pin(run_hooks(
+            &inner,
+            &session,
+            crate::events::Lifecycle::SessionStart,
+            "*",
+            cancel.child_token(),
+        ))
+        .await?;
     }
     record_promotions(&inner, &session, &run, &promoted, &lease).await?;
     // The drain opens by promoting the inputs it is about to answer. Their
@@ -4019,7 +4027,7 @@ async fn drain(
         promoted_seq,
     };
     let mut tool_dispatched = false;
-    let result = execute(
+    let result = Box::pin(execute(
         &session,
         &run,
         &inner,
@@ -4027,7 +4035,7 @@ async fn drain(
         &lease,
         start,
         &mut tool_dispatched,
-    )
+    ))
     .await;
     let reason = if cancel.is_cancelled() {
         "interrupted"
@@ -4083,6 +4091,14 @@ async fn drain(
             json!({"run_id":run,"reason":reason,"message":message}),
         )
         .await?;
+    let _ = Box::pin(run_hooks(
+        &inner,
+        &session,
+        stop,
+        "*",
+        CancellationToken::new(),
+    ))
+    .await;
     // An interruption that produced no assistant reply is the one that reads like
     // a dead engine: Escape stops the wait, and the transcript has nothing to show
     // for the turn that was stopped. The live status row exists only while the
@@ -6814,33 +6830,53 @@ command: None,
             if requested.is_some() {
                 breaker.reset();
             }
-            let compacted = crate::context_trigger::maybe_compact_with_prefix(
-                &inner.store,
-                crate::context_trigger::CompactRequest {
-                    session,
-                    run,
-                    boundary: settled.unwrap_or(assistant_boundary),
-                    forced: requested.is_some(),
-                    through: requested.as_ref().and_then(|request| request.through),
-                    focus: requested.as_ref().and_then(|request| request.focus.clone()),
-                    retention: limits.retention.as_deref(),
-                    prefix_scope: limits.prefix_scope,
-                    budget: &limits.budget(),
-                    per_pass: limits.per_pass,
-                    segment_chars,
-                    fold_at: limits.fold_threshold(),
-                    cancel: cancel.clone(),
-                    breaker: &mut breaker,
-                    notify: &mut notify,
-                    count: &mut count,
-                },
-                &mut summarize,
-                &mut prefix,
-            )
-            .await
-            .unwrap_or(false);
+            let pre_compact_blocked = Box::pin(run_hooks(
+                inner,
+                session,
+                crate::events::Lifecycle::PreCompact,
+                "*",
+                cancel.child_token(),
+            ))
+            .await?;
+            let compacted = if pre_compact_blocked.is_some() {
+                false
+            } else {
+                crate::context_trigger::maybe_compact_with_prefix(
+                    &inner.store,
+                    crate::context_trigger::CompactRequest {
+                        session,
+                        run,
+                        boundary: settled.unwrap_or(assistant_boundary),
+                        forced: requested.is_some(),
+                        through: requested.as_ref().and_then(|request| request.through),
+                        focus: requested.as_ref().and_then(|request| request.focus.clone()),
+                        retention: limits.retention.as_deref(),
+                        prefix_scope: limits.prefix_scope,
+                        budget: &limits.budget(),
+                        per_pass: limits.per_pass,
+                        segment_chars,
+                        fold_at: limits.fold_threshold(),
+                        cancel: cancel.clone(),
+                        breaker: &mut breaker,
+                        notify: &mut notify,
+                        count: &mut count,
+                    },
+                    &mut summarize,
+                    &mut prefix,
+                )
+                .await
+                .unwrap_or(false)
+            };
             if compacted {
                 breaker.committed();
+                let _ = Box::pin(run_hooks(
+                    inner,
+                    session,
+                    crate::events::Lifecycle::PostCompact,
+                    "*",
+                    cancel.child_token(),
+                ))
+                .await;
             }
             inner.keep_breaker(session, breaker).await;
             if compacted {
@@ -8976,13 +9012,16 @@ async fn run_hooks(
         return Ok(None);
     }
     let mut blocked = None;
-    for hook in hooks.iter().filter(|hook| hook.matches(phase, tool)) {
+    for hook in hooks
+        .iter()
+        .filter(|hook| hook.enabled && hook.matches(phase, tool))
+    {
         if cancel.is_cancelled() {
             break;
         }
         let started = std::time::Instant::now();
         let result = inner.tools.run_hook(hook, cancel.child_token()).await;
-        let (outcome, exit_code, reason) = match &result {
+        let (outcome, exit_code, reason, detail) = match &result {
             Ok(output) => {
                 let exit = output["exit_code"].as_i64();
                 let reason = output["reason"].as_str().unwrap_or("completed");
@@ -8991,9 +9030,26 @@ async fn run_hooks(
                 } else {
                     "failed"
                 };
-                (outcome, exit, reason)
+                let detail = output["stderr"]
+                    .as_str()
+                    .filter(|text| !text.trim().is_empty())
+                    .or_else(|| {
+                        output["stdout"]
+                            .as_str()
+                            .filter(|text| !text.trim().is_empty())
+                    })
+                    .and_then(|text| text.lines().find(|line| !line.trim().is_empty()))
+                    .map(|line| {
+                        let trimmed = line.trim();
+                        if trimmed.chars().count() > 200 {
+                            format!("{}...", trimmed.chars().take(200).collect::<String>())
+                        } else {
+                            trimmed.to_owned()
+                        }
+                    });
+                (outcome, exit, reason, detail)
             }
-            Err(_) => ("error", None, "error"),
+            Err(_) => ("error", None, "error", None),
         };
         inner
             .store
@@ -9006,12 +9062,21 @@ async fn run_hooks(
                     "outcome": outcome,
                     "exit_code": exit_code,
                     "reason": reason,
+                    "detail": detail,
                     "duration_ms": started.elapsed().as_millis() as u64,
                 }),
             )
             .await?;
-        if phase == crate::events::Lifecycle::PreToolUse && outcome != "ok" && blocked.is_none() {
-            blocked = Some(format!("blocked by pre_tool_use hook (outcome {outcome})"));
+        if hook.blocks_on_failure() && outcome != "ok" && blocked.is_none() {
+            blocked = Some(match detail {
+                Some(message) => {
+                    format!(
+                        "blocked by {} hook (outcome {outcome}): {message}",
+                        phase.name()
+                    )
+                }
+                None => format!("blocked by {} hook (outcome {outcome})", phase.name()),
+            });
         }
     }
     Ok(blocked)
