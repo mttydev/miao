@@ -9033,6 +9033,7 @@ async fn ask_question(
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 async fn record_step_timing(
     inner: &Inner,
     session: &str,
