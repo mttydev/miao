@@ -20,6 +20,7 @@ pub mod children;
 pub mod claude_import;
 pub mod cli;
 pub mod codegraph;
+pub mod codemode;
 pub mod config_derive;
 pub mod config_explain;
 pub mod config_scope;
