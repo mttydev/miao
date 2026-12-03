@@ -3,6 +3,53 @@ use crate::{protocol::ToolDefinition, tools::ToolError};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+/// Consecutive zero-hit `tool_search` calls before escalating to full bounded
+/// catalog disclosure so the model stops looping on mismatched search terms.
+pub const STOP_RETRY_THRESHOLD: u32 = 2;
+
+#[derive(Debug, Default)]
+pub struct EscalationTracker {
+    fingerprint: Option<u64>,
+    consecutive_misses: u32,
+}
+
+impl EscalationTracker {
+    /// Record one `tool_search` outcome for a toolset fingerprint. Resets when
+    /// the toolset changes or when any hit is found. Returns `true` when
+    /// consecutive misses reach `STOP_RETRY_THRESHOLD`.
+    pub fn record(&mut self, fingerprint: u64, hits: usize) -> bool {
+        if self.fingerprint != Some(fingerprint) {
+            self.fingerprint = Some(fingerprint);
+            self.consecutive_misses = 0;
+        }
+        if hits > 0 {
+            self.consecutive_misses = 0;
+            return false;
+        }
+        self.consecutive_misses = self.consecutive_misses.saturating_add(1);
+        if self.consecutive_misses >= STOP_RETRY_THRESHOLD {
+            self.consecutive_misses = 0;
+            return true;
+        }
+        false
+    }
+}
+
+pub fn catalog_fingerprint(tools: &[ToolDefinition]) -> u64 {
+    let mut names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+    names.sort_unstable();
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for name in names {
+        for byte in name.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Search {
@@ -23,6 +70,40 @@ impl Search {
     }
     pub fn run(&self, tools: Vec<ToolDefinition>) -> Value {
         self.run_with_native(tools, &[])
+    }
+
+    pub fn run_with_escalation(
+        &self,
+        tools: Vec<ToolDefinition>,
+        native: &[String],
+        tracker: &mut EscalationTracker,
+    ) -> Value {
+        let fp = catalog_fingerprint(&tools);
+        let result = self.run_with_native(tools.clone(), native);
+        let total = result["total"].as_u64().unwrap_or(0) as usize;
+        if !tracker.record(fp, total) || tools.is_empty() {
+            return result;
+        }
+        let mut all = tools;
+        all.sort_by(|a, b| a.name.cmp(&b.name));
+        let full_total = all.len();
+        let mut bytes = 0usize;
+        let disclosed: Vec<_> = all
+            .into_iter()
+            .take_while(|tool| {
+                bytes = bytes
+                    .saturating_add(serde_json::to_vec(tool).map_or(usize::MAX, |data| data.len()));
+                bytes <= 32768
+            })
+            .collect();
+        json!({
+            "total": full_total,
+            "truncated": disclosed.len() < full_total,
+            "escalated": true,
+            "consecutive_misses": STOP_RETRY_THRESHOLD,
+            "tools": disclosed,
+            "instructions": "Previous tool_search queries returned no matches; escalated to full available extension catalog. Pick directly from these tools via tool_call or stop searching if none apply.",
+        })
     }
 
     /// `native` names the deferred definitions that are native tools: they are
@@ -132,7 +213,10 @@ pub fn definitions() -> Vec<ToolDefinition> {
 
 #[cfg(test)]
 mod tests {
-    use super::{definitions, project, Invocation, Search};
+    use super::{
+        catalog_fingerprint, definitions, project, EscalationTracker, Invocation, Search,
+        STOP_RETRY_THRESHOLD,
+    };
     use crate::protocol::ToolDefinition;
     use serde_json::json;
 
@@ -186,5 +270,63 @@ mod tests {
             assert!(Invocation::parse(input).is_err());
         }
         assert!(Search::parse(json!({"query":"x","limit":11})).is_err());
+    }
+
+    #[test]
+    fn consecutive_search_misses_escalate_and_reset_on_hit_or_toolset_change() {
+        let tools = vec![
+            ToolDefinition {
+                name: "alpha_tool".into(),
+                description: "Reads alpha records".into(),
+                input_schema: json!({"type":"object"}),
+            },
+            ToolDefinition {
+                name: "beta_tool".into(),
+                description: "Writes beta records".into(),
+                input_schema: json!({"type":"object"}),
+            },
+        ];
+        let mut tracker = EscalationTracker::default();
+        let miss1 = Search::parse(json!({"query":"nonexistent_one"}))
+            .unwrap()
+            .run_with_escalation(tools.clone(), &[], &mut tracker);
+        assert_eq!(miss1["total"], 0);
+        assert!(miss1.get("escalated").is_none());
+
+        // Second consecutive miss escalates to full available catalog.
+        let miss2 = Search::parse(json!({"query":"nonexistent_two"}))
+            .unwrap()
+            .run_with_escalation(tools.clone(), &[], &mut tracker);
+        assert_eq!(miss2["escalated"], true);
+        assert_eq!(miss2["consecutive_misses"], STOP_RETRY_THRESHOLD);
+        assert_eq!(miss2["total"], 2);
+        assert_eq!(miss2["tools"].as_array().unwrap().len(), 2);
+
+        // A hit resets the miss counter, so one subsequent miss does not escalate.
+        let miss3 = Search::parse(json!({"query":"still_missing"}))
+            .unwrap()
+            .run_with_escalation(tools.clone(), &[], &mut tracker);
+        assert!(miss3.get("escalated").is_none());
+        let hit = Search::parse(json!({"query":"alpha"}))
+            .unwrap()
+            .run_with_escalation(tools.clone(), &[], &mut tracker);
+        assert_eq!(hit["total"], 1);
+        let miss4 = Search::parse(json!({"query":"missing_after_hit"}))
+            .unwrap()
+            .run_with_escalation(tools.clone(), &[], &mut tracker);
+        assert!(miss4.get("escalated").is_none());
+
+        // Changing the toolset fingerprint resets the miss counter.
+        let mut expanded = tools.clone();
+        expanded.push(ToolDefinition {
+            name: "gamma_tool".into(),
+            description: "Inspects gamma".into(),
+            input_schema: json!({"type":"object"}),
+        });
+        assert_ne!(catalog_fingerprint(&tools), catalog_fingerprint(&expanded));
+        let miss_after_change = Search::parse(json!({"query":"missing_again"}))
+            .unwrap()
+            .run_with_escalation(expanded, &[], &mut tracker);
+        assert!(miss_after_change.get("escalated").is_none());
     }
 }
