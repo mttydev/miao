@@ -1,4 +1,10 @@
 <p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/mark-dark.png?v=20261203">
+    <img src="docs/images/mark.png?v=20261203" alt="miao" width="72">
+  </picture>
+</p>
+<p align="center">
   <strong>miao</strong>
 </p>
 <p align="center">Your models. Your workflow. Less wasted context.</p>
@@ -19,17 +25,17 @@ miao focuses on the engineering around the model: **context efficiency, durable 
 
 ## See it in action
 
-![Current miao terminal UI: an inline edit diff, response and context telemetry](docs/images/miao.png?v=20261004)
+![Current miao terminal UI: an inline edit diff, response and context telemetry](docs/images/miao.png?v=20261203)
 
-The terminal and browser captures below use the same **illustrative session**, imported into the real application without a model request. Captured on 2026-10-04 with miao v0.1.0; the opt-in mini interface is from the current v0.1.1 development build and uses its built-in demo mode.
+The terminal and browser captures below are synced from [mtty.dev](https://mtty.dev/miao#screens) (refreshed 2026-12-03) and use an **illustrative session** imported into the real application without a model request.
 
 | Choose your provider                                                                             | Review in the browser                                                                                             |
 | ------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------- |
-| ![Browsing available services in the provider picker](docs/images/miao-providers.gif?v=20261004) | ![Browser workspace with an expanded code diff and a draft follow-up prompt](docs/images/miao-web.png?v=20261004) |
+| ![Browsing available services in the provider picker](docs/images/miao-providers.gif?v=20261203) | ![Browser workspace with an expanded code diff and a draft follow-up prompt](docs/images/miao-web.png?v=20261203) |
 
 | Compact interactive mode · development preview                                                                  | Review before allowing an edit · development preview                                                                                        |
 | --------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| ![Mini demo with task progress, an edit diff and a multi-select question](docs/images/miao-mini.gif?v=20261004) | ![Mini edit-permission prompt showing the diff and Allow once, Allow always and Reject choices](docs/images/miao-permission.png?v=20261004) |
+| ![Mini demo with task progress, an edit diff and a multi-select question](docs/images/miao-mini.gif?v=20261203) | ![Mini edit-permission prompt showing the diff and Allow once, Allow always and Reject choices](docs/images/miao-permission.png?v=20261203) |
 
 More short, controllable demos: **[miao on mtty.dev](https://mtty.dev/miao#screens)**.
 

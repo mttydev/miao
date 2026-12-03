@@ -1,4 +1,10 @@
 <p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/mark-dark.png?v=20261203">
+    <img src="docs/images/mark.png?v=20261203" alt="miao" width="72">
+  </picture>
+</p>
+<p align="center">
   <strong>miao</strong>
 </p>
 <p align="center">模型由你选，工作持续推进，少浪费上下文。</p>
@@ -19,17 +25,17 @@ miao 把重点放在模型周围的工程能力上：**上下文效率、持久�
 
 ## 看看实际界面
 
-![当前 miao 终端界面：行内编辑 diff、回复和上下文遥测](docs/images/miao.png?v=20261004)
+![当前 miao 终端界面：行内编辑 diff、回复和上下文遥测](docs/images/miao.png?v=20261203)
 
-终端与浏览器使用同一个**示例会话**，导入真实应用展示，没有为采集调用模型。采集于 2026-10-04，使用 miao v0.1.0；可选的 mini 界面来自当前 v0.1.1 开发构建，使用内置演示模式。
+下方终端与浏览器截图同步自 [mtty.dev](https://mtty.dev/zh/miao#screens)（2026-12-03 刷新），使用导入真实应用的**示例会话**展示，未为采集调用模型。
 
 | 选择模型供应商                                                               | 在浏览器里审阅                                                                      |
 | ---------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
-| ![打开供应商选择器，浏览可用服务](docs/images/miao-providers.gif?v=20261004) | ![浏览器工作区：展开代码 diff，并准备后续提示](docs/images/miao-web.png?v=20261004) |
+| ![打开供应商选择器，浏览可用服务](docs/images/miao-providers.gif?v=20261203) | ![浏览器工作区：展开代码 diff，并准备后续提示](docs/images/miao-web.png?v=20261203) |
 
 | 紧凑交互模式 · 开发预览                                                            | 允许编辑前先看 diff · 开发预览                                                                           |
 | ---------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| ![mini 演示：任务进度、编辑 diff 和多选问题](docs/images/miao-mini.gif?v=20261004) | ![mini 编辑权限确认：diff，以及单次允许、始终允许和拒绝选项](docs/images/miao-permission.png?v=20261004) |
+| ![mini 演示：任务进度、编辑 diff 和多选问题](docs/images/miao-mini.gif?v=20261203) | ![mini 编辑权限确认：diff，以及单次允许、始终允许和拒绝选项](docs/images/miao-permission.png?v=20261203) |
 
 更多可暂停的短演示：**[mtty.dev 上的 miao](https://mtty.dev/zh/miao#screens)**。
 
