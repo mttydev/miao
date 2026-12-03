@@ -4027,7 +4027,7 @@ async fn drain(
         promoted_seq,
     };
     let mut tool_dispatched = false;
-    let result = execute(
+    let result = Box::pin(execute(
         &session,
         &run,
         &inner,
@@ -4035,7 +4035,7 @@ async fn drain(
         &lease,
         start,
         &mut tool_dispatched,
-    )
+    ))
     .await;
     let reason = if cancel.is_cancelled() {
         "interrupted"
