@@ -5856,27 +5856,32 @@ command: None,
         let mut tools_started: Option<std::time::Instant> = None;
         if reply.needs_tools && !text_only {
             tools_started = Some(std::time::Instant::now());
-            let mut reads = execute_read_batch(
-                inner,
-                session,
-                run,
-                &reply.content,
-                cancel.child_token(),
-                &policy,
-                manifest,
-            )
-            .await?;
-            for block in reply
+            let tool_blocks: Vec<&Value> = reply
                 .content
                 .as_array()
                 .ok_or_else(|| Error::Invalid("assistant content".into()))?
-            {
-                if block["type"] != "tool_use" {
-                    continue;
-                }
+                .iter()
+                .filter(|block| block["type"] == "tool_use")
+                .collect();
+            let mut reads: HashMap<String, (Value, bool)> = HashMap::new();
+            for (block_idx, block) in tool_blocks.iter().enumerate() {
+                let block = *block;
                 let id = block["id"]
                     .as_str()
                     .ok_or_else(|| Error::Invalid("tool id".into()))?;
+                if !reads.contains_key(id) {
+                    let wave = Box::pin(execute_read_batch_slice(
+                        inner,
+                        session,
+                        run,
+                        &tool_blocks[block_idx..],
+                        cancel.child_token(),
+                        &policy,
+                        manifest,
+                    ))
+                    .await?;
+                    reads.extend(wave);
+                }
                 let name = block["name"]
                     .as_str()
                     .ok_or_else(|| Error::Invalid("tool name".into()))?;
@@ -11193,13 +11198,24 @@ async fn finish_background_job(
     .await
 }
 
-/// Only a complete, approved, hook-free native read batch can overlap. Mixed
-/// tool turns keep their existing barrier semantics and replay stays ordered.
-async fn execute_read_batch(
+fn parallel_tool_concurrency() -> usize {
+    std::env::var("MIAO_TOOL_PARALLEL_CONCURRENCY")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .map_or(4, |n| n.clamp(1, 16))
+}
+
+/// Conflict-aware bounded parallel read wave: starting from the current tool
+/// index, collects the contiguous run of approved, hook-free native reads up to
+/// the next write/unknown barrier and runs them concurrently up to the bounded
+/// pool concurrency. Any write or non-batchable tool acts as an ordering barrier
+/// so later reads never run ahead of earlier writes, while subsequent read runs
+/// after a write still overlap as their own parallel wave.
+async fn execute_read_batch_slice(
     inner: &Inner,
     session: &str,
     run: &str,
-    content: &Value,
+    blocks: &[&Value],
     cancel: CancellationToken,
     policy: &Policy,
     agent: Option<&crate::session_agent::AgentManifest>,
@@ -11207,19 +11223,9 @@ async fn execute_read_batch(
     if cancel.is_cancelled() || !inner.tools.hooks().is_empty() || inner.tool_replay.is_some() {
         return Ok(HashMap::new());
     }
-    let blocks: Vec<&Value> = content
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|block| block["type"] == "tool_use")
-        .collect();
-    // Mixed-turn partitioning (ADR-13): only the prefix of declared reads
-    // before the first non-member batches. A write — or anything the batch
-    // cannot admit — ends the prefix, and everything from there settles
-    // serially in request order, so a later read never runs ahead of an
-    // earlier write.
+    let concurrency = parallel_tool_concurrency();
     let mut prepared = Vec::new();
-    for block in blocks {
+    for &block in blocks {
         let (Some(id), Some(name)) = (block["id"].as_str(), block["name"].as_str()) else {
             break;
         };
@@ -11268,7 +11274,7 @@ async fn execute_read_batch(
         .record(
             session,
             "tool.parallel.started",
-            json!({"run_id":run,"call_ids":prepared.iter().map(|(id,_)| id).collect::<Vec<_>>(),"resources":prepared.iter().map(|(_,tool)| tool.resource()).collect::<Vec<_>>(),"concurrency":4}),
+            json!({"run_id":run,"call_ids":prepared.iter().map(|(id,_)| id).collect::<Vec<_>>(),"resources":prepared.iter().map(|(_,tool)| tool.resource()).collect::<Vec<_>>(),"concurrency":concurrency}),
         )
         .await?;
     for (id, tool) in &prepared {
@@ -11321,7 +11327,7 @@ async fn execute_read_batch(
             (id, result)
         }
     }))
-    .buffer_unordered(4);
+    .buffer_unordered(concurrency);
     let mut results = HashMap::new();
     while let Some((id, result)) = pending.next().await {
         let outcome = match result {
@@ -11335,7 +11341,7 @@ async fn execute_read_batch(
         .record(
             session,
             "tool.parallel.finished",
-            json!({"run_id":run,"admitted":admitted,"concurrency":4,"peak_in_flight":peak.load(Ordering::Relaxed)}),
+            json!({"run_id":run,"admitted":admitted,"concurrency":concurrency,"peak_in_flight":peak.load(Ordering::Relaxed)}),
         )
         .await?;
     // Settle every admitted read before the runner can return on cancellation
