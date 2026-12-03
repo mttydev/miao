@@ -1908,6 +1908,10 @@ impl Tools {
                 crate::tool_catalog::Search::parse(input.clone())?;
                 ".".into()
             }
+            "codemode_execute" if self.code_mode_enabled() => {
+                crate::codemode::Plan::parse(input.clone())?;
+                ".".into()
+            }
             "read_file" | "read_image" => {
                 serde_json::from_value::<ReadInput>(input.clone())
                     .map_err(|_| ToolError::InvalidInput)?
@@ -2595,6 +2599,101 @@ impl Tools {
             };
             return Ok(crate::tool_catalog::project(output, prepared.select));
         }
+        if prepared.name() == "codemode_execute" && self.code_mode_enabled() {
+            let plan = crate::codemode::Plan::parse(prepared.input)?;
+            let stop_on_error = plan.should_stop_on_error();
+            let mut outputs = std::collections::HashMap::<String, Value>::new();
+            let mut results = Vec::with_capacity(plan.steps.len());
+            let mut any_error = false;
+            for step in plan.steps {
+                let resolved_args = match crate::codemode::resolve_refs(&step.arguments, &outputs) {
+                    Ok(args) => args,
+                    Err(message) => {
+                        any_error = true;
+                        results.push(json!({"id": step.id, "tool": step.tool, "isError": true, "error": message}));
+                        if stop_on_error {
+                            break;
+                        }
+                        continue;
+                    }
+                };
+                let resource = self
+                    .mcp
+                    .as_ref()
+                    .and_then(|registry| registry.resource(&step.tool))
+                    .or_else(|| {
+                        self.worker
+                            .as_ref()
+                            .and_then(|registry| registry.resource(&step.tool))
+                    });
+                let Some(resource) = resource else {
+                    any_error = true;
+                    results.push(json!({"id": step.id, "tool": step.tool, "isError": true, "error": format!("unknown extension tool: {}", step.tool)}));
+                    if stop_on_error {
+                        break;
+                    }
+                    continue;
+                };
+                if policy.evaluate(&step.tool, &resource, Access::External)
+                    != crate::permission::Decision::Allow
+                {
+                    any_error = true;
+                    results.push(json!({"id": step.id, "tool": step.tool, "isError": true, "error": format!("permission denied for extension tool: {}", step.tool)}));
+                    if stop_on_error {
+                        break;
+                    }
+                    continue;
+                }
+                let call_result = if crate::worker::owns(&step.tool) {
+                    self.worker
+                        .as_ref()
+                        .ok_or(ToolError::Unsupported)?
+                        .call_with_ask(&step.tool, resolved_args, cancel.child_token(), ask)
+                        .await
+                } else {
+                    self.mcp
+                        .as_ref()
+                        .ok_or(ToolError::Unsupported)?
+                        .call(&step.tool, resolved_args, cancel.child_token())
+                        .await
+                };
+                match call_result {
+                    Ok(output) => {
+                        let projected = crate::tool_catalog::project(output, step.select);
+                        let is_err =
+                            projected["isError"] == true || projected.get("error").is_some();
+                        if is_err {
+                            any_error = true;
+                        }
+                        outputs.insert(step.id.clone(), projected.clone());
+                        results.push(json!({"id": step.id, "tool": step.tool, "isError": is_err, "output": projected}));
+                        if is_err && stop_on_error {
+                            break;
+                        }
+                    }
+                    Err(ToolError::Interrupted) => return Err(ToolError::Interrupted),
+                    Err(error) => {
+                        any_error = true;
+                        results.push(json!({"id": step.id, "tool": step.tool, "isError": true, "error": error.to_string()}));
+                        if stop_on_error {
+                            break;
+                        }
+                    }
+                }
+            }
+            let summary = json!({"steps": results, "isError": any_error});
+            if serde_json::to_vec(&summary)
+                .is_ok_and(|bytes| bytes.len() <= crate::codemode::MAX_OUTPUT_BYTES)
+            {
+                return Ok(summary);
+            }
+            return Ok(json!({
+                "isError": true,
+                "truncated": true,
+                "completed_steps": results.len(),
+                "error": "Combined codemode_execute output exceeded 32768 bytes; add narrower select JSON pointers on steps. Side effects already executed; do not repeat them.",
+            }));
+        }
         if prepared.name() == "tool_search" && self.compact_disclosure {
             let tools = self
                 .deferred_definitions()
@@ -3109,12 +3208,18 @@ impl Tools {
         if let Some(web) = self.web() {
             definitions.extend(web.definitions());
         }
-        definitions.extend(if self.compact_disclosure {
-            crate::tool_catalog::definitions()
+        definitions.extend(if self.code_mode_enabled() {
+            let mut defs = crate::tool_catalog::definitions();
+            defs.push(crate::codemode::definition());
+            defs
         } else {
             self.extension_definitions()
         });
         definitions
+    }
+
+    fn code_mode_enabled(&self) -> bool {
+        self.compact_disclosure || crate::codemode::enabled_by_env()
     }
 
     /// Advertised definitions for one turn. Under disclosure the model sees a
