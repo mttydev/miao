@@ -16,6 +16,15 @@ at `docs/releases/vX.Y.Z.md` and `docs/releases/vX.Y.Z.zh.md`; both are required
 
 ## [Unreleased]
 
+## [0.5.31] - 2026-12-04
+
+### Added
+- **engine**: permission auto mode settles every default ask (#3536) (`c87ace9092`)
+
+### Fixed
+- **tui**: paint a streaming turn on a steady frame budget (#3535) (`12ed36af64`)
+- **engine**: refuse a workspace that swallows miao's own state once, at the gate (#3533) (`ecc5b4c39e`)
+
 ## [0.5.30] - 2026-12-03
 
 ### Added
