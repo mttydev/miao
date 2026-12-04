@@ -1303,7 +1303,7 @@
       }
     },
     {
-      "name": "auto-mode-keeps-an-ask-the-classifier-cannot-prove-safe",
+      "name": "auto-mode-settles-every-ask",
       "mode": "auto",
       "request": {
         "actions": [
@@ -1321,7 +1321,7 @@
         ]
       },
       "expected": {
-        "effect": "ask",
+        "effect": "allow",
         "rules": [
           {
             "action": "bash",

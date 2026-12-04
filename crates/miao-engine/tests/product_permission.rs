@@ -1729,7 +1729,7 @@ async fn reply_feedback_bounds_and_empty_message_match_the_host_contract() {
 }
 
 #[tokio::test]
-async fn host_auto_mode_uses_the_captured_agent_and_never_lifts_denies_or_stdin() {
+async fn host_auto_mode_settles_every_ask_and_never_lifts_a_deny() {
     use miao_engine::product_permission_request::State;
     let (_directory, _store, runtime, source, mut receive) = running_with_mode(Some("auto")).await;
     tokio::spawn(async move { while receive.recv().await.is_some() {} });
@@ -1739,7 +1739,7 @@ async fn host_auto_mode_uses_the_captured_agent_and_never_lifts_denies_or_stdin(
     let mut input = assertion("safe-edit", &format!("{root}/src/file.rs"));
     input.facts.actions = vec!["edit".into()];
     // The fixture's wildcard allows edit; use explicit to skip that wildcard
-    // and exercise the auto classifier on an actual ask.
+    // and exercise the auto settlement on an actual ask.
     input.facts.explicit = true;
     let allowed = runtime
         .admit_product_permission(&runtime.controller(), &source, input.clone())
@@ -1747,6 +1747,8 @@ async fn host_auto_mode_uses_the_captured_agent_and_never_lifts_denies_or_stdin(
         .unwrap();
     assert_eq!(allowed.state, State::Allowed);
     assert_eq!(allowed.reason.as_deref(), Some("auto_allowed"));
+    // Auto widens the default, so the shapes the old classifier held back —
+    // a credential file, a shell command, one with stdin — all settle now.
     input.request_id = "protected-edit".into();
     input.facts.resources = vec![format!("{root}/.env")];
     assert_eq!(
@@ -1755,7 +1757,7 @@ async fn host_auto_mode_uses_the_captured_agent_and_never_lifts_denies_or_stdin(
             .await
             .unwrap()
             .state,
-        State::Pending
+        State::Allowed
     );
     let mut bash = assertion("readonly-bash", "git status");
     bash.facts.actions = vec!["bash".into()];
@@ -1766,11 +1768,7 @@ async fn host_auto_mode_uses_the_captured_agent_and_never_lifts_denies_or_stdin(
             .await
             .unwrap()
             .state,
-        if cfg!(windows) {
-            State::Pending
-        } else {
-            State::Allowed
-        }
+        State::Allowed
     );
     bash.request_id = "stdin-bash".into();
     bash.metadata = Some(json!({"stdin":null}));
@@ -1780,7 +1778,7 @@ async fn host_auto_mode_uses_the_captured_agent_and_never_lifts_denies_or_stdin(
             .await
             .unwrap()
             .state,
-        State::Pending
+        State::Allowed
     );
     assert_eq!(
         runtime
