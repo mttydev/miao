@@ -81,13 +81,18 @@ fn the_engine_reports_the_document_it_normalized() {
 #[test]
 fn a_process_without_ordered_sources_says_so() {
     let dir = tempfile::tempdir().unwrap();
+    // The workspace sits beside the state roots this start points at: a
+    // workspace that swallowed them (the tempdir root itself) is a start
+    // the engine refuses before any RPC.
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
     let mut process = Command::new(env!("CARGO_BIN_EXE_miao-engine"))
         .args([
             "serve",
             "--db",
             dir.path().join("engine.db").to_str().unwrap(),
             "--workspace",
-            dir.path().to_str().unwrap(),
+            workspace.to_str().unwrap(),
             "--model",
             "fixture",
         ])
