@@ -41,7 +41,7 @@ pub mod worktrees;
 use std::error::Error;
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::app::{App, Startup};
 use crate::event::AppEvent;
@@ -244,6 +244,15 @@ async fn drive(
     // unrelated full repaint (a keystroke, a resize) repairs it. `clear`
     // resets the back buffer so the next draw repaints everything.
     let mut repaint_all = false;
+    // A streaming turn repaints per event batch, and deltas arrive in bursts:
+    // painting each batch as it lands sends frames with ragged gaps (one after
+    // 2ms, the next after 40ms). On Windows the frames cross a ConPTY that
+    // re-diffs them on its own cadence and drops the synchronized-update
+    // markers, so the ragged gaps reach the terminal as visible jitter. A
+    // steady frame budget keeps the cadence even; events keep draining into
+    // the app state, so nothing but the paint waits for the budget.
+    let stream_frame = Duration::from_millis(33);
+    let mut painted_at = Instant::now();
     let mut update_check = tokio::time::interval(update::check_interval());
     update_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -269,23 +278,31 @@ async fn drive(
             terminal.swap_buffers();
             terminal.swap_buffers();
         }
-        match crate::terminal::draw_frame(terminal, |frame| app.render(frame)) {
-            Ok(_) => paint_failures = 0,
-            Err(error) => {
-                paint_failures += 1;
-                repaint_all = true;
-                if paint_failures == 1 {
-                    app.warn(&format!(
-                        "paint failed ({error}); holding frames until output drains"
-                    ));
+        // Idle screens keep the old behavior: an editor keystroke or a notice
+        // paints at once. A running turn paints at most once per budget so the
+        // frame cadence stays even; the wake the select schedules below lands
+        // on the budget's end and paints whatever drained meanwhile.
+        let frame_due = !app.busy() || painted_at.elapsed() >= stream_frame;
+        if frame_due {
+            match crate::terminal::draw_frame(terminal, |frame| app.render(frame)) {
+                Ok(_) => paint_failures = 0,
+                Err(error) => {
+                    paint_failures += 1;
+                    repaint_all = true;
+                    if paint_failures == 1 {
+                        app.warn(&format!(
+                            "paint failed ({error}); holding frames until output drains"
+                        ));
+                    }
+                    if paint_failures > 60 {
+                        // A minute of unresponsive output is a dead terminal, not
+                        // backpressure; say so instead of spinning.
+                        return Err(format!("painting kept failing: {error}").into());
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
                 }
-                if paint_failures > 60 {
-                    // A minute of unresponsive output is a dead terminal, not
-                    // backpressure; say so instead of spinning.
-                    return Err(format!("painting kept failing: {error}").into());
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
             }
+            painted_at = Instant::now();
         }
         if std::env::var_os("MIAO_TUI_TEST_PANIC").is_some() {
             panic!("miao-tui: injected panic (MIAO_TUI_TEST_PANIC)");
@@ -321,11 +338,19 @@ async fn drive(
                 // clock and its engine-silence warning stay true. A pending draft
                 // is a reason to come back sooner: the stream writes far more often
                 // than once a second, and waiting for the clock tick let the newest
-                // text sit unpainted until the next event arrived.
-                true => Some(match app.next_repaint() {
-                    Some(sooner) => sooner.min(Duration::from_secs(1)),
-                    None => Duration::from_secs(1),
-                }),
+                // text sit unpainted until the next event arrived. The frame
+                // budget joins the wait: the wake lands at whichever of the
+                // budget's end and the tick comes first.
+                true => {
+                    let tick = match app.next_repaint() {
+                        Some(sooner) => sooner.min(Duration::from_secs(1)),
+                        None => Duration::from_secs(1),
+                    };
+                    Some(match stream_frame.checked_sub(painted_at.elapsed()) {
+                        Some(remaining) => remaining.min(tick),
+                        None => tick,
+                    })
+                }
                 false => app.next_repaint(),
             }
         };
