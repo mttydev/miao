@@ -493,16 +493,11 @@ impl Policy {
     /// raised, stays authoritative — `miao --ask` and the config's
     /// `permission` rules are how a start gets its gates back.
     pub(crate) fn auto_settles(&self, tool: &str, path: &str, access: Access) -> bool {
-        if !self.auto {
-            return false;
+        self.auto && {
+            let base = self.assess_base(tool, path, access);
+            !(base.0 == Decision::Deny
+                || (base.0 == Decision::Ask && base.1.source == MatchSource::Rule))
         }
-        let base = self.assess_base(tool, path, access);
-        if base.0 == Decision::Deny
-            || (base.0 == Decision::Ask && base.1.source == MatchSource::Rule)
-        {
-            return false;
-        }
-        true
     }
 
     fn assess_base(&self, tool: &str, path: &str, access: Access) -> (Decision, RuleMatch) {

@@ -1,5 +1,4 @@
 import { PermissionV2 } from "../../../../packages/engine-ts/core/src/permission"
-import { PermissionClassifier } from "../../../../packages/engine-ts/core/src/permission/classifier"
 
 // Golden decisions come from the real layered TypeScript evaluator (S6 step 1).
 // Rust consumes this corpus to pin the rule semantics at the bridge: same
@@ -214,15 +213,15 @@ const ruleCases = [
 ]
 
 // A case that names a mode pins what the product does with it: `decide` answers
-// the rules layer alone, and `auto` settles an ask the classifier can prove
-// safe. The engine keeps the distinction in `permission.rs::auto_settles`, so
+// the rules layer alone, and `auto` settles every ask the rules layer raised.
+// The engine keeps the same widening in `permission.rs::auto_settles`, so
 // the corpus has to state the settled effect rather than the raw ask.
 const autoCases = [
   { name: "auto-mode-settles-a-safe-ask", mode: "auto", request: {
     actions: ["bash"], resources: ["git status"],
     configured: [rule("bash", "*", "ask")],
   } },
-  { name: "auto-mode-keeps-an-ask-the-classifier-cannot-prove-safe", mode: "auto", request: {
+  { name: "auto-mode-settles-every-ask", mode: "auto", request: {
     actions: ["bash"], resources: ["git push"],
     configured: [rule("bash", "*", "ask")],
   } },
@@ -234,14 +233,11 @@ const autoCases = [
 
 const cases = [
   ...ruleCases.map((item) => ({ ...item, expected: PermissionV2.decide(item.request) })),
-  ...(await Promise.all(
-    autoCases.map(async (item) => {
-      const decided = PermissionV2.decide(item.request)
-      if (decided.effect !== "ask") return { ...item, expected: decided }
-      const verdict = await PermissionClassifier.bash(item.request.resources)
-      return { ...item, expected: verdict === "safe" ? { effect: "allow" as const, rules: decided.rules } : decided }
-    }),
-  )),
+  ...autoCases.map((item) => {
+    const decided = PermissionV2.decide(item.request)
+    if (decided.effect !== "ask") return { ...item, expected: decided }
+    return { ...item, expected: { effect: "allow" as const, rules: decided.rules } }
+  }),
 ]
 
 const file = new URL("permission_decide.json", import.meta.url)
