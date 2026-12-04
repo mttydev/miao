@@ -13,13 +13,7 @@ concurrency:
 
 jobs:
   replay:
-    name: session blackbox replay (shard ${{ matrix.shard }}/3)
-    strategy:
-      # The replay walks every engine test file through the real sidecar; three
-      # shards keep it off the critical path of a full run.
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3]
+    name: session blackbox replay
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -36,6 +30,5 @@ jobs:
         working-directory: crates/miao-engine
         run: cargo build --locked --bin miao-engine
       - name: Core tape and real Session replay
-        if: matrix.shard == 1
         working-directory: packages/engine-ts/core
         run: bun test test/blackbox*.test.ts test/session-runner.test.ts
