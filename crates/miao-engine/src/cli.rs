@@ -35,6 +35,45 @@ pub fn data_home() -> Option<std::path::PathBuf> {
         })
 }
 
+/// The first of miao's own state roots the workspace would swallow, if any.
+/// The data home and the storage root live under the user home by default, so
+/// a drive-root or home workspace contains them all. The host's global config
+/// directory joins them: a workspace that contains it already fails the host
+/// files check downstream, and naming it here says why. Project-level config
+/// sources are deliberately not counted — a `miao.json` inside the workspace
+/// is the operator's own, model-writable by design.
+fn workspace_swallows_state(
+    workspace: &str,
+    options: &HashMap<String, String>,
+) -> Option<std::path::PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(home) = data_home() {
+        roots.push(home);
+    }
+    if let Some(root) = miao_engine::placement::storage_root() {
+        roots.push(root);
+    }
+    if let Some(directory) = options.get("--config-dir") {
+        roots.push(std::path::PathBuf::from(directory));
+    }
+    let workspace = miao_engine::placement::plain(std::path::Path::new(workspace));
+    roots.into_iter().find(|root| swallows(&workspace, root))
+}
+
+/// Whether `root` sits inside the model-writable workspace, compared in the
+/// safe direction: Windows spells paths case-insensitively, so the probe folds
+/// case there and refuses a workspace that swallows state under any spelling.
+fn swallows(workspace: &std::path::Path, root: &std::path::Path) -> bool {
+    let root = miao_engine::placement::plain(root);
+    if cfg!(windows) {
+        root.to_string_lossy()
+            .to_lowercase()
+            .starts_with(&workspace.to_string_lossy().to_lowercase())
+    } else {
+        root.starts_with(workspace)
+    }
+}
+
 /// Where the product keeps credentials when the operator names no source. The
 /// single-binary start has no host to pass `--credential-db`, so the engine
 /// looks where the product installs write.
@@ -621,6 +660,19 @@ pub async fn configure(args: &[String]) -> Result<Configured, Box<dyn Error + Se
     let workspace = miao_engine::placement::identity(std::path::Path::new(workspace))
         .display()
         .to_string();
+    // A workspace that swallows miao's own state (a drive root, the user's
+    // home) makes every downstream "host config must be outside model-writable
+    // workspace" check fail in turn, and they fail for a real reason: a model
+    // serving from here could read the credential store and rewrite the
+    // routes, hooks, permission grants and session history this start depends
+    // on. Refuse once, at the gate, with the collision and the fix named.
+    if let Some(state) = workspace_swallows_state(&workspace, &options) {
+        let state = state.display();
+        return Err(format!(
+            "workspace {workspace} contains miao's own state ({state}); a model serving from it could read the credential store and rewrite miao's configuration and session history. Start in a project directory instead: cd there, or pass --workspace with a project path."
+        )
+        .into());
+    }
     let unmodeled = !options.contains_key("--model") && configured_model(&options)?.is_none();
     // A first start with nothing configured anywhere is onboarding, not an
     // error: the engine still serves its catalogs and the key storage the
@@ -1811,6 +1863,52 @@ fn config_stamp(files: &[std::path::PathBuf]) -> Vec<Option<(u128, u64)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A workspace that contains miao's own state is refused, whatever the
+    /// state root that makes it true: the drive root and the user's home both
+    /// swallow the default data home and storage root, a workspace may be the
+    /// state directory itself, and a project directory beside the state
+    /// swallows nothing.
+    #[test]
+    fn a_workspace_that_swallows_state_roots_is_named() {
+        let home = std::env::temp_dir().join("miao-swallows-home");
+        let state = home.join(".local/share/miao");
+        let storage = home.join(".local/share/miao-engine/storage");
+        let swallow = |workspace: &str, roots: &[&std::path::Path]| {
+            roots.iter().find_map(|root| {
+                swallows(std::path::Path::new(workspace), root).then_some((*root).to_path_buf())
+            })
+        };
+        assert_eq!(
+            swallow(&home.display().to_string(), &[&state, &storage]),
+            Some(state.clone()),
+            "the home workspace swallows both roots; the data home is named first"
+        );
+        let project = home.join("project");
+        assert_eq!(swallow(&project.display().to_string(), &[&state]), None);
+        assert_eq!(
+            swallow(&state.display().to_string(), &[&state]),
+            Some(state.clone())
+        );
+    }
+
+    /// Windows spells paths case-insensitively, so the containment probe folds
+    /// case there: a workspace that swallows state under a different casing is
+    /// still refused. Elsewhere the bytes compare as they are.
+    #[test]
+    fn the_containment_probe_reads_the_platform_spelling() {
+        let home = std::env::temp_dir().join("miao-swallows-case");
+        let state = home.join("Local/Share/miao");
+        let prefix = home.join("Local/Share");
+        assert!(swallows(&prefix, &state), "the exact spelling contains");
+        let recased = prefix.display().to_string().to_uppercase();
+        assert_eq!(
+            swallows(std::path::Path::new(&recased), &state),
+            cfg!(windows),
+            "{recased} against {}",
+            state.display()
+        );
+    }
 
     /// A start with no worker, no MCP and no LSP configuration returns from
     /// each startup unit immediately: none may open a socket, spawn a child, or
