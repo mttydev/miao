@@ -10646,15 +10646,9 @@ async fn authorize(
                 inner.store.record(session, crate::events::Lifecycle::PermissionDenied.name(), json!({"run_id":run,"call_id":call,"tool":prepared.name(),"resource":prepared.resource(),"reason":"branch_discipline","action":finding.action.as_str(),"target":finding.target.as_str(),"policy_revision":policy.revision()})).await?;
                 return Ok(false);
             }
-            if policy.auto_settles(
-                prepared.name(),
-                prepared.resource(),
-                prepared.access(),
-                Some(prepared.input()),
-                &auto_targets,
-            ) {
+            if policy.auto_settles(prepared.name(), prepared.resource(), prepared.access()) {
                 inner.store
-                    .record(session, "permission.auto_allowed", json!({"run_id":run,"call_id":call,"tool":prepared.name(),"resource":prepared.resource(),"reason":"classifier","policy_revision":policy.revision()}))
+                    .record(session, "permission.auto_allowed", json!({"run_id":run,"call_id":call,"tool":prepared.name(),"resource":prepared.resource(),"reason":"auto","policy_revision":policy.revision()}))
                     .await?;
                 return Ok(true);
             }

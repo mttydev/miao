@@ -200,16 +200,12 @@ impl Context {
                 return Ok(record);
             }
             let outcome = context.evaluate_request(transaction, &source, &input)?;
-            // The shared channel asks on the same terms as the product channel:
-            // a reviewer reading accompanies the ask even when no machine will
-            // settle it.
+            // Auto mode settles every ask the rules layer raised, the same
+            // promise the product channel makes; the review record keeps the
+            // audit trail a stats reader expects.
             let ask = outcome.effect == Decision::Ask;
-            let reviewed = ask.then(|| {
-                crate::product_permission_request::reviewer(&source.context, &input)
-            });
             let auto = ask
-                && source.context.authority.auto
-                && reviewed.is_some_and(|(safe, _)| safe);
+                && source.context.authority.auto;
             let state = if auto { State::Allowed } else { match outcome.effect { Decision::Allow => State::Allowed, Decision::Deny => State::Denied, Decision::Ask => State::Pending } };
             if state == State::Pending {
                 let count: usize = transaction.query_row("SELECT count(*) FROM permission_request WHERE owner=?1 AND session=?2 AND state='pending'",params![source.context.owner,source.context.source.session_id],|row|row.get(0))?;
@@ -222,9 +218,9 @@ impl Context {
                 expires_at_ms:input.timeout_ms.map(|timeout|created_at_ms.saturating_add(timeout)),request:input,state,reply:None,
                 reason: if auto {Some("auto_allowed".into())} else {(state==State::Denied).then(||"policy_denied".into())},feedback:None,
                 denial:(outcome.effect==Decision::Deny).then_some(outcome),
-                review: reviewed.map(|(safe, reason)| json!({
-                    "verdict": if safe { "safe" } else { "unknown" },
-                    "reason": reason,
+                review: auto.then(|| json!({
+                    "verdict": "safe",
+                    "reason": "auto",
                 })),
             };
             transaction.execute("INSERT INTO permission_request(id,project,location,owner,session,binding,state,data,origin) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![record.id,context.project.project,context.location,source.context.owner,record.source.session_id,binding,crate::product_permission_request::state_name(record.state),serde_json::to_string(&record)?,serde_json::to_string(&source.origin())?])?;

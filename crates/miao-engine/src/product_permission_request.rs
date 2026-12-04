@@ -76,8 +76,9 @@ pub struct Record {
     pub feedback: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub denial: Option<Outcome>,
-    /// What the deterministic reviewer concluded about an ask, and why. `None`
-    /// for a policy allow/deny that never reached the reviewer.
+    /// How an ask was settled, and why. `Some` only for an auto approval
+    /// (`verdict: "safe"`, `reason: "auto"`); `None` for a policy allow/deny
+    /// and for an ask that went to the operator.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<Value>,
 }
@@ -129,12 +130,12 @@ impl Store {
                 return Ok(record);
             }
             let outcome = evaluate(transaction, &context, &input.facts)?;
-            // Every ask gets a reviewer verdict, whether or not auto mode is on:
-            // the operator sitting in front of a prompt deserves the same
-            // reading a machine decision would have used.
+            // Auto mode settles every ask the rules layer raised: the strip's
+            // "auto-approve" is a promise, not a reviewer's opinion. What the
+            // rules layer resolved — allow, deny, a configured ask — already
+            // sits in `outcome` above; only the ask reaches this decision.
             let ask = outcome.effect == Decision::Ask;
-            let reviewed = ask.then(|| reviewer(&context, &input));
-            let auto = ask && context.authority.auto && reviewed.is_some_and(|(safe, _)| safe);
+            let auto = ask && context.authority.auto;
             let state = if auto { State::Allowed } else { match outcome.effect { Decision::Allow => State::Allowed, Decision::Deny => State::Denied, Decision::Ask => State::Pending } };
             if state == State::Pending {
                 let pending: usize = transaction.query_row("SELECT COUNT(*) FROM engine_product_permission_request WHERE session_id=?1 AND state='pending'", [&context.source.session_id], |row| row.get(0))?;
@@ -147,9 +148,9 @@ impl Store {
                 input_hash: hash, authority_revision: outcome.authority_revision.clone(), created_at_ms: now, state,
                 reply: None, reason: if auto { Some("auto_allowed".into()) } else { (state == State::Denied).then(|| "policy_denied".into()) }, feedback: None,
                 denial: (outcome.effect == Decision::Deny).then_some(outcome),
-                review: reviewed.map(|(safe, reason)| json!({
-                    "verdict": if safe { "safe" } else { "unknown" },
-                    "reason": reason,
+                review: auto.then(|| json!({
+                    "verdict": "safe",
+                    "reason": "auto",
                 })),
             };
             transaction.execute("INSERT INTO engine_product_permission_request(id,session_id,run_id,call_id,workspace,owner,state,data) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)", params![record.id, context.source.session_id, context.authority.run_id, format!("{}/{}",context.authority.run_id,context.source.call_id), context.workspace,context.owner,state_name(state),serde_json::to_string(&record)?])?;
@@ -514,61 +515,6 @@ fn evaluate(connection: &Connection, context: &Context, facts: &Request) -> Resu
         &json!({"semantics":"product-permission-authority-v2","workspace":context.workspace,"policy":context.authority.policy_revision,"boundary":context.boundary,"host":context.authority.host,"auto":context.authority.auto,"rules":outcome.authority_revision}),
     )?);
     Ok(outcome)
-}
-
-/// The deterministic reviewer behind auto mode. Returns whether every affected
-/// operation is proven safe, and the reason for that reading — the reason is
-/// recorded on the ask so a machine decision and a human prompt explain
-/// themselves the same way.
-pub(crate) fn reviewer(context: &Context, input: &Input) -> (bool, &'static str) {
-    use crate::agent_classifier::{host_edit, Verdict};
-    // Only the Unix classifier is consulted, so the import follows it.
-    #[cfg(unix)]
-    use crate::agent_classifier::bash;
-    match input.facts.actions.first().map(String::as_str) {
-        Some("edit") => {
-            let safe = host_edit(&input.facts.resources, &context.authority.host) == Verdict::Safe;
-            (
-                safe,
-                if safe {
-                    "edit-inside-workspace"
-                } else {
-                    "edit-outside-workspace"
-                },
-            )
-        }
-        // A shell string is only classifiable where the shell semantics the
-        // parser assumes hold. On Windows `git status` parses as safe while the
-        // command line it becomes is not the same thing (cmd/PowerShell quoting,
-        // builtins, drive-relative paths), so the arm is not compiled there and
-        // a `bash` action asks instead of settling itself.
-        #[cfg(unix)]
-        Some("bash")
-            if input
-                .metadata
-                .as_ref()
-                .and_then(|metadata| metadata.get("stdin"))
-                .is_none() =>
-        {
-            let safe = input
-                .facts
-                .resources
-                .iter()
-                .all(|command| bash(command) == Verdict::Safe);
-            (
-                safe,
-                if safe {
-                    "read-only-command"
-                } else {
-                    "command-not-proven-safe"
-                },
-            )
-        }
-        #[cfg(unix)]
-        Some("bash") => (false, "command-with-stdin"),
-        Some(_) => (false, "tool-not-classified"),
-        None => (false, "no-action"),
-    }
 }
 
 fn expire(transaction: &Transaction<'_>, record: &mut Record) -> Result<bool, Error> {

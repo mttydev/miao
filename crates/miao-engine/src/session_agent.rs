@@ -62,9 +62,9 @@ pub struct AgentManifest {
     /// remain a separate operator-shaped restriction layer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ordered_permissions: Option<crate::agent_policy::OrderedPolicy>,
-    /// `auto`: asks the default or ordered policy raises may be settled by the
-    /// engine's deterministic classifier (`agent_classifier`) instead of a
-    /// host approval. Operator ask rules stay authoritative either way.
+    /// `auto`: asks the default or ordered policy raises are settled by the
+    /// engine without a host approval. A deny, or an ask one of the operator's
+    /// own rules raised, stays authoritative either way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<PermissionMode>,
     /// Applied only while the Session has no explicit model selection.

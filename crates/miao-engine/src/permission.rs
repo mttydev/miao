@@ -486,63 +486,18 @@ impl Policy {
             .map_or(base, |policy| policy.assess(tool, path, input))
     }
 
-    /// Whether the agent's `auto` mode settles this ask without a prompt. Only
-    /// asks the default or the agent's own ordered rules raise qualify: an
-    /// operator ask rule in the base config stays authoritative, the same way
-    /// the ordered overlay can never lift one.
-    pub(crate) fn auto_settles(
-        &self,
-        tool: &str,
-        path: &str,
-        access: Access,
-        input: Option<&Value>,
-        targets: &[String],
-    ) -> bool {
-        if !self.auto {
-            return false;
+    /// Whether the agent's `auto` mode settles this ask without a prompt. Auto
+    /// widens the *default*: everything the bare rules would have asked for
+    /// runs without a prompt, which is what the strip's "auto-approve" label
+    /// always claimed. A deny, or an ask one of the operator's own rules
+    /// raised, stays authoritative — `miao --ask` and the config's
+    /// `permission` rules are how a start gets its gates back.
+    pub(crate) fn auto_settles(&self, tool: &str, path: &str, access: Access) -> bool {
+        self.auto && {
+            let base = self.assess_base(tool, path, access);
+            !(base.0 == Decision::Deny
+                || (base.0 == Decision::Ask && base.1.source == MatchSource::Rule))
         }
-        let base = self.assess_base(tool, path, access);
-        if base.0 == Decision::Deny
-            || (base.0 == Decision::Ask && base.1.source == MatchSource::Rule)
-        {
-            return false;
-        }
-        let action = self
-            .ordered
-            .as_ref()
-            .and_then(|policy| policy.descriptor().bindings.get(tool))
-            .map_or(tool, |binding| binding.action.as_str());
-        match action {
-            "edit" => {
-                crate::agent_classifier::edit(targets) == crate::agent_classifier::Verdict::Safe
-            }
-            // `run_command` carries an argv and never a shell string, so the
-            // same proof runs over its array: without this arm every argv call
-            // needed a prompt on every platform, which is what "the agent has
-            // no command permission" looked like on Windows.
-            "bash" | "run_command" => input.is_some_and(|input| match input["command"].as_str() {
-                Some(command) => {
-                    input.get("stdin").is_none()
-                        && crate::agent_classifier::bash(command)
-                            == crate::agent_classifier::Verdict::Safe
-                }
-                None => Self::argv_of(input).is_some_and(|argv| {
-                    crate::agent_classifier::argv(&argv) == crate::agent_classifier::Verdict::Safe
-                }),
-            }),
-            _ => false,
-        }
-    }
-
-    /// The argv of a `run_command` call. Every element has to be a string: a
-    /// shape the model got wrong returns `None`, so the call keeps its prompt
-    /// instead of being proven safe by accident.
-    fn argv_of(input: &Value) -> Option<Vec<String>> {
-        input["argv"]
-            .as_array()?
-            .iter()
-            .map(|argument| argument.as_str().map(str::to_owned))
-            .collect()
     }
 
     fn assess_base(&self, tool: &str, path: &str, access: Access) -> (Decision, RuleMatch) {
@@ -675,73 +630,39 @@ mod auto_mode_tests {
     }
 
     #[test]
-    fn auto_settles_classifier_proven_asks_only() {
+    fn auto_settles_every_default_ask() {
         let policy = policy_with(
             Some(crate::session_agent::PermissionMode::Auto),
             ordered_ask(),
         );
-        let bash_input = serde_json::json!({"command": "ls -la"});
-        // The classifier proves the read on every platform, because the engine
-        // runs commands with `bash -c` everywhere.
-        assert!(policy.auto_settles(
-            "bash",
-            ".",
-            Access::Execute,
-            Some(&bash_input),
-            &[".".to_owned()]
-        ));
-        let dangerous = serde_json::json!({"command": "rm -rf scratch"});
-        assert!(!policy.auto_settles(
-            "bash",
-            ".",
-            Access::Execute,
-            Some(&dangerous),
-            &[".".to_owned()]
-        ));
+        // Auto widens the default, whatever the shape: a mutating command, an
+        // unbound read, an edit next to credentials. Only an operator rule or
+        // a deny narrows it back (the tests below).
+        assert!(policy.auto_settles("bash", ".", Access::Execute));
         assert!(
-            policy.auto_settles(
-                "write_file",
-                "src/a.ts",
-                Access::Write,
-                None,
-                &["src/a.ts".to_owned()]
-            ),
+            policy.auto_settles("write_file", "src/a.ts", Access::Write),
             "an edit target inside the workspace settles"
         );
         assert!(
-            !policy.auto_settles(
-                "write_file",
-                ".env",
-                Access::Write,
-                None,
-                &[".env".to_owned()]
-            ),
-            "a protected target stays an ask"
+            policy.auto_settles("write_file", ".env", Access::Write),
+            "a target the old classifier protected is now the default's to widen"
         );
         assert!(
-            !policy.auto_settles("glob", "**", Access::Read, None, &["**".to_owned()]),
-            "an unbound action never settles"
+            policy.auto_settles("glob", "**", Access::Read),
+            "an unbound action settles like any other default ask"
         );
     }
 
     #[test]
     fn without_the_mode_every_ask_stays_a_prompt() {
         let policy = policy_with(None, ordered_ask());
-        let bash_input = serde_json::json!({"command": "ls -la"});
-        assert!(!policy.auto_settles(
-            "bash",
-            ".",
-            Access::Execute,
-            Some(&bash_input),
-            &[".".to_owned()]
-        ));
+        assert!(!policy.auto_settles("bash", ".", Access::Execute));
     }
 
     #[test]
-    fn the_process_wide_switch_widens_the_same_classifier_path() {
+    fn the_process_wide_switch_widens_the_default() {
         // --auto-approve flips the base config, so even an agent with no
-        // permission_mode of its own settles classifier-proven asks; the
-        // dangerous shape still prompts.
+        // permission_mode of its own settles every default ask.
         let base = Policy::new(Config {
             mode: Mode::Workspace,
             allow_process: true,
@@ -750,22 +671,8 @@ mod auto_mode_tests {
         })
         .unwrap();
         let policy = base.for_agent(None).unwrap();
-        let bash_input = serde_json::json!({"command": "ls -la"});
-        assert!(policy.auto_settles(
-            "bash",
-            ".",
-            Access::Execute,
-            Some(&bash_input),
-            &[".".to_owned()]
-        ));
-        let dangerous = serde_json::json!({"command": "rm -rf scratch"});
-        assert!(!policy.auto_settles(
-            "bash",
-            ".",
-            Access::Execute,
-            Some(&dangerous),
-            &[".".to_owned()]
-        ));
+        assert!(policy.auto_settles("bash", ".", Access::Execute));
+        assert!(policy.auto_settles("write_file", ".env", Access::Write));
     }
 
     #[test]
@@ -796,13 +703,7 @@ mod auto_mode_tests {
                 .0,
             Decision::Ask
         );
-        assert!(!policy.auto_settles(
-            "bash",
-            ".",
-            Access::Execute,
-            Some(&bash_input),
-            &[".".to_owned()]
-        ));
+        assert!(!policy.auto_settles("bash", ".", Access::Execute));
     }
 
     #[test]
@@ -815,52 +716,19 @@ mod auto_mode_tests {
                 "bindings": {"bash": {"action": "bash", "resource": "command"}}
             }),
         );
-        let bash_input = serde_json::json!({"command": "cat report.md"});
-        // The classifier proves the read on every platform: the engine runs
-        // commands with `bash -c` everywhere, Windows included.
-        assert!(policy.auto_settles(
-            "bash",
-            ".",
-            Access::Execute,
-            Some(&bash_input),
-            &[".".to_owned()]
-        ));
+        assert!(policy.auto_settles("bash", ".", Access::Execute));
     }
 
     #[test]
     fn an_argv_command_settles_like_a_shell_command() {
         // `run_command` has no binding in the ordered policy, so its action is
-        // its own name; before this path every argv call stayed a prompt on
-        // every platform, which read as "no command permission" on Windows.
+        // its own name; the default widening does not care how the command was
+        // spelled.
         let policy = policy_with(
             Some(crate::session_agent::PermissionMode::Auto),
             ordered_ask(),
         );
-        let read = serde_json::json!({"argv": ["ls", "-la"], "cwd": "."});
-        assert!(policy.auto_settles(
-            "run_command",
-            ".",
-            Access::Execute,
-            Some(&read),
-            &[".".to_owned()]
-        ));
-        let write = serde_json::json!({"argv": ["rm", "-rf", "scratch"]});
-        assert!(!policy.auto_settles(
-            "run_command",
-            ".",
-            Access::Execute,
-            Some(&write),
-            &[".".to_owned()]
-        ));
-        // A shape the tool could not read keeps its prompt.
-        let malformed = serde_json::json!({"argv": [1, 2]});
-        assert!(!policy.auto_settles(
-            "run_command",
-            ".",
-            Access::Execute,
-            Some(&malformed),
-            &[".".to_owned()]
-        ));
+        assert!(policy.auto_settles("run_command", ".", Access::Execute));
     }
 }
 
