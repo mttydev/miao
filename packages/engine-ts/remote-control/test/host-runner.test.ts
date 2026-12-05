@@ -219,6 +219,7 @@ describe("ControlHostRunner", () => {
       accountID,
       publishAll: true,
       allowLoopbackHTTP: true,
+      mtty: false,
       push: false,
     })
     cleanup.push(() => runner.stop())

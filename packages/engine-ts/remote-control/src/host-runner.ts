@@ -6,6 +6,7 @@ import { ControlAdmin } from "./admin"
 import { ControlAgent } from "./agent"
 import { DeviceGrants } from "./grants"
 import { ControlHostEngine } from "./host-engine"
+import { MttyBridge } from "./mtty-bridge"
 import { ControlPairing } from "./pairing"
 import { PushSender } from "./push-sender"
 
@@ -56,6 +57,8 @@ export type Options = {
   readonly push?: boolean
   /** Engine database path; its presence enables the private administration surface. */
   readonly storage?: string
+  /** Optional mtty terminal bridge; defaults to live auto-discovery when `publishAll` is set. */
+  readonly mtty?: MttyBridge.Client | false
 }
 
 export type Runner = {
@@ -80,6 +83,7 @@ export async function start(options: Options): Promise<Runner> {
   const grants = await DeviceGrants.load(options.grantFile)
   const published = new Set(options.sessionIDs ?? [])
   const publishAll = options.publishAll === true
+  const mtty = options.mtty === false ? undefined : options.mtty ?? (publishAll ? MttyBridge.make() : undefined)
   const visible = (sessionID: string) => publishAll || published.has(sessionID)
   const catalogRows = async () => {
     const rows = await options.engine.command("session_catalog")
@@ -89,6 +93,7 @@ export async function start(options: Options): Promise<Runner> {
     )
   }
   const projectForSession = async (sessionID: string) => {
+    if (mtty && MttyBridge.isSessionID(sessionID)) return MttyBridge.PROJECT_ID
     const rows = await catalogRows()
     const row = rows.find((entry) => entry.session_id === sessionID)
     return typeof row?.location === "string" ? row.location : undefined
@@ -99,7 +104,12 @@ export async function start(options: Options): Promise<Runner> {
     target: { hostID: grants.hostID, runtimeID: options.runtimeID },
     hubURL: options.hubURL,
   })
-  const methods = ControlHostEngine.methods(options.engine, { commands: options.commands, visible })
+  const methods = ControlHostEngine.methods(options.engine, {
+    commands: options.commands,
+    visible,
+    mtty,
+    runtimeID: options.runtimeID,
+  })
   const agent = ControlAgent.connect({
     hubURL: options.hubURL,
     hostToken: options.hostToken,
@@ -128,6 +138,13 @@ export async function start(options: Options): Promise<Runner> {
             if (typeof item === "object" && item !== null && "id" in item && typeof item.id === "string" && item.id) {
               projectSet.add(item.id)
             }
+          }
+        }
+        if (mtty) {
+          const panes = await mtty.listPanes().catch(() => [])
+          if (panes.length > 0) {
+            projectSet.add(MttyBridge.PROJECT_ID)
+            for (const pane of panes) sessionIDs.push(pane.sessionID)
           }
         }
         return { projectIDs: [...projectSet], sessionIDs }

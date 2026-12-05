@@ -66,7 +66,12 @@ struct LocalView: View {
                                 client: pair.0,
                                 session: pair.1,
                                 showsSidebarToggle: true,
-                                onSidebar: { sidebarVisible ? close() : open() }
+                                onSidebar: { sidebarVisible ? close() : open() },
+                                onNewSession: {
+                                    activeRemote = nil
+                                    agent.newSession()
+                                    tap()
+                                }
                             )
                             .id("\(selected.hostID.uuidString):\(selected.sessionID)")
                         } else {
@@ -250,6 +255,17 @@ struct LocalView: View {
         .navigationTitle(agent.currentTitle)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    activeRemote = nil
+                    agent.newSession()
+                    tap()
+                } label: {
+                    Image(systemName: "square.and.pencil")
+                }
+                .accessibilityIdentifier("localTopNewSession")
+                .accessibilityLabel("新会话")
+            }
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     Menu {

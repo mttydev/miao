@@ -863,6 +863,7 @@ struct SessionView: View {
     @Bindable var session: RemoteSession
     var showsSidebarToggle = false
     var onSidebar: (() -> Void)?
+    var onNewSession: (() -> Void)? = nil
     @State private var speech = SpeechInput()
     @State private var pickedPhotos: [PhotosPickerItem] = []
     @State private var attachments: [ComposerAttachment] = []
@@ -975,6 +976,13 @@ struct SessionView: View {
                 Button { searchPresented = true } label: { Image(systemName: "magnifyingglass") }
                     .accessibilityLabel("搜索消息")
                     .keyboardShortcut("k", modifiers: .command)
+            }
+            if let onNewSession {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { onNewSession() } label: { Image(systemName: "square.and.pencil") }
+                        .accessibilityIdentifier("remoteTopNewSession")
+                        .accessibilityLabel("新会话")
+                }
             }
             ToolbarItem(placement: .topBarTrailing) {
                 Button { composing = false; menuPresented = true } label: { Image(systemName: "ellipsis.circle") }.accessibilityLabel("会话菜单")

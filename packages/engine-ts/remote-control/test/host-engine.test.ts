@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { ControlAgent } from "../src/agent"
 import { ControlHostEngine } from "../src/host-engine"
+import { MttyBridge } from "../src/mtty-bridge"
 
 const id = crypto.randomUUID()
 const request = (payload: unknown, extra: Partial<ControlAgent.Request> = {}): ControlAgent.Request => ({
@@ -95,6 +96,58 @@ describe("ControlHostEngine session reads", () => {
       data: unknown[]
     }
     expect(pending.data).toEqual([])
+  })
+
+  test("bridges live mtty terminal panes into session.list, session.events, session.prompt, and session.interrupt", async () => {
+    const sent: string[] = []
+    let interrupted = false
+    const mtty: MttyBridge.Client = {
+      listPanes: async () => [
+        { sessionID: "mtty:pane50", paneID: "pane50", title: "[终端] agy --dangerously-skip-permissions" },
+      ],
+      readScreen: async () => ({ text: "Antigravity ready\n> hello", truncated: false }),
+      sendPrompt: async (_pane, text) => {
+        sent.push(text)
+      },
+      interrupt: async () => {
+        interrupted = true
+      },
+    }
+    const { engine } = fixture({ session_catalog: () => rows })
+    const methods = ControlHostEngine.methods(engine, { mtty, runtimeID: "runtime-test-0001" })
+    const listed = (await methods["session.list"]!(request({}), context)) as {
+      data: Array<{ id: string; title: string; projectID: string }>
+    }
+    expect(listed.data[0]).toMatchObject({
+      id: "mtty:pane50",
+      title: "[终端] agy --dangerously-skip-permissions",
+      projectID: "mtty",
+    })
+    const events = (await methods["session.events"]!(
+      request({ after: 0, limit: 100 }, { method: "session.events", sessionID: "mtty:pane50" }),
+      context,
+    )) as {
+      data: Array<{ type: string }>
+      cursor: number
+      live: { epoch: string; messageID: string; parts: Array<{ id: string; text: string }> }
+    }
+    expect(events.data.map((e) => e.type)).toEqual([
+      "session.next.info.updated",
+      "session.next.step.started",
+      "session.next.text.started",
+    ])
+    expect(events.live.messageID).toBe("mtty_screen_pane50")
+    expect(events.live.parts[0]).toMatchObject({ id: "screen", text: "Antigravity ready\n> hello" })
+    await methods["session.prompt"]!(
+      request({ text: "continue please" }, { method: "session.prompt", sessionID: "mtty:pane50" }),
+      context,
+    )
+    expect(sent).toEqual(["continue please"])
+    await methods["session.interrupt"]!(
+      request({}, { method: "session.interrupt", sessionID: "mtty:pane50" }),
+      context,
+    )
+    expect(interrupted).toBe(true)
   })
 })
 
