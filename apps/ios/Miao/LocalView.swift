@@ -1,10 +1,23 @@
+import MiaoCore
 import PhotosUI
 import SwiftUI
 import UIKit
 
-/// The phone-only mode: no account, no computer, no relay.
+struct RemoteSelection: Equatable {
+    let hostID: UUID
+    let sessionID: String
+}
+
+/// Unified mobile chat surface: on-device conversations and, when Remote
+/// Control is enabled with the same GitHub account, connected computers in the
+/// same sidebar.
 struct LocalView: View {
     @Bindable var agent: LocalAgent
+    @Bindable var remote: AppModel
+    @AppStorage("miao.remoteEnabled") private var remoteEnabled = false
+    @State private var activeRemote: RemoteSelection?
+    @State private var creatingRemoteForHost: UUID?
+    @State private var sceneID = UUID()
     @State private var draft = ""
     @State private var configuring = false
     @State private var sidebarVisible = false
@@ -47,101 +60,23 @@ struct LocalView: View {
             let drawerWidth = min(geo.size.width * 0.82, 360)
             ZStack(alignment: .leading) {
                 NavigationStack {
-                    VStack(spacing: 0) {
-                        if !agent.ready {
-                            setup
+                    Group {
+                        if let selected = activeRemote, let pair = remoteSession(for: selected) {
+                            SessionView(
+                                client: pair.0,
+                                session: pair.1,
+                                showsSidebarToggle: true,
+                                onSidebar: { sidebarVisible ? close() : open() }
+                            )
+                            .id("\(selected.hostID.uuidString):\(selected.sessionID)")
                         } else {
-                            transcript
+                            localChatSurface
                         }
-                        if let approval = agent.approval { approvalCard(approval) }
-                        composer
                     }
                     .simultaneousGesture(DragGesture(minimumDistance: 24).onEnded { value in
                         // Only a drag that starts at the left edge opens the drawer.
                         if !sidebarVisible, value.startLocation.x < 28, value.translation.width > 60 { open() }
                     })
-                    .navigationTitle(agent.currentTitle)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Menu {
-                        Menu {
-                            ForEach(agent.providers) { item in
-                                Button {
-                                    agent.select(item.id)
-                                    tap()
-                                } label: {
-                                    Label {
-                                        Text(item.model.isEmpty ? (item.name.isEmpty ? String(localized: "未命名") : item.name) : item.model)
-                                    } icon: {
-                                        Image(systemName: item.id == agent.selectedID ? "checkmark" : "circle")
-                                    }
-                                }
-                            }
-                            if !agent.providers.isEmpty { Divider() }
-                            Button { configuring = true } label: { Label("管理服务商", systemImage: "slider.horizontal.3") }
-                        } label: {
-                            if agent.provider.model.isEmpty {
-                                Label("选择模型", systemImage: "cpu")
-                            } else {
-                                Label("模型：\(agent.provider.model)", systemImage: "cpu")
-                            }
-                        }
-                        if let current = agent.currentSession {
-                            Button {
-                                renameDraft = current.title
-                                renamingCurrent = true
-                            } label: {
-                                Label("重命名会话", systemImage: "pencil")
-                            }
-                            Menu {
-                                ForEach(agent.groups) { group in
-                                    Button {
-                                        agent.moveSession(current.id, to: group.id)
-                                        tap()
-                                    } label: {
-                                        Label {
-                                            Text(group.name)
-                                        } icon: {
-                                            Image(systemName: current.groupID == group.id ? "checkmark" : "folder")
-                                        }
-                                    }
-                                }
-                                if current.groupID != nil {
-                                    Button {
-                                        agent.moveSession(current.id, to: nil)
-                                        tap()
-                                    } label: {
-                                        Label("移出分组", systemImage: "folder.badge.minus")
-                                    }
-                                }
-                                if !agent.groups.isEmpty || current.groupID != nil { Divider() }
-                                Button {
-                                    newGroupDraft = ""
-                                    creatingGroupForCurrent = true
-                                } label: {
-                                    Label("新建分组并移入…", systemImage: "folder.badge.plus")
-                                }
-                            } label: {
-                                Label("移动到分组", systemImage: "folder")
-                            }
-                        }
-                        Divider()
-                        Button { appearance = true } label: { Label("外观", systemImage: "textformat.size") }
-                        ShareLink(item: transcriptText) { Label("导出对话", systemImage: "square.and.arrow.up") }
-                            .disabled(agent.messages.isEmpty)
-                    } label: {
-                        Image(systemName: "ellipsis.circle")
-                    }
-                    .accessibilityIdentifier("localSettings")
-                    .accessibilityLabel("设置与导出")
-                }
-                ToolbarItem(placement: .topBarLeading) {
-                    Button { sidebarVisible ? close() : open() } label: { Image(systemName: "list.bullet") }
-                        .accessibilityIdentifier("localSessions")
-                        .accessibilityLabel("会话列表")
-                }
-            }
             .alert("重命名会话", isPresented: $renamingCurrent) {
                 TextField("名称", text: $renameDraft)
                 Button("保存") {
@@ -163,6 +98,15 @@ struct LocalView: View {
             }
             .sheet(isPresented: $settingsPresented) {
                 MiaoSettingsView(showsArchived: false)
+            }
+            .sheet(isPresented: Binding(get: { creatingRemoteForHost != nil }, set: { if !$0 { creatingRemoteForHost = nil } })) {
+                if let hostID = creatingRemoteForHost, let client = remote.clients[hostID] {
+                    CreateSessionView(client: client) { created in
+                        activeRemote = RemoteSelection(hostID: hostID, sessionID: created)
+                        creatingRemoteForHost = nil
+                        close()
+                    }
+                }
             }
             .sheet(item: Binding(get: { viewing.map(ViewedImage.init) }, set: { viewing = $0?.encoded })) { item in
                 ZStack {
@@ -199,8 +143,48 @@ struct LocalView: View {
                 }
                 .presentationDetents([.medium])
             }
-                    .onDisappear { speech.stop() }
-                    .onChange(of: phase) { _, value in if value == .background { speech.stop() } }
+                    .onDisappear {
+                        speech.stop()
+                        Task { await detachRemote() }
+                    }
+                    .onChange(of: phase) { _, value in
+                        if value == .background { speech.stop() }
+                        Task { await updateRemotePhase(value) }
+                    }
+                    .onChange(of: remote.accountSignedIn) { _, signedIn in
+                        if !signedIn {
+                            activeRemote = nil
+                            if !remote.accountBusy { remoteEnabled = false }
+                        } else if remoteEnabled {
+                            Task { await syncRemoteConnections() }
+                        }
+                    }
+                    .onChange(of: remote.notificationDestination?.id) { _, _ in
+                        if let destination = remote.notificationDestination {
+                            remote.notificationDestination = nil
+                            remoteEnabled = true
+                            activeRemote = RemoteSelection(hostID: destination.hostID, sessionID: destination.summary.id)
+                        }
+                    }
+                    .task {
+                        await remote.load()
+                        if remoteEnabled && remote.accountSignedIn {
+                            await syncRemoteConnections()
+                        }
+                    }
+                    .task(id: remoteEnabled) {
+                        guard remoteEnabled else {
+                            activeRemote = nil
+                            await detachRemote()
+                            return
+                        }
+                        while !Task.isCancelled && remoteEnabled {
+                            if phase == .active && remote.accountSignedIn {
+                                await syncRemoteConnections()
+                            }
+                            do { try await Task.sleep(for: .seconds(10)) } catch { return }
+                        }
+                    }
                 }
                 .offset(x: sidebarVisible ? drawerWidth : 0)
                 .allowsHitTesting(!sidebarVisible)
@@ -214,10 +198,15 @@ struct LocalView: View {
                     .frame(maxHeight: .infinity)
                     SessionDrawer(
                         agent: agent,
+                        remote: remote,
+                        remoteEnabled: $remoteEnabled,
+                        activeRemote: $activeRemote,
                         close: close,
                         onSettings: { settingsPresented = true },
                         onProviders: { configuring = true },
-                        onAppearance: { appearance = true }
+                        onAppearance: { appearance = true },
+                        onCreateRemoteSession: { hostID in creatingRemoteForHost = hostID },
+                        onSyncRemote: { Task { await syncRemoteConnections() } }
                     )
                         .frame(width: drawerWidth)
                         .frame(maxHeight: .infinity)
@@ -246,6 +235,140 @@ struct LocalView: View {
             .animation(drawerAnimation, value: sidebarVisible)
             .tint(tint)
         }
+    }
+
+    private var localChatSurface: some View {
+        VStack(spacing: 0) {
+            if !agent.ready {
+                setup
+            } else {
+                transcript
+            }
+            if let approval = agent.approval { approvalCard(approval) }
+            composer
+        }
+        .navigationTitle(agent.currentTitle)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Menu {
+                        ForEach(agent.providers) { item in
+                            Button {
+                                agent.select(item.id)
+                                tap()
+                            } label: {
+                                Label {
+                                    Text(item.model.isEmpty ? (item.name.isEmpty ? String(localized: "未命名") : item.name) : item.model)
+                                } icon: {
+                                    Image(systemName: item.id == agent.selectedID ? "checkmark" : "circle")
+                                }
+                            }
+                        }
+                        if !agent.providers.isEmpty { Divider() }
+                        Button { configuring = true } label: { Label("管理服务商", systemImage: "slider.horizontal.3") }
+                    } label: {
+                        if agent.provider.model.isEmpty {
+                            Label("选择模型", systemImage: "cpu")
+                        } else {
+                            Label("模型：\(agent.provider.model)", systemImage: "cpu")
+                        }
+                    }
+                    if let current = agent.currentSession {
+                        Button {
+                            renameDraft = current.title
+                            renamingCurrent = true
+                        } label: {
+                            Label("重命名会话", systemImage: "pencil")
+                        }
+                        Menu {
+                            ForEach(agent.groups) { group in
+                                Button {
+                                    agent.moveSession(current.id, to: group.id)
+                                    tap()
+                                } label: {
+                                    Label {
+                                        Text(group.name)
+                                    } icon: {
+                                        Image(systemName: current.groupID == group.id ? "checkmark" : "folder")
+                                    }
+                                }
+                            }
+                            if current.groupID != nil {
+                                Button {
+                                    agent.moveSession(current.id, to: nil)
+                                    tap()
+                                } label: {
+                                    Label("移出分组", systemImage: "folder.badge.minus")
+                                }
+                            }
+                            if !agent.groups.isEmpty || current.groupID != nil { Divider() }
+                            Button {
+                                newGroupDraft = ""
+                                creatingGroupForCurrent = true
+                            } label: {
+                                Label("新建分组并移入…", systemImage: "folder.badge.plus")
+                            }
+                        } label: {
+                            Label("移动到分组", systemImage: "folder")
+                        }
+                    }
+                    Divider()
+                    Button { appearance = true } label: { Label("外观", systemImage: "textformat.size") }
+                    ShareLink(item: transcriptText) { Label("导出对话", systemImage: "square.and.arrow.up") }
+                        .disabled(agent.messages.isEmpty)
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+                .accessibilityIdentifier("localSettings")
+                .accessibilityLabel("设置与导出")
+            }
+            ToolbarItem(placement: .topBarLeading) {
+                Button { sidebarVisible ? close() : open() } label: { Image(systemName: "list.bullet") }
+                    .accessibilityIdentifier("localSessions")
+                    .accessibilityLabel("会话列表")
+            }
+        }
+    }
+
+    private func remoteSession(for selection: RemoteSelection) -> (HostClient, RemoteSession)? {
+        guard remoteEnabled, remote.accountSignedIn, let client = remote.clients[selection.hostID] else { return nil }
+        if let cached = client.sessions[selection.sessionID] { return (client, cached) }
+        for list in client.lists.values {
+            if let summary = list.first(where: { $0.id == selection.sessionID }) {
+                return (client, client.session(summary))
+            }
+        }
+        return nil
+    }
+
+    private func syncRemoteConnections() async {
+        guard remoteEnabled, remote.accountSignedIn else { return }
+        remote.scene(sceneID, phase: .active)
+        await remote.refreshDirectory()
+        for client in remote.clients.values {
+            await client.scene(sceneID, phase: .active)
+            if client.ready {
+                await client.refreshLists()
+                await client.loadInbox()
+            }
+        }
+        await remote.refreshBadge()
+    }
+
+    private func updateRemotePhase(_ value: ScenePhase) async {
+        guard remoteEnabled, remote.accountSignedIn else { return }
+        remote.scene(sceneID, phase: value)
+        for client in remote.clients.values {
+            await client.scene(sceneID, phase: value)
+        }
+    }
+
+    private func detachRemote() async {
+        for client in remote.clients.values {
+            await client.removeScene(sceneID)
+        }
+        remote.removeScene(sceneID)
     }
 
     /// Plain Markdown so the export reads well in any editor or chat.
@@ -754,10 +877,15 @@ struct ChatBubbleShape: Shape {
 
 private struct SessionDrawer: View {
     @Bindable var agent: LocalAgent
+    @Bindable var remote: AppModel
+    @Binding var remoteEnabled: Bool
+    @Binding var activeRemote: RemoteSelection?
     var close: () -> Void
     var onSettings: () -> Void
     var onProviders: () -> Void
     var onAppearance: () -> Void
+    var onCreateRemoteSession: (UUID) -> Void
+    var onSyncRemote: () -> Void
     @State private var renaming: LocalSession?
     @State private var title = ""
     @State private var creatingGroup = false
@@ -766,6 +894,7 @@ private struct SessionDrawer: View {
     @State private var renamingGroup: LocalSessionGroup?
     @State private var groupNameDraft = ""
     @State private var collapsedGroups: Set<UUID> = []
+    @State private var collapsedHosts: Set<UUID> = []
     @State private var query = ""
     @State private var searching = false
 
@@ -785,6 +914,56 @@ private struct SessionDrawer: View {
 
     private func sessions(in groupID: UUID?) -> [LocalSession] {
         shown.filter { $0.groupID == groupID }
+    }
+
+    private func remoteSessions(for client: HostClient) -> [SessionSummary] {
+        var seen = Set<String>()
+        var all: [SessionSummary] = []
+        for list in client.lists.values {
+            for item in list where !item.archived && seen.insert(item.id).inserted {
+                all.append(item)
+            }
+        }
+        all.sort { lhs, rhs in
+            if lhs.pinned != rhs.pinned { return lhs.pinned }
+            let lDate = lhs.updated ?? lhs.created ?? .distantPast
+            let rDate = rhs.updated ?? rhs.created ?? .distantPast
+            return lDate > rDate
+        }
+        guard !trimmedQuery.isEmpty else { return all }
+        return all.filter { $0.title.localizedCaseInsensitiveContains(trimmedQuery) }
+    }
+
+    private var pendingDiscoveredHosts: [HubDirectoryHost] {
+        let connectedIDs = Set(remote.hosts.map(\.host.target.hostID))
+        return remote.discoveredHosts.filter { $0.revokedAt == nil && $0.online && !connectedIDs.contains($0.hostID) }
+    }
+
+    private var remoteToggleBinding: Binding<Bool> {
+        Binding(
+            get: { remoteEnabled },
+            set: { next in
+                if next {
+                    remoteEnabled = true
+                    if remote.accountSignedIn {
+                        onSyncRemote()
+                    } else {
+                        Task {
+                            remote.accountURL = ""
+                            await remote.signInWithOAuth(provider: "github")
+                            if remote.accountSignedIn {
+                                onSyncRemote()
+                            } else {
+                                remoteEnabled = false
+                            }
+                        }
+                    }
+                } else {
+                    remoteEnabled = false
+                    activeRemote = nil
+                }
+            }
+        )
     }
 
     var body: some View {
@@ -868,7 +1047,19 @@ private struct SessionDrawer: View {
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
+                    if remoteEnabled && remote.accountSignedIn {
+                        remoteComputersSection
+                    }
+
                     if agent.groups.isEmpty {
+                        if remoteEnabled && remote.accountSignedIn && !shown.isEmpty {
+                            Text("本机")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 12)
+                                .padding(.top, 10)
+                                .padding(.bottom, 4)
+                        }
                         ForEach(shown) { item in
                             sessionRow(item)
                         }
@@ -909,28 +1100,86 @@ private struct SessionDrawer: View {
                     }
                 }
                 .padding(.horizontal, 8)
-                .padding(.bottom, 110)
+                .padding(.bottom, 16)
             }
+
+            Divider()
+                .padding(.horizontal, 16)
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) {
+                    Image(systemName: "desktopcomputer")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(remoteEnabled && remote.accountSignedIn ? Color.blue : .secondary)
+                        .frame(width: 22)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("远程控制")
+                            .font(.subheadline.weight(.semibold))
+                        if remote.accountBusy {
+                            HStack(spacing: 6) {
+                                ProgressView().controlSize(.mini)
+                                Text("正在登录 GitHub…")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        } else if let error = remote.accountError {
+                            Text(error)
+                                .font(.caption2)
+                                .foregroundStyle(.red)
+                                .lineLimit(2)
+                        } else if remoteEnabled && remote.accountSignedIn {
+                            Text("已通过 GitHub 连接")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text("用 GitHub 登录连接电脑")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer(minLength: 6)
+                    Toggle("", isOn: remoteToggleBinding)
+                        .labelsHidden()
+                        .disabled(remote.accountBusy)
+                        .accessibilityIdentifier("remoteControlToggle")
+                        .accessibilityLabel("远程控制")
+                }
+                .contentShape(Rectangle())
+                .contextMenu {
+                    if remote.accountSignedIn {
+                        Button { onSyncRemote() } label: {
+                            Label("刷新电脑列表", systemImage: "arrow.clockwise")
+                        }
+                        Button(role: .destructive) {
+                            remoteEnabled = false
+                            activeRemote = nil
+                            Task { await remote.signOut() }
+                        } label: {
+                            Label("退出 GitHub 账号", systemImage: "rectangle.portrait.and.arrow.right")
+                        }
+                    }
+                }
+
+                Button {
+                    activeRemote = nil
+                    agent.newSession()
+                    close()
+                } label: {
+                    Label("新会话", systemImage: "square.and.pencil")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 11)
+                        .background(Color.blue, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("localNewSession")
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(drawerSurface)
-        .overlay(alignment: .bottomLeading) {
-            Button {
-                agent.newSession()
-                close()
-            } label: {
-                Label("新会话", systemImage: "square.and.pencil")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
-                    .background(Color.blue, in: Capsule())
-            }
-            .buttonStyle(.plain)
-            .padding(.leading, 20)
-            .padding(.bottom, 20)
-            .accessibilityIdentifier("localNewSession")
-        }
         .alert("重命名会话", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
             TextField("名称", text: $title)
             Button("保存") {
@@ -960,6 +1209,156 @@ private struct SessionDrawer: View {
             }
             Button("取消", role: .cancel) { renamingGroup = nil }
         }
+    }
+
+    @ViewBuilder
+    private var remoteComputersSection: some View {
+        ForEach(remote.hosts) { record in
+            if let client = remote.clients[record.id] {
+                let items = remoteSessions(for: client)
+                let isExpanded = !collapsedHosts.contains(record.id) || !trimmedQuery.isEmpty
+                let matchesHost = trimmedQuery.isEmpty
+                    || !items.isEmpty
+                    || record.host.label.localizedCaseInsensitiveContains(trimmedQuery)
+                if matchesHost {
+                    computerHeader(record: record, client: client, count: items.count, isExpanded: isExpanded)
+                    if isExpanded {
+                        if items.isEmpty {
+                            Text(client.ready ? "暂无会话" : client.connectionDescription)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .padding(.leading, 32)
+                                .padding(.vertical, 6)
+                        } else {
+                            ForEach(items) { summary in
+                                remoteSessionRow(hostID: record.id, summary: summary)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        ForEach(pendingDiscoveredHosts) { host in
+            HStack(spacing: 8) {
+                Image(systemName: "desktopcomputer")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Text(host.name)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                ProgressView().controlSize(.mini)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+        }
+
+        if remote.hosts.isEmpty && pendingDiscoveredHosts.isEmpty {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("暂无在线电脑")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Text("在电脑端 mtty 右上角打开远程控制")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 4)
+                Button { onSyncRemote() } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("刷新电脑列表")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+        }
+    }
+
+    private func computerHeader(record: AuthorizedHost, client: HostClient, count: Int, isExpanded: Bool) -> some View {
+        HStack(spacing: 6) {
+            Button {
+                withAnimation(.snappy(duration: 0.2)) {
+                    if collapsedHosts.contains(record.id) {
+                        collapsedHosts.remove(record.id)
+                    } else {
+                        collapsedHosts.insert(record.id)
+                    }
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 12)
+                    Image(systemName: "desktopcomputer")
+                        .font(.subheadline)
+                        .foregroundStyle(client.ready ? Color.blue : .secondary)
+                    Text(record.host.label)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                    Circle()
+                        .fill(client.ready ? Color.green : Color.secondary.opacity(0.4))
+                        .frame(width: 6, height: 6)
+                    Text("\(count)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                }
+                .padding(.vertical, 8)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if client.ready && client.record.grant.permissions.contains(.sessionCreate) {
+                Button {
+                    collapsedHosts.remove(record.id)
+                    onCreateRemoteSession(record.id)
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 26, height: 26)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("在电脑「\(record.host.label)」新建会话")
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 6)
+    }
+
+    private func remoteSessionRow(hostID: UUID, summary: SessionSummary) -> some View {
+        let isSelected = activeRemote == RemoteSelection(hostID: hostID, sessionID: summary.id)
+        return Button {
+            activeRemote = RemoteSelection(hostID: hostID, sessionID: summary.id)
+            close()
+        } label: {
+            HStack(spacing: 8) {
+                Text(summary.title.isEmpty ? "新会话" : summary.title)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                if isSelected {
+                    Image(systemName: "checkmark")
+                        .foregroundStyle(Color.blue)
+                }
+            }
+            .padding(.leading, 24)
+            .padding(.trailing, 12)
+            .padding(.vertical, 11)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                isSelected ? Color.primary.opacity(0.08) : .clear,
+                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .buttonStyle(.plain)
     }
 
     private func groupHeader(_ group: LocalSessionGroup, count: Int, isExpanded: Bool) -> some View {
@@ -996,6 +1395,7 @@ private struct SessionDrawer: View {
 
             Button {
                 collapsedGroups.remove(group.id)
+                activeRemote = nil
                 agent.newSession(in: group.id)
                 close()
             } label: {
@@ -1013,6 +1413,7 @@ private struct SessionDrawer: View {
         .contextMenu {
             Button {
                 collapsedGroups.remove(group.id)
+                activeRemote = nil
                 agent.newSession(in: group.id)
                 close()
             } label: {
@@ -1034,7 +1435,9 @@ private struct SessionDrawer: View {
     }
 
     private func sessionRow(_ item: LocalSession, indented: Bool = false) -> some View {
-        Button {
+        let isSelected = activeRemote == nil && item.id == agent.currentID
+        return Button {
+            activeRemote = nil
             agent.selectSession(item.id)
             close()
         } label: {
@@ -1042,7 +1445,7 @@ private struct SessionDrawer: View {
                 Text(item.title.isEmpty ? "新会话" : item.title)
                     .lineLimit(1)
                 Spacer(minLength: 8)
-                if item.id == agent.currentID {
+                if isSelected {
                     Image(systemName: "checkmark")
                         .foregroundStyle(Color.blue)
                 }
@@ -1052,7 +1455,7 @@ private struct SessionDrawer: View {
             .padding(.vertical, 11)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                item.id == agent.currentID ? Color.primary.opacity(0.08) : .clear,
+                isSelected ? Color.primary.opacity(0.08) : .clear,
                 in: RoundedRectangle(cornerRadius: 10, style: .continuous)
             )
             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))

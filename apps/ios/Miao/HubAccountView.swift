@@ -18,6 +18,7 @@ struct HubAccountView: View {
     /// tap reliably in the UI test; the test build opens it up front so the
     /// enrollment controls are reachable directly.
     @State private var enrollmentExpanded = AppTestConfiguration.expandsEnrollment
+    @State private var advancedExpanded = false
 
     var body: some View {
         NavigationStack {
@@ -25,30 +26,39 @@ struct HubAccountView: View {
                 Section("中继账号") {
                     if model.accountSignedIn {
                         Label("已登录", systemImage: "checkmark.circle")
-                        Text(model.accountURL).font(.footnote).textSelection(.enabled)
+                        Text(model.accountURL).font(.footnote).foregroundStyle(.secondary).textSelection(.enabled)
                         Button("刷新电脑列表") { Task { await model.refreshDirectory() } }
                             .disabled(model.accountBusy)
                         Button("退出登录", role: .destructive) { password = ""; Task { await model.signOut() } }
                             .disabled(model.accountBusy)
                     } else {
-                        TextField("HTTPS 中继地址（留空用默认）", text: $origin).textContentType(.URL)
-                            .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
-                            .accessibilityIdentifier("hubOrigin")
-                        TextField("邮箱", text: $email).textContentType(.username)
-                            .keyboardType(.emailAddress).textInputAutocapitalization(.never).autocorrectionDisabled()
-                            .accessibilityIdentifier("hubEmail")
-                        SecureField("密码", text: $password).textContentType(.password).accessibilityIdentifier("hubPassword")
-                        Button("登录") {
-                            let secret = password; password = ""
-                            Task { await model.signIn(origin: origin, email: email, password: secret) }
-                        }.disabled(model.accountBusy || email.isEmpty || password.isEmpty)
-                            .accessibilityIdentifier("hubSignIn")
-                        Button("用 GitHub 登录") { model.accountURL = origin; Task { await model.signInWithOAuth(provider: "github") } }
-                            .disabled(model.accountBusy)
-                            .accessibilityIdentifier("hubOAuthGithub")
+                        Button {
+                            model.accountURL = origin
+                            Task { await model.signInWithOAuth(provider: "github") }
+                        } label: {
+                            Label("用 GitHub 登录", systemImage: "person.crop.circle.badge.checkmark")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(model.accountBusy)
+                        .accessibilityIdentifier("hubOAuthGithub")
                         if model.accountBusy { ProgressView("正在登录…") }
-                        Text("默认使用 \(model.defaultAccountURL)，有该站账号即可登录；要自建中继请填写其地址。登录后可扫码配对，或让已信任的签名设备批准本设备注册。")
+                        Text("使用与电脑端 mtty 相同的 GitHub 账号登录，自动通过 mhub 连接在线电脑，无需填写中继地址或扫码。")
                             .font(.footnote).foregroundStyle(.secondary)
+                        DisclosureGroup("高级选项", isExpanded: $advancedExpanded) {
+                            TextField("HTTPS 中继地址（留空用默认）", text: $origin).textContentType(.URL)
+                                .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                                .accessibilityIdentifier("hubOrigin")
+                            TextField("邮箱", text: $email).textContentType(.username)
+                                .keyboardType(.emailAddress).textInputAutocapitalization(.never).autocorrectionDisabled()
+                                .accessibilityIdentifier("hubEmail")
+                            SecureField("密码", text: $password).textContentType(.password).accessibilityIdentifier("hubPassword")
+                            Button("登录") {
+                                let secret = password; password = ""
+                                Task { await model.signIn(origin: origin, email: email, password: secret) }
+                            }.disabled(model.accountBusy || email.isEmpty || password.isEmpty)
+                                .accessibilityIdentifier("hubSignIn")
+                        }
                         if model.revocationPending {
                             Button("重试退出登录") { Task { await model.signOut() } }.disabled(model.accountBusy)
                         }

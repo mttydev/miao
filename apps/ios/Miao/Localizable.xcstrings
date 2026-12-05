@@ -195,7 +195,17 @@
     "重命名分组" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Rename group" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "重命名分组" } } } },
     "删除分组" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Delete group" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "删除分组" } } } },
     "在此分组新建会话" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "New chat in group" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "在此分组新建会话" } } } },
-    "在「%@」新建会话" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "New chat in \"%@\"" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "在「%@」新建会话" } } } }
+    "在「%@」新建会话" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "New chat in \"%@\"" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "在「%@」新建会话" } } } },
+    "远程控制" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Remote Control" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "远程控制" } } } },
+    "用 GitHub 登录连接电脑" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Sign in with GitHub to connect computers" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "用 GitHub 登录连接电脑" } } } },
+    "已通过 GitHub 连接" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Connected via GitHub" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "已通过 GitHub 连接" } } } },
+    "正在登录 GitHub…" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Signing in with GitHub…" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "正在登录 GitHub…" } } } },
+    "暂无在线电脑" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "No online computers" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "暂无在线电脑" } } } },
+    "在电脑端 mtty 右上角打开远程控制" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Turn on Remote Control in the top-right of mtty" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "在电脑端 mtty 右上角打开远程控制" } } } },
+    "退出 GitHub 账号" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Sign out of GitHub" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "退出 GitHub 账号" } } } },
+    "高级选项" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Advanced" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "高级选项" } } } },
+    "在电脑「%@」新建会话" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "New chat on \"%@\"" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "在电脑「%@」新建会话" } } } },
+    "使用与电脑端 mtty 相同的 GitHub 账号登录，自动通过 mhub 连接在线电脑，无需填写中继地址或扫码。" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Sign in with the same GitHub account used in mtty to automatically connect online computers via mhub — no relay URL or QR scan needed." } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "使用与电脑端 mtty 相同的 GitHub 账号登录，自动通过 mhub 连接在线电脑，无需填写中继地址或扫码。" } } } }
   },
   "version" : "1.0"
 }
