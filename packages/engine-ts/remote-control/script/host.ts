@@ -30,11 +30,32 @@ const runner = await ControlHostRunner.start({
 })
 console.log(`remote host ${runner.hostID} runtime ${runner.runtimeID} on ${configuration.hubURL}`)
 
+const parent = process.ppid
+const state: { stopping: boolean; watchdog?: ReturnType<typeof setInterval> } = { stopping: false }
 const stop = async () => {
+  if (state.stopping) return
+  state.stopping = true
+  if (state.watchdog) clearInterval(state.watchdog)
   await runner.stop()
   await client.close()
   process.exit(0)
 }
-process.on("SIGINT", stop)
-process.on("SIGTERM", stop)
+// On Windows, terminating the parent `miao serve` process does not deliver
+// SIGTERM to this sidecar; exit promptly when the parent disappears so an
+// orphaned sidecar cannot hold the hub host slot.
+state.watchdog = setInterval(() => {
+  if (parent <= 1) return
+  if (process.ppid !== parent) {
+    void stop()
+    return
+  }
+  try {
+    process.kill(parent, 0)
+  } catch {
+    void stop()
+  }
+}, 2_000)
+state.watchdog.unref()
+process.on("SIGINT", () => void stop())
+process.on("SIGTERM", () => void stop())
 await new Promise(() => {})

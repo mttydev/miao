@@ -282,7 +282,7 @@ final class AppModel {
         hosts = visible
         attempts = snapshot.attempts
         for record in hosts where clients[record.id] == nil {
-            let client = try HostClient(record: record, identity: identity, directory: directory.appendingPathComponent("checkpoints"), account: accountFor(record.host.hubURL))
+            let client = try HostClient(record: record, identity: identity, directory: directory.appendingPathComponent("checkpoints"), account: accountFor(record.host.hubURL), registry: registry)
             clients[record.id] = client
             if record.accountID != nil {
                 for (id, phase) in scenes { await client.scene(id, phase: phase) }
@@ -532,8 +532,13 @@ final class AppModel {
         for host in directory where host.online && host.revokedAt == nil {
             if try await registry.isAccountHostHidden(hubURL: origin, accountID: accountID, hostID: host.hostID) { continue }
             guard epoch == accountEpoch, accountSignedIn else { throw HubAccountError.superseded }
-            let existing = hosts.first { $0.host.hubURL == origin && $0.host.target.hostID == host.hostID && $0.host.target.runtimeID == host.runtimeID }
-            if let existing, existing.accountID == accountID, !existing.expired { continue }
+            let existing = hosts.first { $0.host.hubURL == origin && $0.host.target.hostID == host.hostID && $0.accountID == accountID }
+            if let existing, existing.host.target.runtimeID == host.runtimeID, !existing.expired {
+                if clients[existing.id]?.state == .authorizationBlocked {
+                    await clients[existing.id]?.authorizationRestored()
+                }
+                continue
+            }
             // One unavailable computer must not hide the other account computers.
             do {
                 let admitted = try await HubConnection.autoAdmit(account: account, discovered: host, identity: key,
@@ -718,7 +723,10 @@ final class AppModel {
         for client in clients.values where client.record.accountID != nil {
             Task { await client.scene(id, phase: phase) }
         }
-        if phase == .active, !notificationsBusy { Task { await restoreNotifications() } }
+        if phase == .active {
+            if accountSignedIn { Task { await refreshDirectory() } }
+            if !notificationsBusy { Task { await restoreNotifications() } }
+        }
         if scenes.values.allSatisfy({ $0 == .background }) { cancelPairing() }
     }
 
@@ -802,6 +810,7 @@ final class HostClient {
     private(set) var runtimeID: String
     private var connection: HubConnection?
     private let account: HubAccount?
+    private let registry: HostRegistry?
     private var observer: Task<Void, Never>?
     private var sceneIDs = Set<UUID>()
     private var closed = false
@@ -829,8 +838,8 @@ final class HostClient {
 
     var totalPending: Int { inbox.reduce(0) { $0 + $1.count } }
 
-    init(record: AuthorizedHost, identity: DeviceIdentity, directory: URL, account: HubAccount? = nil) throws {
-        self.record = record; self.identity = identity; self.account = account
+    init(record: AuthorizedHost, identity: DeviceIdentity, directory: URL, account: HubAccount? = nil, registry: HostRegistry? = nil) throws {
+        self.record = record; self.identity = identity; self.account = account; self.registry = registry
         runtimeID = record.host.target.runtimeID
         scope = AuthorizationScope(deviceID: record.grant.publicKey, grantID: record.grant.id, hostID: record.host.target.hostID)
         store = try CheckpointStore(directory: directory, scope: scope)
@@ -851,18 +860,30 @@ final class HostClient {
 
     private func connect() async throws -> HubConnection {
         if let accountID = record.accountID, let account {
-            guard !closed, try await account.authenticatedAccountID() == accountID,
-                  let discovered = try await account.hosts().first(where: {
-                      $0.hostID == record.host.target.hostID && $0.runtimeID == record.host.target.runtimeID && $0.online && $0.revokedAt == nil
-                  }) else { throw RemoteConnectionError.authorizationBlocked }
+            guard !closed, try await account.authenticatedAccountID() == accountID else {
+                throw RemoteConnectionError.authorizationBlocked
+            }
+            let directory = try await account.hosts()
+            guard !closed else { throw RemoteRPCError.disconnected }
+            let matching = directory.filter { $0.hostID == record.host.target.hostID }
+            if matching.contains(where: { $0.revokedAt != nil }) {
+                throw RemoteConnectionError.authorizationBlocked
+            }
+            guard let discovered = matching.first(where: { $0.online && $0.revokedAt == nil && $0.runtimeID != nil }) else {
+                throw RemoteRPCError.disconnected
+            }
+            let registry = self.registry
             let admitted = try await HubConnection.autoAdmit(account: account, discovered: discovered, identity: identity.loadOrCreate(),
-                accountAccess: true, existingID: record.id, persist: { _, _ in },
+                accountAccess: true, existingID: record.id,
+                persist: { host, grant in try await registry?.admitSignedIn(host: host, grant: grant, accountID: accountID) },
                 reconcile: { [weak self] connection in
                     guard let self else { throw RemoteRPCError.disconnected }
                     try await self.synchronize(connection)
                 })
             guard !closed else { await admitted.connection.close(); throw RemoteRPCError.disconnected }
             record = AuthorizedHost(host: admitted.host, grant: admitted.grant, accountID: accountID)
+            runtimeID = admitted.host.target.runtimeID
+            sessions.values.forEach { $0.updateRuntime(admitted.host.target.runtimeID) }
             connection = admitted.connection
             do { try await synchronize(admitted.connection) }
             catch { await admitted.connection.close(); throw error }
@@ -918,6 +939,11 @@ final class HostClient {
     }
 
     func removeScene(_ id: UUID) async { sceneIDs.remove(id); await coordinator.removeScene(id) }
+
+    func authorizationRestored() async {
+        guard !closed else { return }
+        await coordinator.authorizationRestored()
+    }
 
     func close() async {
         closed = true; observer?.cancel()
