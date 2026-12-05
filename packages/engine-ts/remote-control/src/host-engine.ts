@@ -2,6 +2,7 @@ export * as ControlHostEngine from "./host-engine"
 
 import { ControlAgent } from "./agent"
 import { ControlHost } from "./host"
+import { MttyBridge } from "./mtty-bridge"
 import { ControlProjection } from "./projection"
 
 /** The slice of the engine HTTP attachment this adapter needs. */
@@ -23,11 +24,21 @@ export type Options = {
   readonly sleep?: (ms: number) => Promise<void>
   /** Local publication gate: unpublished Sessions never appear in a listing. */
   readonly visible?: (sessionID: string) => boolean
+  /** Optional bridge exposing live mtty terminal tabs as remote sessions. */
+  readonly mtty?: MttyBridge.Client
+  /** Runtime identity used as the live projection epoch for mtty terminal panes. */
+  readonly runtimeID?: string
 }
+
+const DEFAULT_WAIT_MS_CEILING = 2_000
+const MAX_PAGE_BYTES = 48 * 1024
+const MAX_EVENT_TEXT_CHARS = 32_000
 
 type Row = Record<string, unknown>
 
 export function methods(engine: Engine, options: Options = {}) {
+  const mttyState = new Map<string, { revision: number; text: string; updatedAt: number }>()
+  const mttyEpoch = options.runtimeID ?? "mtty-terminal"
   const host = ControlHost.methods({
     commands: options.commands,
     maxAttachmentBytes: options.maxAttachmentBytes,
@@ -35,6 +46,14 @@ export function methods(engine: Engine, options: Options = {}) {
     admit: (admission, request) =>
       guard(true, async () => {
         const inputID = ControlHost.inputID(request.operationID!)
+        if (options.mtty && MttyBridge.isSessionID(request.sessionID)) {
+          await options.mtty.sendPrompt(MttyBridge.paneIDFromSession(request.sessionID), admission.text)
+          return {
+            status: "accepted",
+            messageID: inputID,
+            sessionID: request.sessionID,
+          }
+        }
         const result = record(
           await engine.admit(
             {
@@ -71,17 +90,26 @@ export function methods(engine: Engine, options: Options = {}) {
               .filter((loc): loc is string => Boolean(loc && (!allowedProjects || allowedProjects.has(loc)))),
           ),
         ]
-        return {
-          data: locations.map((loc) => {
-            const trimmed = loc.replace(/[\\/]+$/, "")
-            const name = trimmed.split(/[\\/]/).filter(Boolean).at(-1) || loc
-            return {
-              id: loc,
-              name,
-              directories: [{ id: loc, name }],
-            }
-          }),
+        const projects = locations.map((loc) => {
+          const trimmed = loc.replace(/[\\/]+$/, "")
+          const name = trimmed.split(/[\\/]/).filter(Boolean).at(-1) || loc
+          return {
+            id: loc,
+            name,
+            directories: [{ id: loc, name }],
+          }
+        })
+        if (options.mtty && (!allowedProjects || allowedProjects.has(MttyBridge.PROJECT_ID))) {
+          const panes = await options.mtty.listPanes()
+          if (panes.length > 0) {
+            projects.unshift({
+              id: MttyBridge.PROJECT_ID,
+              name: MttyBridge.PROJECT_NAME,
+              directories: [{ id: MttyBridge.PROJECT_ID, name: MttyBridge.PROJECT_NAME }],
+            })
+          }
         }
+        return { data: projects }
       }),
     "pending.list": (_request: ControlAgent.Request, _context: ControlAgent.Context) =>
       guard(false, async () => ({ data: [] })),
@@ -109,8 +137,25 @@ export function methods(engine: Engine, options: Options = {}) {
         const search = text(payload.search)?.toLowerCase()
         const limit = Math.min(Math.max(number(payload.limit) ?? 100, 1), 200)
         const start = offset(payload.cursor)
-        const rows = catalog(await engine.command("session_catalog"))
         const visible = options.visible ?? (() => true)
+        const mttyPanes =
+          options.mtty && (!request.projectID || request.projectID === MttyBridge.PROJECT_ID)
+            ? (await options.mtty.listPanes()).filter((pane) => visible(pane.sessionID))
+            : []
+        const now = Date.now()
+        const mttyInfos = mttyPanes
+          .filter((pane) => !search || pane.title.toLowerCase().includes(search))
+          .map((pane, index) => ({
+            id: pane.sessionID,
+            title: pane.title,
+            projectID: MttyBridge.PROJECT_ID,
+            time: {
+              created: now - index,
+              updated: now - index,
+              pinned: now - index,
+            },
+          }))
+        const rows = request.projectID === MttyBridge.PROJECT_ID ? [] : catalog(await engine.command("session_catalog"))
         const scoped = rows
           .filter((row) => visible(String(row.session_id)))
           .filter((row) => (request.projectID ? row.location === request.projectID : true))
@@ -121,13 +166,28 @@ export function methods(engine: Engine, options: Options = {}) {
                 text(record(row.preview)?.text)?.toLowerCase().includes(search) === true,
             )
           : scoped
+        const all = [...mttyInfos, ...matched.map(info)]
         return {
-          data: matched.slice(start, start + limit).map(info),
-          cursor: { next: start + limit < matched.length ? String(start + limit) : undefined },
+          data: all.slice(start, start + limit),
+          cursor: { next: start + limit < all.length ? String(start + limit) : undefined },
         }
       }),
     "session.get": (request: ControlAgent.Request, _context: ControlAgent.Context) =>
       guard(false, async () => {
+        if (options.mtty && MttyBridge.isSessionID(request.sessionID)) {
+          if ((options.visible ?? (() => true))(request.sessionID) === false)
+            throw new ControlAgent.RequestError("not_found")
+          const panes = await options.mtty.listPanes()
+          const pane = panes.find((entry) => entry.sessionID === request.sessionID)
+          if (!pane) throw new ControlAgent.RequestError("not_found")
+          const now = Date.now()
+          return {
+            id: pane.sessionID,
+            title: pane.title,
+            projectID: MttyBridge.PROJECT_ID,
+            time: { created: now, updated: now, pinned: now },
+          }
+        }
         const rows = catalog(await engine.command("session_catalog"))
         const row = rows.find((entry) => entry.session_id === request.sessionID)
         if (row && (options.visible ?? (() => true))(String(row.session_id)) === false) throw new ControlAgent.RequestError("not_found")
@@ -139,20 +199,80 @@ export function methods(engine: Engine, options: Options = {}) {
         const payload = record(request.payload) ?? {}
         const after = Math.max(number(payload.after) ?? 0, 0)
         const limit = Math.min(Math.max(number(payload.limit) ?? 100, 1), 100)
-        const waitMs = Math.min(Math.max(number(payload.waitMs) ?? 0, 0), options.waitMsCeiling ?? 25_000)
+        const waitMs = Math.min(Math.max(number(payload.waitMs) ?? 0, 0), options.waitMsCeiling ?? DEFAULT_WAIT_MS_CEILING)
         const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)))
         const deadline = Date.now() + waitMs
+        if (options.mtty && MttyBridge.isSessionID(request.sessionID)) {
+          const paneID = MttyBridge.paneIDFromSession(request.sessionID)
+          const panes = await options.mtty.listPanes()
+          const pane = panes.find((entry) => entry.paneID === paneID)
+          const title = pane?.title ?? `[终端] ${paneID}`
+          const messageID = `mtty_screen_${paneID}`
+          const readLive = async () => {
+            const screen = await options.mtty!.readScreen(paneID)
+            const displayText = screen.text || "(等待终端输出…)"
+            const prev = mttyState.get(paneID)
+            const changed = !prev || prev.text !== displayText
+            const next = changed
+              ? { revision: (prev?.revision ?? 0) + 1, text: displayText, updatedAt: Date.now() }
+              : prev
+            mttyState.set(paneID, next)
+            return {
+              changed,
+              live: {
+                epoch: mttyEpoch,
+                revision: next.revision,
+                messageID,
+                parts: [{ id: "screen", kind: "text", text: next.text, truncated: screen.truncated }],
+              },
+            }
+          }
+          const initial: ControlProjection.Event[] = [
+            {
+              type: "session.next.info.updated",
+              durable: { seq: 1, aggregateID: request.sessionID, version: 1 },
+              data: { sessionID: request.sessionID, title },
+            },
+            {
+              type: "session.next.step.started",
+              durable: { seq: 2, aggregateID: request.sessionID, version: 1 },
+              data: { sessionID: request.sessionID, assistantMessageID: messageID, agent: "mtty", model: "terminal", timestamp: Date.now() },
+            },
+            {
+              type: "session.next.text.started",
+              durable: { seq: 3, aggregateID: request.sessionID, version: 1 },
+              data: { sessionID: request.sessionID, assistantMessageID: messageID, textID: "screen", timestamp: Date.now() },
+            },
+          ]
+          if (after < initial.length) {
+            const { live } = await readLive()
+            const page = initial.slice(after, after + limit)
+            return {
+              data: page,
+              cursor: page.length ? page[page.length - 1]!.durable.seq : initial.length,
+              hasMore: after + page.length < initial.length,
+              live,
+            }
+          }
+          for (;;) {
+            const { changed, live } = await readLive()
+            if (changed || Date.now() >= deadline) {
+              return { data: [], cursor: initial.length, hasMore: false, live }
+            }
+            await sleep(Math.min(400, Math.max(0, deadline - Date.now())))
+          }
+        }
         for (;;) {
           const snapshot = record(await engine.request("snapshot", { session_id: request.sessionID })) ?? {}
           const projection = ControlProjection.history(request.sessionID!, messages(snapshot), {
             ...(text(snapshot.title) === undefined ? {} : { title: text(snapshot.title) }),
           })
           if (projection.cursor > after || Date.now() >= deadline) {
-            const page = projection.data.slice(after, after + limit)
+            const page = boundedPage(projection.data, after, limit)
             return {
               data: page,
               cursor: page.length ? page[page.length - 1]!.durable.seq : Math.min(after, projection.cursor),
-              hasMore: after + limit < projection.cursor,
+              hasMore: after + page.length < projection.cursor,
             }
           }
           await sleep(Math.min(500, Math.max(0, deadline - Date.now())))
@@ -160,6 +280,14 @@ export function methods(engine: Engine, options: Options = {}) {
       }),
     "session.pending": (request: ControlAgent.Request, _context: ControlAgent.Context) =>
       guard(false, async () => {
+        if (options.mtty && MttyBridge.isSessionID(request.sessionID)) {
+          return {
+            execution: { type: "idle" },
+            permissions: [],
+            questions: [],
+            inputs: { data: [] },
+          }
+        }
         const snapshot =
           record(await engine.request("snapshot", { session_id: request.sessionID, metadata_only: true })) ?? {}
         const active = text(snapshot.active_run)
@@ -206,6 +334,10 @@ export function methods(engine: Engine, options: Options = {}) {
       }),
     "session.interrupt": (request: ControlAgent.Request, _context: ControlAgent.Context) =>
       guard(true, async () => {
+        if (options.mtty && MttyBridge.isSessionID(request.sessionID)) {
+          await options.mtty.interrupt(MttyBridge.paneIDFromSession(request.sessionID))
+          return { status: "completed" }
+        }
         const payload = record(request.payload) ?? {}
         const run = text(payload.executionID)
         const result = record(
@@ -217,6 +349,38 @@ export function methods(engine: Engine, options: Options = {}) {
         return { status: "completed" }
       }),
   } satisfies Partial<Record<ControlAgent.Method, ControlAgent.Handler>>
+}
+
+function boundedPage(events: ReadonlyArray<ControlProjection.Event>, after: number, limit: number) {
+  const page: ControlProjection.Event[] = []
+  let bytes = 0
+  const end = Math.min(events.length, after + limit)
+  for (let index = after; index < end; index++) {
+    const event = compactEvent(events[index]!)
+    const size = Buffer.byteLength(JSON.stringify(event), "utf8")
+    if (page.length > 0 && bytes + size > MAX_PAGE_BYTES) break
+    page.push(event)
+    bytes += size
+  }
+  return page
+}
+
+function compactEvent(event: ControlProjection.Event): ControlProjection.Event {
+  const data = { ...event.data }
+  if (typeof data.text === "string" && data.text.length > MAX_EVENT_TEXT_CHARS) {
+    data.text = `${data.text.slice(0, MAX_EVENT_TEXT_CHARS)}\n…[输出过长已截断]`
+  }
+  if (Array.isArray(data.content)) {
+    data.content = data.content.map((part) => {
+      if (typeof part !== "object" || part === null) return part
+      const entry = part as Record<string, unknown>
+      if (typeof entry.text === "string" && entry.text.length > MAX_EVENT_TEXT_CHARS) {
+        return { ...entry, text: `${entry.text.slice(0, MAX_EVENT_TEXT_CHARS)}\n…[输出过长已截断]` }
+      }
+      return part
+    })
+  }
+  return { ...event, data }
 }
 
 function info(row: Row) {
