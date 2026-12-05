@@ -215,7 +215,7 @@ function describeAgyTool(tool: Record<string, unknown>): string {
   const name = typeof tool.name === "string" ? tool.name : ""
   const args = typeof tool.args === "object" && tool.args !== null ? (tool.args as Record<string, unknown>) : {}
   const filePath = unquoteArg(args.Path)
-  const fileName = filePath ? path.basename(filePath) : ""
+  const fileName = filePath ? filePath.split(/[\\/]/).filter(Boolean).pop() ?? "" : ""
   const summary = unquoteArg(args.toolSummary)
   const query = unquoteArg(args.query)
   if (name === "read_file") return fileName ? `正在查看 ${fileName}…` : "正在查看代码…"
