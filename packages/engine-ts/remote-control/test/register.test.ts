@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test"
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
-import { register } from "../script/register"
+import { browserOpenCommand, register } from "../script/register"
 
 const cleanup: Array<() => void | Promise<void>> = []
 afterEach(async () => {
@@ -69,5 +69,15 @@ describe("Remote Control registration", () => {
     expect(registered?.publicKey).toEqual(expect.stringMatching(/^[A-Za-z0-9_-]{87}$/))
     if (process.platform !== "win32")
       expect((await stat(configFile)).mode & 0o777).toBe(0o600)
+  })
+
+  test("preserves OAuth query ampersands when launching a browser on Windows", () => {
+    const url = "https://github.com/login/oauth/authorize?response_type=code&client_id=abc&state=xyz"
+    const win = browserOpenCommand(url, "win32")
+    expect(win.command[0]).toBe("powershell")
+    expect(win.command).not.toContain("cmd")
+    expect(win.env.MIAO_OPEN_URL).toBe(url)
+    expect(browserOpenCommand(url, "darwin").command).toEqual(["open", url])
+    expect(browserOpenCommand(url, "linux").command).toEqual(["xdg-open", url])
   })
 })
