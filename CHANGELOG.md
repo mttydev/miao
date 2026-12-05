@@ -16,6 +16,13 @@ at `docs/releases/vX.Y.Z.md` and `docs/releases/vX.Y.Z.zh.md`; both are required
 
 ## [Unreleased]
 
+## [0.5.32] - 2026-12-05
+
+### Added
+- **remote**: add GitHub OAuth login and publishAll host mode (#3540) (`8b476ab326`)
+- **ios**: remove bottom mode switcher and unify remote computers in sidebar (#3539) (`42749146a2`)
+- **ios**: add chat bubble tails, title header, and session groups (#3538) (`ef82038f51`)
+
 ## [0.5.31] - 2026-12-04
 
 ### Added
