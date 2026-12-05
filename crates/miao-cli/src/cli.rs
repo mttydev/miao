@@ -494,7 +494,10 @@ fn remote_status(as_json: bool) -> Result<(), String> {
     if signed_in {
         let label = name.as_deref().unwrap_or("miao");
         let hub = hub_url.as_deref().unwrap_or("https://hub.mtty.dev");
-        println!("remote    signed in as {label} on {hub} ({})", path.display());
+        println!(
+            "remote    signed in as {label} on {hub} ({})",
+            path.display()
+        );
     } else {
         println!("remote    not signed in ({})", path.display());
     }
@@ -556,7 +559,8 @@ fn remote_login(rest: &[String]) -> Result<(), String> {
 fn remote_logout() -> Result<(), String> {
     let path = remote_host_config_path()?;
     if path.is_file() {
-        std::fs::remove_file(&path).map_err(|error| format!("remove {}: {error}", path.display()))?;
+        std::fs::remove_file(&path)
+            .map_err(|error| format!("remove {}: {error}", path.display()))?;
     }
     println!("remote    signed out");
     Ok(())
