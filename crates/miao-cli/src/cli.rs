@@ -397,22 +397,172 @@ Connection: close
     Ok(head.lines().next().unwrap_or("no response").to_string())
 }
 
-/// Pairing state comes from the product's own record; this never contacts a Hub.
-fn remote() -> Result<(), String> {
-    let path = std::env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join(".local/share/miao/remote-auth.json"))
+/// Canonical path of the unified mhub host registration document.
+fn remote_host_config_path() -> Result<PathBuf, String> {
+    if let Some(explicit) = std::env::var_os("MIAO_REMOTE_CONTROL_CONFIG") {
+        let value = PathBuf::from(explicit);
+        if !value.as_os_str().is_empty() {
+            return Ok(value);
+        }
+    }
+    if let Some(data) = std::env::var_os("MIAO_DATA_HOME") {
+        return Ok(PathBuf::from(data).join("remote-host.json"));
+    }
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+        return Ok(PathBuf::from(xdg).join("miao/remote-host.json"));
+    }
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
         .ok_or("HOME is unset")?;
+    Ok(home.join(".local/share/miao/remote-host.json"))
+}
+
+/// Manage the unified mhub account registration used by Remote Control.
+///
+/// Supports:
+/// - `miao remote` / `miao remote status [--json]`
+/// - `miao remote login [--name NAME] [--hub URL]`
+/// - `miao remote logout`
+fn remote(rest: &[String]) -> Result<(), String> {
+    match rest.first().map(String::as_str) {
+        None | Some("status") => {
+            let tail = if rest.first().map(String::as_str) == Some("status") {
+                &rest[1..]
+            } else {
+                rest
+            };
+            remote_status(tail.iter().any(|arg| arg == "--json"))
+        }
+        Some("--json") => remote_status(true),
+        Some("login") => remote_login(&rest[1..]),
+        Some("logout") => remote_logout(),
+        Some(other) => Err(format!(
+            "unknown subcommand `{other}` (expected login, status, or logout)"
+        )),
+    }
+}
+
+fn remote_status(as_json: bool) -> Result<(), String> {
+    let path = remote_host_config_path()?;
     if !path.is_file() {
-        println!("remote    not paired (no {})", path.display());
+        if as_json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "signedIn": false,
+                    "configPath": path.display().to_string(),
+                })
+            );
+        } else {
+            println!("remote    not signed in ({})", path.display());
+        }
         return Ok(());
     }
     let text = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
     let parsed: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
-    let account = parsed
-        .get("account")
+    let hub_url = parsed
+        .get("hubURL")
         .and_then(|value| value.as_str())
-        .unwrap_or("paired");
-    println!("remote    {account} ({})", path.display());
+        .map(str::to_owned);
+    let account_id = parsed
+        .get("accountID")
+        .and_then(|value| value.as_str())
+        .map(str::to_owned);
+    let name = parsed
+        .get("name")
+        .and_then(|value| value.as_str())
+        .map(str::to_owned);
+    let signed_in = hub_url.is_some()
+        && parsed
+            .get("hostToken")
+            .and_then(|value| value.as_str())
+            .is_some_and(|token| !token.is_empty());
+    if as_json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "signedIn": signed_in,
+                "hubURL": hub_url,
+                "accountID": account_id,
+                "name": name,
+                "configPath": path.display().to_string(),
+            })
+        );
+        return Ok(());
+    }
+    if signed_in {
+        let label = name.as_deref().unwrap_or("miao");
+        let hub = hub_url.as_deref().unwrap_or("https://hub.mtty.dev");
+        println!(
+            "remote    signed in as {label} on {hub} ({})",
+            path.display()
+        );
+    } else {
+        println!("remote    not signed in ({})", path.display());
+    }
+    Ok(())
+}
+
+fn remote_login(rest: &[String]) -> Result<(), String> {
+    let mut name: Option<String> = None;
+    let mut hub_url: Option<String> = None;
+    let mut index = 0;
+    while index < rest.len() {
+        match rest[index].as_str() {
+            "--name" => {
+                name = Some(
+                    rest.get(index + 1)
+                        .ok_or("--name needs a value")?
+                        .to_string(),
+                );
+                index += 2;
+            }
+            "--hub" => {
+                hub_url = Some(
+                    rest.get(index + 1)
+                        .ok_or("--hub needs a value")?
+                        .to_string(),
+                );
+                index += 2;
+            }
+            _ => index += 1,
+        }
+    }
+    let config_path = remote_host_config_path()?;
+    let (program, mut args) = miao_engine::remote_host::resolve_sidecar()?;
+    args.push("register".to_string());
+    let mut command = std::process::Command::new(program);
+    command
+        .args(args)
+        .env("MIAO_REMOTE_CONTROL_CONFIG", &config_path);
+    if let Some(hub) = hub_url {
+        command.env("MIAO_HUB_URL", hub);
+    }
+    if let Some(host_name) = name {
+        command.env("MIAO_HUB_HOST_NAME", host_name);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let status = command
+        .status()
+        .map_err(|error| format!("start miao-remote register: {error}"))?;
+    if !status.success() {
+        return Err("GitHub sign-in did not complete".into());
+    }
+    remote_status(rest.iter().any(|arg| arg == "--json"))
+}
+
+fn remote_logout() -> Result<(), String> {
+    let path = remote_host_config_path()?;
+    if path.is_file() {
+        std::fs::remove_file(&path)
+            .map_err(|error| format!("remove {}: {error}", path.display()))?;
+    }
+    println!("remote    signed out");
     Ok(())
 }
 
@@ -4934,6 +5084,10 @@ fn serve_forever(rest: &[String]) -> Result<(), String> {
                 idle_ms = value(index).and_then(|value| value.parse().ok());
                 index += 2;
             }
+            "--remote" => {
+                remote_host = Some(remote_host_config_path()?);
+                index += 1;
+            }
             "--remote-host" => {
                 remote_host = Some(PathBuf::from(
                     value(index).ok_or("--remote-host needs a value")?,
@@ -6645,7 +6799,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 exit_for(&message)
             }
         },
-        Some("remote") => match remote() {
+        Some("remote") => match remote(&args.collect::<Vec<_>>()) {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(message) => {
                 eprintln!("miao remote: {message}");

@@ -268,7 +268,7 @@ export function connect(options: Options) {
           key,
         )
         const scope = await options.accountScope()
-        if (peer.abort.signal.aborted || !scope.sessionIDs.length) return closePeer(id)
+        if (peer.abort.signal.aborted || (!scope.sessionIDs.length && !scope.projectIDs.length)) return closePeer(id)
         const now = Date.now()
         const grant: DeviceGrants.Grant = {
           id: createHash("sha256")
