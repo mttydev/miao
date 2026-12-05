@@ -816,7 +816,7 @@ private struct PairingView: View {
 }
 
 @MainActor
-private struct CreateSessionView: View {
+struct CreateSessionView: View {
     @Bindable var client: HostClient
     var onCreated: (String) -> Void
     @Environment(\.dismiss) private var dismiss
@@ -858,7 +858,7 @@ private struct CreateSessionView: View {
 }
 
 @MainActor
-private struct SessionView: View {
+struct SessionView: View {
     @Bindable var client: HostClient
     @Bindable var session: RemoteSession
     var showsSidebarToggle = false
@@ -956,7 +956,7 @@ private struct SessionView: View {
         .toolbar {
             if showsSidebarToggle, let onSidebar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button(action: onSidebar) { Image(systemName: "line.3.horizontal") }
+                    Button(action: onSidebar) { Image(systemName: "list.bullet") }
                         .accessibilityLabel("会话侧栏").accessibilityIdentifier("sessionSidebar")
                 }
             }
