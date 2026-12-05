@@ -14,6 +14,8 @@ export type Configuration = {
   readonly hostToken: string
   readonly grantFile: string
   readonly accountID?: string
+  readonly name?: string
+  readonly publishAll?: boolean
   readonly allowLoopbackHTTP?: boolean
   readonly sessionIDs?: ReadonlyArray<string>
 }
@@ -30,6 +32,8 @@ export async function readConfiguration(filename: string): Promise<Configuration
     hostToken: value.hostToken,
     grantFile: path.resolve(path.dirname(filename), grant),
     ...(typeof value.accountID === "string" ? { accountID: value.accountID } : {}),
+    ...(typeof value.name === "string" ? { name: value.name } : {}),
+    ...(typeof value.publishAll === "boolean" ? { publishAll: value.publishAll } : {}),
     ...(typeof value.allowLoopbackHTTP === "boolean" ? { allowLoopbackHTTP: value.allowLoopbackHTTP } : {}),
     ...(Array.isArray(value.sessionIDs)
       ? { sessionIDs: value.sessionIDs.filter((id): id is string => typeof id === "string") }
@@ -44,9 +48,10 @@ export type Options = {
   readonly runtimeID: string
   readonly grantFile: string
   readonly accountID?: string
+  readonly publishAll?: boolean
   readonly allowLoopbackHTTP?: boolean
   readonly commands?: ControlHostEngine.Options["commands"]
-  /** Sessions this Runtime publishes; the RPC can see nothing else. */
+  /** Sessions this Runtime publishes; the RPC can see nothing else unless `publishAll` is set. */
   readonly sessionIDs?: ReadonlyArray<string>
   readonly push?: boolean
   /** Engine database path; its presence enables the private administration surface. */
@@ -74,14 +79,18 @@ export type Runner = {
 export async function start(options: Options): Promise<Runner> {
   const grants = await DeviceGrants.load(options.grantFile)
   const published = new Set(options.sessionIDs ?? [])
-  const visible = (sessionID: string) => published.has(sessionID)
-  const projectForSession = async (sessionID: string) => {
+  const publishAll = options.publishAll === true
+  const visible = (sessionID: string) => publishAll || published.has(sessionID)
+  const catalogRows = async () => {
     const rows = await options.engine.command("session_catalog")
-    if (!Array.isArray(rows)) return undefined
-    const row = rows.find(
-      (entry): entry is Record<string, unknown> =>
-        typeof entry === "object" && entry !== null && (entry as Record<string, unknown>).session_id === sessionID,
+    if (!Array.isArray(rows)) return []
+    return rows.filter(
+      (entry): entry is Record<string, unknown> => typeof entry === "object" && entry !== null,
     )
+  }
+  const projectForSession = async (sessionID: string) => {
+    const rows = await catalogRows()
+    const row = rows.find((entry) => entry.session_id === sessionID)
     return typeof row?.location === "string" ? row.location : undefined
   }
   const state = { stopped: false }
@@ -103,6 +112,26 @@ export async function start(options: Options): Promise<Runner> {
     sessionEnabled: visible,
     projectForSession,
     accountScope: async () => {
+      if (publishAll) {
+        const rows = await catalogRows()
+        const sessionIDs = rows
+          .map((row) => row.session_id)
+          .filter((id): id is string => typeof id === "string" && id.length > 0)
+        const projectSet = new Set(
+          rows
+            .map((row) => row.location)
+            .filter((projectID): projectID is string => typeof projectID === "string" && projectID.length > 0),
+        )
+        const projectList = await options.engine.command("project_list").catch(() => undefined)
+        if (Array.isArray(projectList)) {
+          for (const item of projectList) {
+            if (typeof item === "object" && item !== null && "id" in item && typeof item.id === "string" && item.id) {
+              projectSet.add(item.id)
+            }
+          }
+        }
+        return { projectIDs: [...projectSet], sessionIDs }
+      }
       const sessionIDs = [...published]
       const projectIDs = [
         ...new Set(

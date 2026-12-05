@@ -10,6 +10,43 @@
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
+/// Locate the `miao-remote` sidecar binary (or dev script via
+/// `MIAO_REMOTE_HOST_SCRIPT`).
+pub fn resolve_sidecar() -> Result<(PathBuf, Vec<String>), String> {
+    let name = if cfg!(windows) {
+        "miao-remote.exe"
+    } else {
+        "miao-remote"
+    };
+    let explicit = std::env::var_os("MIAO_REMOTE_HOST_BIN").map(PathBuf::from);
+    let script = std::env::var_os("MIAO_REMOTE_HOST_SCRIPT").map(PathBuf::from);
+    let binary = explicit.or_else(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|directory| directory.join(name)))
+    });
+    match (&binary, &script) {
+        (Some(binary), _) if binary.is_file() => Ok((binary.clone(), Vec::new())),
+        (_, Some(script)) if script.is_file() => Ok((
+            PathBuf::from("bun"),
+            vec!["run".to_string(), script.display().to_string()],
+        )),
+        (Some(binary), _) => Err(format!(
+            "Remote Control needs {} beside miao (or set MIAO_REMOTE_HOST_BIN)",
+            binary.display()
+        )),
+        (None, Some(script)) => Err(format!(
+            "MIAO_REMOTE_HOST_SCRIPT {} is not a file",
+            script.display()
+        )),
+        (None, None) => Err(
+            "cannot locate miao-remote beside miao; build it with `bun script/build-remote.ts` \
+                 or set MIAO_REMOTE_HOST_BIN"
+                .into(),
+        ),
+    }
+}
+
 /// Start the sidecar for one Runtime.
 ///
 /// The engine token travels in the environment, never argv: the process table
@@ -27,42 +64,7 @@ pub fn spawn(
     if !config.is_file() {
         return Err(format!("--remote-host {} is not a file", config.display()));
     }
-    let name = if cfg!(windows) {
-        "miao-remote.exe"
-    } else {
-        "miao-remote"
-    };
-    let explicit = std::env::var_os("MIAO_REMOTE_HOST_BIN").map(PathBuf::from);
-    let script = std::env::var_os("MIAO_REMOTE_HOST_SCRIPT").map(PathBuf::from);
-    let binary = explicit.or_else(|| {
-        std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(|directory| directory.join(name)))
-    });
-    let (program, args) = match (&binary, &script) {
-        (Some(binary), _) if binary.is_file() => (binary.clone(), Vec::new()),
-        (_, Some(script)) if script.is_file() => (
-            PathBuf::from("bun"),
-            vec!["run".to_string(), script.display().to_string()],
-        ),
-        (Some(binary), _) => {
-            return Err(format!(
-                "Remote Control needs {} beside miao (or set MIAO_REMOTE_HOST_BIN)",
-                binary.display()
-            ))
-        }
-        (None, Some(script)) => {
-            return Err(format!(
-                "MIAO_REMOTE_HOST_SCRIPT {} is not a file",
-                script.display()
-            ))
-        }
-        (None, None) => return Err(
-            "cannot locate miao-remote beside miao; build it with `bun script/build-remote.ts` \
-                 or set MIAO_REMOTE_HOST_BIN"
-                .into(),
-        ),
-    };
+    let (program, args) = resolve_sidecar()?;
     let mut command = Command::new(program);
     command
         .args(args)
@@ -72,6 +74,11 @@ pub fn spawn(
         .env("MIAO_REMOTE_CONTROL_CONFIG", config)
         .env("MIAO_REMOTE_STORAGE", storage)
         .stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
     if let Some(path) = log {
         let file = log_file(path)?;
         let errors = file.try_clone().map_err(|error| error.to_string())?;

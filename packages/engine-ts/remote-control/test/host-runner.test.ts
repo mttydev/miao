@@ -178,4 +178,97 @@ describe("ControlHostRunner", () => {
     }
     expect(admitted.attachments).toEqual([{ mime: "text/plain", data: attachment.data, metadata: { name: "a.txt" } }])
   })
+
+  test("publishAll exposes all catalog sessions and supports same-account claim without QR", async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), "miao-runner-all-"))
+    cleanup.push(() => rm(directory, { recursive: true, force: true }))
+    const grants = await DeviceGrants.load(path.join(directory, "devices.json"))
+    const token = "test-host-credential-1111111111111111111111"
+    const runtimeID = crypto.randomUUID()
+    const accountID = "acct_publish_all_0001"
+    const hub = ControlHub.listen({
+      port: 0,
+      access: {
+        fetch: async () => undefined,
+        host: async () => ({ accountID, valid: () => true }),
+        client: async (request) =>
+          request.headers.get("authorization") === "Bearer owner-token"
+            ? { accountID, valid: () => true }
+            : { accountID: "acct_other_0001", valid: () => true },
+      },
+    })
+    cleanup.push(() => hub.stop())
+    const base = `http://127.0.0.1:${hub.port}`
+    const runner = await ControlHostRunner.start({
+      engine: {
+        request: async () => {
+          throw Object.assign(new Error("unexpected"), { code: "invalid_request" })
+        },
+        command: async (method) => {
+          if (method === "session_catalog")
+            return [{ session_id: "ses_all_1", title: "All One", location: "p_all", updated_at_ms: 2000 }]
+          if (method === "project_list") return [{ id: "p_all", name: "Workspace" }]
+          throw Object.assign(new Error("unexpected"), { code: "invalid_request" })
+        },
+        admit: async () => ({}),
+      },
+      hubURL: base,
+      hostToken: token,
+      runtimeID,
+      grantFile: path.join(directory, "devices.json"),
+      accountID,
+      publishAll: true,
+      allowLoopbackHTTP: true,
+      push: false,
+    })
+    cleanup.push(() => runner.stop())
+    const deadline = Date.now() + 3000
+    while (!runner.connected() && Date.now() < deadline) await Bun.sleep(5)
+    expect(runner.connected()).toBe(true)
+
+    const ws = new WebSocket(`${base.replace("http:", "ws:")}/v1/client?hostID=${grants.hostID}`, {
+      headers: { authorization: "Bearer owner-token" },
+    } as unknown as string[])
+    cleanup.push(() => ws.close())
+    const queue: string[] = []
+    const waiting: Array<(message: string) => void> = []
+    ws.addEventListener("message", (event) => {
+      const next = waiting.shift()
+      if (next) next(String(event.data))
+      else queue.push(String(event.data))
+    })
+    await new Promise<void>((resolve, reject) => {
+      ws.addEventListener("open", () => resolve(), { once: true })
+      ws.addEventListener("error", () => reject(new Error("WebSocket failed")), { once: true })
+    })
+    const receive = () =>
+      queue.length
+        ? Promise.resolve(queue.shift()!)
+        : new Promise<string>((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error("timeout")), 3000)
+            waiting.push((message) => {
+              clearTimeout(timer)
+              resolve(message)
+            })
+          })
+
+    const device = await SecureChannel.createIdentity()
+    const pending = await SecureChannel.startClient(device, { hostID: grants.hostID, runtimeID })
+    ws.send(
+      Buffer.from(JSON.stringify({ version: 1, type: "accountClaim", accountID, hello: pending.hello })).toString(
+        "base64url",
+      ),
+    )
+    const accepted = await pending.finish(
+      JSON.parse(Buffer.from(await receive(), "base64url").toString()),
+      grants.identity.publicKey,
+    )
+    const approval = JSON.parse(new TextDecoder().decode(await accepted.channel.open(await receive()))) as {
+      status: string
+      grant: { id: string; version: number; sessionIDs: string[]; projectIDs: string[] }
+    }
+    expect(approval.status).toBe("approved")
+    expect(approval.grant.sessionIDs).toEqual(["ses_all_1"])
+    expect(approval.grant.projectIDs).toEqual(["p_all"])
+  })
 })
