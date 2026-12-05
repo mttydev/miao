@@ -37,7 +37,7 @@ const MAX_EVENT_TEXT_CHARS = 32_000
 type Row = Record<string, unknown>
 
 export function methods(engine: Engine, options: Options = {}) {
-  const mttyState = new Map<string, { revision: number; text: string; updatedAt: number }>()
+  const mttyState = new Map<string, { revision: number; text: string; activity: string; updatedAt: number }>()
   const mttyEpoch = options.runtimeID ?? "mtty-terminal"
   const host = ControlHost.methods({
     commands: options.commands,
@@ -149,6 +149,7 @@ export function methods(engine: Engine, options: Options = {}) {
             id: pane.sessionID,
             title: pane.title,
             projectID: MttyBridge.PROJECT_ID,
+            active: true,
             time: {
               created: now - index,
               updated: now - index,
@@ -185,6 +186,7 @@ export function methods(engine: Engine, options: Options = {}) {
             id: pane.sessionID,
             title: pane.title,
             projectID: MttyBridge.PROJECT_ID,
+            active: true,
             time: { created: now, updated: now, pinned: now },
           }
         }
@@ -206,15 +208,154 @@ export function methods(engine: Engine, options: Options = {}) {
           const paneID = MttyBridge.paneIDFromSession(request.sessionID)
           const panes = await options.mtty.listPanes()
           const pane = panes.find((entry) => entry.paneID === paneID)
-          const title = pane?.title ?? `[终端] ${paneID}`
+          const fallbackTitle = pane?.title ?? `[终端] ${paneID}`
+          if (pane && options.mtty.readTranscript) {
+            const buildTranscript = async () => {
+              const snapshot = await options.mtty!.readTranscript!(pane)
+              if (!snapshot) return undefined
+              const title = snapshot.title ? `[终端] ${snapshot.title}` : fallbackTitle
+              const events: ControlProjection.Event[] = [
+                {
+                  type: "session.next.info.updated",
+                  durable: { seq: 1, aggregateID: request.sessionID!, version: 1 },
+                  data: { sessionID: request.sessionID!, title },
+                },
+              ]
+              for (const turn of snapshot.turns) {
+                const base = Math.max(1, turn.step) * 10
+                if (turn.role === "user") {
+                  events.push({
+                    type: "session.next.prompted",
+                    durable: { seq: base + 1, aggregateID: request.sessionID!, version: 1 },
+                    data: {
+                      sessionID: request.sessionID!,
+                      messageID: `agy_u_${turn.step}`,
+                      prompt: { text: turn.text },
+                      timestamp: turn.timestamp,
+                    },
+                  })
+                  continue
+                }
+                const messageID = `agy_a_${turn.step}`
+                const textID = `t_${turn.step}`
+                events.push(
+                  {
+                    type: "session.next.step.started",
+                    durable: { seq: base + 1, aggregateID: request.sessionID!, version: 1 },
+                    data: {
+                      sessionID: request.sessionID!,
+                      assistantMessageID: messageID,
+                      agent: "agy",
+                      model: "antigravity",
+                      timestamp: turn.timestamp,
+                    },
+                  },
+                  {
+                    type: "session.next.text.started",
+                    durable: { seq: base + 2, aggregateID: request.sessionID!, version: 1 },
+                    data: {
+                      sessionID: request.sessionID!,
+                      assistantMessageID: messageID,
+                      textID,
+                      timestamp: turn.timestamp,
+                    },
+                  },
+                  {
+                    type: "session.next.text.ended",
+                    durable: { seq: base + 3, aggregateID: request.sessionID!, version: 1 },
+                    data: {
+                      sessionID: request.sessionID!,
+                      assistantMessageID: messageID,
+                      textID,
+                      text: turn.text,
+                      timestamp: turn.timestamp,
+                    },
+                  },
+                  {
+                    type: "session.next.step.ended",
+                    durable: { seq: base + 4, aggregateID: request.sessionID!, version: 1 },
+                    data: {
+                      sessionID: request.sessionID!,
+                      assistantMessageID: messageID,
+                      finish: "stop",
+                      timestamp: turn.timestamp,
+                    },
+                  },
+                )
+              }
+              let live: Record<string, unknown> | undefined
+              const activityText = snapshot.activity ?? ""
+              const prev = mttyState.get(paneID)
+              const changed = !prev || prev.activity !== activityText || prev.text !== String(events.length)
+              const next = changed
+                ? { revision: (prev?.revision ?? 0) + 1, text: String(events.length), activity: activityText, updatedAt: Date.now() }
+                : prev
+              mttyState.set(paneID, next)
+              if (snapshot.activity && snapshot.activityStep !== undefined) {
+                const liveStep = Math.max(1, snapshot.activityStep)
+                const liveBase = liveStep * 10 + 5
+                const liveMessageID = `agy_live_${liveStep}`
+                events.push(
+                  {
+                    type: "session.next.step.started",
+                    durable: { seq: liveBase, aggregateID: request.sessionID!, version: 1 },
+                    data: {
+                      sessionID: request.sessionID!,
+                      assistantMessageID: liveMessageID,
+                      agent: "agy",
+                      model: "antigravity",
+                      timestamp: Date.now(),
+                    },
+                  },
+                  {
+                    type: "session.next.reasoning.started",
+                    durable: { seq: liveBase + 1, aggregateID: request.sessionID!, version: 1 },
+                    data: {
+                      sessionID: request.sessionID!,
+                      assistantMessageID: liveMessageID,
+                      reasoningID: "activity",
+                      timestamp: Date.now(),
+                    },
+                  },
+                )
+                live = {
+                  epoch: mttyEpoch,
+                  revision: next.revision,
+                  messageID: liveMessageID,
+                  parts: [{ id: "activity", kind: "reasoning", text: snapshot.activity, truncated: false }],
+                }
+              }
+              return { events, changed, live }
+            }
+            const first = await buildTranscript()
+            if (first) {
+              for (let current = first; ; ) {
+                const { page, hasMore } = boundedSparsePage(current.events, after, limit)
+                if (page.length > 0 || current.changed || Date.now() >= deadline) {
+                  return {
+                    data: page,
+                    cursor: page.length ? page[page.length - 1]!.durable.seq : after,
+                    hasMore,
+                    ...(current.live ? { live: current.live } : {}),
+                  }
+                }
+                await sleep(Math.min(400, Math.max(0, deadline - Date.now())))
+                const refreshed = await buildTranscript()
+                if (!refreshed) break
+                current = refreshed
+              }
+            }
+          }
+          const title = fallbackTitle
           const messageID = `mtty_screen_${paneID}`
           const readLive = async () => {
             const screen = await options.mtty!.readScreen(paneID)
-            const displayText = screen.text || "(等待终端输出…)"
+            const displayText = screen.text || "(等待输出…)"
+            const activityText = screen.activity ?? ""
             const prev = mttyState.get(paneID)
-            const changed = !prev || prev.text !== displayText
+            const changed = !prev || prev.text !== displayText || prev.activity !== activityText
             const next = changed
-              ? { revision: (prev?.revision ?? 0) + 1, text: displayText, updatedAt: Date.now() }
+              ? { revision: (prev?.revision ?? 0) + 1, text: displayText, activity: activityText, updatedAt: Date.now() }
               : prev
             mttyState.set(paneID, next)
             return {
@@ -223,7 +364,10 @@ export function methods(engine: Engine, options: Options = {}) {
                 epoch: mttyEpoch,
                 revision: next.revision,
                 messageID,
-                parts: [{ id: "screen", kind: "text", text: next.text, truncated: screen.truncated }],
+                parts: [
+                  { id: "screen", kind: "text", text: next.text, truncated: screen.truncated },
+                  { id: "activity", kind: "reasoning", text: next.activity, truncated: false },
+                ],
               },
             }
           }
@@ -242,6 +386,11 @@ export function methods(engine: Engine, options: Options = {}) {
               type: "session.next.text.started",
               durable: { seq: 3, aggregateID: request.sessionID, version: 1 },
               data: { sessionID: request.sessionID, assistantMessageID: messageID, textID: "screen", timestamp: Date.now() },
+            },
+            {
+              type: "session.next.reasoning.started",
+              durable: { seq: 4, aggregateID: request.sessionID, version: 1 },
+              data: { sessionID: request.sessionID, assistantMessageID: messageID, reasoningID: "activity", timestamp: Date.now() },
             },
           ]
           if (after < initial.length) {
@@ -281,8 +430,10 @@ export function methods(engine: Engine, options: Options = {}) {
     "session.pending": (request: ControlAgent.Request, _context: ControlAgent.Context) =>
       guard(false, async () => {
         if (options.mtty && MttyBridge.isSessionID(request.sessionID)) {
+          const paneID = MttyBridge.paneIDFromSession(request.sessionID)
+          const active = Boolean(mttyState.get(paneID)?.activity)
           return {
-            execution: { type: "idle" },
+            execution: active ? { type: "running", executionID: request.sessionID } : { type: "idle" },
             permissions: [],
             questions: [],
             inputs: { data: [] },
@@ -365,6 +516,20 @@ function boundedPage(events: ReadonlyArray<ControlProjection.Event>, after: numb
   return page
 }
 
+function boundedSparsePage(data: readonly ControlProjection.Event[], after: number, limit: number) {
+  const remaining = data.filter((event) => event.durable.seq > after)
+  const page: ControlProjection.Event[] = []
+  let bytes = 0
+  for (const raw of remaining.slice(0, limit)) {
+    const event = compactEvent(raw)
+    const size = Buffer.byteLength(JSON.stringify(event), "utf8")
+    if (page.length > 0 && bytes + size > MAX_PAGE_BYTES) break
+    page.push(event)
+    bytes += size
+  }
+  return { page, hasMore: remaining.length > page.length }
+}
+
 function compactEvent(event: ControlProjection.Event): ControlProjection.Event {
   const data = { ...event.data }
   if (typeof data.text === "string" && data.text.length > MAX_EVENT_TEXT_CHARS) {
@@ -385,10 +550,12 @@ function compactEvent(event: ControlProjection.Event): ControlProjection.Event {
 
 function info(row: Row) {
   const updated = number(row.updated_at_ms)
+  const active = Boolean(text(row.active_run))
   return {
     id: String(row.session_id),
     title: text(row.title) ?? "",
     projectID: text(row.location) ?? "",
+    active,
     time: {
       ...(updated === undefined ? {} : { created: updated, updated }),
       ...(number(row.archived_at_ms) === undefined ? {} : { archived: row.archived_at_ms }),

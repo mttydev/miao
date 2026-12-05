@@ -38,6 +38,7 @@ public actor HubAccount {
     private var access: (value: String, until: Date)?
     private var generation: UInt64 = 0
     private var verifiedAccount: (generation: UInt64, id: String)?
+    private var cachedHosts: (generation: UInt64, at: Date, hosts: [HubDirectoryHost])?
     private var relaySockets: [URLSessionWebSocketTask] = []
 
     public init(origin: URL, keychainService: String = "miao.remote.hub-account",
@@ -88,6 +89,9 @@ public actor HubAccount {
         guard let data = item as? Data, let credential = String(data: data, encoding: .utf8),
               Self.validCredential(credential) else { throw HubAccountError.malformed }
         login = credential
+        if let deadline = Self.restoredAccessDeadline(for: credential) {
+            access = (credential, deadline)
+        }
         generation &+= 1
         return true
     }
@@ -196,7 +200,16 @@ public actor HubAccount {
                 catch { throw HubAccountError.malformed }
             }
         }
+        cachedHosts = (expected, Date(), hosts)
         return hosts
+    }
+
+    public func cachedOrFreshHosts(maxAge: TimeInterval = 3.0) async throws -> [HubDirectoryHost] {
+        if let cachedHosts, cachedHosts.generation == generation,
+           Date().timeIntervalSince(cachedHosts.at) < maxAge {
+            return cachedHosts.hosts
+        }
+        return try await hosts()
     }
 
     /// Account identity comes from authenticated session metadata, not JWT claims or a device request.
@@ -324,6 +337,7 @@ public actor HubAccount {
         login = nil
         pendingLogout = nil
         access = nil
+        cachedHosts = nil
         relaySockets.forEach { $0.cancel(with: .policyViolation, reason: nil) }
         relaySockets.removeAll()
         session.invalidateAndCancel()
@@ -448,6 +462,21 @@ public actor HubAccount {
         return Date(timeIntervalSince1970: min(refreshAt, now.timeIntervalSince1970 + 24 * 60 * 60))
     }
 
+    private static func restoredAccessDeadline(for token: String, now: Date = Date()) -> Date? {
+        let parts = token.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 3,
+              let payload = try? decodeBase64URL(String(parts[1])),
+              let exp = try? JSONDecoder().decode(TokenExpiryClaims.self, from: payload).exp else {
+            return nil
+        }
+        let remaining = exp - now.timeIntervalSince1970
+        // Reuse a long-lived JWT immediately on cold start so connecting skips
+        // an extra token round trip, while still sliding expiry forward shortly after.
+        guard remaining > 24 * 60 * 60 else { return nil }
+        if remaining > 29 * 24 * 60 * 60 { return accessDeadline(for: token, now: now) }
+        return now.addingTimeInterval(30)
+    }
+
     private var keychainQuery: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
          kSecAttrService as String: keychainService,
@@ -473,6 +502,7 @@ public actor HubAccount {
         generation &+= 1
         login = nil
         access = nil
+        cachedHosts = nil
         let status = SecItemDelete(keychainQuery as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else { throw HubAccountError.storage(status) }
     }

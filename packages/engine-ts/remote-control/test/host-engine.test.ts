@@ -122,6 +122,7 @@ describe("ControlHostEngine session reads", () => {
       id: "mtty:pane50",
       title: "[终端] agy --dangerously-skip-permissions",
       projectID: "mtty",
+      active: true,
     })
     const events = (await methods["session.events"]!(
       request({ after: 0, limit: 100 }, { method: "session.events", sessionID: "mtty:pane50" }),
@@ -135,6 +136,7 @@ describe("ControlHostEngine session reads", () => {
       "session.next.info.updated",
       "session.next.step.started",
       "session.next.text.started",
+      "session.next.reasoning.started",
     ])
     expect(events.live.messageID).toBe("mtty_screen_pane50")
     expect(events.live.parts[0]).toMatchObject({ id: "screen", text: "Antigravity ready\n> hello" })
@@ -148,6 +150,103 @@ describe("ControlHostEngine session reads", () => {
       context,
     )
     expect(interrupted).toBe(true)
+  })
+
+  test("strips TUI sidebars, horizontal rules, and tool noise while preserving live terminal activity", () => {
+    const raw = [
+      "────────────────────────────",
+      "● 找到两个叠加原因：1. 僵尸进程 2. 重连校验        │  24H · 工作区",
+      "| 待办 3/5",
+      '{"mergeCommit":{"state":"MERGED"}}',
+      "○ Thought for 2m 42s (checking AppModel.swift)",
+      "● Ran 5 commands (ctrl+o to expand)",
+      "Running command... 5s",
+      "────────────────────────────",
+      "? for shortcuts          accept-edits · Gemini 4 Neon · high",
+    ].join("\n")
+    const cleaned = MttyBridge.cleanTerminalScreen(raw)
+    expect(cleaned.text).toBe("找到两个叠加原因：1. 僵尸进程 2. 重连校验")
+    expect(cleaned.activity).toBe("正在执行命令…")
+  })
+
+  test("projects structured agy transcripts with ephemeral live activity that clears on completion", async () => {
+    const jsonl = [
+      JSON.stringify({
+        step_index: 10,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        created_at: "2026-12-05T12:00:00Z",
+        content: "<USER_REQUEST>\n检查为什么断连\n</USER_REQUEST>\n<ADDITIONAL_METADATA>ignored</ADDITIONAL_METADATA>",
+      }),
+      JSON.stringify({
+        step_index: 11,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-05T12:00:01Z",
+        tool_calls: [{ name: "read_file", args: { Path: '"C:\\\\repo\\\\AppModel.swift"' } }],
+      }),
+      JSON.stringify({
+        step_index: 12,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-05T12:00:05Z",
+        content: "已找到原因并修复。",
+      }),
+      JSON.stringify({
+        step_index: 13,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        created_at: "2026-12-05T12:01:00Z",
+        content: "<USER_REQUEST>\n继续优化连接速度\n</USER_REQUEST>",
+      }),
+      JSON.stringify({
+        step_index: 14,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-05T12:01:02Z",
+        tool_calls: [{ name: "read_file", args: { Path: '"C:\\\\repo\\\\HubAccount.swift"' } }],
+      }),
+    ].join("\n")
+    const parsed = MttyBridge.parseAgyTranscript(jsonl)
+    expect(parsed.turns.map((turn) => ({ role: turn.role, text: turn.text }))).toEqual([
+      { role: "user", text: "检查为什么断连" },
+      { role: "assistant", text: "已找到原因并修复。" },
+      { role: "user", text: "继续优化连接速度" },
+    ])
+    expect(parsed.activity).toBe("正在查看 HubAccount.swift…")
+    expect(parsed.activityStep).toBe(13)
+
+    const mtty: MttyBridge.Client = {
+      listPanes: async () => [{ sessionID: "mtty:pane50", paneID: "pane50", title: "[终端] agy" }],
+      readScreen: async () => ({ text: "", truncated: false }),
+      readTranscript: async () => ({
+        id: "conv-1",
+        title: "Remote Control Debug",
+        turns: parsed.turns,
+        activity: parsed.activity,
+        activityStep: parsed.activityStep,
+      }),
+      sendPrompt: async () => {},
+      interrupt: async () => {},
+    }
+    const { engine } = fixture({ session_catalog: () => rows })
+    const methods = ControlHostEngine.methods(engine, { mtty, runtimeID: "runtime-test-0001" })
+    const page = (await methods["session.events"]!(
+      request({ after: 0, limit: 100 }, { method: "session.events", sessionID: "mtty:pane50" }),
+      context,
+    )) as {
+      data: Array<{ type: string }>
+      live: { messageID: string; parts: Array<{ id: string; kind: string; text: string }> }
+    }
+    expect(page.data.map((event) => event.type)).toContain("session.next.prompted")
+    expect(page.data.map((event) => event.type)).toContain("session.next.text.ended")
+    expect(page.live.messageID).toBe("agy_live_13")
+    expect(page.live.parts[0]).toMatchObject({ id: "activity", kind: "reasoning", text: "正在查看 HubAccount.swift…" })
+    const pending = (await methods["session.pending"]!(
+      request({}, { method: "session.pending", sessionID: "mtty:pane50" }),
+      context,
+    )) as { execution: { type: string } }
+    expect(pending.execution.type).toBe("running")
   })
 })
 
