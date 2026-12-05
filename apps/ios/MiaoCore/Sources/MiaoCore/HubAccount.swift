@@ -160,7 +160,7 @@ public actor HubAccount {
             guard Self.validCredential(token), token.split(separator: ".").count == 3 else {
                 throw HubAccountError.malformed
             }
-            // Refresh before the token's JWT expiry (up to 29 days for 30-day tokens, 10 minutes for 15-minute tokens).
+            // Slide 30-day tokens forward daily when active, while still refreshing legacy 15-minute tokens at 10 minutes.
             access = (token, Self.accessDeadline(for: token))
             // An OAuth sign-in stores the access token itself as the credential,
             // so a rotated token must replace it or the next refresh uses a dead one.
@@ -445,7 +445,7 @@ public actor HubAccount {
         let margin = min(max((exp - now.timeIntervalSince1970) * 0.1, 300), 24 * 60 * 60)
         let refreshAt = exp - margin
         guard refreshAt > now.timeIntervalSince1970 + 60 else { return fallback }
-        return Date(timeIntervalSince1970: min(refreshAt, now.timeIntervalSince1970 + 29 * 24 * 60 * 60))
+        return Date(timeIntervalSince1970: min(refreshAt, now.timeIntervalSince1970 + 24 * 60 * 60))
     }
 
     private var keychainQuery: [String: Any] {
