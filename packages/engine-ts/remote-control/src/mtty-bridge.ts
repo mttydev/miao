@@ -12,8 +12,8 @@ export const PREFIX = "mtty:"
 const MAX_SCREEN_BYTES = 24 * 1024
 const MAX_SCREEN_LINES = 180
 const PANE_LIST_TTL_MS = 2_000
-const TRANSCRIPT_TAIL_BYTES = 512 * 1024
-const MAX_TRANSCRIPT_TURNS = 40
+const MAX_TRANSCRIPT_BYTES = 32 * 1024 * 1024
+const MAX_TRANSCRIPT_TURNS = 300
 
 export type Pane = {
   readonly sessionID: string
@@ -130,7 +130,7 @@ export function cleanTerminalScreen(raw: string): Screen {
       if (FOOTER_NOISE.test(trimmed)) return false
       if (SIDEBAR_MARKERS.test(trimmed)) return false
       if (isJsonNoise(trimmed)) return false
-      if (/^[·▁▂▃▄▅▆▇█░▓▒▸\s]+$/.test(trimmed)) return false
+      if (/^[·▁▂▃▄▅▆▇█░▓▒▸✓✔✗×•●○\s]+$/.test(trimmed)) return false
       return true
     })
 
@@ -239,6 +239,13 @@ export function parseAgyTranscript(jsonl: string): {
   for (const line of jsonl.split("\n")) {
     const trimmed = line.trim()
     if (!trimmed || !trimmed.startsWith("{")) continue
+    if (
+      !trimmed.includes('"USER_INPUT"') &&
+      !trimmed.includes('"PLANNER_RESPONSE"') &&
+      !trimmed.includes('"RUNNING"')
+    ) {
+      continue
+    }
     let entry: Record<string, unknown>
     try {
       entry = JSON.parse(trimmed) as Record<string, unknown>
@@ -303,6 +310,22 @@ export function make(options: { cli?: string; scrollbackDir?: string; agyRoot?: 
   const scrollback = options.scrollbackDir ?? defaultScrollbackDir()
   const agyRoot = options.agyRoot ?? defaultAgyRoot()
   let paneCache: { at: number; panes: Pane[] } | undefined
+  const transcriptCache = new Map<
+    string,
+    { size: number; mtimeMs: number; parsed: ReturnType<typeof parseAgyTranscript> }
+  >()
+
+  const readCachedTranscript = async (candidate: { file: string; size: number; mtimeMs: number }) => {
+    const cached = transcriptCache.get(candidate.file)
+    if (cached && cached.size === candidate.size && cached.mtimeMs === candidate.mtimeMs) {
+      return cached.parsed
+    }
+    const raw = await readTailUtf8(candidate.file, MAX_TRANSCRIPT_BYTES)
+    if (!raw) return undefined
+    const parsed = parseAgyTranscript(raw)
+    transcriptCache.set(candidate.file, { size: candidate.size, mtimeMs: candidate.mtimeMs, parsed })
+    return parsed
+  }
 
   const readRawScreen = async (paneID: string): Promise<string> => {
     if (cli) {
@@ -314,6 +337,42 @@ export function make(options: { cli?: string; scrollbackDir?: string; agyRoot?: 
     }
     if (!scrollback) return ""
     return readFile(path.join(scrollback, `${paneID}.ansi`), "utf8").catch(() => "")
+  }
+
+  const resolveTranscript = async (pane: Pane): Promise<TranscriptSnapshot | undefined> => {
+    if (!agyRoot) return undefined
+    const rawTitle = pane.rawTitle ?? pane.title
+    const isAgyTitle = /\bagy\b|antigravity/i.test(rawTitle)
+    const candidates = await listAgyTranscripts(agyRoot)
+    if (candidates.length === 0) return undefined
+
+    const rawScreen = await readRawScreen(pane.paneID)
+    const plainScreen = stripAnsi(rawScreen)
+    if (!plainScreen.trim() && !isAgyTitle) return undefined
+
+    let best: { id: string; score: number; parsed: ReturnType<typeof parseAgyTranscript> } | undefined
+    let fallback: { id: string; parsed: ReturnType<typeof parseAgyTranscript> } | undefined
+
+    for (const candidate of candidates.slice(0, 10)) {
+      const parsed = await readCachedTranscript(candidate)
+      if (!parsed || parsed.turns.length === 0) continue
+      if (!fallback && isAgyTitle) fallback = { id: candidate.id, parsed }
+      const score = screenMatchScore(plainScreen, parsed.turns)
+      if (score > 0 && (!best || score > best.score)) {
+        best = { id: candidate.id, score, parsed }
+      }
+    }
+    const chosen = best ?? fallback
+    if (!chosen) return undefined
+
+    const titles = await readAgyTitles(agyRoot)
+    const title = titles.get(chosen.id)
+    return {
+      id: chosen.id,
+      ...(title ? { title } : {}),
+      turns: chosen.parsed.turns,
+      ...(chosen.parsed.activity ? { activity: chosen.parsed.activity, activityStep: chosen.parsed.activityStep } : {}),
+    }
   }
 
   const listPanes = async (): Promise<Pane[]> => {
@@ -333,8 +392,16 @@ export function make(options: { cli?: string; scrollbackDir?: string; agyRoot?: 
         const title = formatPaneTitle(rawTitle, paneID)
         return { sessionID: `${PREFIX}${paneID}`, paneID, title, rawTitle }
       })
-    paneCache = { at: now, panes }
-    return panes
+    const matched = await Promise.all(
+      panes.map(async (pane) => {
+        if (!agyRoot) return pane
+        const snapshot = await resolveTranscript(pane)
+        if (!snapshot?.title) return pane
+        return { ...pane, title: `[终端] ${snapshot.title}` }
+      }),
+    )
+    paneCache = { at: now, panes: matched }
+    return matched
   }
 
   return {
@@ -344,45 +411,7 @@ export function make(options: { cli?: string; scrollbackDir?: string; agyRoot?: 
       if (!raw) return { text: "", truncated: false }
       return cleanTerminalScreen(raw)
     },
-    readTranscript: async (pane: Pane) => {
-      if (!agyRoot) return undefined
-      const rawTitle = pane.rawTitle ?? pane.title
-      const isAgyTitle = /\bagy\b|antigravity/i.test(rawTitle)
-      const isGeminiTitle = /\bgemini\b/i.test(rawTitle)
-      if (!isAgyTitle && !isGeminiTitle) return undefined
-      const candidates = await listAgyTranscripts(agyRoot)
-      if (candidates.length === 0) return undefined
-
-      // Try matching the pane's visible screen text against recent messages in
-      // each transcript so multiple open agy/gemini panes map cleanly.
-      const rawScreen = await readRawScreen(pane.paneID)
-      const plainScreen = stripAnsi(rawScreen)
-      let chosen: { id: string; file: string; parsed: ReturnType<typeof parseAgyTranscript> } | undefined
-
-      for (const candidate of candidates.slice(0, 6)) {
-        const tail = await readTailUtf8(candidate.file, TRANSCRIPT_TAIL_BYTES)
-        if (!tail) continue
-        const parsed = parseAgyTranscript(tail)
-        if (parsed.turns.length === 0) continue
-        if (screenMatchesTranscript(plainScreen, parsed.turns)) {
-          chosen = { id: candidate.id, file: candidate.file, parsed }
-          break
-        }
-        if (!chosen && isAgyTitle) {
-          chosen = { id: candidate.id, file: candidate.file, parsed }
-        }
-      }
-      if (!chosen) return undefined
-
-      const titles = await readAgyTitles(agyRoot)
-      const title = titles.get(chosen.id)
-      return {
-        id: chosen.id,
-        ...(title ? { title } : {}),
-        turns: chosen.parsed.turns,
-        ...(chosen.parsed.activity ? { activity: chosen.parsed.activity, activityStep: chosen.parsed.activityStep } : {}),
-      }
-    },
+    readTranscript: resolveTranscript,
     sendPrompt: async (paneID: string, text: string) => {
       if (!cli) throw new Error("mtty-cli unavailable")
       const sent = await runCli(cli, ["pane", "send", "--pane", paneID, "--data", text], 3000)
@@ -399,31 +428,39 @@ export function make(options: { cli?: string; scrollbackDir?: string; agyRoot?: 
   }
 }
 
-function screenMatchesTranscript(plainScreen: string, turns: readonly TranscriptTurn[]): boolean {
-  if (!plainScreen.trim()) return false
-  const compactScreen = plainScreen.replace(/\s+/g, " ")
-  for (const turn of turns.slice(-6).reverse()) {
-    const firstLine = turn.text
+function screenMatchScore(plainScreen: string, turns: readonly TranscriptTurn[]): number {
+  const tail = plainScreen.slice(-4000).trim()
+  if (!tail) return 0
+  const compactScreen = tail.replace(/\s+/g, " ")
+  let score = 0
+  for (const turn of turns.slice(-10).reverse()) {
+    const lines = turn.text
       .split("\n")
-      .map((line) => line.replace(/^[#>*`\-\s]+/, "").trim())
-      .find((line) => line.length >= 12)
-    if (!firstLine) continue
-    const probe = firstLine.slice(0, 28).replace(/\s+/g, " ").trim()
-    if (probe.length >= 12 && compactScreen.includes(probe)) return true
+      .map((line) => line.replace(/^[#>*`\-\s•●]+/, "").trim())
+      .filter((line) => line.length >= 12 && !/^(?:[A-Za-z]:\\|~\/|\/)/.test(line))
+    for (const line of lines.slice(0, 3)) {
+      const probe = line.slice(0, 28).replace(/\s+/g, " ").trim()
+      if (probe.length >= 12 && compactScreen.includes(probe)) {
+        score += 1
+        break
+      }
+    }
   }
-  return false
+  return score
 }
 
-async function listAgyTranscripts(root: string): Promise<Array<{ id: string; file: string; mtimeMs: number }>> {
+async function listAgyTranscripts(
+  root: string,
+): Promise<Array<{ id: string; file: string; size: number; mtimeMs: number }>> {
   const brainDir = path.join(root, "brain")
   const entries = await readdir(brainDir, { withFileTypes: true }).catch(() => [])
-  const found: Array<{ id: string; file: string; mtimeMs: number }> = []
+  const found: Array<{ id: string; file: string; size: number; mtimeMs: number }> = []
   for (const entry of entries) {
     if (!entry.isDirectory()) continue
     const file = path.join(brainDir, entry.name, ".system_generated", "logs", "transcript.jsonl")
     const info = await stat(file).catch(() => undefined)
     if (!info || !info.isFile()) continue
-    found.push({ id: entry.name, file, mtimeMs: info.mtimeMs })
+    found.push({ id: entry.name, file, size: info.size, mtimeMs: info.mtimeMs })
   }
   found.sort((a, b) => b.mtimeMs - a.mtimeMs)
   return found
