@@ -83,6 +83,19 @@ describe("ControlHostEngine session reads", () => {
       ControlAgent.RequestError,
     )
   })
+
+  test("lists distinct visible projects from the session catalog", async () => {
+    const { methods } = fixture({ session_catalog: () => rows })
+    const listed = (await methods["project.list"]!(request({}, { method: "project.list" }), context)) as {
+      data: Array<{ id: string; name: string; directories: Array<{ id: string; name: string }> }>
+    }
+    expect(listed.data.map((project) => project.id)).toEqual(["p1", "p2"])
+    expect(listed.data[0]?.directories[0]?.id).toBe("p1")
+    const pending = (await methods["pending.list"]!(request({}, { method: "pending.list" }), context)) as {
+      data: unknown[]
+    }
+    expect(pending.data).toEqual([])
+  })
 })
 
 describe("ControlHostEngine events and pending", () => {

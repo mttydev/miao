@@ -58,6 +58,51 @@ export function methods(engine: Engine, options: Options = {}) {
   })
   return {
     ...host,
+    "project.list": (_request: ControlAgent.Request, context: ControlAgent.Context) =>
+      guard(false, async () => {
+        const rows = catalog(await engine.command("session_catalog"))
+        const visible = options.visible ?? (() => true)
+        const allowedProjects = context.grant?.projectIDs?.length ? new Set(context.grant.projectIDs) : undefined
+        const locations = [
+          ...new Set(
+            rows
+              .filter((row) => visible(String(row.session_id)))
+              .map((row) => text(row.location))
+              .filter((loc): loc is string => Boolean(loc && (!allowedProjects || allowedProjects.has(loc)))),
+          ),
+        ]
+        return {
+          data: locations.map((loc) => {
+            const trimmed = loc.replace(/[\\/]+$/, "")
+            const name = trimmed.split(/[\\/]/).filter(Boolean).at(-1) || loc
+            return {
+              id: loc,
+              name,
+              directories: [{ id: loc, name }],
+            }
+          }),
+        }
+      }),
+    "pending.list": (_request: ControlAgent.Request, _context: ControlAgent.Context) =>
+      guard(false, async () => ({ data: [] })),
+    "provider.list": (_request: ControlAgent.Request, _context: ControlAgent.Context) =>
+      guard(false, async () => ({ data: [] })),
+    "operation.get": (request: ControlAgent.Request, _context: ControlAgent.Context) =>
+      guard(false, async () => {
+        const payload = record(request.payload) ?? {}
+        const operationID = text(payload.operationID) ?? request.operationID
+        if (!operationID || !request.sessionID) return { status: "outcome_unknown" }
+        const result = record(
+          await engine
+            .request("input_status", {
+              session_id: request.sessionID,
+              input_id: ControlHost.inputID(operationID),
+            })
+            .catch(() => undefined),
+        )
+        if (!result) return { status: "outcome_unknown" }
+        return { status: "accepted", ...result }
+      }),
     "session.list": (request: ControlAgent.Request, _context: ControlAgent.Context) =>
       guard(false, async () => {
         const payload = record(request.payload) ?? {}
