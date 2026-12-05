@@ -1,7 +1,7 @@
 export * as MttyBridge from "./mtty-bridge"
 
 import { existsSync } from "node:fs"
-import { readFile } from "node:fs/promises"
+import { open, readdir, readFile, stat } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 
@@ -10,22 +10,43 @@ export const PROJECT_NAME = "mtty 终端"
 export const PREFIX = "mtty:"
 
 const MAX_SCREEN_BYTES = 24 * 1024
-const MAX_SCREEN_LINES = 220
+const MAX_SCREEN_LINES = 180
+const PANE_LIST_TTL_MS = 2_000
+const TRANSCRIPT_TAIL_BYTES = 512 * 1024
+const MAX_TRANSCRIPT_TURNS = 40
 
 export type Pane = {
   readonly sessionID: string
   readonly paneID: string
   readonly title: string
+  readonly rawTitle?: string
 }
 
 export type Screen = {
   readonly text: string
+  readonly activity?: string
   readonly truncated: boolean
+}
+
+export type TranscriptTurn = {
+  readonly step: number
+  readonly role: "user" | "assistant"
+  readonly text: string
+  readonly timestamp: number
+}
+
+export type TranscriptSnapshot = {
+  readonly id: string
+  readonly title?: string
+  readonly turns: readonly TranscriptTurn[]
+  readonly activity?: string
+  readonly activityStep?: number
 }
 
 export type Client = {
   readonly listPanes: () => Promise<Pane[]>
   readonly readScreen: (paneID: string) => Promise<Screen>
+  readonly readTranscript?: (pane: Pane) => Promise<TranscriptSnapshot | undefined>
   readonly sendPrompt: (paneID: string, text: string) => Promise<void>
   readonly interrupt: (paneID: string) => Promise<void>
 }
@@ -50,62 +71,317 @@ export function formatPaneTitle(rawTitle: string, paneID: string): string {
 export function stripAnsi(input: string): string {
   return input
     .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+    .replace(/\x1b\[(?:\d+;\d+[Hf]|\d*[EF])/g, "\n")
     .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
     .replace(/\x1b[@-Z\\-_]/g, "")
     .replace(/\r/g, "")
 }
 
-export function trimScreen(raw: string): Screen {
-  const cleaned = stripAnsi(raw)
+const SIDEBAR_MARKERS =
+  /24H\s*·|工作区|模式\s+auto-approve|会话\s*·\s*用量|待办\s+\d+\/\d+|暂无用量|暂无待办|决策\s+\d+|辅助调用|未命中\s+\d+|ctrl\+x\s+b|隐藏侧栏|上下文[\d.]+|变更\s+\d+\s+个文件|输入\s+[\d.]+[kmg]?\s*·\s*输出|缓存\s+\d+%|openai-chat|^\s*(?:模型|活动|费用)\s*$|^\s*\[[✓!]\]\s/i
+
+const HORIZONTAL_RULE = /^[\s─━═\-_=┄┅┈┉┌┐└┘╭╮╰╯├┤┬┴┼│┃║|+]+$/
+const INPUT_BOX_FRAME = /^\s*(?:[┌└╭╰].*[─━═]{4,}.*[┐┘╮╯]?|┌(?:就绪|已工作.*))\s*$/
+const FOOTER_NOISE =
+  /(?:\?\s+for shortcuts|accept-edits\s*·|空闲\s*·|回复以继续|\[ssh-[^\]]+\]|ctrl\+o to expand|shift\+tab|^\s*>\s*$|^\s*[A-Za-z]:\\>\s*$)/i
+const TOOL_PROGRESS_LINE =
+  /^\s*(?:[○●▸▶✓✗]\s*(?:Thought|Ran|Explored|Edited|Read|Wrote|Searched|Listed|Updated|Created|Deleted|bash|todowrite|read_file|edit_file|write_file|run_command)\b|Thought\s*·|Running command|…\s*\+\d+\s+lines|\[exit code \d+\]|\[command timed out\])/i
+const ACTIVE_PROGRESS_LINE =
+  /^\s*(?:Running command|Thinking|Searching|Reading|Editing|正在(?:思考|查找|读取|修改|执行|连接|搜索)|[○●▸▶]\s*(?:Thought for|Ran\s+\d+|Explored\s+\d+|Edited\s+\d+))/i
+
+function stripSidebarColumn(line: string): string {
+  // Split-pane TUI layouts (such as miao's right sidebar) separate the main
+  // transcript from sidebar widgets with `│` or `|`. Drop the sidebar side.
+  const barIndex = line.search(/\s{2,}[│┃║|]\s/)
+  if (barIndex >= 0) {
+    const right = line.slice(barIndex).replace(/^\s*[│┃║|]\s*/, "")
+    if (!right || right.length <= 52 || SIDEBAR_MARKERS.test(right) || /^[·▁▂▃▄▅▆▇█▸┌就绪\s]+$/.test(right)) {
+      return line.slice(0, barIndex).trimEnd()
+    }
+  }
+  const leadingBar = line.match(/^\s*[│┃║|]\s*(.*)$/)
+  if (leadingBar?.[1] !== undefined) {
+    const body = leadingBar[1].trim()
+    if (!body || SIDEBAR_MARKERS.test(body)) return ""
+    return body.replace(/\s*[│┃║|]\s*$/, "").trimEnd()
+  }
+  return line
+}
+
+function isJsonNoise(line: string): boolean {
+  const trimmed = line.trim()
+  if (trimmed.length < 2) return false
+  if ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[{") && trimmed.endsWith("}]"))) {
+    return trimmed.includes('":')
+  }
+  return false
+}
+
+export function cleanTerminalScreen(raw: string): Screen {
+  const rawLines = stripAnsi(raw)
+    .replace(/[─━═┄┅┈┉]{6,}/g, "\n")
     .split("\n")
-    .map((line) => line.replace(/\s+$/, ""))
-    .filter((line, index, all) => line.length > 0 || (index > 0 && all[index - 1]!.length > 0))
-  const sliced = cleaned.length > MAX_SCREEN_LINES ? cleaned.slice(-MAX_SCREEN_LINES) : cleaned
+    .map((line) => stripSidebarColumn(line).replace(/\s+$/, ""))
+    .filter((line) => {
+      const trimmed = line.trim()
+      if (!trimmed) return true
+      if (HORIZONTAL_RULE.test(trimmed)) return false
+      if (INPUT_BOX_FRAME.test(trimmed)) return false
+      if (FOOTER_NOISE.test(trimmed)) return false
+      if (SIDEBAR_MARKERS.test(trimmed)) return false
+      if (isJsonNoise(trimmed)) return false
+      if (/^[·▁▂▃▄▅▆▇█░▓▒▸\s]+$/.test(trimmed)) return false
+      return true
+    })
+
+  // Check if the tail ends with active in-progress agent output.
+  let activity: string | undefined
+  let tail = rawLines.length
+  while (tail > 0 && !rawLines[tail - 1]!.trim()) tail -= 1
+  if (tail > 0 && ACTIVE_PROGRESS_LINE.test(rawLines[tail - 1]!)) {
+    const activeLine = rawLines[tail - 1]!.trim()
+    activity = formatTerminalActivity(activeLine)
+    while (tail > 0 && (!rawLines[tail - 1]!.trim() || TOOL_PROGRESS_LINE.test(rawLines[tail - 1]!) || ACTIVE_PROGRESS_LINE.test(rawLines[tail - 1]!))) {
+      tail -= 1
+    }
+  }
+
+  const contentLines = rawLines
+    .slice(0, tail)
+    .filter((line) => !TOOL_PROGRESS_LINE.test(line))
+    .map((line) => line.replace(/^\s*[●•]\s+/, ""))
+    .filter((line, index, all) => line.trim().length > 0 || (index > 0 && all[index - 1]!.trim().length > 0))
+
+  const sliced = contentLines.length > MAX_SCREEN_LINES ? contentLines.slice(-MAX_SCREEN_LINES) : contentLines
   const joined = sliced.join("\n").trim()
   if (Buffer.byteLength(joined, "utf8") <= MAX_SCREEN_BYTES) {
-    return { text: joined, truncated: cleaned.length > MAX_SCREEN_LINES }
+    return {
+      text: joined,
+      ...(activity ? { activity } : {}),
+      truncated: contentLines.length > MAX_SCREEN_LINES,
+    }
   }
   const bytes = Buffer.from(joined, "utf8")
-  const tail = bytes.subarray(bytes.length - MAX_SCREEN_BYTES).toString("utf8")
-  const firstNewline = tail.indexOf("\n")
+  const cut = bytes.subarray(bytes.length - MAX_SCREEN_BYTES).toString("utf8")
+  const firstNewline = cut.indexOf("\n")
   return {
-    text: firstNewline >= 0 ? tail.slice(firstNewline + 1) : tail,
+    text: firstNewline >= 0 ? cut.slice(firstNewline + 1) : cut,
+    ...(activity ? { activity } : {}),
     truncated: true,
   }
 }
 
-export function make(options: { cli?: string; scrollbackDir?: string } = {}): Client {
+function formatTerminalActivity(line: string): string {
+  const cleaned = line
+    .replace(/^[○●▸▶\s]+/, "")
+    .replace(/\s*\(ctrl\+o to expand\)\s*/gi, "")
+    .trim()
+  if (/^Running command/i.test(cleaned)) return "正在执行命令…"
+  if (/^Thought/i.test(cleaned)) return "正在思考分析…"
+  if (/^Explored/i.test(cleaned)) return "正在查找代码…"
+  if (/^Edited/i.test(cleaned)) return "正在修改文件…"
+  if (/^Ran\b/i.test(cleaned)) return "正在执行命令…"
+  return cleaned.length > 80 ? `${cleaned.slice(0, 77)}…` : cleaned
+}
+
+export function trimScreen(raw: string): Screen {
+  return cleanTerminalScreen(raw)
+}
+
+export function extractUserRequest(content: string): string {
+  const tagged = content.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/)
+  const body = (tagged?.[1] ?? content)
+    .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g, "")
+    .replace(/<CONTEXT_SUMMARY>[\s\S]*?<\/CONTEXT_SUMMARY>/g, "")
+    .trim()
+  return body
+}
+
+function unquoteArg(value: unknown): string {
+  if (typeof value !== "string") return ""
+  const trimmed = value.trim()
+  if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed)
+      if (typeof parsed === "string") return parsed
+    } catch {
+      return trimmed.slice(1, -1)
+    }
+  }
+  return trimmed
+}
+
+function describeAgyTool(tool: Record<string, unknown>): string {
+  const name = typeof tool.name === "string" ? tool.name : ""
+  const args = typeof tool.args === "object" && tool.args !== null ? (tool.args as Record<string, unknown>) : {}
+  const filePath = unquoteArg(args.Path)
+  const fileName = filePath ? path.basename(filePath) : ""
+  const summary = unquoteArg(args.toolSummary)
+  const query = unquoteArg(args.query)
+  if (name === "read_file") return fileName ? `正在查看 ${fileName}…` : "正在查看代码…"
+  if (name === "edit_file" || name === "write_file") return fileName ? `正在修改 ${fileName}…` : "正在修改代码…"
+  if (name === "run_command") return summary ? `正在执行：${summary}` : "正在执行命令…"
+  if (name === "search_web") return query ? `正在搜索：${query}` : "正在联网搜索…"
+  if (name === "manage_task") return "正在检查后台任务…"
+  if (name === "invoke_subagent") return "正在协调子任务…"
+  return name ? `正在调用 ${name}…` : "正在处理中…"
+}
+
+export function parseAgyTranscript(jsonl: string): {
+  turns: TranscriptTurn[]
+  activity?: string
+  activityStep?: number
+} {
+  const turns: TranscriptTurn[] = []
+  let activity: string | undefined
+  let activityStep: number | undefined
+
+  for (const line of jsonl.split("\n")) {
+    const trimmed = line.trim()
+    if (!trimmed || !trimmed.startsWith("{")) continue
+    let entry: Record<string, unknown>
+    try {
+      entry = JSON.parse(trimmed) as Record<string, unknown>
+    } catch {
+      continue
+    }
+    const step = typeof entry.step_index === "number" ? entry.step_index : undefined
+    if (step === undefined) continue
+    const timestamp =
+      typeof entry.created_at === "string" && !Number.isNaN(Date.parse(entry.created_at))
+        ? Date.parse(entry.created_at)
+        : Date.now()
+    const type = entry.type
+    const source = entry.source
+    const content = typeof entry.content === "string" ? entry.content : ""
+
+    if (type === "USER_INPUT" && source === "USER_EXPLICIT") {
+      const cleaned = extractUserRequest(content)
+      if (!cleaned) continue
+      turns.push({ step, role: "user", text: cleaned, timestamp })
+      activity = "正在思考分析…"
+      activityStep = step
+      continue
+    }
+
+    if (type === "PLANNER_RESPONSE") {
+      const reply = content.trim()
+      if (reply) {
+        turns.push({ step, role: "assistant", text: reply, timestamp })
+        activity = undefined
+        activityStep = undefined
+        continue
+      }
+      const tools = Array.isArray(entry.tool_calls)
+        ? entry.tool_calls.filter((item): item is Record<string, unknown> => typeof item === "object" && item !== null)
+        : []
+      if (tools.length > 0) {
+        activity = describeAgyTool(tools[tools.length - 1]!)
+        activityStep = activityStep ?? step
+      } else if (typeof entry.thinking === "string" && entry.thinking.trim()) {
+        activity = "正在思考分析…"
+        activityStep = activityStep ?? step
+      }
+      continue
+    }
+
+    if (type === "GENERIC" && entry.status === "RUNNING") {
+      activity = activity ?? "正在执行命令…"
+      activityStep = activityStep ?? step
+    }
+  }
+
+  const sliced = turns.length > MAX_TRANSCRIPT_TURNS ? turns.slice(-MAX_TRANSCRIPT_TURNS) : turns
+  return {
+    turns: sliced,
+    ...(activity ? { activity, activityStep } : {}),
+  }
+}
+
+export function make(options: { cli?: string; scrollbackDir?: string; agyRoot?: string } = {}): Client {
   const cli = options.cli ?? resolveCli()
   const scrollback = options.scrollbackDir ?? defaultScrollbackDir()
+  const agyRoot = options.agyRoot ?? defaultAgyRoot()
+  let paneCache: { at: number; panes: Pane[] } | undefined
+
+  const readRawScreen = async (paneID: string): Promise<string> => {
+    if (cli) {
+      const live = await runCli(cli, ["pane", "screen", "--pane", paneID], 1500)
+      const parsed = live ? parseJson(live) : undefined
+      if (parsed && typeof parsed.text === "string" && parsed.text.length > 0) {
+        return parsed.text
+      }
+    }
+    if (!scrollback) return ""
+    return readFile(path.join(scrollback, `${paneID}.ansi`), "utf8").catch(() => "")
+  }
+
+  const listPanes = async (): Promise<Pane[]> => {
+    if (!cli) return []
+    const now = Date.now()
+    if (paneCache && now - paneCache.at < PANE_LIST_TTL_MS) return paneCache.panes
+    const output = await runCli(cli, ["pane", "list"], 1500)
+    if (!output) return paneCache?.panes ?? []
+    const parsed = parseJson(output)
+    const list = parsed && Array.isArray(parsed.panes) ? parsed.panes : []
+    const panes = list
+      .filter((entry): entry is Record<string, unknown> => typeof entry === "object" && entry !== null)
+      .filter((entry) => entry.kind === "terminal" && typeof entry.id === "string" && entry.id.length > 0)
+      .map((entry) => {
+        const paneID = String(entry.id)
+        const rawTitle = typeof entry.title === "string" ? entry.title : ""
+        const title = formatPaneTitle(rawTitle, paneID)
+        return { sessionID: `${PREFIX}${paneID}`, paneID, title, rawTitle }
+      })
+    paneCache = { at: now, panes }
+    return panes
+  }
+
   return {
-    listPanes: async () => {
-      if (!cli) return []
-      const output = await runCli(cli, ["pane", "list"], 1500)
-      if (!output) return []
-      const parsed = parseJson(output)
-      const list = parsed && Array.isArray(parsed.panes) ? parsed.panes : []
-      return list
-        .filter((entry): entry is Record<string, unknown> => typeof entry === "object" && entry !== null)
-        .filter((entry) => entry.kind === "terminal" && typeof entry.id === "string" && entry.id.length > 0)
-        .map((entry) => {
-          const paneID = String(entry.id)
-          const title = formatPaneTitle(typeof entry.title === "string" ? entry.title : "", paneID)
-          return { sessionID: `${PREFIX}${paneID}`, paneID, title }
-        })
-    },
+    listPanes,
     readScreen: async (paneID: string) => {
-      if (cli) {
-        const live = await runCli(cli, ["pane", "screen", "--pane", paneID], 1500)
-        const parsed = live ? parseJson(live) : undefined
-        if (parsed && typeof parsed.text === "string" && parsed.text.length > 0) {
-          return trimScreen(parsed.text)
+      const raw = await readRawScreen(paneID)
+      if (!raw) return { text: "", truncated: false }
+      return cleanTerminalScreen(raw)
+    },
+    readTranscript: async (pane: Pane) => {
+      if (!agyRoot) return undefined
+      const rawTitle = pane.rawTitle ?? pane.title
+      const isAgyTitle = /\bagy\b|antigravity/i.test(rawTitle)
+      const isGeminiTitle = /\bgemini\b/i.test(rawTitle)
+      if (!isAgyTitle && !isGeminiTitle) return undefined
+      const candidates = await listAgyTranscripts(agyRoot)
+      if (candidates.length === 0) return undefined
+
+      // Try matching the pane's visible screen text against recent messages in
+      // each transcript so multiple open agy/gemini panes map cleanly.
+      const rawScreen = await readRawScreen(pane.paneID)
+      const plainScreen = stripAnsi(rawScreen)
+      let chosen: { id: string; file: string; parsed: ReturnType<typeof parseAgyTranscript> } | undefined
+
+      for (const candidate of candidates.slice(0, 6)) {
+        const tail = await readTailUtf8(candidate.file, TRANSCRIPT_TAIL_BYTES)
+        if (!tail) continue
+        const parsed = parseAgyTranscript(tail)
+        if (parsed.turns.length === 0) continue
+        if (screenMatchesTranscript(plainScreen, parsed.turns)) {
+          chosen = { id: candidate.id, file: candidate.file, parsed }
+          break
+        }
+        if (!chosen && isAgyTitle) {
+          chosen = { id: candidate.id, file: candidate.file, parsed }
         }
       }
-      if (!scrollback) return { text: "", truncated: false }
-      const file = path.join(scrollback, `${paneID}.ansi`)
-      const raw = await readFile(file, "utf8").catch(() => "")
-      if (!raw) return { text: "", truncated: false }
-      return trimScreen(raw)
+      if (!chosen) return undefined
+
+      const titles = await readAgyTitles(agyRoot)
+      const title = titles.get(chosen.id)
+      return {
+        id: chosen.id,
+        ...(title ? { title } : {}),
+        turns: chosen.parsed.turns,
+        ...(chosen.parsed.activity ? { activity: chosen.parsed.activity, activityStep: chosen.parsed.activityStep } : {}),
+      }
     },
     sendPrompt: async (paneID: string, text: string) => {
       if (!cli) throw new Error("mtty-cli unavailable")
@@ -121,6 +397,80 @@ export function make(options: { cli?: string; scrollbackDir?: string } = {}): Cl
       if (sent === undefined) throw new Error("mtty-cli pane interrupt failed")
     },
   }
+}
+
+function screenMatchesTranscript(plainScreen: string, turns: readonly TranscriptTurn[]): boolean {
+  if (!plainScreen.trim()) return false
+  const compactScreen = plainScreen.replace(/\s+/g, " ")
+  for (const turn of turns.slice(-6).reverse()) {
+    const firstLine = turn.text
+      .split("\n")
+      .map((line) => line.replace(/^[#>*`\-\s]+/, "").trim())
+      .find((line) => line.length >= 12)
+    if (!firstLine) continue
+    const probe = firstLine.slice(0, 28).replace(/\s+/g, " ").trim()
+    if (probe.length >= 12 && compactScreen.includes(probe)) return true
+  }
+  return false
+}
+
+async function listAgyTranscripts(root: string): Promise<Array<{ id: string; file: string; mtimeMs: number }>> {
+  const brainDir = path.join(root, "brain")
+  const entries = await readdir(brainDir, { withFileTypes: true }).catch(() => [])
+  const found: Array<{ id: string; file: string; mtimeMs: number }> = []
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue
+    const file = path.join(brainDir, entry.name, ".system_generated", "logs", "transcript.jsonl")
+    const info = await stat(file).catch(() => undefined)
+    if (!info || !info.isFile()) continue
+    found.push({ id: entry.name, file, mtimeMs: info.mtimeMs })
+  }
+  found.sort((a, b) => b.mtimeMs - a.mtimeMs)
+  return found
+}
+
+async function readAgyTitles(root: string): Promise<Map<string, string>> {
+  const map = new Map<string, string>()
+  const raw = await readFile(path.join(root, "cache", "conversation_metadata.json"), "utf8").catch(() => "")
+  const parsed = raw ? parseJson(raw) : undefined
+  const conversations = parsed && typeof parsed.conversations === "object" && parsed.conversations !== null
+    ? (parsed.conversations as Record<string, unknown>)
+    : undefined
+  if (!conversations) return map
+  for (const [id, value] of Object.entries(conversations)) {
+    if (typeof value !== "object" || value === null) continue
+    const summary = (value as Record<string, unknown>).summary
+    if (typeof summary !== "object" || summary === null) continue
+    const title = (summary as Record<string, unknown>).Title
+    if (typeof title === "string" && title.trim()) map.set(id, title.trim())
+  }
+  return map
+}
+
+async function readTailUtf8(file: string, maxBytes: number): Promise<string> {
+  const handle = await open(file, "r").catch(() => undefined)
+  if (!handle) return ""
+  try {
+    const info = await handle.stat()
+    if (info.size === 0) return ""
+    const length = Math.min(info.size, maxBytes)
+    const offset = info.size - length
+    const buffer = Buffer.allocUnsafe(length)
+    const { bytesRead } = await handle.read(buffer, 0, length, offset)
+    const text = buffer.subarray(0, bytesRead).toString("utf8")
+    if (offset === 0) return text
+    const newline = text.indexOf("\n")
+    return newline >= 0 ? text.slice(newline + 1) : text
+  } finally {
+    await handle.close()
+  }
+}
+
+function defaultAgyRoot(): string | undefined {
+  const explicit = process.env.ANTIGRAVITY_CLI_DIR?.trim()
+  if (explicit && existsSync(explicit)) return explicit
+  const candidate = path.join(os.homedir(), ".gemini", "antigravity-cli")
+  return existsSync(candidate) ? candidate : undefined
 }
 
 function resolveCli(): string | undefined {

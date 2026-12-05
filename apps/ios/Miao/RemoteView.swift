@@ -457,35 +457,63 @@ struct RemoteView: View {
                 }
             }
         }
-        ForEach(client.lists.keys.sorted(), id: \.self) { project in
-            Section(projectName(project)) {
-                ForEach(visible(client, project)) { session in
-                    sessionRow(client, session: session, project: project)
+        let allSessions = combinedSessions(client)
+        let openSessions = allSessions.filter { isSessionOpen(client, session: $0) }
+        let closedSessions = allSessions.filter { !isSessionOpen(client, session: $0) }
+        if !openSessions.isEmpty {
+            Section("仍然打开 · \(openSessions.count)") {
+                ForEach(openSessions) { session in
+                    sessionRow(client, session: session, project: nil, open: true)
+                }
+            }
+        }
+        if !closedSessions.isEmpty {
+            let pageKey = client.lists[""] != nil ? "" : nil
+            Section("已关闭 · \(closedSessions.count)") {
+                ForEach(closedSessions) { session in
+                    sessionRow(client, session: session, project: pageKey, open: false)
                 }
             }
         }
     }
 
+    private func combinedSessions(_ client: HostClient) -> [SessionSummary] {
+        var seen = Set<String>()
+        var result: [SessionSummary] = []
+        for project in client.lists.keys.sorted() {
+            for session in visible(client, project) where seen.insert(session.id).inserted {
+                result.append(session)
+            }
+        }
+        return result
+    }
+
+    private func isSessionOpen(_ client: HostClient, session: SessionSummary) -> Bool {
+        if session.active { return true }
+        return client.sessions[session.id]?.pending["execution"]?["type"]?.string == "running"
+    }
+
     private func sessionSection(_ client: HostClient, project: String) -> some View {
         Section(projectName(project)) {
             ForEach(visible(client, project)) { session in
-                sessionRow(client, session: session, project: project)
+                sessionRow(client, session: session, project: project, open: isSessionOpen(client, session: session))
             }
         }
     }
 
-    private func sessionRow(_ client: HostClient, session: SessionSummary, project: String?) -> some View {
+    private func sessionRow(_ client: HostClient, session: SessionSummary, project: String?, open: Bool = false) -> some View {
         let active = sessionID == session.id
         let pending = client.pendingCount(session.id)
         let muted = model.isMuted(session.id)
         let liveRunning = client.sessions[session.id]?.pending["execution"]?["type"]?.string == "running"
+        let isTerminal = session.projectID == "mtty"
         return Button {
             hostID = client.record.id
             select(session)
         } label: {
             HStack(spacing: 10) {
-                Image(systemName: "bubble.left.and.text.bubble.right")
-                    .foregroundStyle(active ? Color.accentColor : Color.secondary)
+                Image(systemName: isTerminal ? "terminal" : "bubble.left.and.text.bubble.right")
+                    .foregroundStyle(active ? Color.accentColor : (open ? Color.green : Color.secondary))
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 4) {
                         if session.pinned {
@@ -899,7 +927,7 @@ struct SessionView: View {
                 LazyVStack(alignment: .leading, spacing: 20) {
                     if session.loading { ProgressView("正在同步会话…") }
                     if session.timeline.revert != nil { Label("电脑上有待确认的回退操作", systemImage: "arrow.uturn.backward").font(.footnote) }
-                    ForEach(Array(session.displayed.enumerated()), id: \.element.messageID) { _, message in
+                    ForEach(Array(session.displayed.filter(MessageView.isVisible).enumerated()), id: \.element.messageID) { _, message in
                         MessageView(message: message)
                     }
                     ForEach(session.outbox) { item in
@@ -1397,6 +1425,20 @@ private struct MessageView: View, Equatable {
                             )
                         )
                 }
+            } else if isLiveOnly {
+                if let label = liveActivity {
+                    HStack(alignment: .center, spacing: 8) {
+                        ProgressView().controlSize(.mini)
+                        Text(label)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
             } else {
                 HStack(alignment: .top, spacing: 0) {
                     content
@@ -1416,10 +1458,85 @@ private struct MessageView: View, Equatable {
         }
     }
 
+    private var isRunning: Bool { Self.isRunning(message) }
+    private var liveActivity: String? { Self.liveActivityLabel(message) }
+    private var isLiveOnly: Bool { isRunning && !Self.hasFinalContent(message) }
+
+    nonisolated static func isVisible(_ message: JSONValue) -> Bool {
+        guard message["type"]?.string == "assistant" else { return true }
+        if isRunning(message) {
+            return hasFinalContent(message) || liveActivityLabel(message) != nil
+        }
+        return hasFinalContent(message)
+    }
+
+    nonisolated static func isRunning(_ message: JSONValue) -> Bool {
+        guard message["type"]?.string == "assistant" else { return false }
+        if message["time"]?["completed"] == nil { return true }
+        return (message["content"]?.array ?? []).contains { part in
+            part["type"]?.string == "tool" && ["pending", "running"].contains(part["state"]?["status"]?.string ?? "")
+        }
+    }
+
+    nonisolated static func hasFinalContent(_ message: JSONValue) -> Bool {
+        if let text = message["text"]?.string, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+        if let summary = message["summary"]?.string, !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+        if let attachments = message["attachments"]?.array, !attachments.isEmpty { return true }
+        if message["error"] != nil { return true }
+        for part in message["content"]?.array ?? [] {
+            let type = part["type"]?.string ?? ""
+            if type == "text", let text = part["text"]?.string, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return true
+            }
+            if type == "tool", part["state"]?["status"]?.string == "error" {
+                return true
+            }
+        }
+        return false
+    }
+
+    nonisolated static func liveActivityLabel(_ message: JSONValue) -> String? {
+        guard isRunning(message) else { return nil }
+        let parts = message["content"]?.array ?? []
+        if let tool = parts.last(where: { part in
+            part["type"]?.string == "tool" && ["pending", "running"].contains(part["state"]?["status"]?.string ?? "")
+        }) {
+            return describeTool(tool["name"]?.string ?? "")
+        }
+        if let reasoning = parts.last(where: { part in
+            part["type"]?.string == "reasoning"
+                && !(part["text"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        }), let raw = reasoning["text"]?.string {
+            let first = raw.split(whereSeparator: \.isNewline)
+                .map { String($0).trimmingCharacters(in: .whitespaces) }
+                .first { !$0.isEmpty } ?? ""
+            if !first.isEmpty {
+                return first.count > 64 ? String(first.prefix(61)) + "…" : first
+            }
+        }
+        return hasFinalContent(message) ? nil : "正在思考…"
+    }
+
+    private nonisolated static func describeTool(_ name: String) -> String {
+        let lower = name.lowercased()
+        if lower.contains("read") || lower.contains("grep") || lower.contains("glob") || lower.contains("find") || lower.contains("search") {
+            return "正在查找代码…"
+        }
+        if lower.contains("edit") || lower.contains("write") || lower.contains("patch") {
+            return "正在修改文件…"
+        }
+        if lower.contains("bash") || lower.contains("command") || lower.contains("shell") || lower.contains("exec") {
+            return "正在执行命令…"
+        }
+        return name.isEmpty ? "正在处理中…" : "正在调用 \(name)…"
+    }
+
     private var plainText: String {
         let parts = [message["text"]?.string, message["summary"]?.string, message["command"]?.string,
                      message["output"]?.string]
-            + (message["content"]?.array ?? []).compactMap { $0["text"]?.string }
+            + (message["content"]?.array ?? []).compactMap { part in
+                part["type"]?.string == "text" ? part["text"]?.string : nil
+            }
         return parts.compactMap { $0 }.joined(separator: "\n")
     }
 
@@ -1431,18 +1548,19 @@ private struct MessageView: View, Equatable {
             if let text = message["text"]?.string { Text(text).textSelection(.enabled) }
             if let summary = message["summary"]?.string { LocalMarkdown(text: summary) }
             ForEach(Array((message["content"]?.array ?? []).enumerated()), id: \.offset) { _, part in
-                if part["type"]?.string == "reasoning" {
-                    DisclosureGroup("思考过程") {
-                        ExpandingText(text: part["text"]?.string ?? part.formatted, font: .footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                } else if part["type"]?.string == "text", let text = part["text"]?.string {
+                let type = part["type"]?.string ?? ""
+                if type == "text", let text = part["text"]?.string, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     LocalMarkdown(text: text)
-                } else if let text = part["text"]?.string {
-                    Text(text).textSelection(.enabled)
-                } else {
+                } else if type == "tool", part["state"]?["status"]?.string == "error" {
                     ToolPartView(part: part)
                 }
+            }
+            if isRunning, let label = liveActivity {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text(label).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                }
+                .padding(.top, 2)
             }
             if let command = message["command"]?.string {
                 DisclosureGroup { ExpandingText(text: command) } label: {
@@ -1457,7 +1575,7 @@ private struct MessageView: View, Equatable {
             if ["agent-switched", "model-switched"].contains(message["type"]?.string ?? "") {
                 Text(message["agent"]?.string ?? message["model"]?.formatted ?? "").font(.footnote).foregroundStyle(.secondary).textSelection(.enabled)
             }
-            if message["type"]?.string == "assistant" { AssistantMetrics(message: message) }
+            if message["type"]?.string == "assistant", !isRunning { AssistantMetrics(message: message) }
             if let error = message["error"] { Text(error.formatted).font(.footnote).foregroundStyle(.red) }
         }
     }

@@ -255,12 +255,14 @@ final class AppModel {
             let key = try await identity.loadOrCreate()
             if registry == nil { registry = try HostRegistry(directory: directory, deviceKey: publicKey(key), allowLoopbackHTTP: AppTestConfiguration.allowLoopbackHTTP) }
             if enrollmentStore == nil { enrollmentStore = try AccountEnrollmentStore(directory: directory, deviceKey: publicKey(key), allowLoopbackHTTP: AppTestConfiguration.allowLoopbackHTTP) }
+            var restored = false
             if !accountLoaded {
                 accountLoaded = true
+                restored = true
                 await restoreAccount()
             }
             try await reload()
-            if accountSignedIn { await refreshDirectory() }
+            if accountSignedIn, !restored { await refreshDirectory() }
             await restoreNotifications()
         } catch { self.error = userMessage(error) }
     }
@@ -761,6 +763,7 @@ struct SessionSummary: Identifiable {
     /// Present in `time` only while archived; the wire omits the key otherwise.
     let archived: Bool
     let pinned: Bool
+    let active: Bool
     /// `Session.Info.share.url` when the host published the session; absent otherwise.
     let share: String?
     /// `Session.Info.time` always carries both; the list uses updated for the
@@ -773,6 +776,7 @@ struct SessionSummary: Identifiable {
         let time = value["time"]
         archived = time?["archived"] != nil
         pinned = time?["pinned"] != nil
+        active = value["active"]?.bool == true || projectID == "mtty"
         share = value["share"]?["url"]?.string
         updated = time?["updated"]?.number.map { Date(timeIntervalSince1970: $0 / 1000) }
         created = time?["created"]?.number.map { Date(timeIntervalSince1970: $0 / 1000) }
@@ -863,7 +867,7 @@ final class HostClient {
             guard !closed, try await account.authenticatedAccountID() == accountID else {
                 throw RemoteConnectionError.authorizationBlocked
             }
-            let directory = try await account.hosts()
+            let directory = try await account.cachedOrFreshHosts()
             guard !closed else { throw RemoteRPCError.disconnected }
             let matching = directory.filter { $0.hostID == record.host.target.hostID }
             if matching.contains(where: { $0.revokedAt != nil }) {
@@ -885,8 +889,6 @@ final class HostClient {
             runtimeID = admitted.host.target.runtimeID
             sessions.values.forEach { $0.updateRuntime(admitted.host.target.runtimeID) }
             connection = admitted.connection
-            do { try await synchronize(admitted.connection) }
-            catch { await admitted.connection.close(); throw error }
             return admitted.connection
         }
         guard !record.expired, !closed, account != nil || AppTestConfiguration.allowLegacyTransport else {
@@ -920,13 +922,23 @@ final class HostClient {
             }
         }
         operations = try await store.snapshot().operations
-        let projects = try await connection.request(.projectList)
-        guard !closed else { throw CancellationError() }
-        guard let data = projects["data"]?.array else { throw RemoteConnectionError.protocolIncompatible }
-        self.projects = data
         if record.accountID != nil {
-            try await loadList(nil, connection: connection)
+            async let projectsTask = connection.request(.projectList)
+            async let sessionsTask = connection.request(.sessionList, projectID: nil, payload: .object(["limit": .number(100)]))
+            let (projects, sessionPage) = try await (projectsTask, sessionsTask)
+            guard !closed else { throw CancellationError() }
+            guard let data = projects["data"]?.array,
+                  let listData = sessionPage["data"]?.array else { throw RemoteConnectionError.protocolIncompatible }
+            let values = listData.compactMap(SessionSummary.init)
+            guard values.count == listData.count else { throw RemoteConnectionError.protocolIncompatible }
+            self.projects = data
+            lists[""] = values
+            next[""] = sessionPage["cursor"]?["next"]?.string
         } else {
+            let projects = try await connection.request(.projectList)
+            guard !closed else { throw CancellationError() }
+            guard let data = projects["data"]?.array else { throw RemoteConnectionError.protocolIncompatible }
+            self.projects = data
             if record.grant.sessionIDs.count > 0 { try await loadList(nil, connection: connection) }
             for project in record.grant.projectIDs { try await loadList(project, connection: connection) }
         }
