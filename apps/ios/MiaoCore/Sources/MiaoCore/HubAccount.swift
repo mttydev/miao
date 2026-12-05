@@ -72,7 +72,7 @@ public actor HubAccount {
         relayConfiguration.urlCache = nil
         relayConfiguration.timeoutIntervalForRequest = 15
         // The HTTP account resource deadline must not terminate a foreground relay after twenty seconds.
-        relayConfiguration.timeoutIntervalForResource = 7 * 24 * 60 * 60
+        relayConfiguration.timeoutIntervalForResource = 30 * 24 * 60 * 60
         self.relaySession = URLSession(configuration: relayConfiguration, delegate: HubAccountRedirects(), delegateQueue: nil)
     }
 
@@ -146,7 +146,7 @@ public actor HubAccount {
         guard Self.validCredential(token) else { throw HubAccountError.malformed }
         try save(token)
         login = token
-        access = (token, Date().addingTimeInterval(600))
+        access = (token, Self.accessDeadline(for: token))
     }
 
     public func bearer() async throws -> String {
@@ -160,8 +160,8 @@ public actor HubAccount {
             guard Self.validCredential(token), token.split(separator: ".").count == 3 else {
                 throw HubAccountError.malformed
             }
-            // Refresh before the server's fifteen-minute expiry; only the signed login session is persisted.
-            access = (token, Date().addingTimeInterval(600))
+            // Slide 30-day tokens forward daily when active, while still refreshing legacy 15-minute tokens at 10 minutes.
+            access = (token, Self.accessDeadline(for: token))
             // An OAuth sign-in stores the access token itself as the credential,
             // so a rotated token must replace it or the next refresh uses a dead one.
             if login == credential, credential.split(separator: ".").count == 3 {
@@ -430,6 +430,22 @@ public actor HubAccount {
 
     private static func validCredential(_ value: String) -> Bool {
         !value.isEmpty && value.utf8.count <= 8192 && value.unicodeScalars.allSatisfy { (33...126).contains($0.value) }
+    }
+
+    private struct TokenExpiryClaims: Decodable { let exp: Double? }
+
+    private static func accessDeadline(for token: String, now: Date = Date()) -> Date {
+        let fallback = now.addingTimeInterval(600)
+        let parts = token.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 3,
+              let payload = try? decodeBase64URL(String(parts[1])),
+              let exp = try? JSONDecoder().decode(TokenExpiryClaims.self, from: payload).exp else {
+            return fallback
+        }
+        let margin = min(max((exp - now.timeIntervalSince1970) * 0.1, 300), 24 * 60 * 60)
+        let refreshAt = exp - margin
+        guard refreshAt > now.timeIntervalSince1970 + 60 else { return fallback }
+        return Date(timeIntervalSince1970: min(refreshAt, now.timeIntervalSince1970 + 24 * 60 * 60))
     }
 
     private var keychainQuery: [String: Any] {

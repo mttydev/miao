@@ -258,7 +258,9 @@ function validAccount(value: unknown): value is string {
   return typeof value === "string" && /^[A-Za-z0-9_-]{16,128}$/.test(value)
 }
 function authAccount(body: unknown): string | undefined {
-  if (typeof body !== "object" || body === null || !("user" in body)) return undefined
+  if (typeof body !== "object" || body === null) return undefined
+  if ("accountID" in body && validAccount(body.accountID)) return body.accountID
+  if (!("user" in body)) return undefined
   const user = body.user
   if (typeof user !== "object" || user === null || !("id" in user) || !validAccount(user.id)) return undefined
   return user.id

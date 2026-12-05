@@ -1,4 +1,4 @@
-# miao installer for Windows (PowerShell 5.1 and PowerShell 7).
+﻿# miao installer for Windows (PowerShell 5.1 and PowerShell 7).
 #
 #   irm https://mtty.dev/miao/install.ps1 | iex
 #
@@ -90,7 +90,7 @@ function Publish-MiaoSidecar {
     Copy-Item -LiteralPath $Source -Destination $candidate
     if ((Test-Path -LiteralPath $Destination) -and (Get-FileHash -LiteralPath $candidate).Hash -eq (Get-FileHash -LiteralPath $Destination).Hash) { return }
     if (Test-Path -LiteralPath $Destination) {
-      [IO.File]::Replace($candidate, $Destination, $null)
+      [IO.File]::Replace($candidate, $Destination, [NullString]::Value)
     } else { [IO.File]::Move($candidate, $Destination) }
   } finally { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }
 }
