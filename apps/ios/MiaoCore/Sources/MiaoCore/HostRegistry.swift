@@ -95,7 +95,10 @@ public actor HostRegistry {
         var next = try load()
         guard !isHidden(next, hubURL: host.hubURL, accountID: accountID, hostID: host.target.hostID) else { return }
         next.hosts.removeAll {
-            $0.host.hubURL == host.hubURL && ($0.host.target == host.target || ($0.accountID == nil && $0.host.target.hostID == host.target.hostID))
+            $0.host.hubURL == host.hubURL && (
+                $0.host.target == host.target ||
+                (($0.accountID == nil || $0.accountID == accountID) && $0.host.target.hostID == host.target.hostID)
+            )
         }
         next.hosts.append(AuthorizedHost(host: host, grant: grant, accountID: accountID))
         try persist(next)

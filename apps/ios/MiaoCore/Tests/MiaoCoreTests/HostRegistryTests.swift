@@ -49,6 +49,13 @@ final class HostRegistryTests: XCTestCase {
         try await afterRemoval.admitSignedIn(host: newRuntime, grant: grant, accountID: "account-owner-0001")
         let restored = try await afterRemoval.snapshot()
         XCTAssertEqual(restored.hosts.count, 1, "Explicitly connecting account computers restores locally removed entries")
+        let rotated = ApprovedHost(id: newRuntime.id, label: host.label, hubURL: host.hubURL,
+            target: RemoteTarget(hostID: host.target.hostID, runtimeID: "runtime-restarted-2"),
+            publicKey: host.publicKey, grantID: grant.id, grantVersion: grant.version)
+        try await afterRemoval.admitSignedIn(host: rotated, grant: grant, accountID: "account-owner-0001")
+        let replaced = try await afterRemoval.snapshot()
+        XCTAssertEqual(replaced.hosts.count, 1, "Rotating a signed-in host runtime replaces the prior entry")
+        XCTAssertEqual(replaced.hosts.first?.host.target.runtimeID, "runtime-restarted-2")
     }
 
     func testTrustAnchorPrecedesApprovalAndOnlyPublicMetadataSurvivesRestart() async throws {
