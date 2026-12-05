@@ -1329,9 +1329,11 @@ private struct OutboxView: View {
             Spacer(minLength: 56)
             VStack(alignment: .trailing, spacing: 4) {
                 Text(item.text)
-                    .padding(12)
+                    .padding(.leading, 12)
+                    .padding(.trailing, 18)
+                    .padding(.vertical, 12)
                     .foregroundStyle(.white)
-                    .background(Color.blue, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .background(Color.blue, in: ChatBubbleShape(isFromCurrentUser: true))
                 HStack(spacing: 8) {
                     switch item.status {
                     case .sending:
@@ -1373,9 +1375,11 @@ private struct MessageView: View, Equatable {
                 HStack(alignment: .bottom) {
                     Spacer(minLength: 56)
                     content
-                        .padding(12)
+                        .padding(.leading, 12)
+                        .padding(.trailing, 18)
+                        .padding(.vertical, 12)
                         .foregroundStyle(.white)
-                        .background(Color.blue, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                        .background(Color.blue, in: ChatBubbleShape(isFromCurrentUser: true))
                         .transition(
                             .asymmetric(
                                 insertion: .scale(scale: 0.55, anchor: .bottomTrailing)
@@ -1388,8 +1392,10 @@ private struct MessageView: View, Equatable {
             } else {
                 HStack(alignment: .top, spacing: 0) {
                     content
-                        .padding(12)
-                        .background(Color.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .padding(.leading, 18)
+                        .padding(.trailing, 12)
+                        .padding(.vertical, 12)
+                        .background(Color.secondary.opacity(0.10), in: ChatBubbleShape(isFromCurrentUser: false))
                     Spacer(minLength: 40)
                 }
             }

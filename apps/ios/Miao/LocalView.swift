@@ -17,6 +17,10 @@ struct LocalView: View {
     @State private var speech = SpeechInput()
     @State private var appearance = false
     @State private var settingsPresented = false
+    @State private var renamingCurrent = false
+    @State private var renameDraft = ""
+    @State private var creatingGroupForCurrent = false
+    @State private var newGroupDraft = ""
     @State private var viewing: String?
     @AppStorage("localAccent") private var accent = 0
 
@@ -56,35 +60,73 @@ struct LocalView: View {
                         // Only a drag that starts at the left edge opens the drawer.
                         if !sidebarVisible, value.startLocation.x < 28, value.translation.width > 60 { open() }
                     })
-                    .navigationTitle(agent.provider.model.isEmpty ? "本机" : agent.provider.model)
+                    .navigationTitle(agent.currentTitle)
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .principal) {
-                    Menu {
-                        ForEach(agent.providers) { item in
-                            Button {
-                                agent.select(item.id)
-                                tap()
-                            } label: {
-                                Label(item.model, systemImage: item.id == agent.selectedID ? "checkmark" : "circle")
-                            }
-                        }
-                        Divider()
-                        Button { configuring = true } label: { Label("管理服务商", systemImage: "slider.horizontal.3") }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text(agent.provider.model.isEmpty ? "本机" : agent.provider.model)
-                                .font(.headline).lineLimit(1)
-                            Image(systemName: "chevron.down").font(.caption2)
-                        }
-                    }
-                    .accessibilityIdentifier("localModelMenu")
-                }
-            }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
-                        Button { configuring = true } label: { Label("服务商", systemImage: "slider.horizontal.3") }
+                        Menu {
+                            ForEach(agent.providers) { item in
+                                Button {
+                                    agent.select(item.id)
+                                    tap()
+                                } label: {
+                                    Label {
+                                        Text(item.model.isEmpty ? (item.name.isEmpty ? String(localized: "未命名") : item.name) : item.model)
+                                    } icon: {
+                                        Image(systemName: item.id == agent.selectedID ? "checkmark" : "circle")
+                                    }
+                                }
+                            }
+                            if !agent.providers.isEmpty { Divider() }
+                            Button { configuring = true } label: { Label("管理服务商", systemImage: "slider.horizontal.3") }
+                        } label: {
+                            if agent.provider.model.isEmpty {
+                                Label("选择模型", systemImage: "cpu")
+                            } else {
+                                Label("模型：\(agent.provider.model)", systemImage: "cpu")
+                            }
+                        }
+                        if let current = agent.currentSession {
+                            Button {
+                                renameDraft = current.title
+                                renamingCurrent = true
+                            } label: {
+                                Label("重命名会话", systemImage: "pencil")
+                            }
+                            Menu {
+                                ForEach(agent.groups) { group in
+                                    Button {
+                                        agent.moveSession(current.id, to: group.id)
+                                        tap()
+                                    } label: {
+                                        Label {
+                                            Text(group.name)
+                                        } icon: {
+                                            Image(systemName: current.groupID == group.id ? "checkmark" : "folder")
+                                        }
+                                    }
+                                }
+                                if current.groupID != nil {
+                                    Button {
+                                        agent.moveSession(current.id, to: nil)
+                                        tap()
+                                    } label: {
+                                        Label("移出分组", systemImage: "folder.badge.minus")
+                                    }
+                                }
+                                if !agent.groups.isEmpty || current.groupID != nil { Divider() }
+                                Button {
+                                    newGroupDraft = ""
+                                    creatingGroupForCurrent = true
+                                } label: {
+                                    Label("新建分组并移入…", systemImage: "folder.badge.plus")
+                                }
+                            } label: {
+                                Label("移动到分组", systemImage: "folder")
+                            }
+                        }
+                        Divider()
                         Button { appearance = true } label: { Label("外观", systemImage: "textformat.size") }
                         ShareLink(item: transcriptText) { Label("导出对话", systemImage: "square.and.arrow.up") }
                             .disabled(agent.messages.isEmpty)
@@ -99,6 +141,22 @@ struct LocalView: View {
                         .accessibilityIdentifier("localSessions")
                         .accessibilityLabel("会话列表")
                 }
+            }
+            .alert("重命名会话", isPresented: $renamingCurrent) {
+                TextField("名称", text: $renameDraft)
+                Button("保存") {
+                    if let id = agent.currentID { agent.renameSession(id, title: renameDraft) }
+                }
+                Button("取消", role: .cancel) {}
+            }
+            .alert("新建分组", isPresented: $creatingGroupForCurrent) {
+                TextField("分组名称", text: $newGroupDraft)
+                Button("创建") {
+                    if let group = agent.createGroup(name: newGroupDraft), let id = agent.currentID {
+                        agent.moveSession(id, to: group.id)
+                    }
+                }
+                Button("取消", role: .cancel) {}
             }
             .sheet(isPresented: $configuring) {
                 LocalConfigView(agent: agent)
@@ -316,9 +374,12 @@ struct LocalView: View {
                         }
                     }
                     if !message.text.isEmpty {
-                        Text(message.text).padding(10)
+                        Text(message.text)
+                            .padding(.leading, 12)
+                            .padding(.trailing, 18)
+                            .padding(.vertical, 10)
                             .foregroundStyle(.white)
-                            .background(Color.blue, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                            .background(Color.blue, in: ChatBubbleShape(isFromCurrentUser: true))
                             .contextMenu {
                                 Button {
                                     if let text = agent.rewind(before: message.id) {
@@ -342,8 +403,10 @@ struct LocalView: View {
         case .assistant:
             HStack(alignment: .top, spacing: 0) {
                 LocalMarkdown(text: message.text)
-                    .padding(12)
-                    .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .padding(.leading, 18)
+                    .padding(.trailing, 12)
+                    .padding(.vertical, 12)
+                    .background(Color.secondary.opacity(0.14), in: ChatBubbleShape(isFromCurrentUser: false))
                 Spacer(minLength: 40)
             }
             .background(Color(.systemBackground))
@@ -620,6 +683,75 @@ private struct ToolRow: View {
     }
 }
 
+/// Speech-bubble silhouette with a soft bottom tail: trailing for outgoing
+/// messages, mirrored to the leading side for incoming replies.
+struct ChatBubbleShape: Shape {
+    let isFromCurrentUser: Bool
+    var cornerRadius: CGFloat = 18
+    var tailWidth: CGFloat = 6
+
+    func path(in rect: CGRect) -> Path {
+        guard rect.width > 0, rect.height > 0 else { return Path() }
+        let w = rect.width
+        let h = rect.height
+        let t = min(tailWidth, w * 0.2)
+        let right = w - t
+        let r = min(cornerRadius, right / 2, h / 2)
+        let k = r * 0.55228475
+        let tailHeight = min(16, max(4, h - r))
+        let endX = max(r, right - r)
+        let notchX = max(endX + 1.5, right - 4.5)
+        let notchY = min(h - 1, h - 3.6)
+
+        var path = Path()
+        path.move(to: CGPoint(x: r, y: 0))
+        path.addLine(to: CGPoint(x: right - r, y: 0))
+        // Top-right corner
+        path.addCurve(
+            to: CGPoint(x: right, y: r),
+            control1: CGPoint(x: right - r + k, y: 0),
+            control2: CGPoint(x: right, y: r - k)
+        )
+        // Right edge into outer tail curve
+        path.addLine(to: CGPoint(x: right, y: h - tailHeight))
+        path.addCurve(
+            to: CGPoint(x: w, y: h),
+            control1: CGPoint(x: right, y: h - tailHeight * 0.35),
+            control2: CGPoint(x: right + t * 0.35, y: h - 1.2)
+        )
+        // Concave scoop from tail tip back to bottom edge
+        path.addCurve(
+            to: CGPoint(x: notchX, y: notchY),
+            control1: CGPoint(x: right + t * 0.18, y: h + 0.6),
+            control2: CGPoint(x: right - 1.5, y: h - 0.5)
+        )
+        path.addCurve(
+            to: CGPoint(x: endX, y: h),
+            control1: CGPoint(x: notchX - 3.2, y: h - 0.8),
+            control2: CGPoint(x: endX + 4, y: h)
+        )
+        // Bottom edge and remaining corners
+        path.addLine(to: CGPoint(x: r, y: h))
+        path.addCurve(
+            to: CGPoint(x: 0, y: h - r),
+            control1: CGPoint(x: r - k, y: h),
+            control2: CGPoint(x: 0, y: h - r + k)
+        )
+        path.addLine(to: CGPoint(x: 0, y: r))
+        path.addCurve(
+            to: CGPoint(x: r, y: 0),
+            control1: CGPoint(x: 0, y: r - k),
+            control2: CGPoint(x: r - k, y: 0)
+        )
+        path.closeSubpath()
+
+        let transform = isFromCurrentUser
+            ? CGAffineTransform(translationX: rect.minX, y: rect.minY)
+            : CGAffineTransform(translationX: rect.maxX, y: rect.minY).scaledBy(x: -1, y: 1)
+        return path.applying(transform)
+    }
+}
+
 private struct SessionDrawer: View {
     @Bindable var agent: LocalAgent
     var close: () -> Void
@@ -628,24 +760,53 @@ private struct SessionDrawer: View {
     var onAppearance: () -> Void
     @State private var renaming: LocalSession?
     @State private var title = ""
+    @State private var creatingGroup = false
+    @State private var newGroupName = ""
+    @State private var pendingMoveSessionID: UUID?
+    @State private var renamingGroup: LocalSessionGroup?
+    @State private var groupNameDraft = ""
+    @State private var collapsedGroups: Set<UUID> = []
     @State private var query = ""
     @State private var searching = false
 
+    private var trimmedQuery: String {
+        query.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private var shown: [LocalSession] {
-        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !term.isEmpty else { return agent.sessions }
+        guard !trimmedQuery.isEmpty else { return agent.sessions }
+        let groupNames = Dictionary(uniqueKeysWithValues: agent.groups.map { ($0.id, $0.name) })
         return agent.sessions.filter { session in
-            session.title.localizedCaseInsensitiveContains(term)
-                || session.messages.contains { $0.text.localizedCaseInsensitiveContains(term) }
+            session.title.localizedCaseInsensitiveContains(trimmedQuery)
+                || session.messages.contains { $0.text.localizedCaseInsensitiveContains(trimmedQuery) }
+                || (session.groupID.flatMap { groupNames[$0] }?.localizedCaseInsensitiveContains(trimmedQuery) ?? false)
         }
+    }
+
+    private func sessions(in groupID: UUID?) -> [LocalSession] {
+        shown.filter { $0.groupID == groupID }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .center) {
+            HStack(alignment: .center, spacing: 8) {
                 Text("miao")
                     .font(.system(size: 30, weight: .bold))
                 Spacer()
+                Button {
+                    pendingMoveSessionID = nil
+                    newGroupName = ""
+                    creatingGroup = true
+                } label: {
+                    Image(systemName: "folder.badge.plus")
+                        .font(.system(size: 16, weight: .semibold))
+                        .frame(width: 40, height: 40)
+                        .background(Color.primary.opacity(0.08), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("localNewGroup")
+                .accessibilityLabel("新建分组")
+
                 Button {
                     withAnimation(.snappy(duration: 0.2)) { searching.toggle() }
                 } label: {
@@ -666,7 +827,7 @@ private struct SessionDrawer: View {
                     Image(systemName: "magnifyingglass")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
-                    TextField("搜索会话", text: $query)
+                    TextField("搜索会话或分组", text: $query)
                         .textFieldStyle(.plain)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
@@ -707,36 +868,42 @@ private struct SessionDrawer: View {
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
-                    ForEach(shown) { item in
-                        Button {
-                            agent.selectSession(item.id)
-                            close()
-                        } label: {
-                            HStack(spacing: 8) {
-                                Text(item.title.isEmpty ? "新会话" : item.title)
-                                    .lineLimit(1)
-                                Spacer(minLength: 8)
-                                if item.id == agent.currentID {
-                                    Image(systemName: "checkmark")
-                                        .foregroundStyle(Color.blue)
+                    if agent.groups.isEmpty {
+                        ForEach(shown) { item in
+                            sessionRow(item)
+                        }
+                    } else {
+                        ForEach(agent.groups) { group in
+                            let items = sessions(in: group.id)
+                            let isExpanded = !collapsedGroups.contains(group.id) || !trimmedQuery.isEmpty
+                            if trimmedQuery.isEmpty || !items.isEmpty || group.name.localizedCaseInsensitiveContains(trimmedQuery) {
+                                groupHeader(group, count: items.count, isExpanded: isExpanded)
+                                if isExpanded {
+                                    if items.isEmpty {
+                                        Text("暂无会话")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .padding(.leading, 32)
+                                            .padding(.vertical, 6)
+                                    } else {
+                                        ForEach(items) { item in
+                                            sessionRow(item, indented: true)
+                                        }
+                                    }
                                 }
                             }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 11)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(
-                                item.id == agent.currentID ? Color.primary.opacity(0.08) : .clear,
-                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            )
-                            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
-                        .buttonStyle(.plain)
-                        .contextMenu {
-                            Button { renaming = item; title = item.title } label: {
-                                Label("重命名", systemImage: "pencil")
-                            }
-                            Button(role: .destructive) { agent.deleteSession(item.id) } label: {
-                                Label("删除", systemImage: "trash")
+
+                        let ungrouped = sessions(in: nil)
+                        if !ungrouped.isEmpty {
+                            Text("未分组")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 12)
+                                .padding(.top, 12)
+                                .padding(.bottom, 4)
+                            ForEach(ungrouped) { item in
+                                sessionRow(item)
                             }
                         }
                     }
@@ -771,6 +938,163 @@ private struct SessionDrawer: View {
                 renaming = nil
             }
             Button("取消", role: .cancel) { renaming = nil }
+        }
+        .alert("新建分组", isPresented: $creatingGroup) {
+            TextField("分组名称", text: $newGroupName)
+            Button("创建") {
+                if let group = agent.createGroup(name: newGroupName) {
+                    if let targetID = pendingMoveSessionID {
+                        agent.moveSession(targetID, to: group.id)
+                    }
+                    collapsedGroups.remove(group.id)
+                }
+                pendingMoveSessionID = nil
+            }
+            Button("取消", role: .cancel) { pendingMoveSessionID = nil }
+        }
+        .alert("重命名分组", isPresented: Binding(get: { renamingGroup != nil }, set: { if !$0 { renamingGroup = nil } })) {
+            TextField("分组名称", text: $groupNameDraft)
+            Button("保存") {
+                if let group = renamingGroup { agent.renameGroup(group.id, name: groupNameDraft) }
+                renamingGroup = nil
+            }
+            Button("取消", role: .cancel) { renamingGroup = nil }
+        }
+    }
+
+    private func groupHeader(_ group: LocalSessionGroup, count: Int, isExpanded: Bool) -> some View {
+        HStack(spacing: 6) {
+            Button {
+                withAnimation(.snappy(duration: 0.2)) {
+                    if collapsedGroups.contains(group.id) {
+                        collapsedGroups.remove(group.id)
+                    } else {
+                        collapsedGroups.insert(group.id)
+                    }
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 12)
+                    Image(systemName: "folder")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Text(group.name)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                    Text("\(count)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                }
+                .padding(.vertical, 8)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                collapsedGroups.remove(group.id)
+                agent.newSession(in: group.id)
+                close()
+            } label: {
+                Image(systemName: "plus")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 26, height: 26)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("在「\(group.name)」新建会话")
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 6)
+        .contextMenu {
+            Button {
+                collapsedGroups.remove(group.id)
+                agent.newSession(in: group.id)
+                close()
+            } label: {
+                Label("在此分组新建会话", systemImage: "square.and.pencil")
+            }
+            Button {
+                renamingGroup = group
+                groupNameDraft = group.name
+            } label: {
+                Label("重命名分组", systemImage: "pencil")
+            }
+            Button(role: .destructive) {
+                collapsedGroups.remove(group.id)
+                agent.deleteGroup(group.id)
+            } label: {
+                Label("删除分组", systemImage: "trash")
+            }
+        }
+    }
+
+    private func sessionRow(_ item: LocalSession, indented: Bool = false) -> some View {
+        Button {
+            agent.selectSession(item.id)
+            close()
+        } label: {
+            HStack(spacing: 8) {
+                Text(item.title.isEmpty ? "新会话" : item.title)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                if item.id == agent.currentID {
+                    Image(systemName: "checkmark")
+                        .foregroundStyle(Color.blue)
+                }
+            }
+            .padding(.leading, indented ? 24 : 12)
+            .padding(.trailing, 12)
+            .padding(.vertical, 11)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                item.id == agent.currentID ? Color.primary.opacity(0.08) : .clear,
+                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            Menu {
+                ForEach(agent.groups) { group in
+                    Button {
+                        agent.moveSession(item.id, to: group.id)
+                    } label: {
+                        Label {
+                            Text(group.name)
+                        } icon: {
+                            Image(systemName: item.groupID == group.id ? "checkmark" : "folder")
+                        }
+                    }
+                }
+                if item.groupID != nil {
+                    Button {
+                        agent.moveSession(item.id, to: nil)
+                    } label: {
+                        Label("移出分组", systemImage: "folder.badge.minus")
+                    }
+                }
+                if !agent.groups.isEmpty || item.groupID != nil { Divider() }
+                Button {
+                    pendingMoveSessionID = item.id
+                    newGroupName = ""
+                    creatingGroup = true
+                } label: {
+                    Label("新建分组并移入…", systemImage: "folder.badge.plus")
+                }
+            } label: {
+                Label("移动到分组", systemImage: "folder")
+            }
+            Button { renaming = item; title = item.title } label: {
+                Label("重命名", systemImage: "pencil")
+            }
+            Button(role: .destructive) { agent.deleteSession(item.id) } label: {
+                Label("删除", systemImage: "trash")
+            }
         }
     }
 

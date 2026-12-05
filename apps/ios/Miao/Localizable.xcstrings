@@ -179,7 +179,23 @@
     "今天" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Today" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "今天" } } } },
     "近 7 天" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Previous 7 days" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "近 7 天" } } } },
     "更早" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Earlier" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "更早" } } } },
-    "搜索会话" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Search chats" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "搜索会话" } } } }
+    "搜索会话" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Search chats" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "搜索会话" } } } },
+    "选择模型" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Select model" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "选择模型" } } } },
+    "模型：%@" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Model: %@" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "模型：%@" } } } },
+    "未命名" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Untitled" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "未命名" } } } },
+    "移动到分组" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Move to group" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "移动到分组" } } } },
+    "移出分组" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Remove from group" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "移出分组" } } } },
+    "新建分组并移入…" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "New group and move…" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "新建分组并移入…" } } } },
+    "新建分组" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "New group" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "新建分组" } } } },
+    "分组名称" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Group name" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "分组名称" } } } },
+    "创建" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Create" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "创建" } } } },
+    "搜索会话或分组" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Search chats or groups" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "搜索会话或分组" } } } },
+    "暂无会话" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "No sessions yet" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "暂无会话" } } } },
+    "未分组" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Ungrouped" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "未分组" } } } },
+    "重命名分组" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Rename group" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "重命名分组" } } } },
+    "删除分组" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Delete group" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "删除分组" } } } },
+    "在此分组新建会话" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "New chat in group" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "在此分组新建会话" } } } },
+    "在「%@」新建会话" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "New chat in \"%@\"" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "在「%@」新建会话" } } } }
   },
   "version" : "1.0"
 }
