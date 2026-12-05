@@ -24,9 +24,16 @@ struct LocalMessage: Codable, Sendable, Equatable, Identifiable {
     var images: [String] = []
 }
 
+struct LocalSessionGroup: Codable, Sendable, Equatable, Identifiable {
+    var id = UUID()
+    var name: String
+    var created = Date()
+}
+
 struct LocalSession: Codable, Sendable, Equatable, Identifiable {
     var id = UUID()
     var title = ""
+    var groupID: UUID?
     var messages: [LocalMessage] = []
     var updated = Date()
 }
@@ -46,8 +53,20 @@ final class LocalAgent {
     private var mcpClient: Client?
     private var mcpTools: [Tool] = []
     private(set) var selectedID: UUID?
+    private(set) var groups: [LocalSessionGroup] = []
     private(set) var sessions: [LocalSession] = []
     private(set) var currentID: UUID?
+
+    var currentSession: LocalSession? {
+        sessions.first { $0.id == currentID }
+    }
+
+    /// Title of the active Session for the navigation bar; falls back cleanly
+    /// before the first user turn names it.
+    var currentTitle: String {
+        let raw = currentSession?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return raw.isEmpty ? String(localized: "新会话") : raw
+    }
 
     /// Transcript of the selected Session; mutating it keeps the Session's
     /// ordering and its derived title in step.
@@ -104,6 +123,7 @@ final class LocalAgent {
             .appendingPathComponent("LocalAgent/config.json")
     }
     private var historyURL: URL { configURL.deletingLastPathComponent().appendingPathComponent("sessions.json") }
+    private var groupsURL: URL { configURL.deletingLastPathComponent().appendingPathComponent("groups.json") }
     private var legacyHistoryURL: URL { configURL.deletingLastPathComponent().appendingPathComponent("history.json") }
 
     func save(_ next: LocalProvider) {
@@ -178,6 +198,10 @@ final class LocalAgent {
             selectedID = value.selected ?? value.providers.first?.id
             mcpURL = value.mcp
         }
+        if let data = try? Data(contentsOf: groupsURL),
+           let value = try? JSONDecoder().decode([LocalSessionGroup].self, from: data) {
+            groups = value
+        }
         if let data = try? Data(contentsOf: historyURL),
            let value = try? JSONDecoder().decode([LocalSession].self, from: data) {
             sessions = value
@@ -188,6 +212,10 @@ final class LocalAgent {
             try? FileManager.default.removeItem(at: legacyHistoryURL)
             persist()
         }
+        let validGroups = Set(groups.map(\.id))
+        for index in sessions.indices where sessions[index].groupID != nil && !validGroups.contains(sessions[index].groupID!) {
+            sessions[index].groupID = nil
+        }
         currentID = sessions.first?.id
         if sessions.isEmpty { newSession() }
     }
@@ -197,9 +225,17 @@ final class LocalAgent {
         try? data.write(to: historyURL, options: [.atomic, .completeFileProtection])
     }
 
-    func newSession() {
+    private func persistGroups() {
+        guard let data = try? JSONEncoder().encode(groups) else { return }
+        try? FileManager.default.createDirectory(at: groupsURL.deletingLastPathComponent(),
+                                                 withIntermediateDirectories: true)
+        try? data.write(to: groupsURL, options: [.atomic, .completeFileProtection])
+    }
+
+    func newSession(in groupID: UUID? = nil) {
         stop()
-        let session = LocalSession()
+        let resolvedGroup = groupID.flatMap { id in groups.contains(where: { $0.id == id }) ? id : nil }
+        let session = LocalSession(groupID: resolvedGroup)
         sessions.insert(session, at: 0)
         currentID = session.id
         persist()
@@ -222,6 +258,42 @@ final class LocalAgent {
         sessions.removeAll { $0.id == id }
         if currentID == id { currentID = sessions.first?.id }
         if sessions.isEmpty { newSession() }
+        persist()
+    }
+
+    @discardableResult
+    func createGroup(name: String) -> LocalSessionGroup? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let existing = groups.first(where: { $0.name.compare(trimmed, options: .caseInsensitive) == .orderedSame }) {
+            return existing
+        }
+        let group = LocalSessionGroup(name: trimmed)
+        groups.append(group)
+        persistGroups()
+        return group
+    }
+
+    func renameGroup(_ id: UUID, name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let index = groups.firstIndex(where: { $0.id == id }) else { return }
+        groups[index].name = trimmed
+        persistGroups()
+    }
+
+    func deleteGroup(_ id: UUID) {
+        groups.removeAll { $0.id == id }
+        for index in sessions.indices where sessions[index].groupID == id {
+            sessions[index].groupID = nil
+        }
+        persistGroups()
+        persist()
+    }
+
+    func moveSession(_ id: UUID, to groupID: UUID?) {
+        guard let index = sessions.firstIndex(where: { $0.id == id }) else { return }
+        if let groupID, !groups.contains(where: { $0.id == groupID }) { return }
+        sessions[index].groupID = groupID
         persist()
     }
 
