@@ -133,14 +133,35 @@ async function registerWithOAuth(input: {
   }
 }
 
+export function browserOpenCommand(url: string, platform = process.platform) {
+  if (platform === "win32") {
+    return {
+      command: [
+        "powershell",
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-Command",
+        "Start-Process -FilePath $env:MIAO_OPEN_URL",
+      ],
+      env: { ...process.env, MIAO_OPEN_URL: url },
+    }
+  }
+  return {
+    command: platform === "darwin" ? ["open", url] : ["xdg-open", url],
+    env: process.env,
+  }
+}
+
 async function openBrowser(url: string) {
-  const command =
-    process.platform === "win32"
-      ? ["cmd", "/c", "start", "", url]
-      : process.platform === "darwin"
-        ? ["open", url]
-        : ["xdg-open", url]
-  const proc = Bun.spawn(command, { stdout: "ignore", stderr: "ignore" })
+  if (!/^https?:\/\//i.test(url)) return
+  const spec = browserOpenCommand(url)
+  const proc = Bun.spawn(spec.command, {
+    env: spec.env,
+    stdout: "ignore",
+    stderr: "ignore",
+  })
   await proc.exited.catch(() => undefined)
 }
 
