@@ -248,6 +248,33 @@ describe("ControlHostEngine session reads", () => {
     )) as { execution: { type: string } }
     expect(pending.execution.type).toBe("running")
   })
+
+  test("promotes a miao session hosted inside a mtty tab to active and omits the duplicate terminal pane", async () => {
+    const mtty: MttyBridge.Client = {
+      listPanes: async () => [
+        { sessionID: "mtty:pane58", paneID: "pane58", title: "[终端] Alpha build…", rawTitle: "Alpha build…" },
+        { sessionID: "mtty:pane50", paneID: "pane50", title: "[终端] agy", rawTitle: "cmd.exe - agy" },
+      ],
+      readScreen: async () => ({ text: "", truncated: false }),
+      sendPrompt: async () => {},
+      interrupt: async () => {},
+    }
+    const { engine } = fixture({
+      session_catalog: () => [
+        { session_id: "ses_alpha", location: "D:\\", title: "Alpha build investigation", updated_at_ms: 200 },
+        { session_id: "ses_old", location: "D:\\", title: "Older closed task", updated_at_ms: 100 },
+      ],
+    })
+    const methods = ControlHostEngine.methods(engine, { mtty, runtimeID: "runtime-test-0001" })
+    const listed = (await methods["session.list"]!(request({}), context)) as {
+      data: Array<{ id: string; active?: boolean }>
+    }
+    expect(listed.data.map((item) => ({ id: item.id, active: item.active }))).toEqual([
+      { id: "ses_alpha", active: true },
+      { id: "mtty:pane50", active: true },
+      { id: "ses_old", active: false },
+    ])
+  })
 })
 
 describe("ControlHostEngine events and pending", () => {

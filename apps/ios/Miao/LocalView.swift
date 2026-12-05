@@ -911,6 +911,7 @@ private struct SessionDrawer: View {
     @State private var groupNameDraft = ""
     @State private var collapsedGroups: Set<UUID> = []
     @State private var collapsedHosts: Set<UUID> = []
+    @State private var collapsedClosedHosts: Set<UUID> = []
     @State private var query = ""
     @State private var searching = false
 
@@ -1246,8 +1247,33 @@ private struct SessionDrawer: View {
                                 .padding(.leading, 32)
                                 .padding(.vertical, 6)
                         } else {
-                            ForEach(items) { summary in
-                                remoteSessionRow(hostID: record.id, summary: summary)
+                            let openItems = items.filter { isRemoteSessionOpen(client, summary: $0) }
+                            let closedItems = items.filter { !isRemoteSessionOpen(client, summary: $0) }
+                            if !openItems.isEmpty {
+                                remoteGroupHeader(title: "仍然打开", count: openItems.count, isOpenGroup: true, isExpanded: true)
+                                ForEach(openItems) { summary in
+                                    remoteSessionRow(hostID: record.id, summary: summary, open: true)
+                                }
+                            }
+                            if !closedItems.isEmpty {
+                                let closedExpanded = !collapsedClosedHosts.contains(record.id) || !trimmedQuery.isEmpty
+                                Button {
+                                    withAnimation(.snappy(duration: 0.2)) {
+                                        if collapsedClosedHosts.contains(record.id) {
+                                            collapsedClosedHosts.remove(record.id)
+                                        } else {
+                                            collapsedClosedHosts.insert(record.id)
+                                        }
+                                    }
+                                } label: {
+                                    remoteGroupHeader(title: "已关闭", count: closedItems.count, isOpenGroup: false, isExpanded: closedExpanded)
+                                }
+                                .buttonStyle(.plain)
+                                if closedExpanded {
+                                    ForEach(closedItems) { summary in
+                                        remoteSessionRow(hostID: record.id, summary: summary, open: false)
+                                    }
+                                }
                             }
                         }
                     }
@@ -1349,13 +1375,46 @@ private struct SessionDrawer: View {
         .padding(.top, 6)
     }
 
-    private func remoteSessionRow(hostID: UUID, summary: SessionSummary) -> some View {
+    private func isRemoteSessionOpen(_ client: HostClient, summary: SessionSummary) -> Bool {
+        if summary.active { return true }
+        return client.sessions[summary.id]?.pending["execution"]?["type"]?.string == "running"
+    }
+
+    private func remoteGroupHeader(title: String, count: Int, isOpenGroup: Bool, isExpanded: Bool) -> some View {
+        HStack(spacing: 6) {
+            if isOpenGroup {
+                Circle()
+                    .fill(Color.green)
+                    .frame(width: 6, height: 6)
+            } else {
+                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 10)
+            }
+            Text("\(title) · \(count)")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(isOpenGroup ? .primary : .secondary)
+            Spacer(minLength: 4)
+        }
+        .padding(.leading, 24)
+        .padding(.trailing, 12)
+        .padding(.top, 8)
+        .padding(.bottom, 2)
+        .contentShape(Rectangle())
+    }
+
+    private func remoteSessionRow(hostID: UUID, summary: SessionSummary, open: Bool = false) -> some View {
         let isSelected = activeRemote == RemoteSelection(hostID: hostID, sessionID: summary.id)
+        let isTerminal = summary.projectID == "mtty"
         return Button {
             activeRemote = RemoteSelection(hostID: hostID, sessionID: summary.id)
             close()
         } label: {
             HStack(spacing: 8) {
+                Image(systemName: isTerminal ? "terminal" : "bubble.left.and.text.bubble.right")
+                    .font(.caption)
+                    .foregroundStyle(isSelected ? Color.blue : (open ? Color.green : .secondary))
                 Text(summary.title.isEmpty ? "新会话" : summary.title)
                     .lineLimit(1)
                 Spacer(minLength: 8)
@@ -1364,9 +1423,9 @@ private struct SessionDrawer: View {
                         .foregroundStyle(Color.blue)
                 }
             }
-            .padding(.leading, 24)
+            .padding(.leading, 28)
             .padding(.trailing, 12)
-            .padding(.vertical, 11)
+            .padding(.vertical, 10)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 isSelected ? Color.primary.opacity(0.08) : .clear,

@@ -927,7 +927,13 @@ struct SessionView: View {
                 LazyVStack(alignment: .leading, spacing: 20) {
                     if session.loading { ProgressView("正在同步会话…") }
                     if session.timeline.revert != nil { Label("电脑上有待确认的回退操作", systemImage: "arrow.uturn.backward").font(.footnote) }
-                    ForEach(Array(session.displayed.filter(MessageView.isVisible).enumerated()), id: \.element.messageID) { _, message in
+                    let visibleMessages = session.displayed.filter(MessageView.isVisible)
+                    ForEach(Array(visibleMessages.enumerated()), id: \.element.messageID) { index, message in
+                        if index > 0 && message["type"]?.string == "user" {
+                            Divider()
+                                .opacity(0.35)
+                                .padding(.vertical, 6)
+                        }
                         MessageView(message: message)
                     }
                     ForEach(session.outbox) { item in
@@ -1410,7 +1416,7 @@ private struct MessageView: View, Equatable {
             if message["type"]?.string == "user" {
                 HStack(alignment: .bottom) {
                     Spacer(minLength: 56)
-                    content
+                    userContent
                         .padding(.leading, 12)
                         .padding(.trailing, 18)
                         .padding(.vertical, 12)
@@ -1427,17 +1433,20 @@ private struct MessageView: View, Equatable {
                 }
             } else if isLiveOnly {
                 if let label = liveActivity {
-                    HStack(alignment: .center, spacing: 8) {
-                        ProgressView().controlSize(.mini)
-                        Text(label)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
+                    HStack(alignment: .top, spacing: 0) {
+                        HStack(alignment: .center, spacing: 8) {
+                            TypingDotsView()
+                            Text(label)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
+                        .padding(.leading, 18)
+                        .padding(.trailing, 14)
+                        .padding(.vertical, 11)
+                        .background(Color.secondary.opacity(0.10), in: ChatBubbleShape(isFromCurrentUser: false))
+                        Spacer(minLength: 40)
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
-                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             } else {
                 HStack(alignment: .top, spacing: 0) {
@@ -1532,12 +1541,35 @@ private struct MessageView: View, Equatable {
     }
 
     private var plainText: String {
+        if message["type"]?.string == "user" { return userText }
         let parts = [message["text"]?.string, message["summary"]?.string, message["command"]?.string,
                      message["output"]?.string]
             + (message["content"]?.array ?? []).compactMap { part in
                 part["type"]?.string == "text" ? part["text"]?.string : nil
             }
         return parts.compactMap { $0 }.joined(separator: "\n")
+    }
+
+    private var userText: String {
+        if let direct = message["text"]?.string, !direct.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return direct
+        }
+        return (message["content"]?.array ?? [])
+            .compactMap { $0["text"]?.string }
+            .joined(separator: "\n")
+    }
+
+    private var userContent: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let attachments = message["attachments"]?.array, !attachments.isEmpty {
+                AttachmentStrip(attachments: attachments)
+            }
+            if !userText.isEmpty {
+                Text(userText)
+                    .foregroundStyle(.white)
+                    .textSelection(.enabled)
+            }
+        }
     }
 
     private var content: some View {
@@ -1556,8 +1588,8 @@ private struct MessageView: View, Equatable {
                 }
             }
             if isRunning, let label = liveActivity {
-                HStack(spacing: 6) {
-                    ProgressView().controlSize(.mini)
+                HStack(spacing: 8) {
+                    TypingDotsView()
                     Text(label).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                 }
                 .padding(.top, 2)
@@ -1578,6 +1610,23 @@ private struct MessageView: View, Equatable {
             if message["type"]?.string == "assistant", !isRunning { AssistantMetrics(message: message) }
             if let error = message["error"] { Text(error.formatted).font(.footnote).foregroundStyle(.red) }
         }
+    }
+}
+
+@MainActor
+private struct TypingDotsView: View {
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 0.35)) { context in
+            let tick = Int(context.date.timeIntervalSinceReferenceDate / 0.35) % 3
+            HStack(spacing: 4) {
+                ForEach(0..<3, id: \.self) { index in
+                    Circle()
+                        .fill(Color.secondary.opacity(index == tick ? 0.9 : 0.3))
+                        .frame(width: 6, height: 6)
+                }
+            }
+        }
+        .accessibilityHidden(true)
     }
 }
 

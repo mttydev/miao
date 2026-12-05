@@ -138,12 +138,27 @@ export function methods(engine: Engine, options: Options = {}) {
         const limit = Math.min(Math.max(number(payload.limit) ?? 100, 1), 200)
         const start = offset(payload.cursor)
         const visible = options.visible ?? (() => true)
+        const rows = request.projectID === MttyBridge.PROJECT_ID ? [] : catalog(await engine.command("session_catalog"))
         const mttyPanes =
           options.mtty && (!request.projectID || request.projectID === MttyBridge.PROJECT_ID)
             ? (await options.mtty.listPanes()).filter((pane) => visible(pane.sessionID))
             : []
+        // A mtty tab hosting a native miao TUI sets its title to the session
+        // title (often truncated with `…`). Promote that real miao session to
+        // active ("仍然打开") and omit the duplicate terminal pane so mobile
+        // opens the full structured miao transcript instead of alt-screen noise.
+        const openMiaoSessionIDs = new Set<string>()
+        const matchedPaneIDs = new Set<string>()
+        for (const pane of mttyPanes) {
+          const matchedID = matchMiaoSessionID(pane, rows)
+          if (matchedID) {
+            openMiaoSessionIDs.add(matchedID)
+            matchedPaneIDs.add(pane.paneID)
+          }
+        }
         const now = Date.now()
         const mttyInfos = mttyPanes
+          .filter((pane) => !matchedPaneIDs.has(pane.paneID))
           .filter((pane) => !search || pane.title.toLowerCase().includes(search))
           .map((pane, index) => ({
             id: pane.sessionID,
@@ -156,7 +171,6 @@ export function methods(engine: Engine, options: Options = {}) {
               pinned: now - index,
             },
           }))
-        const rows = request.projectID === MttyBridge.PROJECT_ID ? [] : catalog(await engine.command("session_catalog"))
         const scoped = rows
           .filter((row) => visible(String(row.session_id)))
           .filter((row) => (request.projectID ? row.location === request.projectID : true))
@@ -167,7 +181,10 @@ export function methods(engine: Engine, options: Options = {}) {
                 text(record(row.preview)?.text)?.toLowerCase().includes(search) === true,
             )
           : scoped
-        const all = [...mttyInfos, ...matched.map(info)]
+        const miaoInfos = matched.map((row) => info(row, openMiaoSessionIDs.has(String(row.session_id))))
+        const openMiao = miaoInfos.filter((item) => item.active)
+        const closedMiao = miaoInfos.filter((item) => !item.active)
+        const all = [...openMiao, ...mttyInfos, ...closedMiao]
         return {
           data: all.slice(start, start + limit),
           cursor: { next: start + limit < all.length ? String(start + limit) : undefined },
@@ -548,9 +565,28 @@ function compactEvent(event: ControlProjection.Event): ControlProjection.Event {
   return { ...event, data }
 }
 
-function info(row: Row) {
+function matchMiaoSessionID(pane: MttyBridge.Pane, rows: readonly Row[]): string | undefined {
+  const raw = (pane.rawTitle ?? "").trim()
+  if (!raw) return undefined
+  const prefix = raw.replace(/[….]+$/, "").trim()
+  if (prefix.length < 6) return undefined
+  let best: { id: string; updated: number } | undefined
+  for (const row of rows) {
+    const title = text(row.title)?.trim()
+    if (!title) continue
+    if (title === raw || title.startsWith(prefix)) {
+      const updated = number(row.updated_at_ms) ?? 0
+      if (!best || updated > best.updated) {
+        best = { id: String(row.session_id), updated }
+      }
+    }
+  }
+  return best?.id
+}
+
+function info(row: Row, openInMtty = false) {
   const updated = number(row.updated_at_ms)
-  const active = Boolean(text(row.active_run))
+  const active = openInMtty || Boolean(text(row.active_run))
   return {
     id: String(row.session_id),
     title: text(row.title) ?? "",
