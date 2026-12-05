@@ -289,7 +289,7 @@ export function connect(options: Options) {
           ],
           ...scope,
           createdAt: now,
-          expiresAt: now + 86400000,
+          expiresAt: now + 30 * 86_400_000,
           revokedAt: null,
         }
         peer.key = key
