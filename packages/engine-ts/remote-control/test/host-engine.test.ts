@@ -400,6 +400,55 @@ describe("ControlHostEngine session reads", () => {
     expect(renamed).toHaveLength(1)
     expect(created).toEqual([{ id: res.data.id, projectID: "/repo/alpha" }])
   })
+
+  test("initializes a one-time direct LAN HTTP upload ticket and streams binary bytes to disk", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "miao-direct-upload-"))
+    try {
+      const { engine } = fixture({})
+      const methods = ControlHostEngine.methods(engine, { uploadDir: tmpDir, directUploadHost: "127.0.0.1" })
+      const payload = Buffer.alloc(200_000, 0x5a)
+      const init = (await methods["session.upload"]!(
+        request({ mode: "init", uploadID: "up_direct_test01", name: "clip.mp4", totalBytes: payload.byteLength }, { sessionID: "one" }),
+        context,
+      )) as { status: string; directURLs?: string[]; token?: string; maxChunkBytes?: number }
+      expect(init.status).toBe("completed")
+      expect(init.directURLs?.length).toBe(1)
+      expect(init.token?.length).toBe(64)
+      expect(init.maxChunkBytes).toBe(110 * 1024)
+
+      const uploadURL = init.directURLs![0]!
+      const health = await fetch(new URL("/health", uploadURL))
+      expect(health.status).toBe(200)
+
+      const rejected = await fetch(uploadURL, {
+        method: "PUT",
+        headers: { authorization: "Bearer wrong" },
+        body: payload,
+      })
+      expect(rejected.status).toBe(401)
+
+      const ok = await fetch(uploadURL, {
+        method: "PUT",
+        headers: { authorization: `Bearer ${init.token!}`, "content-type": "application/octet-stream" },
+        body: payload,
+      })
+      expect(ok.status).toBe(200)
+      const body = (await ok.json()) as { ok: boolean; path: string; bytes: number }
+      expect(body.ok).toBe(true)
+      expect(body.bytes).toBe(payload.byteLength)
+      expect(await Bun.file(body.path).bytes()).toEqual(new Uint8Array(payload))
+
+      // Single-use ticket cannot be replayed.
+      const replay = await fetch(uploadURL, {
+        method: "PUT",
+        headers: { authorization: `Bearer ${init.token!}` },
+        body: payload,
+      })
+      expect(replay.status).toBe(404)
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true })
+    }
+  })
 })
 
 describe("ControlHostEngine events and pending", () => {

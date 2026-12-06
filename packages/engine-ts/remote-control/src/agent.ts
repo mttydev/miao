@@ -495,7 +495,7 @@ export function connect(options: Options) {
       // A provisional channel accepts no business requests, including queued
       // writes sent before local approval completes.
       if (peer.pairing) return closePeer(envelope.connectionID)
-      if (peer.queue.count >= 8 || peer.queue.bytes + envelope.payload.length > 512 * 1024)
+      if (peer.queue.count >= 8 || peer.queue.bytes + envelope.payload.length > 1024 * 1024)
         return closePeer(envelope.connectionID)
       peer.queue.count++
       peer.queue.bytes += envelope.payload.length

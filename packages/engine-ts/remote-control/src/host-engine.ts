@@ -1,7 +1,7 @@
 export * as ControlHostEngine from "./host-engine"
 
-import { createHash } from "node:crypto"
-import { mkdir, open } from "node:fs/promises"
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto"
+import { type FileHandle, mkdir, open } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { ControlAgent } from "./agent"
@@ -36,6 +36,10 @@ export type Options = {
   readonly uploadDir?: string
   /** Callback invoked when `session.create` creates a new engine session. */
   readonly onSessionCreated?: (sessionID: string, projectID: string) => void
+  /** Disable the direct LAN HTTP upload listener (useful in isolated tests). */
+  readonly disableDirectUpload?: boolean
+  /** Override advertised direct-upload host (useful in loopback tests). */
+  readonly directUploadHost?: string
 }
 
 const DEFAULT_WAIT_MS_CEILING = 2_000
@@ -43,6 +47,9 @@ const MAX_PAGE_BYTES = 48 * 1024
 const MAX_EVENT_TEXT_CHARS = 32_000
 const MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024
 const MAX_UPLOAD_CHUNK_BYTES = 256 * 1024
+const ADVERTISED_UPLOAD_CHUNK_BYTES = 110 * 1024
+const DIRECT_TICKET_TTL_MS = 30 * 60_000
+const OPEN_UPLOAD_IDLE_MS = 60_000
 
 type Row = Record<string, unknown>
 
@@ -87,6 +94,95 @@ export function methods(engine: Engine, options: Options = {}) {
       }),
   })
   const uploadsRoot = options.uploadDir ?? path.join(os.homedir(), ".local", "share", "miao", "uploads")
+  const openUploads = new Map<
+    string,
+    { handle: FileHandle; destination: string; safeName: string; timer: ReturnType<typeof setTimeout> }
+  >()
+  const directTickets = new Map<
+    string,
+    { token: Buffer; dir: string; destination: string; safeName: string; totalBytes: number; expiresAt: number }
+  >()
+  let directServer: ReturnType<typeof Bun.serve> | undefined
+
+  function sweepDirectTickets() {
+    const now = Date.now()
+    for (const [id, ticket] of directTickets) {
+      if (ticket.expiresAt <= now) directTickets.delete(id)
+    }
+  }
+
+  function ensureDirectServer(): number | undefined {
+    if (options.disableDirectUpload) return undefined
+    if (directServer) return directServer.port
+    try {
+      directServer = Bun.serve({
+        hostname: "0.0.0.0",
+        port: 0,
+        maxRequestBodySize: MAX_UPLOAD_BYTES,
+        idleTimeout: 255,
+        async fetch(req) {
+          const url = new URL(req.url)
+          if (req.method === "GET" && url.pathname === "/health") {
+            return new Response("ok", { status: 200, headers: { "cache-control": "no-store" } })
+          }
+          if (req.method === "PUT" && url.pathname.startsWith("/upload/")) {
+            sweepDirectTickets()
+            const id = url.pathname.slice("/upload/".length)
+            const ticket = directTickets.get(id)
+            if (!ticket) return new Response("Not found", { status: 404 })
+            const auth = req.headers.get("authorization") ?? ""
+            const supplied = auth.startsWith("Bearer ") ? Buffer.from(auth.slice(7).trim(), "utf8") : Buffer.alloc(0)
+            if (supplied.byteLength !== ticket.token.byteLength || !timingSafeEqual(supplied, ticket.token)) {
+              return new Response("Unauthorized", { status: 401 })
+            }
+            directTickets.delete(id)
+            if (!req.body) return new Response("Empty body", { status: 400 })
+            await mkdir(ticket.dir, { recursive: true })
+            const handle = await open(ticket.destination, "w")
+            let written = 0
+            try {
+              const reader = req.body.getReader()
+              while (true) {
+                const next = await reader.read()
+                if (next.done) break
+                const chunk = next.value
+                if (!chunk || chunk.byteLength === 0) continue
+                written += chunk.byteLength
+                if (written > MAX_UPLOAD_BYTES) {
+                  await reader.cancel()
+                  return new Response("Payload too large", { status: 413 })
+                }
+                await handle.write(chunk, 0, chunk.byteLength)
+              }
+            } finally {
+              await handle.close()
+            }
+            return Response.json({
+              ok: true,
+              uploadID: id,
+              path: ticket.destination,
+              name: ticket.safeName,
+              bytes: written,
+            })
+          }
+          return new Response("Not found", { status: 404 })
+        },
+      })
+      directServer.unref()
+      return directServer.port
+    } catch {
+      return undefined
+    }
+  }
+
+  async function closeOpenUpload(uploadID: string) {
+    const entry = openUploads.get(uploadID)
+    if (!entry) return
+    openUploads.delete(uploadID)
+    clearTimeout(entry.timer)
+    await entry.handle.close().catch(() => {})
+  }
+
   return {
     ...host,
     capabilities: async (request: ControlAgent.Request, context: ControlAgent.Context) => {
@@ -102,7 +198,8 @@ export function methods(engine: Engine, options: Options = {}) {
       return {
         ...base,
         maxUploadBytes: MAX_UPLOAD_BYTES,
-        maxUploadChunkBytes: 64 * 1024,
+        maxUploadChunkBytes: ADVERTISED_UPLOAD_CHUNK_BYTES,
+        directUpload: !options.disableDirectUpload,
       }
     },
     "session.create": (request: ControlAgent.Request, _context: ControlAgent.Context) =>
@@ -134,15 +231,9 @@ export function methods(engine: Engine, options: Options = {}) {
         const payload = record(request.payload) ?? {}
         const uploadID = text(payload.uploadID) ?? ""
         const rawName = text(payload.name) ?? ""
-        const offsetValue = number(payload.offset)
         const totalBytes = number(payload.totalBytes)
-        const data = text(payload.data) ?? ""
-        const done = payload.done === true
         if (
           !/^[A-Za-z0-9_-]{8,128}$/.test(uploadID) ||
-          offsetValue === undefined ||
-          !Number.isSafeInteger(offsetValue) ||
-          offsetValue < 0 ||
           totalBytes === undefined ||
           !Number.isSafeInteger(totalBytes) ||
           totalBytes < 1 ||
@@ -151,20 +242,64 @@ export function methods(engine: Engine, options: Options = {}) {
           throw new ControlAgent.RequestError("invalid_request")
         }
         const safeName = sanitizeUploadName(rawName)
+        const dir = path.join(uploadsRoot, uploadID)
+        const destination = path.join(dir, safeName)
+        if (text(payload.mode) === "init") {
+          sweepDirectTickets()
+          const port = ensureDirectServer()
+          const urls = port
+            ? options.directUploadHost
+              ? [`http://${options.directUploadHost}:${port}/upload/${uploadID}`]
+              : lanUploadURLs(port, uploadID)
+            : []
+          const tokenHex = urls.length > 0 ? randomBytes(32).toString("hex") : undefined
+          if (tokenHex) {
+            directTickets.set(uploadID, {
+              token: Buffer.from(tokenHex, "utf8"),
+              dir,
+              destination,
+              safeName,
+              totalBytes,
+              expiresAt: Date.now() + DIRECT_TICKET_TTL_MS,
+            })
+          }
+          return {
+            status: "completed",
+            uploadID,
+            maxChunkBytes: ADVERTISED_UPLOAD_CHUNK_BYTES,
+            ...(tokenHex ? { directURLs: urls, token: tokenHex } : {}),
+          }
+        }
+        const offsetValue = number(payload.offset)
+        const data = text(payload.data) ?? ""
+        const done = payload.done === true
+        if (offsetValue === undefined || !Number.isSafeInteger(offsetValue) || offsetValue < 0) {
+          throw new ControlAgent.RequestError("invalid_request")
+        }
         const bytes = data.length > 0 ? Buffer.from(data, "base64") : Buffer.alloc(0)
         if (bytes.byteLength > MAX_UPLOAD_CHUNK_BYTES || offsetValue + bytes.byteLength > totalBytes) {
           throw new ControlAgent.RequestError("invalid_request")
         }
-        const dir = path.join(uploadsRoot, uploadID)
-        await mkdir(dir, { recursive: true })
-        const destination = path.join(dir, safeName)
-        const handle = await open(destination, offsetValue === 0 ? "w" : "r+").catch(() => open(destination, "w"))
-        try {
-          if (bytes.byteLength > 0) {
-            await handle.write(bytes, 0, bytes.byteLength, offsetValue)
-          }
-        } finally {
-          await handle.close()
+        let entry = openUploads.get(uploadID)
+        if (!entry) {
+          await mkdir(dir, { recursive: true })
+          const handle = await open(destination, offsetValue === 0 ? "w" : "r+").catch(() => open(destination, "w"))
+          const timer = setTimeout(() => {
+            void closeOpenUpload(uploadID)
+          }, OPEN_UPLOAD_IDLE_MS)
+          entry = { handle, destination, safeName, timer }
+          openUploads.set(uploadID, entry)
+        } else {
+          clearTimeout(entry.timer)
+          entry.timer = setTimeout(() => {
+            void closeOpenUpload(uploadID)
+          }, OPEN_UPLOAD_IDLE_MS)
+        }
+        if (bytes.byteLength > 0) {
+          await entry.handle.write(bytes, 0, bytes.byteLength, offsetValue)
+        }
+        if (done) {
+          await closeOpenUpload(uploadID)
         }
         const received = offsetValue + bytes.byteLength
         return {
@@ -687,6 +822,27 @@ function sanitizeUploadName(raw: string): string {
     .replace(/^\.+/, "")
     .trim()
   return (cleaned || "attachment.bin").slice(0, 180)
+}
+
+function lanUploadURLs(port: number, uploadID: string): string[] {
+  const interfaces = os.networkInterfaces()
+  const primary: string[] = []
+  const secondary: string[] = []
+  for (const entries of Object.values(interfaces)) {
+    if (!entries) continue
+    for (const entry of entries) {
+      if (entry.family !== "IPv4" || entry.internal) continue
+      const ip = entry.address
+      if (!ip || ip.startsWith("127.") || ip.startsWith("169.254.")) continue
+      const url = `http://${ip}:${port}/upload/${uploadID}`
+      if (ip.startsWith("192.168.") || ip.startsWith("10.") || /^172\.(1[6-9]|2\d|3[0-1])\./.test(ip)) {
+        primary.push(url)
+      } else {
+        secondary.push(url)
+      }
+    }
+  }
+  return [...new Set([...primary, ...secondary])]
 }
 
 function matchMiaoSessionID(pane: MttyBridge.Pane, rows: readonly Row[]): string | undefined {
