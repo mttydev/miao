@@ -199,7 +199,7 @@ impl Builtin {
             Builtin::NewSession => "New session",
             Builtin::Clear => "Clear this session's context",
             Builtin::Compact => "Compact this Session's history now",
-            Builtin::Goal => "Raise this Session's Goal turn budget",
+            Builtin::Goal => "Start an autonomous Goal or raise its turn budget",
             Builtin::Init => "Write an AGENTS.md for this project",
             Builtin::Rename => "Rename this session",
             Builtin::Tag => "Tag this session",
@@ -765,6 +765,48 @@ pub fn split(text: &str) -> Option<(String, String)> {
     Some((name.to_string(), arguments))
 }
 
+/// What `/goal <arguments>` asks the TUI to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GoalCommand {
+    /// `/goal budget <turns>`: lift a spent Goal turn budget directly.
+    Budget(u64),
+    /// `/goal <objective>`: start an autonomous Goal for this Session.
+    Start(String),
+    /// `/goal budget ...` with a missing, zero, or non-numeric turn count.
+    InvalidBudget,
+    /// Bare `/goal` with no objective or subcommand.
+    Empty,
+}
+
+/// Parse `/goal` arguments into either a turn-budget update or a new Goal.
+pub fn parse_goal(arguments: &str) -> GoalCommand {
+    let trimmed = arguments.trim();
+    if trimmed.is_empty() {
+        return GoalCommand::Empty;
+    }
+    if trimmed.split_whitespace().next() == Some("budget") {
+        return match goal_budget(trimmed) {
+            Some(turns) => GoalCommand::Budget(turns),
+            None => GoalCommand::InvalidBudget,
+        };
+    }
+    GoalCommand::Start(trimmed.to_string())
+}
+
+/// Prompt sent to the engine when an operator starts an autonomous Goal via
+/// `/goal <objective>`.
+pub fn goal_prompt(objective: &str) -> String {
+    format!(
+        "{objective}\n\n\
+         <goal-mode>\n\
+         Run this as an autonomous Goal: record it with the `goal` tool (`status: \"active\"`, `autonomous: true`), \
+         decompose multi-step work in `todowrite` with `depends_on`, and continue executing across batches without \
+         stopping to ask for intermediate \"continue\" confirmations until every deliverable is verified with real \
+         command evidence (or a genuine external blocker or human decision is reached).\n\
+         </goal-mode>"
+    )
+}
+
 /// The turn budget `/goal budget <turns>` asks to record.
 ///
 /// Anything else is a usage error rather than a silent no-op: the command
@@ -789,6 +831,21 @@ mod tests {
         assert_eq!(goal_budget("budget"), None);
         assert_eq!(goal_budget("turns 120"), None);
         assert_eq!(goal_budget(""), None);
+    }
+
+    #[test]
+    fn parse_goal_distinguishes_budget_updates_from_new_objectives() {
+        assert_eq!(parse_goal("budget 80"), GoalCommand::Budget(80));
+        assert_eq!(parse_goal("budget 0"), GoalCommand::InvalidBudget);
+        assert_eq!(parse_goal("budget"), GoalCommand::InvalidBudget);
+        assert_eq!(parse_goal("   "), GoalCommand::Empty);
+        assert_eq!(
+            parse_goal("Migrate auth to OAuth2 and verify tests"),
+            GoalCommand::Start("Migrate auth to OAuth2 and verify tests".into())
+        );
+        let prompt = goal_prompt("Ship v2");
+        assert!(prompt.starts_with("Ship v2\n"));
+        assert!(prompt.contains("autonomous: true"));
     }
 
     #[test]

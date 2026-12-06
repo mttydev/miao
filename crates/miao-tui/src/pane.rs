@@ -3860,11 +3860,21 @@ fn render_composer_in(
                 (false, false) => palette.accent,
             },
         };
+        let label = parts.join(" · ");
         if live {
-            let frame = SPINNER_FRAMES[(now_ms() / 160) as usize % SPINNER_FRAMES.len()];
+            let tick = (now_ms() / 160) as usize;
+            let frame = SPINNER_FRAMES[tick % SPINNER_FRAMES.len()];
             title.push(Span::styled(format!("{frame} "), Style::new().fg(tone)));
+            if !composer.phase_alert {
+                // Sweep a gentle light highlight across the stationary phase
+                // label rather than the fast-scrolling transcript above.
+                title.extend(shimmer_spans(&label, tone, palette.text, tick));
+            } else {
+                title.push(Span::styled(label, Style::new().fg(tone)));
+            }
+        } else {
+            title.push(Span::styled(label, Style::new().fg(tone)));
         }
-        title.push(Span::styled(parts.join(" · "), Style::new().fg(tone)));
         title.push(Span::styled(" ", Style::new()));
     }
     // The box keeps one border colour in normal mode and the shell warning when
@@ -3890,6 +3900,56 @@ fn render_composer_in(
         ..inner
     };
     Some(render_composer_body(frame, padded, composer, theme, shell))
+}
+
+/// Sweep a soft running-light highlight across `text` on each animation tick.
+///
+/// The highlight band glides across graphemes by interpolating RGB channels
+/// from `base` toward `highlight`, leaving a short calm pause between sweeps.
+/// Non-RGB palette colours stay flat so 16-colour terminals never flicker.
+fn shimmer_spans(text: &str, base: Color, highlight: Color, tick: usize) -> Vec<Span<'static>> {
+    let (Color::Rgb(br, bg, bb), Color::Rgb(hr, hg, hb)) = (base, highlight) else {
+        return vec![Span::styled(text.to_string(), Style::new().fg(base))];
+    };
+    let graphemes: Vec<&str> =
+        unicode_segmentation::UnicodeSegmentation::graphemes(text, true).collect();
+    if graphemes.is_empty() {
+        return Vec::new();
+    }
+    let cycle = graphemes.len() + 6;
+    let center = (tick % cycle) as isize - 2;
+    let blend = |weight: u16| -> Color {
+        let mix =
+            |a: u8, b: u8| -> u8 { ((a as u16 * (100 - weight) + b as u16 * weight) / 100) as u8 };
+        Color::Rgb(mix(br, hr), mix(bg, hg), mix(bb, hb))
+    };
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut run_color: Option<Color> = None;
+    let mut run_text = String::new();
+    for (idx, grapheme) in graphemes.iter().enumerate() {
+        let weight = match (idx as isize - center).abs() {
+            0 => 85,
+            1 => 45,
+            2 => 18,
+            _ => 0,
+        };
+        let color = if weight == 0 { base } else { blend(weight) };
+        if run_color == Some(color) {
+            run_text.push_str(grapheme);
+        } else {
+            if let Some(prev) = run_color.replace(color) {
+                spans.push(Span::styled(
+                    std::mem::take(&mut run_text),
+                    Style::new().fg(prev),
+                ));
+            }
+            run_text.push_str(grapheme);
+        }
+    }
+    if let Some(color) = run_color {
+        spans.push(Span::styled(run_text, Style::new().fg(color)));
+    }
+    spans
 }
 
 /// The draft, its selection, the caret and the completion list, painted inside
@@ -13449,5 +13509,37 @@ mod active_tasks_tests {
         assert!(rendered.contains("gh pr checks 1700 --watch"), "{rendered}");
         assert!(rendered.contains("running · 1m 20s"), "{rendered}");
         assert!(rendered.contains("+2 more tasks"), "{rendered}");
+    }
+
+    #[test]
+    fn shimmer_spans_preserves_text_moves_highlight_and_falls_back_for_indexed_colors() {
+        use ratatui::style::Color;
+        let base = Color::Rgb(80, 120, 200);
+        let highlight = Color::Rgb(240, 245, 255);
+        let text = "思考中 · Thinking";
+        let early = super::shimmer_spans(text, base, highlight, 3);
+        let later = super::shimmer_spans(text, base, highlight, 8);
+        assert_eq!(
+            early.iter().map(|s| s.content.as_ref()).collect::<String>(),
+            text
+        );
+        assert_eq!(
+            later.iter().map(|s| s.content.as_ref()).collect::<String>(),
+            text
+        );
+        assert!(
+            early.iter().any(|s| s.style.fg != Some(base)),
+            "active sweep should brighten graphemes near the highlight center"
+        );
+        assert_ne!(
+            early.iter().map(|s| s.style.fg).collect::<Vec<_>>(),
+            later.iter().map(|s| s.style.fg).collect::<Vec<_>>(),
+            "highlight band should advance across ticks"
+        );
+
+        let fallback = super::shimmer_spans(text, Color::Cyan, Color::White, 3);
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].style.fg, Some(Color::Cyan));
+        assert_eq!(fallback[0].content.as_ref(), text);
     }
 }

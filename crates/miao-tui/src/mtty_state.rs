@@ -20,6 +20,9 @@ pub enum State {
     Idle,
     Processing,
     Awaiting,
+    /// A run finished cleanly; mtty draws it as a solid green badge instead of
+    /// the empty idle ring.
+    Completed,
     /// No run is active, but the newest one was stopped rather than finished.
     /// mtty draws it as a paused badge, so a cancelled turn is no longer
     /// indistinguishable from a Session that was never working.
@@ -32,6 +35,7 @@ impl State {
             State::Idle => "idle",
             State::Processing => "processing",
             State::Awaiting => "awaiting",
+            State::Completed => "completed",
             State::Incomplete => "incomplete",
         }
     }
@@ -250,23 +254,55 @@ impl Reporter {
     }
 
     pub fn set_session(&mut self, session: Option<&str>) {
-        self.session = session
+        let next = session
             .filter(|session| !session.is_empty())
             .map(str::to_string);
+        if self.session != next {
+            self.session = next;
+            // Switching sessions must not carry a completed badge from the
+            // previous session onto the newly opened one.
+            if self.last == Some(State::Completed) {
+                self.reset_idle();
+            }
+        }
     }
 
-    /// Report `state` when it changed since the last report. Outside mtty this
-    /// is one environment lookup at construction and nothing per frame.
-    pub fn update(&mut self, state: State) {
-        if self.last == Some(state) {
+    /// Explicitly report `idle`, clearing any prior `completed` badge (for
+    /// example on the landing screen or when switching sessions).
+    pub fn reset_idle(&mut self) {
+        if self.last == Some(State::Idle) {
             return;
         }
-        self.last = Some(state);
+        self.last = Some(State::Idle);
         let footer = self.footer_rider();
         if footer.is_some() {
             self.last_footer_at = Some(Instant::now());
         }
-        self.send(state, footer.as_deref());
+        self.send(State::Idle, footer.as_deref());
+    }
+
+    /// Report `state` when it changed since the last report. Outside mtty this
+    /// is one environment lookup at construction and nothing per frame.
+    ///
+    /// A run that settles into `Idle` without being interrupted reports
+    /// `Completed` so mtty shows its green done badge (`mtty` treats `miao` +
+    /// `idle` as "no execution").
+    pub fn update(&mut self, state: State) {
+        let effective = match (self.last, state) {
+            (Some(State::Processing | State::Awaiting | State::Completed), State::Idle) => {
+                State::Completed
+            }
+            _ => state,
+        };
+        if self.last == Some(effective) {
+            return;
+        }
+        self.last = Some(effective);
+        let footer = self.footer_rider();
+        if footer.is_some() {
+            self.last_footer_at = Some(Instant::now());
+        }
+        self.send(effective, footer.as_deref());
     }
 
     /// Publish or clear the owned Runtime beside the run state. The report
@@ -488,12 +524,24 @@ mod tests {
     #[test]
     fn only_changes_are_reported() {
         let mut reporter = Reporter::default();
-        reporter.update(State::Processing);
-        assert_eq!(reporter.last, Some(State::Processing));
-        reporter.update(State::Processing);
-        assert_eq!(reporter.last, Some(State::Processing));
         reporter.update(State::Idle);
         assert_eq!(reporter.last, Some(State::Idle));
+        reporter.update(State::Processing);
+        assert_eq!(reporter.last, Some(State::Processing));
+        reporter.update(State::Processing);
+        assert_eq!(reporter.last, Some(State::Processing));
+        // Finishing a run promotes Idle -> Completed so mtty shows the green badge.
+        reporter.update(State::Idle);
+        assert_eq!(reporter.last, Some(State::Completed));
+        assert_eq!(State::Completed.name(), "completed");
+        // Staying idle keeps Completed until reset, session switch, or clear.
+        reporter.update(State::Idle);
+        assert_eq!(reporter.last, Some(State::Completed));
+        reporter.set_session(Some("s2"));
+        assert_eq!(reporter.last, Some(State::Idle));
+        reporter.update(State::Processing);
+        reporter.update(State::Idle);
+        assert_eq!(reporter.last, Some(State::Completed));
         reporter.clear();
         assert_eq!(reporter.last, Some(State::Idle));
     }
