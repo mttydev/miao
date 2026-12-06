@@ -1,5 +1,8 @@
 export * as ControlHostEngine from "./host-engine"
 
+import { mkdir, open } from "node:fs/promises"
+import os from "node:os"
+import path from "node:path"
 import { ControlAgent } from "./agent"
 import { ControlHost } from "./host"
 import { MttyBridge } from "./mtty-bridge"
@@ -28,11 +31,15 @@ export type Options = {
   readonly mtty?: MttyBridge.Client
   /** Runtime identity used as the live projection epoch for mtty terminal panes. */
   readonly runtimeID?: string
+  /** Directory where chunked remote file uploads (up to 2 GB) are stored. */
+  readonly uploadDir?: string
 }
 
 const DEFAULT_WAIT_MS_CEILING = 2_000
 const MAX_PAGE_BYTES = 48 * 1024
 const MAX_EVENT_TEXT_CHARS = 32_000
+const MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024
+const MAX_UPLOAD_CHUNK_BYTES = 256 * 1024
 
 type Row = Record<string, unknown>
 
@@ -75,8 +82,71 @@ export function methods(engine: Engine, options: Options = {}) {
         }
       }),
   })
+  const uploadsRoot = options.uploadDir ?? path.join(os.homedir(), ".local", "share", "miao", "uploads")
   return {
     ...host,
+    capabilities: async (request: ControlAgent.Request, context: ControlAgent.Context) => {
+      const base = (
+        host.capabilities
+          ? await host.capabilities(request, context)
+          : ControlHost.capabilities({
+              commands: options.commands,
+              maxAttachmentBytes: options.maxAttachmentBytes,
+              maxPromptCharacters: options.maxPromptCharacters,
+            })
+      ) as Record<string, unknown>
+      return {
+        ...base,
+        maxUploadBytes: MAX_UPLOAD_BYTES,
+        maxUploadChunkBytes: 128 * 1024,
+      }
+    },
+    "session.upload": (request: ControlAgent.Request, _context: ControlAgent.Context) =>
+      guard(true, async () => {
+        const payload = record(request.payload) ?? {}
+        const uploadID = text(payload.uploadID) ?? ""
+        const rawName = text(payload.name) ?? ""
+        const offsetValue = number(payload.offset)
+        const totalBytes = number(payload.totalBytes)
+        const data = text(payload.data) ?? ""
+        const done = payload.done === true
+        if (
+          !/^[A-Za-z0-9_-]{8,128}$/.test(uploadID) ||
+          offsetValue === undefined ||
+          !Number.isSafeInteger(offsetValue) ||
+          offsetValue < 0 ||
+          totalBytes === undefined ||
+          !Number.isSafeInteger(totalBytes) ||
+          totalBytes < 1 ||
+          totalBytes > MAX_UPLOAD_BYTES
+        ) {
+          throw new ControlAgent.RequestError("invalid_request")
+        }
+        const safeName = sanitizeUploadName(rawName)
+        const bytes = data.length > 0 ? Buffer.from(data, "base64") : Buffer.alloc(0)
+        if (bytes.byteLength > MAX_UPLOAD_CHUNK_BYTES || offsetValue + bytes.byteLength > totalBytes) {
+          throw new ControlAgent.RequestError("invalid_request")
+        }
+        const dir = path.join(uploadsRoot, uploadID)
+        await mkdir(dir, { recursive: true })
+        const destination = path.join(dir, safeName)
+        const handle = await open(destination, offsetValue === 0 ? "w" : "r+").catch(() => open(destination, "w"))
+        try {
+          if (bytes.byteLength > 0) {
+            await handle.write(bytes, 0, bytes.byteLength, offsetValue)
+          }
+        } finally {
+          await handle.close()
+        }
+        const received = offsetValue + bytes.byteLength
+        return {
+          status: "completed",
+          uploadID,
+          received,
+          done,
+          ...(done ? { path: destination, name: safeName } : {}),
+        }
+      }),
     "project.list": (_request: ControlAgent.Request, context: ControlAgent.Context) =>
       guard(false, async () => {
         const rows = catalog(await engine.command("session_catalog"))
@@ -356,7 +426,7 @@ export function methods(engine: Engine, options: Options = {}) {
                     ...(current.live ? { live: current.live } : {}),
                   }
                 }
-                await sleep(Math.min(400, Math.max(0, deadline - Date.now())))
+                await sleep(Math.min(150, Math.max(0, deadline - Date.now())))
                 const refreshed = await buildTranscript()
                 if (!refreshed) break
                 current = refreshed
@@ -425,7 +495,7 @@ export function methods(engine: Engine, options: Options = {}) {
             if (changed || Date.now() >= deadline) {
               return { data: [], cursor: initial.length, hasMore: false, live }
             }
-            await sleep(Math.min(400, Math.max(0, deadline - Date.now())))
+            await sleep(Math.min(150, Math.max(0, deadline - Date.now())))
           }
         }
         for (;;) {
@@ -441,7 +511,7 @@ export function methods(engine: Engine, options: Options = {}) {
               hasMore: after + page.length < projection.cursor,
             }
           }
-          await sleep(Math.min(500, Math.max(0, deadline - Date.now())))
+          await sleep(Math.min(150, Math.max(0, deadline - Date.now())))
         }
       }),
     "session.pending": (request: ControlAgent.Request, _context: ControlAgent.Context) =>
@@ -563,6 +633,15 @@ function compactEvent(event: ControlProjection.Event): ControlProjection.Event {
     })
   }
   return { ...event, data }
+}
+
+function sanitizeUploadName(raw: string): string {
+  const base = raw.split(/[\\/]/).filter(Boolean).pop() ?? "attachment.bin"
+  const cleaned = base
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, "_")
+    .replace(/^\.+/, "")
+    .trim()
+  return (cleaned || "attachment.bin").slice(0, 180)
 }
 
 function matchMiaoSessionID(pane: MttyBridge.Pane, rows: readonly Row[]): string | undefined {

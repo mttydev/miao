@@ -856,7 +856,10 @@ final class HostClient {
             for await value in await coordinator.updates() {
                 guard let self, !self.closed else { return }
                 self.state = value
-                if value == .ready { self.sessions.values.forEach { $0.resume() } }
+                if value == .ready {
+                    self.error = nil
+                    self.sessions.values.forEach { $0.resume() }
+                }
                 if value != .ready { self.sessions.values.forEach { $0.pause() } }
             }
         }
@@ -1061,7 +1064,7 @@ final class HostClient {
 /// It is deliberately short-lived: the durable timeline replaces it once the
 /// admission event arrives.
 struct OutboxPrompt: Identifiable, Equatable {
-    enum Status: Equatable { case sending, failed, uncertain }
+    enum Status: Equatable { case sending, accepted, failed, uncertain }
     let id: UUID
     let text: String
     let queued: Bool
@@ -1069,6 +1072,7 @@ struct OutboxPrompt: Identifiable, Equatable {
     var status: Status
     var detail: String?
     var retryable: Bool
+    var baselineUserCount: Int = 0
 }
 
 /// One admitted, still-queued prompt. The entry lives until the engine promotes
@@ -1092,6 +1096,14 @@ final class RemoteSession {
     /// Bumped on every timeline/live change so the view can pin the scroll
     /// position without diffing whole timelines.
     private(set) var revision = 0
+    /// Assistant message IDs that arrived after initial history sync; only
+    /// these animate smoothly character-by-character so old history stays instant.
+    private(set) var streamingIDs = Set<String>()
+    /// Durable user message IDs that seamlessly replaced an already-shown
+    /// accepted outbox bubble, avoiding a duplicate float-up animation.
+    private(set) var settledOutboxIDs = Set<String>()
+    private var initialHistoryLoaded = false
+    private var knownAssistantIDs = Set<String>()
     var pending: JSONValue = .object([:])
     var draft = ""
     var error: String?
@@ -1136,6 +1148,10 @@ final class RemoteSession {
             await flushDraft()
             guard epoch == generation else { return }
             timeline = SessionTimeline()
+            initialHistoryLoaded = false
+            knownAssistantIDs.removeAll()
+            streamingIDs.removeAll()
+            settledOutboxIDs.removeAll()
             install(timeline, live: nil)
             pending = .object([:])
             loading = true
@@ -1155,11 +1171,38 @@ final class RemoteSession {
     }
 
     private func install(_ value: SessionTimeline, live projection: LiveSessionProjection?) {
+        let nextDisplayed = projection?.displaying(value.messages) ?? value.messages
+        for message in nextDisplayed where message["type"]?.string == "assistant" {
+            if let id = message["id"]?.string, !id.isEmpty, knownAssistantIDs.insert(id).inserted, initialHistoryLoaded {
+                streamingIDs.insert(id)
+            }
+        }
         timeline = value
         live = projection
-        displayed = projection?.displaying(value.messages) ?? value.messages
+        displayed = nextDisplayed
+        reconcileAcceptedOutbox(in: value.messages)
         revision += 1
         reconcileQueued()
+    }
+
+    private func totalUserCount(in messages: [JSONValue]) -> Int {
+        messages.reduce(0) { count, message in
+            message["type"]?.string == "user" ? count + 1 : count
+        }
+    }
+
+    private func reconcileAcceptedOutbox(in messages: [JSONValue]) {
+        guard outbox.contains(where: { $0.status == .accepted }) else { return }
+        let currentUsers = totalUserCount(in: messages)
+        let latestUserID = messages.last(where: { $0["type"]?.string == "user" })?["id"]?.string
+        outbox.removeAll { item in
+            guard item.status == .accepted else { return false }
+            if currentUsers > item.baselineUserCount {
+                if let latestUserID { settledOutboxIDs.insert(latestUserID) }
+                return true
+            }
+            return false
+        }
     }
 
     /// A queued prompt leaves the list when the engine promotes it: the
@@ -1177,6 +1220,7 @@ final class RemoteSession {
 
     func resume() {
         guard viewers > 0, poll == nil, let client, client.ready else { return }
+        error = nil
         epoch += 1; let generation = epoch
         let revision = draftRevision
         let address = address
@@ -1200,34 +1244,47 @@ final class RemoteSession {
                         ?? checkpoint.drafts.last(where: { $0.address.hostID == address.hostID && $0.address.sessionID == address.sessionID })?.text
                         ?? draft
                 }
+                var transientFailures = 0
                 while !Task.isCancelled, epoch == generation, client.ready {
-                    let page = try await client.request(.sessionEvents, sessionID: summary.id, payload: .object([
-                        "after": .number(Double(timeline.cursor)), "limit": .number(100), "waitMs": .number(10_000)]))
-                    try Task.checkCancellation()
-                    guard epoch == generation else { return }
-                    let projection = try LiveSessionProjection(page["live"])
-                    let base = timeline
-                    let sessionID = summary.id
-                    let merged = try await offMain {
-                        var value = base
-                        try value.apply(page, sessionID: sessionID)
-                        return value
-                    }
-                    guard epoch == generation else { return }
-                    install(merged, live: projection)
-                    loading = page["hasMore"]?.bool == true
-                    if merged.cursor != base.cursor { enqueueCheckpoint(merged) }
-                    if !loading {
-                        let value = try await client.request(.sessionPending, sessionID: summary.id)
+                    do {
+                        let page = try await client.request(.sessionEvents, sessionID: summary.id, payload: .object([
+                            "after": .number(Double(timeline.cursor)), "limit": .number(100), "waitMs": .number(10_000)]))
+                        try Task.checkCancellation()
                         guard epoch == generation else { return }
-                        pending = value
+                        transientFailures = 0
+                        if self.error != nil { self.error = nil }
+                        let projection = try LiveSessionProjection(page["live"])
+                        let base = timeline
+                        let sessionID = summary.id
+                        let merged = try await offMain {
+                            var value = base
+                            try value.apply(page, sessionID: sessionID)
+                            return value
+                        }
+                        guard epoch == generation else { return }
+                        install(merged, live: projection)
+                        loading = page["hasMore"]?.bool == true
+                        if !loading { initialHistoryLoaded = true }
+                        if merged.cursor != base.cursor { enqueueCheckpoint(merged) }
+                        if !loading {
+                            let value = try await client.request(.sessionPending, sessionID: summary.id)
+                            guard epoch == generation else { return }
+                            pending = value
+                        }
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        guard epoch == generation, client.ready else { throw error }
+                        transientFailures += 1
+                        if transientFailures >= 3 { throw error }
+                        try await Task.sleep(for: .seconds(transientFailures))
                     }
                 }
                 if checkpointDirty { await flushCheckpoint() }
             } catch is CancellationError {
                 if checkpointDirty { await flushCheckpoint() }
             } catch {
-                if epoch == generation {
+                if epoch == generation, client.ready {
                     install(timeline, live: nil)
                     self.error = userMessage(error)
                 }
@@ -1299,9 +1356,15 @@ final class RemoteSession {
               !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
         else { return }
         let text = draft
-        let item = OutboxPrompt(id: UUID(), text: text, queued: queue, attachments: attachments, status: .sending,
-                                detail: nil, retryable: false)
-        outbox.append(item)
+        let baseline = totalUserCount(in: timeline.messages)
+        let displayText = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? attachments.map(\.name).joined(separator: ", ")
+            : text
+        let item = OutboxPrompt(id: UUID(), text: displayText, queued: queue, attachments: attachments, status: .sending,
+                                detail: nil, retryable: false, baselineUserCount: baseline)
+        withAnimation(.spring(response: 0.36, dampingFraction: 0.82)) {
+            outbox.append(item)
+        }
         // The bubble is the acknowledgement; keeping the draft beside it would
         // make one message look like two.
         if draft == text { edit("") }
@@ -1332,42 +1395,130 @@ final class RemoteSession {
         if outbox.allSatisfy({ $0.status == .sending }) { error = nil }
     }
 
-    private func submit(_ item: OutboxPrompt, retrying: Bool) async {
-        guard let client else { return }
-        var payload: [String: JSONValue] = [
-            "text": .string(item.text),
-            "delivery": .string(item.queued ? "queue" : "steer"),
-        ]
-        if !item.attachments.isEmpty {
-            let encoded = item.attachments.reduce(0) { $0 + $1.data.base64EncodedString().utf8.count }
-            let limit = client.capabilities.maxAttachmentBytes ?? 96 * 1024
-            guard encoded <= limit else {
-                if let index = outbox.firstIndex(where: { $0.id == item.id }) {
-                    outbox[index].status = .failed
-                    outbox[index].retryable = false
-                    outbox[index].detail = "附件总大小超过当前连接上限"
-                    self.error = "附件总大小超过当前连接上限"
-                }
-                return
-            }
-            payload["attachments"] = .array(item.attachments.map { attachment in
-                .object([
-                    "type": .string("image"),
+    private func uploadChunked(_ attachment: ComposerAttachment, client: HostClient, outboxID: UUID) async throws -> String {
+        let uploadID = "up_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        let chunkSize = 128 * 1024
+        let total = attachment.byteSize
+        guard total > 0 else { throw RemoteRPCError.malformed }
+
+        func sendChunk(_ bytes: Data, offset: Int64, done: Bool) async throws -> JSONValue {
+            let result = try await client.request(
+                .sessionUpload,
+                sessionID: summary.id,
+                operationID: UUID(),
+                payload: .object([
+                    "uploadID": .string(uploadID),
                     "name": .string(attachment.name),
                     "mimeType": .string(attachment.mimeType),
-                    "data": .string(attachment.data.base64EncodedString()),
+                    "offset": .number(Double(offset)),
+                    "totalBytes": .number(Double(total)),
+                    "data": .string(bytes.base64EncodedString()),
+                    "done": .bool(done),
                 ])
-            })
+            )
+            let sent = offset + Int64(bytes.count)
+            let percent = min(100, Int((Double(sent) / Double(total)) * 100))
+            if let idx = outbox.firstIndex(where: { $0.id == outboxID }) {
+                outbox[idx].detail = done ? nil : "正在上传 \(attachment.name) (\(percent)%)…"
+            }
+            return result
         }
+
+        if let fileURL = attachment.fileURL {
+            let scoped = fileURL.startAccessingSecurityScopedResource()
+            defer { if scoped { fileURL.stopAccessingSecurityScopedResource() } }
+            let handle = try FileHandle(forReadingFrom: fileURL)
+            defer { try? handle.close() }
+            var offset: Int64 = 0
+            while offset < total {
+                try Task.checkCancellation()
+                let chunk = try handle.read(upToCount: chunkSize) ?? Data()
+                if chunk.isEmpty { break }
+                let done = offset + Int64(chunk.count) >= total
+                let response = try await sendChunk(chunk, offset: offset, done: done)
+                offset += Int64(chunk.count)
+                if done, let saved = response["path"]?.string {
+                    return saved
+                }
+            }
+            throw RemoteRPCError.malformed
+        }
+
+        var offset: Int64 = 0
+        while offset < total {
+            try Task.checkCancellation()
+            let start = Int(offset)
+            let end = min(attachment.data.count, start + chunkSize)
+            let chunk = attachment.data.subdata(in: start..<end)
+            let done = Int64(end) >= total
+            let response = try await sendChunk(chunk, offset: offset, done: done)
+            offset = Int64(end)
+            if done, let saved = response["path"]?.string {
+                return saved
+            }
+        }
+        throw RemoteRPCError.malformed
+    }
+
+    private func submit(_ item: OutboxPrompt, retrying: Bool) async {
+        guard let client else { return }
+        let inlineLimit = client.capabilities.maxAttachmentBytes ?? 256 * 1024
+        let uploadLimit: Int64 = Int64(client.capabilities.maxUploadBytes ?? (2 * 1024 * 1024 * 1024))
+        var promptText = item.text
+        var inlineAttachments: [JSONValue] = []
+
         do {
+            if !item.attachments.isEmpty {
+                let totalBytes = item.attachments.reduce(Int64(0)) { $0 + $1.byteSize }
+                guard totalBytes <= uploadLimit else {
+                    if let index = outbox.firstIndex(where: { $0.id == item.id }) {
+                        outbox[index].status = .failed
+                        outbox[index].retryable = false
+                        outbox[index].detail = "附件超过 2GB 上限"
+                        self.error = "附件超过 2GB 上限"
+                    }
+                    return
+                }
+                let canSendInline = item.attachments.allSatisfy { $0.fileURL == nil && $0.mimeType.hasPrefix("image/") }
+                    && item.attachments.reduce(0) { $0 + $1.data.base64EncodedString().utf8.count } <= inlineLimit
+                if canSendInline {
+                    inlineAttachments = item.attachments.map { attachment in
+                        .object([
+                            "type": .string("image"),
+                            "name": .string(attachment.name),
+                            "mimeType": .string(attachment.mimeType),
+                            "data": .string(attachment.data.base64EncodedString()),
+                        ])
+                    }
+                } else {
+                    var savedPaths: [String] = []
+                    for attachment in item.attachments {
+                        let path = try await uploadChunked(attachment, client: client, outboxID: item.id)
+                        savedPaths.append(path)
+                    }
+                    let notes = savedPaths.map { "[附件已保存到电脑: \($0)]" }.joined(separator: "\n")
+                    promptText = promptText.isEmpty ? notes : "\(promptText)\n\(notes)"
+                }
+            }
+            var payload: [String: JSONValue] = [
+                "text": .string(promptText),
+                "delivery": .string(item.queued ? "queue" : "steer"),
+            ]
+            if !inlineAttachments.isEmpty {
+                payload["attachments"] = .array(inlineAttachments)
+            }
             _ = try await client.mutate(.sessionPrompt, kind: .prompt,
                 target: OperationTarget(session: address),
                 payload: .object(payload),
                 operationID: item.id, retrying: retrying)
             if item.queued {
                 queuedPrompts.append(QueuedPrompt(id: item.id, text: item.text, at: Date()))
+                outbox.removeAll { $0.id == item.id }
+            } else if let index = outbox.firstIndex(where: { $0.id == item.id }) {
+                outbox[index].status = .accepted
+                outbox[index].detail = nil
+                reconcileAcceptedOutbox(in: timeline.messages)
             }
-            outbox.removeAll { $0.id == item.id }
             error = nil
         } catch {
             guard let index = outbox.firstIndex(where: { $0.id == item.id }) else { return }

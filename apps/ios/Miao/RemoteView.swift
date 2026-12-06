@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import PhotosUI
+import UniformTypeIdentifiers
 import MiaoCore
 
 /// The drawer reads as its own surface: one system step away from the page
@@ -796,8 +797,19 @@ struct ComposerAttachment: Identifiable, Equatable {
     let name: String
     let mimeType: String
     let data: Data
+    let fileURL: URL?
+    let byteSize: Int64
 
-    var image: UIImage? { UIImage(data: data) }
+    init(id: UUID = UUID(), name: String, mimeType: String, data: Data = Data(), fileURL: URL? = nil, byteSize: Int64? = nil) {
+        self.id = id
+        self.name = name
+        self.mimeType = mimeType
+        self.data = data
+        self.fileURL = fileURL
+        self.byteSize = byteSize ?? Int64(data.count)
+    }
+
+    var image: UIImage? { data.isEmpty ? nil : UIImage(data: data) }
 }
 
 @MainActor
@@ -894,6 +906,8 @@ struct SessionView: View {
     var onNewSession: (() -> Void)? = nil
     @State private var speech = SpeechInput()
     @State private var pickedPhotos: [PhotosPickerItem] = []
+    @State private var photosPresented = false
+    @State private var fileImporterPresented = false
     @State private var attachments: [ComposerAttachment] = []
     @State private var diffPresented = false
     @State private var renamePresented = false
@@ -934,7 +948,11 @@ struct SessionView: View {
                                 .opacity(0.35)
                                 .padding(.vertical, 6)
                         }
-                        MessageView(message: message)
+                        MessageView(
+                            message: message,
+                            animateStreaming: session.streamingIDs.contains(message.messageID),
+                            onRevealTick: { pin(proxy) }
+                        )
                     }
                     ForEach(session.outbox) { item in
                         OutboxView(item: item,
@@ -958,6 +976,10 @@ struct SessionView: View {
             .scrollDismissesKeyboard(.interactively)
             .refreshable { await session.refresh() }
             .onChange(of: session.revision) { _, _ in pin(proxy) }
+            .onChange(of: session.outbox.count) { _, _ in
+                followsLatest = true
+                withAnimation(.easeOut(duration: 0.25)) { pin(proxy) }
+            }
             .onAppear { pin(proxy) }
             .onChange(of: jumpTarget) { _, target in
                 guard let target else { return }
@@ -1126,7 +1148,8 @@ struct SessionView: View {
         .foregroundStyle(tint)
         .padding(.horizontal, 12).padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(tint.opacity(0.12))
+        .background(.bar)
+        .overlay(tint.opacity(0.12))
     }
 
     private func pin(_ proxy: ScrollViewProxy) {
@@ -1199,6 +1222,21 @@ struct SessionView: View {
                                             .resizable().scaledToFill()
                                             .frame(width: 56, height: 56)
                                             .clipShape(RoundedRectangle(cornerRadius: 8))
+                                    } else {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Image(systemName: "doc.fill")
+                                                .font(.caption)
+                                                .foregroundStyle(Color.accentColor)
+                                            Text(item.name)
+                                                .font(.caption2)
+                                                .lineLimit(1)
+                                            Text(ByteCountFormatter.string(fromByteCount: item.byteSize, countStyle: .file))
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        .padding(8)
+                                        .frame(width: 112, height: 56, alignment: .leading)
+                                        .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
                                     }
                                     Button {
                                         attachments.removeAll { $0.id == item.id }
@@ -1223,12 +1261,19 @@ struct SessionView: View {
                         .accessibilityIdentifier("messageDraft")
                     HStack(spacing: 12) {
                         if client.capabilities.supportsAttachments, !speech.active {
-                            PhotosPicker(selection: $pickedPhotos, maxSelectionCount: 4, matching: .images) {
+                            Menu {
+                                Button { photosPresented = true } label: {
+                                    Label("选择照片", systemImage: "photo.on.rectangle")
+                                }
+                                Button { fileImporterPresented = true } label: {
+                                    Label("选择文件（最大 2GB）", systemImage: "doc")
+                                }
+                            } label: {
                                 Image(systemName: "plus")
                                     .font(.system(size: 17, weight: .medium))
                                     .frame(width: 30, height: 30)
                             }
-                            .accessibilityLabel("添加图片")
+                            .accessibilityLabel("添加附件")
                             .accessibilityIdentifier("attachImage")
                         }
                         if client.record.grant.permissions.contains(.sessionSelection) {
@@ -1278,6 +1323,12 @@ struct SessionView: View {
             .onChange(of: pickedPhotos) { _, items in
                 guard !items.isEmpty else { return }
                 Task { await loadPhotos(items) }
+            }
+            .photosPicker(isPresented: $photosPresented, selection: $pickedPhotos, maxSelectionCount: 4, matching: .images)
+            .fileImporter(isPresented: $fileImporterPresented, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
+                if case .success(let urls) = result {
+                    loadFiles(urls)
+                }
             }
     }
 
@@ -1331,6 +1382,23 @@ struct SessionView: View {
         UIAccessibility.post(notification: .announcement, argument: "已取消听写，恢复原草稿")
     }
 
+    private func loadFiles(_ urls: [URL]) {
+        let maxBytes: Int64 = 2 * 1024 * 1024 * 1024
+        var next = attachments
+        for url in urls.prefix(max(0, 8 - next.count)) {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
+            guard size > 0, size <= maxBytes else {
+                notice = size > maxBytes ? "单个文件不能超过 2GB" : "无法读取所选文件"
+                continue
+            }
+            let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+            next.append(ComposerAttachment(id: UUID(), name: url.lastPathComponent, mimeType: mime, data: Data(), fileURL: url, byteSize: size))
+        }
+        attachments = next
+    }
+
     private func loadPhotos(_ items: [PhotosPickerItem]) async {
         var next = attachments
         for item in items.prefix(max(0, 4 - next.count)) {
@@ -1379,8 +1447,15 @@ private struct OutboxView: View {
                 HStack(spacing: 8) {
                     switch item.status {
                     case .sending:
-                        ProgressView().controlSize(.mini)
-                        Text(item.queued ? "排队中…" : "发送中…")
+                        if let detail = item.detail {
+                            ProgressView().controlSize(.mini)
+                            Text(detail).lineLimit(1)
+                        } else if item.queued {
+                            ProgressView().controlSize(.mini)
+                            Text("排队中…")
+                        }
+                    case .accepted:
+                        EmptyView()
                     case .failed:
                         Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.red)
                         Text("发送失败").foregroundStyle(.red)
@@ -1394,12 +1469,13 @@ private struct OutboxView: View {
                     }
                 }
                 .font(.caption)
-                if let detail = item.detail {
+                if item.status != .sending && item.status != .accepted, let detail = item.detail {
                     Text(detail).font(.caption2).foregroundStyle(.secondary)
                         .lineLimit(2).multilineTextAlignment(.trailing)
                 }
             }
         }
+        .modifier(SendFloatModifier(enabled: true))
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("outbox-\(item.id.uuidString)")
     }
@@ -1408,8 +1484,12 @@ private struct OutboxView: View {
 @MainActor
 private struct MessageView: View, Equatable {
     let message: JSONValue
+    var animateStreaming: Bool = false
+    var onRevealTick: (() -> Void)? = nil
 
-    nonisolated static func == (lhs: Self, rhs: Self) -> Bool { lhs.message == rhs.message }
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.message == rhs.message && lhs.animateStreaming == rhs.animateStreaming
+    }
 
     var body: some View {
         Group {
@@ -1422,14 +1502,6 @@ private struct MessageView: View, Equatable {
                         .padding(.vertical, 12)
                         .foregroundStyle(.white)
                         .background(Color.blue, in: ChatBubbleShape(isFromCurrentUser: true))
-                        .transition(
-                            .asymmetric(
-                                insertion: .scale(scale: 0.55, anchor: .bottomTrailing)
-                                    .combined(with: .opacity)
-                                    .combined(with: .move(edge: .bottom)),
-                                removal: .opacity
-                            )
-                        )
                 }
             } else if isLiveOnly {
                 if let label = liveActivity {
@@ -1582,7 +1654,7 @@ private struct MessageView: View, Equatable {
             ForEach(Array((message["content"]?.array ?? []).enumerated()), id: \.offset) { _, part in
                 let type = part["type"]?.string ?? ""
                 if type == "text", let text = part["text"]?.string, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    LocalMarkdown(text: text)
+                    StreamingMarkdown(text: text, animate: animateStreaming, onTick: onRevealTick)
                 } else if type == "tool", part["state"]?["status"]?.string == "error" {
                     ToolPartView(part: part)
                 }
@@ -1614,7 +1686,95 @@ private struct MessageView: View, Equatable {
 }
 
 @MainActor
-private struct TypingDotsView: View {
+struct SendFloatModifier: ViewModifier {
+    let enabled: Bool
+    @State private var appeared: Bool
+
+    init(enabled: Bool) {
+        self.enabled = enabled
+        _appeared = State(initialValue: !enabled)
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .offset(y: appeared ? 0 : 28)
+            .scaleEffect(appeared ? 1 : 0.86, anchor: .bottomTrailing)
+            .opacity(appeared ? 1 : 0)
+            .onAppear {
+                guard enabled, !appeared else { return }
+                withAnimation(.spring(response: 0.36, dampingFraction: 0.82)) {
+                    appeared = true
+                }
+            }
+    }
+}
+
+@MainActor
+struct StreamingMarkdown: View {
+    let text: String
+    let animate: Bool
+    var onTick: (() -> Void)? = nil
+    @State private var revealedCount: Int
+    @State private var task: Task<Void, Never>?
+
+    init(text: String, animate: Bool, onTick: (() -> Void)? = nil) {
+        self.text = text
+        self.animate = animate
+        self.onTick = onTick
+        _revealedCount = State(initialValue: animate ? 0 : text.count)
+    }
+
+    var body: some View {
+        let shown = (!animate || revealedCount >= text.count)
+            ? text
+            : String(text.prefix(revealedCount))
+        LocalMarkdown(text: shown)
+            .onAppear { syncReveal() }
+            .onChange(of: text) { _, _ in syncReveal() }
+            .onChange(of: animate) { _, next in
+                if !next {
+                    task?.cancel()
+                    revealedCount = text.count
+                } else {
+                    syncReveal()
+                }
+            }
+            .onDisappear { task?.cancel() }
+    }
+
+    private func syncReveal() {
+        guard animate else {
+            revealedCount = text.count
+            return
+        }
+        if revealedCount > text.count { revealedCount = text.count }
+        guard revealedCount < text.count else { return }
+        guard task == nil else { return }
+        task = Task { @MainActor in
+            defer { task = nil }
+            var tickCount = 0
+            while !Task.isCancelled && revealedCount < text.count {
+                let remaining = text.count - revealedCount
+                let step: Int
+                if remaining <= 24 {
+                    step = 1
+                } else if remaining <= 120 {
+                    step = 2
+                } else {
+                    step = max(3, remaining / 28)
+                }
+                revealedCount = min(text.count, revealedCount + step)
+                tickCount += 1
+                if tickCount % 4 == 0 { onTick?() }
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+            onTick?()
+        }
+    }
+}
+
+@MainActor
+struct TypingDotsView: View {
     var body: some View {
         TimelineView(.periodic(from: .now, by: 0.35)) { context in
             let tick = Int(context.date.timeIntervalSinceReferenceDate / 0.35) % 3

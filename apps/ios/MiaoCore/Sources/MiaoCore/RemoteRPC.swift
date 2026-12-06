@@ -31,6 +31,7 @@ public enum RemoteMethod: String, Codable, Sendable {
     case sessionGet = "session.get", sessionHistory = "session.history", sessionEvents = "session.events"
     case sessionPending = "session.pending", sessionDiff = "session.diff", selectionList = "selection.list"
     case operationGet = "operation.get", sessionCreate = "session.create", sessionPrompt = "session.prompt"
+    case sessionUpload = "session.upload"
     case sessionInterrupt = "session.interrupt", sessionRename = "session.rename"
     case sessionSwitchAgent = "session.switchAgent", sessionSwitchModel = "session.switchModel"
     case permissionReply = "permission.reply", questionReply = "question.reply"
@@ -55,18 +56,20 @@ public struct HostCapabilities: Sendable, Equatable {
     public let commands: [Command]
     public let maxPromptCharacters: Int?
     public let maxAttachmentBytes: Int?
+    public let maxUploadBytes: Int?
 
     public static let legacy = HostCapabilities(protocolVersion: 1, features: [],
                                                 commands: [], maxPromptCharacters: nil,
-                                                maxAttachmentBytes: nil)
+                                                maxAttachmentBytes: nil, maxUploadBytes: nil)
 
     public init(protocolVersion: Int, features: Set<String>, commands: [Command],
-                maxPromptCharacters: Int?, maxAttachmentBytes: Int?) {
+                maxPromptCharacters: Int?, maxAttachmentBytes: Int?, maxUploadBytes: Int? = nil) {
         self.protocolVersion = protocolVersion
         self.features = features
         self.commands = commands
         self.maxPromptCharacters = maxPromptCharacters
         self.maxAttachmentBytes = maxAttachmentBytes
+        self.maxUploadBytes = maxUploadBytes
     }
 
     public init(_ value: JSONValue) {
@@ -90,6 +93,8 @@ public struct HostCapabilities: Sendable, Equatable {
         let attachmentLimit = object["maxAttachmentBytes"]?.number
             ?? object["attachmentMaxBytes"]?.number
         maxAttachmentBytes = attachmentLimit.map { Int($0) }.flatMap { $0 > 0 ? $0 : nil }
+        let uploadLimit = object["maxUploadBytes"]?.number
+        maxUploadBytes = uploadLimit.map { Int($0) }.flatMap { $0 > 0 ? $0 : nil }
     }
 
     public func supports(_ feature: String) -> Bool { features.contains(feature) }

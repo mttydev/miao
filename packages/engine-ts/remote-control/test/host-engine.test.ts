@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test"
+import { mkdtemp, readFile, rm } from "node:fs/promises"
+import os from "node:os"
+import path from "node:path"
 import { ControlAgent } from "../src/agent"
 import { ControlHostEngine } from "../src/host-engine"
 import { MttyBridge } from "../src/mtty-bridge"
@@ -274,6 +277,92 @@ describe("ControlHostEngine session reads", () => {
       { id: "mtty:pane50", active: true },
       { id: "ses_old", active: false },
     ])
+  })
+
+  test("projects ask_question prompts and user answers in agy transcripts", () => {
+    const jsonl = [
+      JSON.stringify({
+        step_index: 20,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-06T01:42:33Z",
+        tool_calls: [
+          {
+            name: "ask_question",
+            args: {
+              questions: JSON.stringify([
+                { question: "生效范围选哪个？", options: ["本机 + 远程", "仅远程"] },
+              ]),
+            },
+          },
+        ],
+      }),
+      JSON.stringify({
+        step_index: 21,
+        source: "MODEL",
+        type: "GENERIC",
+        status: "DONE",
+        created_at: "2026-12-06T01:43:00Z",
+        content: "Duration: 10s\nA1: 本机 + 远程",
+      }),
+    ].join("\n")
+    const parsed = MttyBridge.parseAgyTranscript(jsonl)
+    expect(parsed.turns.map((turn) => ({ role: turn.role, text: turn.text }))).toEqual([
+      { role: "assistant", text: "**提问**：生效范围选哪个？\n- 本机 + 远程\n- 仅远程" },
+      { role: "user", text: "A1: 本机 + 远程" },
+    ])
+  })
+
+  test("streams chunked file uploads up to 2 GB via session.upload and advertises maxUploadBytes", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "miao-upload-test-"))
+    try {
+      const { engine } = fixture({ session_catalog: () => rows })
+      const methods = ControlHostEngine.methods(engine, { uploadDir: dir })
+      const caps = (await methods.capabilities!(request({}, { method: "capabilities" }), context)) as {
+        maxUploadBytes: number
+      }
+      expect(caps.maxUploadBytes).toBe(2 * 1024 * 1024 * 1024)
+
+      const full = Buffer.from("hello-chunked-upload-payload")
+      const part1 = full.subarray(0, 10)
+      const part2 = full.subarray(10)
+      const r1 = (await methods["session.upload"]!(
+        request(
+          {
+            uploadID: "upload_test_0001",
+            name: "demo.txt",
+            offset: 0,
+            totalBytes: full.byteLength,
+            data: part1.toString("base64"),
+            done: false,
+          },
+          { method: "session.upload" },
+        ),
+        context,
+      )) as { received: number; done: boolean }
+      expect(r1.received).toBe(10)
+      expect(r1.done).toBe(false)
+
+      const r2 = (await methods["session.upload"]!(
+        request(
+          {
+            uploadID: "upload_test_0001",
+            name: "demo.txt",
+            offset: 10,
+            totalBytes: full.byteLength,
+            data: part2.toString("base64"),
+            done: true,
+          },
+          { method: "session.upload" },
+        ),
+        context,
+      )) as { received: number; done: boolean; path: string }
+      expect(r2.received).toBe(full.byteLength)
+      expect(r2.done).toBe(true)
+      expect(await readFile(r2.path, "utf8")).toBe("hello-chunked-upload-payload")
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 })
 

@@ -211,6 +211,45 @@ function unquoteArg(value: unknown): string {
   return trimmed
 }
 
+function formatAgyQuestion(tool: Record<string, unknown>): string | undefined {
+  const args = typeof tool.args === "object" && tool.args !== null ? (tool.args as Record<string, unknown>) : {}
+  const rawQuestions = unquoteArg(args.questions)
+  if (!rawQuestions) return undefined
+  let list: unknown
+  try {
+    list = JSON.parse(rawQuestions)
+  } catch {
+    return undefined
+  }
+  if (!Array.isArray(list) || list.length === 0) return undefined
+  const blocks: string[] = []
+  list.forEach((item, index) => {
+    if (typeof item !== "object" || item === null) return
+    const entry = item as Record<string, unknown>
+    const q = typeof entry.question === "string" ? entry.question.trim() : ""
+    if (!q) return
+    const options = Array.isArray(entry.options)
+      ? entry.options.filter((opt): opt is string => typeof opt === "string" && opt.trim().length > 0)
+      : []
+    const header = list.length > 1 ? `**提问 ${index + 1}**：${q}` : `**提问**：${q}`
+    if (options.length === 0) {
+      blocks.push(header)
+      return
+    }
+    blocks.push([header, ...options.map((opt) => `- ${opt.trim()}`)].join("\n"))
+  })
+  return blocks.length > 0 ? blocks.join("\n\n") : undefined
+}
+
+function extractAgyQuestionAnswer(content: string): string | undefined {
+  if (!content.includes("A1:")) return undefined
+  const answers = content
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => /^A\d+:\s*\S/.test(line))
+  return answers.length > 0 ? answers.join("\n") : undefined
+}
+
 function describeAgyTool(tool: Record<string, unknown>): string {
   const name = typeof tool.name === "string" ? tool.name : ""
   const args = typeof tool.args === "object" && tool.args !== null ? (tool.args as Record<string, unknown>) : {}
@@ -242,7 +281,8 @@ export function parseAgyTranscript(jsonl: string): {
     if (
       !trimmed.includes('"USER_INPUT"') &&
       !trimmed.includes('"PLANNER_RESPONSE"') &&
-      !trimmed.includes('"RUNNING"')
+      !trimmed.includes('"RUNNING"') &&
+      !trimmed.includes("A1:")
     ) {
       continue
     }
@@ -282,6 +322,16 @@ export function parseAgyTranscript(jsonl: string): {
       const tools = Array.isArray(entry.tool_calls)
         ? entry.tool_calls.filter((item): item is Record<string, unknown> => typeof item === "object" && item !== null)
         : []
+      const questionTool = tools.find((tool) => tool.name === "ask_question")
+      if (questionTool) {
+        const formatted = formatAgyQuestion(questionTool)
+        if (formatted) {
+          turns.push({ step, role: "assistant", text: formatted, timestamp })
+          activity = undefined
+          activityStep = undefined
+          continue
+        }
+      }
       if (tools.length > 0) {
         activity = describeAgyTool(tools[tools.length - 1]!)
         activityStep = activityStep ?? step
@@ -292,9 +342,18 @@ export function parseAgyTranscript(jsonl: string): {
       continue
     }
 
-    if (type === "GENERIC" && entry.status === "RUNNING") {
-      activity = activity ?? "正在执行命令…"
-      activityStep = activityStep ?? step
+    if (type === "GENERIC") {
+      if (entry.status === "RUNNING") {
+        activity = activity ?? "正在执行命令…"
+        activityStep = activityStep ?? step
+        continue
+      }
+      const answer = extractAgyQuestionAnswer(content)
+      if (answer) {
+        turns.push({ step, role: "user", text: answer, timestamp })
+        activity = "正在思考分析…"
+        activityStep = step
+      }
     }
   }
 

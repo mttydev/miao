@@ -35,6 +35,8 @@ struct LocalView: View {
     @State private var creatingGroupForCurrent = false
     @State private var newGroupDraft = ""
     @State private var viewing: String?
+    @State private var liveAssistantIDs = Set<UUID>()
+    @State private var liveUserIDs = Set<UUID>()
     @AppStorage("localAccent") private var accent = 0
 
     private var tint: Color {
@@ -429,10 +431,31 @@ struct LocalView: View {
     private var transcript: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 10) {
-                    ForEach(agent.messages) { message in row(message) }
+                LazyVStack(alignment: .leading, spacing: 14) {
+                    let visibleMessages = agent.messages.filter { $0.role != .tool }
+                    ForEach(Array(visibleMessages.enumerated()), id: \.element.id) { index, message in
+                        if index > 0 && message.role == .user {
+                            Divider()
+                                .opacity(0.35)
+                                .padding(.vertical, 6)
+                        }
+                        row(message, onRevealTick: { pin(proxy) })
+                    }
                     if agent.busy {
-                        HStack(spacing: 8) { ProgressView(); Text("正在处理…").font(.footnote).foregroundStyle(.secondary) }
+                        HStack(alignment: .top, spacing: 0) {
+                            HStack(alignment: .center, spacing: 8) {
+                                TypingDotsView()
+                                Text(localBusyLabel)
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                            }
+                            .padding(.leading, 18)
+                            .padding(.trailing, 14)
+                            .padding(.vertical, 11)
+                            .background(Color.secondary.opacity(0.10), in: ChatBubbleShape(isFromCurrentUser: false))
+                            Spacer(minLength: 40)
+                        }
                     }
                     if let error = agent.error {
                         VStack(alignment: .leading, spacing: 6) {
@@ -467,7 +490,16 @@ struct LocalView: View {
             .coordinateSpace(name: "transcript")
             .scrollDismissesKeyboard(.interactively)
             .onTapGesture { focused = false }
-            .onChange(of: agent.messages.count) { _, _ in pin(proxy) }
+            .onChange(of: agent.currentID) { _, _ in
+                liveAssistantIDs.removeAll()
+                liveUserIDs.removeAll()
+            }
+            .onChange(of: agent.messages.count) { _, _ in
+                if agent.busy, let latest = agent.messages.last, latest.role == .assistant {
+                    liveAssistantIDs.insert(latest.id)
+                }
+                withAnimation(.easeOut(duration: 0.25)) { pin(proxy) }
+            }
             .onChange(of: agent.messages.last?.text) { _, _ in pin(proxy) }
             .onChange(of: focused) { _, _ in
                 followsLatest = true
@@ -495,7 +527,15 @@ struct LocalView: View {
         }
     }
 
-    @ViewBuilder private func row(_ message: LocalMessage) -> some View {
+    private var localBusyLabel: String {
+        if let lastTool = agent.messages.last, lastTool.role == .tool {
+            let name = lastTool.toolName ?? ""
+            return name.isEmpty ? "正在处理中…" : "正在调用 \(name)…"
+        }
+        return "正在思考…"
+    }
+
+    @ViewBuilder private func row(_ message: LocalMessage, onRevealTick: @escaping () -> Void) -> some View {
         switch message.role {
         case .user:
             HStack { Spacer(minLength: 40)
@@ -531,21 +571,18 @@ struct LocalView: View {
                 }
             }
             .background(Color(.systemBackground))
-            .transition(
-                .asymmetric(
-                    insertion: .scale(scale: 0.55, anchor: .bottomTrailing)
-                        .combined(with: .opacity)
-                        .combined(with: .move(edge: .bottom)),
-                    removal: .opacity
-                )
-            )
+            .modifier(SendFloatModifier(enabled: liveUserIDs.contains(message.id)))
         case .assistant:
             HStack(alignment: .top, spacing: 0) {
-                LocalMarkdown(text: message.text)
+                StreamingMarkdown(
+                    text: message.text,
+                    animate: liveAssistantIDs.contains(message.id),
+                    onTick: onRevealTick
+                )
                     .padding(.leading, 18)
                     .padding(.trailing, 12)
                     .padding(.vertical, 12)
-                    .background(Color.secondary.opacity(0.14), in: ChatBubbleShape(isFromCurrentUser: false))
+                    .background(Color.secondary.opacity(0.10), in: ChatBubbleShape(isFromCurrentUser: false))
                 Spacer(minLength: 40)
             }
             .background(Color(.systemBackground))
@@ -561,7 +598,7 @@ struct LocalView: View {
                     }
                 }
         case .tool:
-            ToolRow(message: message)
+            EmptyView()
         }
     }
 
@@ -711,6 +748,9 @@ struct LocalView: View {
         picked = []
         tap()
         agent.send(text, images: images)
+        if let latest = agent.messages.last, latest.role == .user {
+            liveUserIDs.insert(latest.id)
+        }
         // A focused field can commit its keyboard composition after the button
         // action and write the text back; clear again once that lands.
         DispatchQueue.main.async { draft = "" }
