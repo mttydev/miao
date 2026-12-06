@@ -745,4 +745,39 @@ describe("ControlHostEngine writes", () => {
       mode: "plan",
     })
   })
+
+  test("assigns strictly increasing durable seq for 0-indexed transcript steps", async () => {
+    const bridge: MttyBridge.Client = {
+      listPanes: async () => [
+        { sessionID: "mtty:pane1", paneID: "pane1", title: "[终端] shell 1", rawTitle: "shell 1" },
+      ],
+      readScreen: async () => ({ text: "", truncated: false }),
+      readTranscript: async () => ({
+        id: "conv-step-zero",
+        turns: [
+          { step: 0, role: "user", text: "你好", timestamp: 1000 },
+          { step: 1, role: "assistant", text: "你好！有什么我可以帮你的吗？", timestamp: 1001 },
+        ],
+      }),
+      sendPrompt: async () => {},
+      interrupt: async () => {},
+    }
+    const methods = ControlHostEngine.methods(
+      {
+        request: async () => ({}),
+        command: async () => [],
+        admit: async () => ({}),
+      },
+      { visible: () => true, mtty: bridge, runtimeID: "rt-step-zero" },
+    )
+    const page = (await methods["session.events"](
+      request({ after: 0, limit: 100, waitMs: 0 }, { sessionID: "mtty:pane1", method: "session.events" }),
+      context,
+    )) as { data: Array<{ durable: { seq: number }; type: string }> }
+    const seqs = page.data.map((event) => event.durable.seq)
+    expect(seqs).toEqual([1, 11, 21, 22, 23, 24])
+    for (let i = 1; i < seqs.length; i += 1) {
+      expect(seqs[i]!).toBeGreaterThan(seqs[i - 1]!)
+    }
+  })
 })
