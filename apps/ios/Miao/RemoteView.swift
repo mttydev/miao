@@ -1256,6 +1256,13 @@ struct SessionView: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                if !speech.active, let slashMatch = activeSlashToken(in: session.draft) {
+                    let suggestions = matchingSlashCommands(for: slashMatch.query)
+                    if !suggestions.isEmpty {
+                        slashSuggestionBar(suggestions: suggestions, replacing: slashMatch.range)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+                }
                 VStack(spacing: 10) {
                     TextField("给 miao 的消息", text: Binding(get: { session.draft }, set: { session.edit($0) }), axis: .vertical)
                         .focused($composing)
@@ -1283,9 +1290,9 @@ struct SessionView: View {
                             .accessibilityLabel("添加附件")
                             .accessibilityIdentifier("attachImage")
                         }
-                        if !client.capabilities.commands.isEmpty, !speech.active {
+                        if !allSlashCommands.isEmpty, !speech.active {
                             Menu {
-                                ForEach(client.capabilities.commands) { command in
+                                ForEach(allSlashCommands) { command in
                                     Button {
                                         let prefix = session.draft.isEmpty || session.draft.hasSuffix(" ") ? "" : " "
                                         session.edit(session.draft + prefix + "/" + command.name + " ")
@@ -1382,6 +1389,133 @@ struct SessionView: View {
                     loadFiles(urls)
                 }
             }
+    }
+
+    private struct SlashSuggestion: Identifiable, Equatable {
+        let name: String
+        let description: String
+        var id: String { name.lowercased() }
+    }
+
+    private static let builtinSlashCommands: [SlashSuggestion] = [
+        SlashSuggestion(name: "accounts", description: "管理账号与凭据"),
+        SlashSuggestion(name: "artifact", description: "查看或评审产物"),
+        SlashSuggestion(name: "boost", description: "深度思考与多视角验证"),
+        SlashSuggestion(name: "browser", description: "网页浏览与交互"),
+        SlashSuggestion(name: "clear", description: "清空当前上下文"),
+        SlashSuggestion(name: "compact", description: "压缩当前会话上下文"),
+        SlashSuggestion(name: "context", description: "查看上下文占用"),
+        SlashSuggestion(name: "copy", description: "复制内容"),
+        SlashSuggestion(name: "debug", description: "查看诊断信息"),
+        SlashSuggestion(name: "diff", description: "查看文件变更"),
+        SlashSuggestion(name: "exit", description: "退出当前终端会话"),
+        SlashSuggestion(name: "fork", description: "从当前位置分叉新会话"),
+        SlashSuggestion(name: "goal", description: "长任务目标模式"),
+        SlashSuggestion(name: "grill-me", description: "交互式澄清设计方案"),
+        SlashSuggestion(name: "help", description: "查看帮助与命令列表"),
+        SlashSuggestion(name: "init", description: "初始化项目说明"),
+        SlashSuggestion(name: "learn", description: "沉淀经验为长期规则"),
+        SlashSuggestion(name: "mcp", description: "查看 MCP 服务状态"),
+        SlashSuggestion(name: "memory", description: "查看工作区记忆"),
+        SlashSuggestion(name: "model", description: "切换或查看当前模型"),
+        SlashSuggestion(name: "models", description: "列出可用模型"),
+        SlashSuggestion(name: "new", description: "新建会话"),
+        SlashSuggestion(name: "permissions", description: "查看或调整权限"),
+        SlashSuggestion(name: "plan", description: "规划模式 / 制定计划"),
+        SlashSuggestion(name: "quit", description: "退出当前程序"),
+        SlashSuggestion(name: "recall", description: "检索历史消息"),
+        SlashSuggestion(name: "redo", description: "重做上一步"),
+        SlashSuggestion(name: "rename", description: "重命名当前会话"),
+        SlashSuggestion(name: "resume", description: "恢复历史会话"),
+        SlashSuggestion(name: "review", description: "代码评审"),
+        SlashSuggestion(name: "schedule", description: "定时任务或提醒"),
+        SlashSuggestion(name: "sessions", description: "切换会话列表"),
+        SlashSuggestion(name: "status", description: "查看运行状态与用量"),
+        SlashSuggestion(name: "teamwork", description: "多 Agent 协作模式"),
+        SlashSuggestion(name: "theme", description: "切换外观主题"),
+        SlashSuggestion(name: "undo", description: "撤销上一步"),
+        SlashSuggestion(name: "worktrees", description: "管理 Git Worktree"),
+    ]
+
+    private var allSlashCommands: [SlashSuggestion] {
+        var byKey: [String: SlashSuggestion] = [:]
+        for item in Self.builtinSlashCommands {
+            byKey[item.id] = item
+        }
+        for cmd in client.capabilities.commands {
+            let trimmed = cmd.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let key = trimmed.lowercased()
+            let existing = byKey[key]
+            let desc = cmd.description.isEmpty ? (existing?.description ?? "") : cmd.description
+            byKey[key] = SlashSuggestion(name: trimmed, description: desc)
+        }
+        return byKey.values.sorted {
+            $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+    }
+
+    private func activeSlashToken(in draft: String) -> (range: Range<String.Index>, query: String)? {
+        guard !draft.isEmpty else { return nil }
+        let trailing = draft.lastIndex(where: { $0.isWhitespace || $0.isNewline })
+        let tokenStart = trailing.map { draft.index(after: $0) } ?? draft.startIndex
+        guard tokenStart < draft.endIndex, draft[tokenStart] == "/" else { return nil }
+        let queryStart = draft.index(after: tokenStart)
+        let query = String(draft[queryStart..<draft.endIndex])
+        guard query.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "_.:-".contains($0)) }) else {
+            return nil
+        }
+        return (tokenStart..<draft.endIndex, query.lowercased())
+    }
+
+    private func matchingSlashCommands(for query: String) -> [SlashSuggestion] {
+        let commands = allSlashCommands
+        if query.isEmpty { return commands }
+        return commands.filter { $0.name.lowercased().hasPrefix(query) }
+    }
+
+    @ViewBuilder
+    private func slashSuggestionBar(suggestions: [SlashSuggestion], replacing range: Range<String.Index>) -> some View {
+        ScrollView {
+            LazyVStack(spacing: 0) {
+                ForEach(Array(suggestions.enumerated()), id: \.element.id) { index, item in
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        var updated = session.draft
+                        updated.replaceSubrange(range, with: "/\(item.name) ")
+                        session.edit(updated)
+                    } label: {
+                        HStack(spacing: 10) {
+                            Text("/\(item.name)")
+                                .font(.subheadline.monospaced().weight(.semibold))
+                                .foregroundStyle(Color.accentColor)
+                            if !item.description.isEmpty {
+                                Text(item.description)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("slashSuggestion-\(item.name)")
+                    if index < suggestions.count - 1 {
+                        Divider().padding(.leading, 14)
+                    }
+                }
+            }
+        }
+        .frame(maxHeight: min(CGFloat(suggestions.count) * 40 + 4, 196))
+        .background(drawerSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+        )
     }
 
     @ViewBuilder private func sendButton(session: RemoteSession, client: HostClient, running: Bool) -> some View {
