@@ -944,3 +944,30 @@ test("auto admission stays off without the owner toggle", async () => {
   expect(f.grants.list().filter((grant) => grant.publicKey === newcomer.publicKey)).toHaveLength(0)
   expect(f.grants.accountTrust()?.devices.map((device) => device.publicKey)).toEqual([f.grants.identity.publicKey])
 })
+
+test("resolveWebSocketProxy honors HTTPS_PROXY and respects NO_PROXY and loopback", () => {
+  const remote = new URL("wss://hub.mtty.dev/v1/host")
+  expect(
+    ControlAgent.resolveWebSocketProxy(remote, {
+      HTTPS_PROXY: "http://127.0.0.1:8118",
+      NO_PROXY: "localhost,127.0.0.1",
+    }),
+  ).toBe("http://127.0.0.1:8118")
+  expect(
+    ControlAgent.resolveWebSocketProxy(remote, {
+      HTTPS_PROXY: "http://127.0.0.1:8118",
+      NO_PROXY: "localhost,.mtty.dev",
+    }),
+  ).toBeUndefined()
+  expect(
+    ControlAgent.resolveWebSocketProxy(new URL("ws://127.0.0.1:4600/v1/host"), {
+      HTTP_PROXY: "http://127.0.0.1:8118",
+    }),
+  ).toBeUndefined()
+  expect(
+    ControlAgent.resolveWebSocketProxy(remote, {
+      HTTPS_PROXY: "http://127.0.0.1:8118",
+      NO_PROXY: "*",
+    }),
+  ).toBeUndefined()
+})

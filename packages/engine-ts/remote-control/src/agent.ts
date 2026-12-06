@@ -10,7 +10,33 @@ import { createHash } from "node:crypto"
 // The Agent runs under Bun. Keep its authenticated constructor explicit when
 // consumers also include DOM declarations, whose WebSocket lacks header options.
 const HostWebSocket = WebSocket as unknown as {
-  new (url: URL, options: { headers: Record<string, string> }): WebSocket
+  new (url: URL, options: { headers: Record<string, string>; proxy?: string }): WebSocket
+}
+
+export function resolveWebSocketProxy(
+  url: URL,
+  env: Record<string, string | undefined> = process.env,
+): string | undefined {
+  const host = url.hostname.replace(/^\[|\]$/g, "").toLowerCase()
+  if (!host || host === "localhost" || host === "127.0.0.1" || host === "::1") return undefined
+  const noProxy = (env.NO_PROXY ?? env.no_proxy ?? "")
+    .split(",")
+    .map((entry) => entry.trim().toLowerCase())
+    .filter(Boolean)
+  for (const entry of noProxy) {
+    if (entry === "*") return undefined
+    const cleaned = entry.replace(/^\[|\]$/g, "").replace(/:\d+$/, "").replace(/^\./, "")
+    if (!cleaned) continue
+    if (host === cleaned || host.endsWith(`.${cleaned}`)) return undefined
+  }
+  const candidate =
+    url.protocol === "wss:"
+      ? env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy
+      : env.HTTP_PROXY || env.http_proxy
+  if (!candidate) return undefined
+  const trimmed = candidate.trim()
+  if (!/^https?:\/\//i.test(trimmed)) return undefined
+  return trimmed
 }
 
 export const Method = Schema.Literals([
@@ -463,7 +489,11 @@ export function connect(options: Options) {
   }
   function start() {
     if (state.stopped) return
-    const socket = new HostWebSocket(url, { headers: { authorization: `Bearer ${options.hostToken}` } })
+    const proxy = local ? undefined : resolveWebSocketProxy(url)
+    const socket = new HostWebSocket(url, {
+      headers: { authorization: `Bearer ${options.hostToken}` },
+      ...(proxy ? { proxy } : {}),
+    })
     state.socket = socket
     socket.onopen = () => {
       if (state.socket !== socket || state.stopped) return socket.close()
