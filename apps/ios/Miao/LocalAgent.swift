@@ -508,9 +508,16 @@ final class LocalAgent {
     /// the small copy so a Session file stays reasonable.
     static func jpeg(_ image: UIImage) -> String? {
         let maxEdge: CGFloat = 1024
-        let scale = min(1, maxEdge / max(image.size.width, image.size.height))
-        let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
-        let renderer = UIGraphicsImageRenderer(size: size)
+        let pixelWidth = image.size.width * image.scale
+        let pixelHeight = image.size.height * image.scale
+        let longest = max(pixelWidth, pixelHeight)
+        guard longest > 0 else { return nil }
+        let scale = min(1, maxEdge / longest)
+        let size = CGSize(width: max(1, (pixelWidth * scale).rounded()),
+                          height: max(1, (pixelHeight * scale).rounded()))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
         let small = renderer.image { _ in image.draw(in: CGRect(origin: .zero, size: size)) }
         return small.jpegData(compressionQuality: 0.7)?.base64EncodedString()
     }
