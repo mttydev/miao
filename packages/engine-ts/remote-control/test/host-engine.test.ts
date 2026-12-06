@@ -546,4 +546,77 @@ describe("ControlHostEngine writes", () => {
       code: "conflict",
     })
   })
+
+  test("lists computer model catalog via selection.list and switches model and agent", async () => {
+    const modelCatalog = [
+      {
+        route_id: "volcengine/deepseek-v4-1-flash-261017",
+        protocol: "openai-chat",
+        model: "deepseek-v4-1-flash-261017",
+        model_key: "volcengine/deepseek-v4-1-flash-261017",
+        variants: ["low", "high"],
+        account: "default",
+      },
+      {
+        route_id: "openai/gpt-5.4@work",
+        protocol: "openai-responses",
+        model: "gpt-5.4",
+        model_key: "openai/gpt-5.4",
+        variants: ["medium"],
+        account: "work",
+      },
+    ]
+    const { calls, methods } = fixture({
+      model_catalog: () => modelCatalog,
+      select_model: () => ({ changed: true }),
+      mode: () => ({ accepted: true }),
+    })
+    const listed = (await methods["selection.list"]!(request({}, { sessionID: "one" }), context)) as {
+      agents: Array<{ id: string }>
+      models: Array<{ id: string; providerID: string; name: string; variants: Array<{ id: string }> }>
+    }
+    expect(listed.agents).toEqual([{ id: "build" }, { id: "plan" }])
+    expect(listed.models).toEqual([
+      {
+        id: "volcengine/deepseek-v4-1-flash-261017",
+        providerID: "volcengine",
+        name: "deepseek-v4-1-flash-261017",
+        variants: [{ id: "low" }, { id: "high" }],
+      },
+      {
+        id: "openai/gpt-5.4@work",
+        providerID: "openai",
+        name: "gpt-5.4 (work)",
+        variants: [{ id: "medium" }],
+      },
+    ])
+
+    const switchedModel = await methods["session.switchModel"]!(
+      request(
+        { model: { id: "volcengine/deepseek-v4-1-flash-261017", providerID: "volcengine", variant: "high" } },
+        { sessionID: "one" },
+      ),
+      context,
+    )
+    expect(switchedModel).toEqual({ status: "completed" })
+    expect(calls.find((call) => call.method === "select_model")?.params).toEqual({
+      session_id: "one",
+      binding: {
+        protocol: "openai-chat",
+        model: "deepseek-v4-1-flash-261017",
+        route_id: "volcengine/deepseek-v4-1-flash-261017",
+        variant: "high",
+      },
+    })
+
+    const switchedAgent = await methods["session.switchAgent"]!(
+      request({ agent: "plan" }, { sessionID: "one" }),
+      context,
+    )
+    expect(switchedAgent).toEqual({ status: "completed" })
+    expect(calls.find((call) => call.method === "mode")?.params).toEqual({
+      session_id: "one",
+      mode: "plan",
+    })
+  })
 })
