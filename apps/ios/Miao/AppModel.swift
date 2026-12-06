@@ -1474,10 +1474,11 @@ final class RemoteSession {
               !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
         else { return }
         let text = draft
+        let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let baseline = totalUserCount(in: timeline.messages)
-        let displayText = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let displayText = trimmedText.isEmpty
             ? attachments.map(\.name).joined(separator: ", ")
-            : text
+            : (trimmedText.hasPrefix("/") ? trimmedText : text)
         let item = OutboxPrompt(id: UUID(), text: displayText, queued: queue, attachments: attachments, status: .sending,
                                 detail: nil, retryable: false, baselineUserCount: baseline)
         withAnimation(.spring(response: 0.36, dampingFraction: 0.82)) {
