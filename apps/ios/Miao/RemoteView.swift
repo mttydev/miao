@@ -2340,16 +2340,26 @@ private struct SessionSelectionView: View {
         return choices.models[modelIndex]
     }
 
+    private func agentLabel(_ id: String) -> String {
+        switch id {
+        case "build": return "build · 执行模式"
+        case "plan": return "plan · 规划模式（只读）"
+        default: return id
+        }
+    }
+
     var body: some View {
         NavigationStack {
             Form {
                 Text("保存后从下一次模型调用起生效。")
                 if let failure { Text(failure).foregroundStyle(.red) }
                 if let choices {
-                    Section("Agent") {
+                    Section {
                         Picker("Agent", selection: $agent) {
                             Text("请选择").tag("")
-                            ForEach(choices.agents, id: \.id) { Text($0.id).tag($0.id) }
+                            ForEach(choices.agents, id: \.id) { item in
+                                Text(agentLabel(item.id)).tag(item.id)
+                            }
                         }.pickerStyle(.navigationLink)
                             .accessibilityIdentifier("agentChoice").accessibilityValue(agent)
                         Button("保存 Agent") {
@@ -2361,6 +2371,10 @@ private struct SessionSelectionView: View {
                                 if applied { dismiss() } else { failure = session.error }
                             }
                         }.disabled(agent.isEmpty || busy || !client.ready)
+                    } header: {
+                        Text("Agent")
+                    } footer: {
+                        Text("build（执行模式，默认）：可读写文件、执行命令并提交改动。\nplan（规划模式，只读）：仅分析代码并制定方案，不会修改文件或执行命令。")
                     }
                     Section("模型") {
                         Picker("模型", selection: $modelIndex) {
