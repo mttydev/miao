@@ -268,6 +268,34 @@ function describeAgyTool(tool: Record<string, unknown>): string {
   return name ? `正在调用 ${name}…` : "正在处理中…"
 }
 
+const AI_TUI_TITLE = /\bagy\b|antigravity|\bgemini\b|\bclaude\b|\bcodex\b|\bmiao\b/i
+const TUI_RUNNING_MARKER = /\besc to (?:cancel|interrupt)\b|\bctrl\+c to (?:cancel|interrupt)\b|[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]|^\s*Running command\b/i
+const TUI_IDLE_MARKER = /\?\s*for shortcuts\b|Interrupted\s*·|What should Antigravity CLI do instead|Press Ctrl\+C again to exit/i
+const SHELL_PROMPT_LINE = /^(?:PS\s+)?[A-Za-z]:\\[^>]*>\s*$|^(?:[\w.-]+@[\w.-]+:)?[~\/][^\s]*[$#%]\s*$/
+
+export function isTerminalIdle(plainScreen: string): boolean {
+  const lines = plainScreen
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+  if (lines.length === 0) return false
+  const tail = lines.slice(-12)
+  if (tail.some((line) => TUI_RUNNING_MARKER.test(line))) return false
+  if (tail.some((line) => TUI_IDLE_MARKER.test(line))) return true
+  const last = tail[tail.length - 1]
+  return Boolean(last && SHELL_PROMPT_LINE.test(last))
+}
+
+export function isAiTuiPane(title: string, plainScreen: string): boolean {
+  if (AI_TUI_TITLE.test(title)) return true
+  const tail = plainScreen
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+    .slice(-12)
+  return tail.some((line) => /\besc to (?:cancel|interrupt)\b|\?\s*for shortcuts\b|Antigravity CLI/i.test(line))
+}
+
 export function parseAgyTranscript(jsonl: string): {
   turns: TranscriptTurn[]
   activity?: string
@@ -284,6 +312,8 @@ export function parseAgyTranscript(jsonl: string): {
       !trimmed.includes('"USER_INPUT"') &&
       !trimmed.includes('"PLANNER_RESPONSE"') &&
       !trimmed.includes('"RUNNING"') &&
+      !trimmed.includes('"CANCELED"') &&
+      !trimmed.includes('"CANCELLED"') &&
       !trimmed.includes("A1:")
     ) {
       continue
@@ -302,7 +332,14 @@ export function parseAgyTranscript(jsonl: string): {
         : Date.now()
     const type = entry.type
     const source = entry.source
+    const status = typeof entry.status === "string" ? entry.status : undefined
     const content = typeof entry.content === "string" ? entry.content : ""
+
+    if (status === "CANCELED" || status === "CANCELLED") {
+      activity = undefined
+      activityStep = undefined
+      continue
+    }
 
     if (type === "USER_INPUT" && source === "USER_EXPLICIT") {
       const cleaned = extractUserRequest(content)
@@ -314,6 +351,11 @@ export function parseAgyTranscript(jsonl: string): {
     }
 
     if (type === "PLANNER_RESPONSE") {
+      if (status === "ERROR") {
+        activity = undefined
+        activityStep = undefined
+        continue
+      }
       const reply = content.trim()
       if (reply) {
         turns.push({ step, role: "assistant", text: reply, timestamp })
@@ -345,7 +387,7 @@ export function parseAgyTranscript(jsonl: string): {
     }
 
     if (type === "GENERIC") {
-      if (entry.status === "RUNNING") {
+      if (status === "RUNNING") {
         activity = activity ?? "正在执行命令…"
         activityStep = activityStep ?? step
         continue
@@ -428,11 +470,14 @@ export function make(options: { cli?: string; scrollbackDir?: string; agyRoot?: 
 
     const titles = await readAgyTitles(agyRoot)
     const title = titles.get(chosen.id)
+    const screenIdle = isTerminalIdle(plainScreen)
     return {
       id: chosen.id,
       ...(title ? { title } : {}),
       turns: chosen.parsed.turns,
-      ...(chosen.parsed.activity ? { activity: chosen.parsed.activity, activityStep: chosen.parsed.activityStep } : {}),
+      ...(!screenIdle && chosen.parsed.activity
+        ? { activity: chosen.parsed.activity, activityStep: chosen.parsed.activityStep }
+        : {}),
     }
   }
 
@@ -510,7 +555,15 @@ export function make(options: { cli?: string; scrollbackDir?: string; agyRoot?: 
     },
     interrupt: async (paneID: string) => {
       if (!cli) throw new Error("mtty-cli unavailable")
-      const sent = await runCli(cli, ["pane", "send", "--pane", paneID, "--data", "\x03"], 3000)
+      const rawScreen = await readRawScreen(paneID)
+      const plainScreen = stripAnsi(rawScreen)
+      if (plainScreen.trim() && isTerminalIdle(plainScreen)) return
+      const pane = paneCache?.panes.find((entry) => entry.paneID === paneID)
+      const rawTitle = pane?.rawTitle ?? pane?.title ?? ""
+      // AI CLI TUIs (agy/gemini/claude/miao) cancel the active turn on Escape
+      // without triggering the double Ctrl+C exit prompt.
+      const signal = isAiTuiPane(rawTitle, plainScreen) ? "\x1b" : "\x03"
+      const sent = await runCli(cli, ["pane", "send", "--pane", paneID, "--data", signal], 3000)
       if (sent === undefined) throw new Error("mtty-cli pane interrupt failed")
     },
     openSession: async (sessionID: string, cwd: string) => {
