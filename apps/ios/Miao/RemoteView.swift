@@ -792,7 +792,7 @@ struct DeepLinkTarget: Equatable {
     }
 }
 
-struct ComposerAttachment: Identifiable, Equatable {
+struct ComposerAttachment: Identifiable, Equatable, Sendable {
     let id: UUID
     let name: String
     let mimeType: String
@@ -1405,9 +1405,11 @@ struct SessionView: View {
     private func loadPhotos(_ items: [PhotosPickerItem]) async {
         var next = attachments
         for item in items.prefix(max(0, 4 - next.count)) {
-            guard let data = try? await item.loadTransferable(type: Data.self),
-                  let image = UIImage(data: data),
-                  let jpeg = downscaledJPEG(image) else { continue }
+            guard let data = try? await item.loadTransferable(type: Data.self) else { continue }
+            let jpeg = await Task.detached(priority: .userInitiated) {
+                Self.downscaledJPEG(data)
+            }.value
+            guard let jpeg else { continue }
             next.append(ComposerAttachment(id: UUID(), name: "图片 \(next.count + 1).jpg",
                                            mimeType: "image/jpeg", data: jpeg))
         }
@@ -1415,14 +1417,22 @@ struct SessionView: View {
         pickedPhotos = []
     }
 
-    private func downscaledJPEG(_ image: UIImage) -> Data? {
-        let maximum: CGFloat = 1600
-        let scale = min(1, maximum / max(image.size.width, image.size.height))
-        let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
-        let resized = UIGraphicsImageRenderer(size: size).image { _ in
+    private nonisolated static func downscaledJPEG(_ raw: Data) -> Data? {
+        guard let image = UIImage(data: raw) else { return nil }
+        let maximum: CGFloat = 1280
+        let pixelWidth = image.size.width * image.scale
+        let pixelHeight = image.size.height * image.scale
+        let longest = max(pixelWidth, pixelHeight)
+        guard longest > 0 else { return nil }
+        let scale = min(1, maximum / longest)
+        let size = CGSize(width: max(1, (pixelWidth * scale).rounded()),
+                          height: max(1, (pixelHeight * scale).rounded()))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let resized = UIGraphicsImageRenderer(size: size, format: format).image { _ in
             image.draw(in: CGRect(origin: .zero, size: size))
         }
-        return resized.jpegData(compressionQuality: 0.8)
+        return resized.jpegData(compressionQuality: 0.72)
     }
 }
 

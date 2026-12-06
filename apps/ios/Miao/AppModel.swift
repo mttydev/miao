@@ -817,8 +817,12 @@ final class HostClient {
     private let registry: HostRegistry?
     private var observer: Task<Void, Never>?
     private var sceneIDs = Set<UUID>()
+    private var deferredBackgroundScenes = Set<UUID>()
+    private var backgroundGraceTask: Task<Void, Never>?
     private var closed = false
     private var writes = 0
+    private var activeSends = 0
+    private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     private var coordinator: ConnectionCoordinator!
     var ready: Bool { state == .ready && !record.expired && !closed }
     var connectionDescription: String {
@@ -951,13 +955,93 @@ final class HostClient {
         }
     }
 
+    func beginSend() {
+        activeSends += 1
+        ensureBackgroundTask(named: "miao.remote.send")
+    }
+
+    func endSend() {
+        activeSends = max(0, activeSends - 1)
+        guard activeSends == 0 else { return }
+        if !deferredBackgroundScenes.isEmpty, backgroundGraceTask == nil {
+            flushDeferredBackgroundScenes()
+        }
+        if deferredBackgroundScenes.isEmpty {
+            endBackgroundTaskIfNeeded()
+        }
+    }
+
+    private func ensureBackgroundTask(named name: String) {
+        guard backgroundTaskID == .invalid else { return }
+        backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.expireBackgroundHold()
+            }
+        }
+    }
+
+    private func expireBackgroundHold() {
+        backgroundGraceTask?.cancel()
+        backgroundGraceTask = nil
+        flushDeferredBackgroundScenes()
+        endBackgroundTaskIfNeeded()
+    }
+
+    private func flushDeferredBackgroundScenes() {
+        guard !deferredBackgroundScenes.isEmpty else { return }
+        let pending = deferredBackgroundScenes
+        deferredBackgroundScenes.removeAll()
+        guard !closed else { return }
+        for id in pending {
+            Task { await coordinator.scene(id, phase: .background) }
+        }
+    }
+
+    private func endBackgroundTaskIfNeeded() {
+        guard backgroundTaskID != .invalid else { return }
+        let id = backgroundTaskID
+        backgroundTaskID = .invalid
+        UIApplication.shared.endBackgroundTask(id)
+    }
+
     func scene(_ id: UUID, phase: ScenePhase) async {
         guard !closed else { return }
         sceneIDs.insert(id)
-        await coordinator.scene(id, phase: phase == .active ? .active : phase == .inactive ? .inactive : .background)
+        if phase == .background {
+            // Keep the relay connection warm during brief app switches and in-flight
+            // photo/file uploads, then quiesce cleanly before iOS suspends the process.
+            deferredBackgroundScenes.insert(id)
+            ensureBackgroundTask(named: "miao.remote.keepalive")
+            backgroundGraceTask?.cancel()
+            backgroundGraceTask = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(25))
+                guard !Task.isCancelled, let self else { return }
+                self.backgroundGraceTask = nil
+                guard self.activeSends == 0 else { return }
+                self.flushDeferredBackgroundScenes()
+                self.endBackgroundTaskIfNeeded()
+            }
+            return
+        }
+        deferredBackgroundScenes.remove(id)
+        if deferredBackgroundScenes.isEmpty {
+            backgroundGraceTask?.cancel()
+            backgroundGraceTask = nil
+            if activeSends == 0 { endBackgroundTaskIfNeeded() }
+        }
+        await coordinator.scene(id, phase: phase == .active ? .active : .inactive)
     }
 
-    func removeScene(_ id: UUID) async { sceneIDs.remove(id); await coordinator.removeScene(id) }
+    func removeScene(_ id: UUID) async {
+        sceneIDs.remove(id)
+        deferredBackgroundScenes.remove(id)
+        if deferredBackgroundScenes.isEmpty {
+            backgroundGraceTask?.cancel()
+            backgroundGraceTask = nil
+            if activeSends == 0 { endBackgroundTaskIfNeeded() }
+        }
+        await coordinator.removeScene(id)
+    }
 
     func authorizationRestored() async {
         guard !closed else { return }
@@ -966,6 +1050,10 @@ final class HostClient {
 
     func close() async {
         closed = true; observer?.cancel()
+        backgroundGraceTask?.cancel()
+        backgroundGraceTask = nil
+        deferredBackgroundScenes.removeAll()
+        endBackgroundTaskIfNeeded()
         for id in sceneIDs { await coordinator.removeScene(id) }
         await connection?.close()
         for session in sessions.values { await session.drain() }
@@ -1083,6 +1171,7 @@ struct OutboxPrompt: Identifiable, Equatable {
     var status: Status
     var detail: String?
     var retryable: Bool
+    var retryOnReconnect: Bool = false
     var baselineUserCount: Int = 0
 }
 
@@ -1230,7 +1319,24 @@ final class RemoteSession {
     }
 
     func resume() {
-        guard viewers > 0, poll == nil, let client, client.ready else { return }
+        guard let client, client.ready else { return }
+        let pendingRetries = outbox.filter { $0.retryOnReconnect }
+        if !pendingRetries.isEmpty {
+            for item in pendingRetries {
+                if let index = outbox.firstIndex(where: { $0.id == item.id }) {
+                    outbox[index].retryOnReconnect = false
+                    outbox[index].status = .sending
+                    outbox[index].detail = "正在继续发送…"
+                }
+            }
+            Task { [weak self] in
+                guard let self else { return }
+                for item in pendingRetries {
+                    await self.submit(item, retrying: false)
+                }
+            }
+        }
+        guard viewers > 0, poll == nil else { return }
         error = nil
         epoch += 1; let generation = epoch
         let revision = draftRevision
@@ -1406,6 +1512,38 @@ final class RemoteSession {
         if outbox.allSatisfy({ $0.status == .sending }) { error = nil }
     }
 
+    private func sendUploadChunk(
+        uploadID: String,
+        attachment: ComposerAttachment,
+        offset: Int64,
+        bytes: Data,
+        total: Int64,
+        done: Bool,
+        client: HostClient
+    ) async throws -> JSONValue {
+        try await client.request(
+            .sessionUpload,
+            sessionID: summary.id,
+            operationID: UUID(),
+            payload: .object([
+                "uploadID": .string(uploadID),
+                "name": .string(attachment.name),
+                "mimeType": .string(attachment.mimeType),
+                "offset": .number(Double(offset)),
+                "totalBytes": .number(Double(total)),
+                "data": .string(bytes.base64EncodedString()),
+                "done": .bool(done),
+            ])
+        )
+    }
+
+    private func reportUploadProgress(outboxID: UUID, name: String, uploaded: Int64, total: Int64, done: Bool) {
+        let percent = min(100, Int((Double(uploaded) / Double(total)) * 100))
+        if let idx = outbox.firstIndex(where: { $0.id == outboxID }) {
+            outbox[idx].detail = done ? nil : "正在上传 \(name) (\(percent)%)…"
+        }
+    }
+
     private func uploadChunked(_ attachment: ComposerAttachment, client: HostClient, outboxID: UUID) async throws -> String {
         let uploadID = "up_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         // HubConnection enforces a 128 KB JSON request frame limit; 64 KB raw
@@ -1413,72 +1551,155 @@ final class RemoteSession {
         let chunkSize = 64 * 1024
         let total = attachment.byteSize
         guard total > 0 else { throw RemoteRPCError.malformed }
+        var uploadedBytes: Int64 = 0
 
-        func sendChunk(_ bytes: Data, offset: Int64, done: Bool) async throws -> JSONValue {
-            let result = try await client.request(
-                .sessionUpload,
-                sessionID: summary.id,
-                operationID: UUID(),
-                payload: .object([
-                    "uploadID": .string(uploadID),
-                    "name": .string(attachment.name),
-                    "mimeType": .string(attachment.mimeType),
-                    "offset": .number(Double(offset)),
-                    "totalBytes": .number(Double(total)),
-                    "data": .string(bytes.base64EncodedString()),
-                    "done": .bool(done),
-                ])
-            )
-            let sent = offset + Int64(bytes.count)
-            let percent = min(100, Int((Double(sent) / Double(total)) * 100))
-            if let idx = outbox.firstIndex(where: { $0.id == outboxID }) {
-                outbox[idx].detail = done ? nil : "正在上传 \(attachment.name) (\(percent)%)…"
-            }
-            return result
-        }
-
+        // Send chunk 0 first so the host creates/truncates the destination file,
+        // pipeline up to 3 middle chunks concurrently (3 * 87 KB < 512 KB peer queue cap),
+        // then send the final chunk with `done: true` after all earlier chunks land.
+        let chunkCount = Int((total + Int64(chunkSize) - 1) / Int64(chunkSize))
         if let fileURL = attachment.fileURL {
             let scoped = fileURL.startAccessingSecurityScopedResource()
             defer { if scoped { fileURL.stopAccessingSecurityScopedResource() } }
             let handle = try FileHandle(forReadingFrom: fileURL)
             defer { try? handle.close() }
-            var offset: Int64 = 0
-            while offset < total {
-                try Task.checkCancellation()
-                let chunk = try handle.read(upToCount: chunkSize) ?? Data()
-                if chunk.isEmpty { break }
-                let done = offset + Int64(chunk.count) >= total
-                let response = try await sendChunk(chunk, offset: offset, done: done)
-                offset += Int64(chunk.count)
-                if done, let saved = response["path"]?.string {
-                    return saved
+            guard let firstChunk = try handle.read(upToCount: chunkSize), !firstChunk.isEmpty else {
+                throw RemoteRPCError.malformed
+            }
+            if chunkCount <= 1 || Int64(firstChunk.count) >= total {
+                let response = try await sendUploadChunk(
+                    uploadID: uploadID, attachment: attachment, offset: 0,
+                    bytes: firstChunk, total: total, done: true, client: client
+                )
+                reportUploadProgress(outboxID: outboxID, name: attachment.name, uploaded: total, total: total, done: true)
+                if let saved = response["path"]?.string { return saved }
+                throw RemoteRPCError.malformed
+            }
+            _ = try await sendUploadChunk(
+                uploadID: uploadID, attachment: attachment, offset: 0,
+                bytes: firstChunk, total: total, done: false, client: client
+            )
+            uploadedBytes += Int64(firstChunk.count)
+            reportUploadProgress(outboxID: outboxID, name: attachment.name, uploaded: uploadedBytes, total: total, done: false)
+
+            var nextOffset = Int64(firstChunk.count)
+            var finalSlice: (offset: Int64, bytes: Data)?
+            try await withThrowingTaskGroup(of: Int64.self) { group in
+                var inFlight = 0
+                while nextOffset < total {
+                    try Task.checkCancellation()
+                    let chunk = try handle.read(upToCount: chunkSize) ?? Data()
+                    if chunk.isEmpty { break }
+                    let currentOffset = nextOffset
+                    nextOffset += Int64(chunk.count)
+                    if nextOffset >= total {
+                        finalSlice = (currentOffset, chunk)
+                        break
+                    }
+                    if inFlight >= 3, let completed = try await group.next() {
+                        inFlight -= 1
+                        uploadedBytes += completed
+                        reportUploadProgress(outboxID: outboxID, name: attachment.name, uploaded: uploadedBytes, total: total, done: false)
+                    }
+                    inFlight += 1
+                    group.addTask { @MainActor in
+                        _ = try await self.sendUploadChunk(
+                            uploadID: uploadID, attachment: attachment, offset: currentOffset,
+                            bytes: chunk, total: total, done: false, client: client
+                        )
+                        return Int64(chunk.count)
+                    }
+                }
+                for try await completed in group {
+                    uploadedBytes += completed
+                    reportUploadProgress(outboxID: outboxID, name: attachment.name, uploaded: uploadedBytes, total: total, done: false)
                 }
             }
+            guard let finalSlice else { throw RemoteRPCError.malformed }
+            let response = try await sendUploadChunk(
+                uploadID: uploadID, attachment: attachment, offset: finalSlice.offset,
+                bytes: finalSlice.bytes, total: total, done: true, client: client
+            )
+            reportUploadProgress(outboxID: outboxID, name: attachment.name, uploaded: total, total: total, done: true)
+            if let saved = response["path"]?.string { return saved }
             throw RemoteRPCError.malformed
         }
 
-        var offset: Int64 = 0
-        while offset < total {
-            try Task.checkCancellation()
-            let start = Int(offset)
-            let end = min(attachment.data.count, start + chunkSize)
-            let chunk = attachment.data.subdata(in: start..<end)
-            let done = Int64(end) >= total
-            let response = try await sendChunk(chunk, offset: offset, done: done)
-            offset = Int64(end)
-            if done, let saved = response["path"]?.string {
-                return saved
+        let firstEnd = min(attachment.data.count, chunkSize)
+        let firstChunk = attachment.data.subdata(in: 0..<firstEnd)
+        if Int64(firstEnd) >= total {
+            let response = try await sendUploadChunk(
+                uploadID: uploadID, attachment: attachment, offset: 0,
+                bytes: firstChunk, total: total, done: true, client: client
+            )
+            reportUploadProgress(outboxID: outboxID, name: attachment.name, uploaded: total, total: total, done: true)
+            if let saved = response["path"]?.string { return saved }
+            throw RemoteRPCError.malformed
+        }
+        _ = try await sendUploadChunk(
+            uploadID: uploadID, attachment: attachment, offset: 0,
+            bytes: firstChunk, total: total, done: false, client: client
+        )
+        uploadedBytes += Int64(firstChunk.count)
+        reportUploadProgress(outboxID: outboxID, name: attachment.name, uploaded: uploadedBytes, total: total, done: false)
+
+        var slices: [(offset: Int64, bytes: Data)] = []
+        var cursor = firstEnd
+        while cursor < attachment.data.count {
+            let end = min(attachment.data.count, cursor + chunkSize)
+            slices.append((Int64(cursor), attachment.data.subdata(in: cursor..<end)))
+            cursor = end
+        }
+        guard let finalSlice = slices.popLast() else { throw RemoteRPCError.malformed }
+        try await withThrowingTaskGroup(of: Int64.self) { group in
+            var inFlight = 0
+            for slice in slices {
+                try Task.checkCancellation()
+                if inFlight >= 3, let completed = try await group.next() {
+                    inFlight -= 1
+                    uploadedBytes += completed
+                    reportUploadProgress(outboxID: outboxID, name: attachment.name, uploaded: uploadedBytes, total: total, done: false)
+                }
+                inFlight += 1
+                group.addTask { @MainActor in
+                    _ = try await self.sendUploadChunk(
+                        uploadID: uploadID, attachment: attachment, offset: slice.offset,
+                        bytes: slice.bytes, total: total, done: false, client: client
+                    )
+                    return Int64(slice.bytes.count)
+                }
+            }
+            for try await completed in group {
+                uploadedBytes += completed
+                reportUploadProgress(outboxID: outboxID, name: attachment.name, uploaded: uploadedBytes, total: total, done: false)
             }
         }
+        let response = try await sendUploadChunk(
+            uploadID: uploadID, attachment: attachment, offset: finalSlice.offset,
+            bytes: finalSlice.bytes, total: total, done: true, client: client
+        )
+        reportUploadProgress(outboxID: outboxID, name: attachment.name, uploaded: total, total: total, done: true)
+        if let saved = response["path"]?.string { return saved }
         throw RemoteRPCError.malformed
     }
 
     private func submit(_ item: OutboxPrompt, retrying: Bool) async {
         guard let client else { return }
+        if !client.ready {
+            if let index = outbox.firstIndex(where: { $0.id == item.id }) {
+                outbox[index].status = .sending
+                outbox[index].retryable = true
+                outbox[index].retryOnReconnect = true
+                outbox[index].detail = "等待连接后自动发送…"
+            }
+            return
+        }
+        client.beginSend()
+        defer { client.endSend() }
         let inlineLimit = client.capabilities.maxAttachmentBytes ?? 256 * 1024
         let uploadLimit: Int64 = Int64(client.capabilities.maxUploadBytes ?? (2 * 1024 * 1024 * 1024))
         var promptText = item.text
         var inlineAttachments: [JSONValue] = []
+        var uploadCompleted = false
 
         do {
             if !item.attachments.isEmpty {
@@ -1487,6 +1708,7 @@ final class RemoteSession {
                     if let index = outbox.firstIndex(where: { $0.id == item.id }) {
                         outbox[index].status = .failed
                         outbox[index].retryable = false
+                        outbox[index].retryOnReconnect = false
                         outbox[index].detail = "附件超过 2GB 上限"
                         self.error = "附件超过 2GB 上限"
                     }
@@ -1513,6 +1735,7 @@ final class RemoteSession {
                     promptText = promptText.isEmpty ? notes : "\(promptText)\n\(notes)"
                 }
             }
+            uploadCompleted = true
             var payload: [String: JSONValue] = [
                 "text": .string(promptText),
                 "delivery": .string(item.queued ? "queue" : "steer"),
@@ -1529,12 +1752,29 @@ final class RemoteSession {
                 outbox.removeAll { $0.id == item.id }
             } else if let index = outbox.firstIndex(where: { $0.id == item.id }) {
                 outbox[index].status = .accepted
+                outbox[index].retryOnReconnect = false
                 outbox[index].detail = nil
                 reconcileAcceptedOutbox(in: timeline.messages)
             }
             error = nil
         } catch {
             guard let index = outbox.firstIndex(where: { $0.id == item.id }) else { return }
+            let transientPreAdmission: Bool
+            if !uploadCompleted {
+                if case RemoteRPCError.disconnected = error { transientPreAdmission = true }
+                else if case RemoteRPCError.timeout = error { transientPreAdmission = true }
+                else if error is URLError { transientPreAdmission = true }
+                else { transientPreAdmission = false }
+            } else {
+                transientPreAdmission = false
+            }
+            if transientPreAdmission {
+                outbox[index].status = .sending
+                outbox[index].retryable = true
+                outbox[index].retryOnReconnect = true
+                outbox[index].detail = "等待重连后继续发送…"
+                return
+            }
             let uncertain: Bool
             let retryable: Bool
             if case RemoteRPCError.rejected(let code) = error {
@@ -1546,6 +1786,7 @@ final class RemoteSession {
             }
             outbox[index].status = uncertain ? .uncertain : .failed
             outbox[index].retryable = retryable
+            outbox[index].retryOnReconnect = false
             outbox[index].detail = userMessage(error)
             self.error = userMessage(error)
         }
