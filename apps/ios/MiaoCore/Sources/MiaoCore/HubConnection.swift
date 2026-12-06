@@ -92,7 +92,7 @@ public actor HubConnection: ClientConnection {
                                     sessionID: sessionID, projectID: projectID,
                                     operationID: operationID?.uuidString.lowercased(), payload: payload)
         let bytes = try JSONEncoder().encode(request)
-        guard bytes.count <= 128 * 1024 else { throw RemoteRPCError.overloaded }
+        guard bytes.count <= 160 * 1024 else { throw RemoteRPCError.overloaded }
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 let timeout = Task {

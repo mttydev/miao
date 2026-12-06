@@ -1172,6 +1172,7 @@ struct OutboxPrompt: Identifiable, Equatable {
     var detail: String?
     var retryable: Bool
     var retryOnReconnect: Bool = false
+    var uploadedPaths: [String] = []
     var baselineUserCount: Int = 0
 }
 
@@ -1537,25 +1538,120 @@ final class RemoteSession {
         )
     }
 
-    private func reportUploadProgress(outboxID: UUID, name: String, uploaded: Int64, total: Int64, done: Bool) {
-        let percent = min(100, Int((Double(uploaded) / Double(total)) * 100))
+    private func reportUploadProgress(outboxID: UUID, name: String, uploaded: Int64, total: Int64, done: Bool, direct: Bool = false) {
+        let percent = total > 0 ? min(100, Int((Double(uploaded) / Double(total)) * 100)) : 0
         if let idx = outbox.firstIndex(where: { $0.id == outboxID }) {
-            outbox[idx].detail = done ? nil : "正在上传 \(name) (\(percent)%)…"
+            let prefix = direct ? "局域网高速上传" : "正在上传"
+            outbox[idx].detail = done ? nil : "\(prefix) \(name) (\(percent)%)…"
+        }
+    }
+
+    private func probeReachableLANURL(_ rawURLs: [String]) async -> URL? {
+        let candidates: [(upload: URL, health: URL)] = rawURLs.compactMap { raw in
+            guard let upload = URL(string: raw),
+                  var components = URLComponents(url: upload, resolvingAgainstBaseURL: false)
+            else { return nil }
+            components.path = "/health"
+            components.query = nil
+            guard let health = components.url else { return nil }
+            return (upload, health)
+        }
+        guard !candidates.isEmpty else { return nil }
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 0.8
+        config.timeoutIntervalForResource = 1.0
+        config.waitsForConnectivity = false
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        return await withTaskGroup(of: URL?.self) { group in
+            for pair in candidates {
+                group.addTask {
+                    var req = URLRequest(url: pair.health)
+                    req.timeoutInterval = 0.8
+                    guard let (_, response) = try? await session.data(for: req),
+                          let http = response as? HTTPURLResponse,
+                          http.statusCode == 200
+                    else { return nil }
+                    return pair.upload
+                }
+            }
+            for await result in group {
+                if let url = result {
+                    group.cancelAll()
+                    return url
+                }
+            }
+            return nil
         }
     }
 
     private func uploadChunked(_ attachment: ComposerAttachment, client: HostClient, outboxID: UUID) async throws -> String {
         let uploadID = "up_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-        // HubConnection enforces a 128 KB JSON request frame limit; 64 KB raw
-        // encodes to ~87 KB base64 so every chunk stays well below the cap.
-        let chunkSize = 64 * 1024
         let total = attachment.byteSize
         guard total > 0 else { throw RemoteRPCError.malformed }
+
+        // Negotiate direct LAN streaming upload + optimal chunk size with the host.
+        // Older hosts that do not recognize `mode: "init"` fall through cleanly.
+        var negotiatedChunkSize = 64 * 1024
+        if let initResult = try? await client.request(
+            .sessionUpload,
+            sessionID: summary.id,
+            operationID: UUID(),
+            payload: .object([
+                "mode": .string("init"),
+                "uploadID": .string(uploadID),
+                "name": .string(attachment.name),
+                "mimeType": .string(attachment.mimeType),
+                "totalBytes": .number(Double(total)),
+            ])
+        ) {
+            if let advertised = initResult["maxChunkBytes"]?.number {
+                let bounded = Int(advertised)
+                if bounded >= 16 * 1024 {
+                    negotiatedChunkSize = min(bounded, 110 * 1024)
+                }
+            }
+            if let rawURLs = initResult["directURLs"]?.array?.compactMap(\.string),
+               !rawURLs.isEmpty,
+               let token = initResult["token"]?.string, !token.isEmpty,
+               let lanURL = await probeReachableLANURL(rawURLs) {
+                let attachmentName = attachment.name
+                do {
+                    let saved = try await BackgroundUploadManager.shared.upload(
+                        attachment: attachment,
+                        uploadID: uploadID,
+                        to: lanURL,
+                        token: token,
+                        onProgress: { [weak self] sent, expected in
+                            Task { @MainActor [weak self] in
+                                self?.reportUploadProgress(
+                                    outboxID: outboxID,
+                                    name: attachmentName,
+                                    uploaded: sent,
+                                    total: expected > 0 ? expected : total,
+                                    done: false,
+                                    direct: true
+                                )
+                            }
+                        }
+                    )
+                    reportUploadProgress(outboxID: outboxID, name: attachment.name, uploaded: total, total: total, done: true, direct: true)
+                    return saved
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    // Fall back to the encrypted WebSocket pipeline if LAN transfer fails.
+                }
+            }
+        }
+
+        // HubConnection enforces a 160 KB JSON request cap and the relay caps frames at 256 KB;
+        // 110 KB raw -> ~147 KB base64 JSON -> ~201 KB sealed frame, pipelined 4 at a time.
+        let chunkSize = negotiatedChunkSize
         var uploadedBytes: Int64 = 0
 
         // Send chunk 0 first so the host creates/truncates the destination file,
-        // pipeline up to 3 middle chunks concurrently (3 * 87 KB < 512 KB peer queue cap),
-        // then send the final chunk with `done: true` after all earlier chunks land.
+        // pipeline up to 4 middle chunks concurrently, then send the final chunk with `done: true`.
         let chunkCount = Int((total + Int64(chunkSize) - 1) / Int64(chunkSize))
         if let fileURL = attachment.fileURL {
             let scoped = fileURL.startAccessingSecurityScopedResource()
@@ -1595,7 +1691,7 @@ final class RemoteSession {
                         finalSlice = (currentOffset, chunk)
                         break
                     }
-                    if inFlight >= 3, let completed = try await group.next() {
+                    if inFlight >= 4, let completed = try await group.next() {
                         inFlight -= 1
                         uploadedBytes += completed
                         reportUploadProgress(outboxID: outboxID, name: attachment.name, uploaded: uploadedBytes, total: total, done: false)
@@ -1654,7 +1750,7 @@ final class RemoteSession {
             var inFlight = 0
             for slice in slices {
                 try Task.checkCancellation()
-                if inFlight >= 3, let completed = try await group.next() {
+                if inFlight >= 4, let completed = try await group.next() {
                     inFlight -= 1
                     uploadedBytes += completed
                     reportUploadProgress(outboxID: outboxID, name: attachment.name, uploaded: uploadedBytes, total: total, done: false)
@@ -1702,38 +1798,56 @@ final class RemoteSession {
         var uploadCompleted = false
 
         do {
+            let currentUploaded = outbox.first(where: { $0.id == item.id })?.uploadedPaths ?? item.uploadedPaths
             if !item.attachments.isEmpty {
-                let totalBytes = item.attachments.reduce(Int64(0)) { $0 + $1.byteSize }
-                guard totalBytes <= uploadLimit else {
-                    if let index = outbox.firstIndex(where: { $0.id == item.id }) {
-                        outbox[index].status = .failed
-                        outbox[index].retryable = false
-                        outbox[index].retryOnReconnect = false
-                        outbox[index].detail = "附件超过 2GB 上限"
-                        self.error = "附件超过 2GB 上限"
-                    }
-                    return
-                }
-                let canSendInline = item.attachments.allSatisfy { $0.fileURL == nil && $0.mimeType.hasPrefix("image/") }
-                    && item.attachments.reduce(0) { $0 + $1.data.base64EncodedString().utf8.count } <= min(inlineLimit, 80 * 1024)
-                if canSendInline {
-                    inlineAttachments = item.attachments.map { attachment in
-                        .object([
-                            "type": .string("image"),
-                            "name": .string(attachment.name),
-                            "mimeType": .string(attachment.mimeType),
-                            "data": .string(attachment.data.base64EncodedString()),
-                        ])
-                    }
-                } else {
-                    var savedPaths: [String] = []
-                    for attachment in item.attachments {
-                        let path = try await uploadChunked(attachment, client: client, outboxID: item.id)
-                        savedPaths.append(path)
-                    }
-                    let notes = savedPaths.map { "[附件已保存到电脑: \($0)]" }.joined(separator: "\n")
+                if !currentUploaded.isEmpty {
+                    let notes = currentUploaded.map { "[附件已保存到电脑: \($0)]" }.joined(separator: "\n")
                     promptText = promptText.isEmpty ? notes : "\(promptText)\n\(notes)"
+                } else {
+                    let totalBytes = item.attachments.reduce(Int64(0)) { $0 + $1.byteSize }
+                    guard totalBytes <= uploadLimit else {
+                        if let index = outbox.firstIndex(where: { $0.id == item.id }) {
+                            outbox[index].status = .failed
+                            outbox[index].retryable = false
+                            outbox[index].retryOnReconnect = false
+                            outbox[index].detail = "附件超过 2GB 上限"
+                            self.error = "附件超过 2GB 上限"
+                        }
+                        return
+                    }
+                    let canSendInline = item.attachments.allSatisfy { $0.fileURL == nil && $0.mimeType.hasPrefix("image/") }
+                        && item.attachments.reduce(0) { $0 + $1.data.base64EncodedString().utf8.count } <= min(inlineLimit, 80 * 1024)
+                    if canSendInline {
+                        inlineAttachments = item.attachments.map { attachment in
+                            .object([
+                                "type": .string("image"),
+                                "name": .string(attachment.name),
+                                "mimeType": .string(attachment.mimeType),
+                                "data": .string(attachment.data.base64EncodedString()),
+                            ])
+                        }
+                    } else {
+                        var savedPaths: [String] = []
+                        for attachment in item.attachments {
+                            let path = try await uploadChunked(attachment, client: client, outboxID: item.id)
+                            savedPaths.append(path)
+                        }
+                        if let index = outbox.firstIndex(where: { $0.id == item.id }) {
+                            outbox[index].uploadedPaths = savedPaths
+                        }
+                        let notes = savedPaths.map { "[附件已保存到电脑: \($0)]" }.joined(separator: "\n")
+                        promptText = promptText.isEmpty ? notes : "\(promptText)\n\(notes)"
+                    }
                 }
+            }
+            if !client.ready {
+                if let index = outbox.firstIndex(where: { $0.id == item.id }) {
+                    outbox[index].status = .sending
+                    outbox[index].retryable = true
+                    outbox[index].retryOnReconnect = true
+                    outbox[index].detail = "文件已上传，等待重连发送…"
+                }
+                return
             }
             uploadCompleted = true
             var payload: [String: JSONValue] = [
@@ -1845,5 +1959,146 @@ private final class OAuthPresentationAnchor: NSObject, ASWebAuthenticationPresen
     func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         return scenes.flatMap { $0.windows }.first { $0.isKeyWindow } ?? ASPresentationAnchor()
+    }
+}
+
+/// System-managed `URLSessionConfiguration.background` uploader used for direct
+/// LAN transfers so large videos keep uploading via `nsurlsessiond` even after
+/// the app is backgrounded or the screen is locked.
+final class BackgroundUploadManager: NSObject, URLSessionTaskDelegate, URLSessionDataDelegate, @unchecked Sendable {
+    static let shared = BackgroundUploadManager()
+    static let sessionIdentifier = "dev.miao.remote.bg-upload"
+
+    private struct Entry {
+        let continuation: CheckedContinuation<String, Error>
+        let stagedURL: URL
+        let onProgress: @Sendable (Int64, Int64) -> Void
+    }
+
+    private let lock = NSLock()
+    private var entries: [Int: Entry] = [:]
+    private var buffers: [Int: Data] = [:]
+    @MainActor private var completionHandlers: [String: () -> Void] = [:]
+    private lazy var session: URLSession = {
+        let config = URLSessionConfiguration.background(withIdentifier: Self.sessionIdentifier)
+        config.isDiscretionary = false
+        config.sessionSendsLaunchEvents = true
+        config.waitsForConnectivity = true
+        config.timeoutIntervalForRequest = 60
+        config.timeoutIntervalForResource = 3600
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 1
+        return URLSession(configuration: config, delegate: self, delegateQueue: queue)
+    }()
+
+    @MainActor
+    func handleBackgroundEvents(identifier: String, completionHandler: @escaping () -> Void) {
+        guard identifier == Self.sessionIdentifier else {
+            completionHandler()
+            return
+        }
+        completionHandlers[identifier] = completionHandler
+        _ = session
+    }
+
+    @MainActor
+    private func finishBackgroundEvents(identifier: String) {
+        guard let handler = completionHandlers.removeValue(forKey: identifier) else { return }
+        handler()
+    }
+
+    func upload(
+        attachment: ComposerAttachment,
+        uploadID: String,
+        to url: URL,
+        token: String,
+        onProgress: @escaping @Sendable (Int64, Int64) -> Void
+    ) async throws -> String {
+        let stagedURL = try await Self.stageFile(attachment: attachment, uploadID: uploadID)
+        var request = URLRequest(url: url)
+        request.httpMethod = "PUT"
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        let task = session.uploadTask(with: request, fromFile: stagedURL)
+        let taskID = task.taskIdentifier
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                lock.lock()
+                entries[taskID] = Entry(continuation: continuation, stagedURL: stagedURL, onProgress: onProgress)
+                buffers[taskID] = Data()
+                lock.unlock()
+                task.resume()
+            }
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    private static func stageFile(attachment: ComposerAttachment, uploadID: String) async throws -> URL {
+        try await Task.detached(priority: .userInitiated) {
+            let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            let dir = caches.appendingPathComponent("PendingUploads", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let dest = dir.appendingPathComponent("\(uploadID)-\(UUID().uuidString).bin")
+            if FileManager.default.fileExists(atPath: dest.path) {
+                try? FileManager.default.removeItem(at: dest)
+            }
+            if let sourceURL = attachment.fileURL {
+                let scoped = sourceURL.startAccessingSecurityScopedResource()
+                defer { if scoped { sourceURL.stopAccessingSecurityScopedResource() } }
+                try FileManager.default.copyItem(at: sourceURL, to: dest)
+            } else {
+                try attachment.data.write(to: dest, options: .atomic)
+            }
+            return dest
+        }.value
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didSendBodyData bytesSent: Int64,
+        totalBytesSent: Int64,
+        totalBytesExpectedToSend: Int64
+    ) {
+        lock.lock()
+        let callback = entries[task.taskIdentifier]?.onProgress
+        lock.unlock()
+        callback?(totalBytesSent, totalBytesExpectedToSend)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        lock.lock()
+        buffers[dataTask.taskIdentifier, default: Data()].append(data)
+        lock.unlock()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        let entry = entries.removeValue(forKey: task.taskIdentifier)
+        let body = buffers.removeValue(forKey: task.taskIdentifier) ?? Data()
+        lock.unlock()
+        guard let entry else { return }
+        try? FileManager.default.removeItem(at: entry.stagedURL)
+        if let error {
+            entry.continuation.resume(throwing: error)
+            return
+        }
+        guard let http = task.response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              let path = json["path"] as? String, !path.isEmpty
+        else {
+            entry.continuation.resume(throwing: RemoteRPCError.malformed)
+            return
+        }
+        entry.continuation.resume(returning: path)
+    }
+
+    func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
+        guard let identifier = session.configuration.identifier else { return }
+        Task { @MainActor in
+            self.finishBackgroundEvents(identifier: identifier)
+        }
     }
 }

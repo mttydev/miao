@@ -54,4 +54,7 @@ final class MiaoApplicationDelegate: NSObject, UIApplicationDelegate, UNUserNoti
     func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
         AppNotifications.shared.failed()
     }
+    func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String, completionHandler: @escaping () -> Void) {
+        BackgroundUploadManager.shared.handleBackgroundEvents(identifier: identifier, completionHandler: completionHandler)
+    }
 }
