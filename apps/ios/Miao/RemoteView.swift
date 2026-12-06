@@ -977,7 +977,14 @@ struct SessionView: View {
             }
             .coordinateSpace(name: "session")
             .scrollDismissesKeyboard(.interactively)
+            .onTapGesture { composing = false }
             .refreshable { await session.refresh() }
+            .onChange(of: composing) { _, active in
+                if active {
+                    followsLatest = true
+                    pin(proxy)
+                }
+            }
             .onChange(of: session.revision) { _, _ in pin(proxy) }
             .onChange(of: session.outbox.count) { _, _ in
                 followsLatest = true
@@ -1046,12 +1053,6 @@ struct SessionView: View {
             ToolbarItem(placement: .topBarTrailing) {
                 Button { composing = false; menuPresented = true } label: { Image(systemName: "ellipsis.circle") }.accessibilityLabel("会话菜单")
                     .accessibilityIdentifier("sessionMenu").accessibilityValue(client.connectionDescription).disabled(!client.ready)
-            }
-        }
-        .toolbar {
-            ToolbarItemGroup(placement: .keyboard) {
-                Spacer()
-                Button("完成") { composing = false }.accessibilityIdentifier("dismissKeyboard")
             }
         }
         .sheet(isPresented: $menuPresented, onDismiss: {
@@ -1255,14 +1256,16 @@ struct SessionView: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                VStack(spacing: 8) {
+                VStack(spacing: 10) {
                     TextField("给 miao 的消息", text: Binding(get: { session.draft }, set: { session.edit($0) }), axis: .vertical)
                         .focused($composing)
-                        .lineLimit(2...8)
+                        .lineLimit(1...6)
+                        .font(.body)
                         .textFieldStyle(.plain)
                         .disabled(speech.active)
+                        .padding(.horizontal, 2)
                         .accessibilityIdentifier("messageDraft")
-                    HStack(spacing: 12) {
+                    HStack(spacing: 8) {
                         if client.capabilities.supportsAttachments, !speech.active {
                             Menu {
                                 Button { photosPresented = true } label: {
@@ -1273,17 +1276,12 @@ struct SessionView: View {
                                 }
                             } label: {
                                 Image(systemName: "plus")
-                                    .font(.system(size: 17, weight: .medium))
-                                    .frame(width: 30, height: 30)
+                                    .font(.system(size: 19, weight: .medium))
+                                    .foregroundStyle(.primary)
+                                    .frame(width: 32, height: 32)
                             }
                             .accessibilityLabel("添加附件")
                             .accessibilityIdentifier("attachImage")
-                        }
-                        if client.record.grant.permissions.contains(.sessionSelection) {
-                            Button { selectionPresented = true } label: {
-                                Image(systemName: "cpu")
-                            }
-                            .accessibilityLabel("切换 Agent 或模型")
                         }
                         if !client.capabilities.commands.isEmpty, !speech.active {
                             Menu {
@@ -1297,31 +1295,82 @@ struct SessionView: View {
                                 }
                             } label: {
                                 Image(systemName: "slash.circle")
+                                    .font(.system(size: 18))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 32, height: 32)
                             }
                             .accessibilityLabel("插入命令")
                         }
-                        Spacer()
+                        Spacer(minLength: 4)
                         if running {
-                            Toggle("排队", isOn: $queue).toggleStyle(.button).font(.caption)
+                            Toggle("排队", isOn: $queue)
+                                .toggleStyle(.button)
+                                .controlSize(.mini)
+                                .font(.caption.weight(.medium))
                                 .accessibilityIdentifier("queueInput")
                         }
+                        if client.record.grant.permissions.contains(.sessionSelection), !speech.active {
+                            Button { selectionPresented = true } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "cpu")
+                                        .font(.caption)
+                                    Text("模型")
+                                        .font(.footnote.weight(.medium))
+                                }
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 5)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("切换 Agent 或模型")
+                        }
                         if !speech.active {
-                            if session.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, attachments.isEmpty {
-                                SpeechMicButton(speech: speech, identifier: "remoteDictate", action: startDictation)
-                            } else {
+                            SpeechMicButton(speech: speech, identifier: "remoteDictate", action: startDictation)
+                            let hasPayload = !session.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
+                            if hasPayload {
                                 sendButton(session: session, client: client, running: running)
+                            } else if let executionID {
+                                Button {
+                                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                                    Task {
+                                        _ = await session.command(.sessionInterrupt, kind: .interrupt,
+                                            payload: .object(["executionID": .string(executionID)]))
+                                    }
+                                } label: {
+                                    Image(systemName: "stop.fill")
+                                        .font(.system(size: 13, weight: .bold))
+                                        .foregroundStyle(Color(uiColor: .systemBackground))
+                                        .frame(width: 34, height: 34)
+                                        .background(Color.primary, in: Circle())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(!client.ready || client.sending(session.summary.id))
+                                .accessibilityLabel("停止执行")
+                            } else {
+                                Button(action: startDictation) {
+                                    Image(systemName: "waveform")
+                                        .font(.system(size: 15, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                        .frame(width: 34, height: 34)
+                                        .background(Color.accentColor, in: Circle())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(speech.requesting)
+                                .accessibilityLabel("语音对话输入")
                             }
                         }
                     }
                 }
-                .padding(10)
+                .padding(.horizontal, 14)
+                .padding(.top, 12)
+                .padding(.bottom, 10)
                 .background(drawerSurface, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 24, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.06))
+                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
                 )
             } else { Text("此设备拥有只读会话权限").font(.footnote).foregroundStyle(.secondary) }
-        }.padding(.horizontal, 12).padding(.vertical, 8)
+        }.padding(.horizontal, 12).padding(.top, 4).padding(.bottom, 6)
             .animation(.snappy(duration: 0.22), value: speech.active)
             .onChange(of: pickedPhotos) { _, items in
                 guard !items.isEmpty else { return }
@@ -1336,6 +1385,9 @@ struct SessionView: View {
     }
 
     @ViewBuilder private func sendButton(session: RemoteSession, client: HostClient, running: Bool) -> some View {
+        let disabled = !client.ready || client.sending(session.summary.id)
+            || (session.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.isEmpty)
+            || session.draft.utf16.count > (client.capabilities.maxPromptCharacters ?? 65_536)
         Button {
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
             speech.stop()
@@ -1354,11 +1406,14 @@ struct SessionView: View {
                 }
             }
         } label: {
-            Image(systemName: "arrow.up.circle.fill").font(.title2)
+            Image(systemName: "arrow.up")
+                .font(.system(size: 16, weight: .bold))
+                .foregroundStyle(.white)
+                .frame(width: 34, height: 34)
+                .background(disabled ? Color.secondary.opacity(0.35) : Color.accentColor, in: Circle())
         }
-        .disabled(!client.ready || client.sending(session.summary.id)
-            || (session.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.isEmpty)
-            || session.draft.utf16.count > (client.capabilities.maxPromptCharacters ?? 65_536))
+        .buttonStyle(.plain)
+        .disabled(disabled)
         .keyboardShortcut(.return, modifiers: .command)
         .accessibilityIdentifier("sendMessage")
         .accessibilityLabel("发送")

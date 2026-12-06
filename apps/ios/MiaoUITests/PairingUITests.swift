@@ -265,8 +265,7 @@ final class PairingUITests: XCTestCase {
         app.activate()
         XCTAssertEqual(draft.value as? String, "retained phone draft")
         if app.keyboards.count > 0 {
-            XCTAssertTrue(app.buttons["dismissKeyboard"].waitForExistence(timeout: 10))
-            app.buttons["dismissKeyboard"].tap()
+            app.scrollViews.firstMatch.tap()
         }
         let menu = app.buttons["sessionMenu"]
         XCTAssertTrue(menu.waitForExistence(timeout: 15))
@@ -375,7 +374,7 @@ final class PairingUITests: XCTestCase {
         let cleared = NSPredicate(format: "value != %@", "retained phone draft")
         expectation(for: cleared, evaluatedWith: draft)
         waitForExpectations(timeout: 15)
-        if app.keyboards.count > 0 { app.buttons["dismissKeyboard"].tap() }
+        if app.keyboards.count > 0 { app.scrollViews.firstMatch.tap() }
         stage("live")
         app.swipeUp()
         XCTAssertTrue(app.staticTexts["Native live partial"].waitForExistence(timeout: 30))

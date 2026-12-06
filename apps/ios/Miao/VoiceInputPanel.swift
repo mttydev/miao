@@ -156,8 +156,9 @@ struct SpeechMicButton: View {
             Button { speech.selectLocale("en-US") } label: { Text("English") }
         } label: {
             Image(systemName: "mic")
-                .font(.title3)
-                .foregroundStyle(Color.accentColor)
+                .font(.system(size: 18, weight: .regular))
+                .foregroundStyle(.primary)
+                .frame(width: 32, height: 32)
         } primaryAction: {
             action()
         }

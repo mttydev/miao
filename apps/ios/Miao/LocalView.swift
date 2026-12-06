@@ -628,49 +628,97 @@ struct LocalView: View {
                     .padding(.horizontal, 12)
                 }
             }
-            HStack(alignment: .bottom, spacing: 8) {
-                PhotosPicker(selection: $picked, maxSelectionCount: 4, matching: .images) {
-                    Image(systemName: "plus")
-                        .font(.system(size: 17, weight: .medium))
-                        .frame(width: 30, height: 30)
-                }
-                .accessibilityIdentifier("localAttach")
-                .accessibilityLabel("添加图片")
-
+            VStack(spacing: 10) {
                 TextField("说点什么…", text: $draft, axis: .vertical)
-                    .lineLimit(1...5)
+                    .lineLimit(1...6)
+                    .font(.body)
                     .textFieldStyle(.plain)
                     .focused($focused)
                     .disabled(!agent.ready || speech.active)
+                    .padding(.horizontal, 2)
                     .accessibilityIdentifier("localInput")
 
-                if agent.busy {
-                    Button { tap(); agent.stop() } label: {
-                        Image(systemName: "stop.circle.fill").font(.title2)
+                HStack(spacing: 8) {
+                    PhotosPicker(selection: $picked, maxSelectionCount: 4, matching: .images) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 19, weight: .medium))
+                            .foregroundStyle(.primary)
+                            .frame(width: 32, height: 32)
                     }
-                    .accessibilityIdentifier("localStop")
-                    .accessibilityLabel("停止生成")
-                } else if !speech.active,
-                          draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                          attachments.isEmpty {
-                    SpeechMicButton(speech: speech, identifier: "localDictate", action: startDictation)
-                } else if !speech.active {
-                    Button { send() } label: {
-                        Image(systemName: "arrow.up.circle.fill").font(.title2)
+                    .accessibilityIdentifier("localAttach")
+                    .accessibilityLabel("添加图片")
+
+                    Spacer(minLength: 4)
+
+                    if !agent.provider.model.isEmpty, !speech.active {
+                        Button { configuring = true } label: {
+                            Text(agent.provider.model)
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .frame(maxWidth: 130, alignment: .trailing)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 5)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("切换本地模型")
                     }
-                    .disabled(!agent.ready)
-                    .accessibilityIdentifier("localSend")
-                    .accessibilityLabel("发送")
+
+                    if !speech.active {
+                        SpeechMicButton(speech: speech, identifier: "localDictate", action: startDictation)
+                    }
+
+                    if agent.busy {
+                        Button { tap(); agent.stop() } label: {
+                            Image(systemName: "stop.fill")
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundStyle(Color(uiColor: .systemBackground))
+                                .frame(width: 34, height: 34)
+                                .background(Color.primary, in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("localStop")
+                        .accessibilityLabel("停止生成")
+                    } else if !speech.active {
+                        let hasPayload = !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
+                        if hasPayload {
+                            Button { send() } label: {
+                                Image(systemName: "arrow.up")
+                                    .font(.system(size: 16, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 34, height: 34)
+                                    .background(agent.ready ? tint : Color.secondary.opacity(0.35), in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(!agent.ready)
+                            .accessibilityIdentifier("localSend")
+                            .accessibilityLabel("发送")
+                        } else {
+                            Button(action: startDictation) {
+                                Image(systemName: "waveform")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 34, height: 34)
+                                    .background(tint, in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(speech.requesting)
+                            .accessibilityLabel("语音对话输入")
+                        }
+                    }
                 }
             }
-            .padding(8)
+            .padding(.horizontal, 14)
+            .padding(.top, 12)
+            .padding(.bottom, 10)
             .background(drawerSurface, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 24, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.06))
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
             )
         }
-        .padding(.horizontal, 12).padding(.vertical, 8)
+        .padding(.horizontal, 12).padding(.top, 4).padding(.bottom, 6)
         .animation(.snappy(duration: 0.22), value: speech.active)
         .onChange(of: picked) { _, items in
             Task {
