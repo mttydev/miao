@@ -352,6 +352,22 @@ export function methods(engine: Engine, options: Options = {}) {
       guard(false, async () => ({ data: [] })),
     "provider.list": (_request: ControlAgent.Request, _context: ControlAgent.Context) =>
       guard(false, async () => ({ data: [] })),
+    "selection.list": (request: ControlAgent.Request, _context: ControlAgent.Context) =>
+      guard(false, async () => {
+        if (options.mtty && MttyBridge.isSessionID(request.sessionID)) {
+          return { agents: [], models: [] }
+        }
+        const entries = parseModelCatalog(await engine.command("model_catalog").catch(() => []))
+        return {
+          agents: [{ id: "build" }, { id: "plan" }],
+          models: entries.slice(0, 4096).map(({ id, providerID, name, variants }) => ({
+            id,
+            providerID,
+            name,
+            variants,
+          })),
+        }
+      }),
     "operation.get": (request: ControlAgent.Request, _context: ControlAgent.Context) =>
       guard(false, async () => {
         const payload = record(request.payload) ?? {}
@@ -754,6 +770,48 @@ export function methods(engine: Engine, options: Options = {}) {
         await engine.request("remove", { session_id: request.sessionID })
         return { status: "completed" }
       }),
+    "session.switchAgent": (request: ControlAgent.Request, _context: ControlAgent.Context) =>
+      guard(true, async () => {
+        if (options.mtty && MttyBridge.isSessionID(request.sessionID)) {
+          throw new ControlAgent.RequestError("invalid_request")
+        }
+        const payload = record(request.payload) ?? {}
+        const agent = text(payload.agent)?.trim()
+        if (!agent) throw new ControlAgent.RequestError("invalid_request")
+        if (agent === "build" || agent === "plan") {
+          await engine.request("mode", { session_id: request.sessionID, mode: agent })
+        } else {
+          await engine.request("select_agent", { session_id: request.sessionID, agent: { name: agent } })
+        }
+        return { status: "completed" }
+      }),
+    "session.switchModel": (request: ControlAgent.Request, _context: ControlAgent.Context) =>
+      guard(true, async () => {
+        if (options.mtty && MttyBridge.isSessionID(request.sessionID)) {
+          throw new ControlAgent.RequestError("invalid_request")
+        }
+        const payload = record(request.payload) ?? {}
+        const modelPayload = record(payload.model)
+        const id = text(modelPayload?.id)?.trim()
+        const providerID = text(modelPayload?.providerID)?.trim()
+        const variant = text(modelPayload?.variant)?.trim()
+        if (!id) throw new ControlAgent.RequestError("invalid_request")
+        const entries = parseModelCatalog(await engine.command("model_catalog"))
+        const matched =
+          entries.find((entry) => entry.id === id && (!providerID || entry.providerID === providerID)) ??
+          entries.find((entry) => entry.model === id && (!providerID || entry.providerID === providerID))
+        if (!matched) throw new ControlAgent.RequestError("not_found")
+        await engine.request("select_model", {
+          session_id: request.sessionID,
+          binding: {
+            protocol: matched.protocol,
+            model: matched.model,
+            ...(matched.routeID ? { route_id: matched.routeID } : {}),
+            ...(variant ? { variant } : {}),
+          },
+        })
+        return { status: "completed" }
+      }),
     "session.interrupt": (request: ControlAgent.Request, _context: ControlAgent.Context) =>
       guard(true, async () => {
         if (options.mtty && MttyBridge.isSessionID(request.sessionID)) {
@@ -919,6 +977,44 @@ function text(value: unknown) {
 
 function catalog(value: unknown): Row[] {
   return Array.isArray(value) ? value.filter(isRow) : []
+}
+
+function parseModelCatalog(value: unknown) {
+  const rows = catalog(value)
+  const seen = new Set<string>()
+  const out: Array<{
+    id: string
+    providerID: string
+    name: string
+    variants: Array<{ id: string }>
+    protocol: string
+    model: string
+    routeID?: string
+  }> = []
+  for (const row of rows) {
+    const protocol = text(row.protocol)?.trim()
+    const model = text(row.model)?.trim()
+    if (!protocol || !model) continue
+    const routeID = text(row.route_id)?.trim() || undefined
+    const modelKey = text(row.model_key)?.trim()
+    const providerID =
+      (modelKey && modelKey.includes("/") ? modelKey.slice(0, modelKey.indexOf("/")) : undefined) ??
+      (routeID && routeID.includes("/") ? routeID.slice(0, routeID.indexOf("/")) : undefined) ??
+      protocol
+    const id = routeID ?? model
+    if (seen.has(id)) continue
+    seen.add(id)
+    const account = text(row.account)?.trim()
+    const name = account && account !== "default" ? `${model} (${account})` : model
+    const variants = Array.isArray(row.variants)
+      ? row.variants
+          .filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+          .slice(0, 256)
+          .map((entry) => ({ id: entry.trim() }))
+      : []
+    out.push({ id, providerID, name, variants, protocol, model, routeID })
+  }
+  return out
 }
 
 function isRow(value: unknown): value is Row {
