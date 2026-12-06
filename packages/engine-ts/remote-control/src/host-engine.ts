@@ -213,8 +213,12 @@ export function methods(engine: Engine, options: Options = {}) {
         const title = text(payload.title)?.trim() || "新会话"
         await engine.request("rename", { session_id: id, title })
         const now = Date.now()
+        const alreadyCreated = createdSessions.has(id)
         createdSessions.set(id, { projectID, createdAt: now })
         options.onSessionCreated?.(id, projectID)
+        if (!alreadyCreated) {
+          void options.mtty?.openSession?.(id, projectID).catch(() => {})
+        }
         return {
           status: "completed",
           data: {
@@ -846,15 +850,17 @@ function lanUploadURLs(port: number, uploadID: string): string[] {
 }
 
 function matchMiaoSessionID(pane: MttyBridge.Pane, rows: readonly Row[]): string | undefined {
+  if (pane.miaoSessionID && rows.some((row) => String(row.session_id) === pane.miaoSessionID)) {
+    return pane.miaoSessionID
+  }
   const raw = (pane.rawTitle ?? "").trim()
   if (!raw) return undefined
   const prefix = raw.replace(/[….]+$/, "").trim()
-  if (prefix.length < 6) return undefined
   let best: { id: string; updated: number } | undefined
   for (const row of rows) {
     const title = text(row.title)?.trim()
     if (!title) continue
-    if (title === raw || title.startsWith(prefix)) {
+    if ((raw.length >= 2 && title === raw) || (prefix.length >= 6 && title.startsWith(prefix))) {
       const updated = number(row.updated_at_ms) ?? 0
       if (!best || updated > best.updated) {
         best = { id: String(row.session_id), updated }

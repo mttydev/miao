@@ -20,6 +20,7 @@ export type Pane = {
   readonly paneID: string
   readonly title: string
   readonly rawTitle?: string
+  readonly miaoSessionID?: string
 }
 
 export type Screen = {
@@ -49,6 +50,7 @@ export type Client = {
   readonly readTranscript?: (pane: Pane) => Promise<TranscriptSnapshot | undefined>
   readonly sendPrompt: (paneID: string, text: string) => Promise<void>
   readonly interrupt: (paneID: string) => Promise<void>
+  readonly openSession?: (sessionID: string, cwd: string) => Promise<void>
 }
 
 export function isSessionID(sessionID: string | undefined): sessionID is string {
@@ -438,10 +440,30 @@ export function make(options: { cli?: string; scrollbackDir?: string; agyRoot?: 
     if (!cli) return []
     const now = Date.now()
     if (paneCache && now - paneCache.at < PANE_LIST_TTL_MS) return paneCache.panes
-    const output = await runCli(cli, ["pane", "list"], 1500)
+    const [output, sessionsOutput] = await Promise.all([
+      runCli(cli, ["pane", "list"], 1500),
+      runCli(cli, ["agent", "sessions"], 1500),
+    ])
     if (!output) return paneCache?.panes ?? []
     const parsed = parseJson(output)
     const list = parsed && Array.isArray(parsed.panes) ? parsed.panes : []
+    const miaoByPane = new Map<string, string>()
+    const parsedSessions = sessionsOutput ? parseJson(sessionsOutput) : undefined
+    const agentSessions =
+      parsedSessions && Array.isArray(parsedSessions.sessions) ? parsedSessions.sessions : []
+    for (const entry of agentSessions) {
+      if (typeof entry !== "object" || entry === null) continue
+      const row = entry as Record<string, unknown>
+      if (
+        row.agent === "miao" &&
+        typeof row.pane_id === "string" &&
+        row.pane_id.length > 0 &&
+        typeof row.session_id === "string" &&
+        row.session_id.length > 0
+      ) {
+        miaoByPane.set(row.pane_id, row.session_id)
+      }
+    }
     const panes = list
       .filter((entry): entry is Record<string, unknown> => typeof entry === "object" && entry !== null)
       .filter((entry) => entry.kind === "terminal" && typeof entry.id === "string" && entry.id.length > 0)
@@ -449,7 +471,14 @@ export function make(options: { cli?: string; scrollbackDir?: string; agyRoot?: 
         const paneID = String(entry.id)
         const rawTitle = typeof entry.title === "string" ? entry.title : ""
         const title = formatPaneTitle(rawTitle, paneID)
-        return { sessionID: `${PREFIX}${paneID}`, paneID, title, rawTitle }
+        const miaoSessionID = miaoByPane.get(paneID)
+        return {
+          sessionID: `${PREFIX}${paneID}`,
+          paneID,
+          title,
+          rawTitle,
+          ...(miaoSessionID ? { miaoSessionID } : {}),
+        }
       })
     const matched = await Promise.all(
       panes.map(async (pane) => {
@@ -483,6 +512,14 @@ export function make(options: { cli?: string; scrollbackDir?: string; agyRoot?: 
       if (!cli) throw new Error("mtty-cli unavailable")
       const sent = await runCli(cli, ["pane", "send", "--pane", paneID, "--data", "\x03"], 3000)
       if (sent === undefined) throw new Error("mtty-cli pane interrupt failed")
+    },
+    openSession: async (sessionID: string, cwd: string) => {
+      if (!cli || !/^[A-Za-z0-9_.-]+$/.test(sessionID)) return
+      const stateArgs = ["state", "miao", "--pane", `remote_${sessionID}`, "--state", "idle", "--session", sessionID]
+      if (cwd.trim()) stateArgs.push("--cwd", cwd.trim())
+      await runCli(cli, stateArgs, 2000)
+      await runCli(cli, ["agent", "resume", "--session", sessionID], 2000)
+      paneCache = undefined
     },
   }
 }

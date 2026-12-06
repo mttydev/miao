@@ -368,11 +368,15 @@ describe("ControlHostEngine session reads", () => {
   test("creates a new miao session via session.create and omits creatable directories for virtual mtty project", async () => {
     const created: Array<{ id: string; projectID: string }> = []
     const renamed: Array<{ session_id: string; title: string }> = []
+    const opened: Array<{ id: string; cwd: string }> = []
     const mtty: MttyBridge.Client = {
       listPanes: async () => [{ sessionID: "mtty:pane50", paneID: "pane50", title: "[终端] agy" }],
       readScreen: async () => ({ text: "", truncated: false }),
       sendPrompt: async () => {},
       interrupt: async () => {},
+      openSession: async (id, cwd) => {
+        opened.push({ id, cwd })
+      },
     }
     const { engine } = fixture({
       session_catalog: () => rows,
@@ -399,6 +403,14 @@ describe("ControlHostEngine session reads", () => {
     expect(res.data.active).toBe(true)
     expect(renamed).toHaveLength(1)
     expect(created).toEqual([{ id: res.data.id, projectID: "/repo/alpha" }])
+    expect(opened).toEqual([{ id: res.data.id, cwd: "/repo/alpha" }])
+
+    // Exact retry must not spawn a duplicate terminal tab.
+    await methods["session.create"]!(
+      request({ directoryID: "/repo/alpha" }, { method: "session.create", projectID: "/repo/alpha" }),
+      context,
+    )
+    expect(opened).toHaveLength(1)
   })
 
   test("initializes a one-time direct LAN HTTP upload ticket and streams binary bytes to disk", async () => {
