@@ -817,8 +817,11 @@ final class HostClient {
     private let registry: HostRegistry?
     private var observer: Task<Void, Never>?
     private var sceneIDs = Set<UUID>()
+    private var deferredBackgroundScenes = Set<UUID>()
     private var closed = false
     private var writes = 0
+    private var activeSends = 0
+    private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     private var coordinator: ConnectionCoordinator!
     var ready: Bool { state == .ready && !record.expired && !closed }
     var connectionDescription: String {
@@ -951,13 +954,61 @@ final class HostClient {
         }
     }
 
+    func beginSend() {
+        activeSends += 1
+        guard backgroundTaskID == .invalid else { return }
+        backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "miao.remote.send") { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.expireBackgroundSend()
+            }
+        }
+    }
+
+    func endSend() {
+        activeSends = max(0, activeSends - 1)
+        guard activeSends == 0 else { return }
+        flushDeferredBackgroundScenes()
+        endBackgroundTaskIfNeeded()
+    }
+
+    private func expireBackgroundSend() {
+        flushDeferredBackgroundScenes()
+        endBackgroundTaskIfNeeded()
+    }
+
+    private func flushDeferredBackgroundScenes() {
+        guard !deferredBackgroundScenes.isEmpty else { return }
+        let pending = deferredBackgroundScenes
+        deferredBackgroundScenes.removeAll()
+        guard !closed else { return }
+        for id in pending {
+            Task { await coordinator.scene(id, phase: .background) }
+        }
+    }
+
+    private func endBackgroundTaskIfNeeded() {
+        guard backgroundTaskID != .invalid else { return }
+        let id = backgroundTaskID
+        backgroundTaskID = .invalid
+        UIApplication.shared.endBackgroundTask(id)
+    }
+
     func scene(_ id: UUID, phase: ScenePhase) async {
         guard !closed else { return }
         sceneIDs.insert(id)
+        if phase == .background, activeSends > 0 {
+            deferredBackgroundScenes.insert(id)
+            return
+        }
+        deferredBackgroundScenes.remove(id)
         await coordinator.scene(id, phase: phase == .active ? .active : phase == .inactive ? .inactive : .background)
     }
 
-    func removeScene(_ id: UUID) async { sceneIDs.remove(id); await coordinator.removeScene(id) }
+    func removeScene(_ id: UUID) async {
+        sceneIDs.remove(id)
+        deferredBackgroundScenes.remove(id)
+        await coordinator.removeScene(id)
+    }
 
     func authorizationRestored() async {
         guard !closed else { return }
@@ -966,6 +1017,8 @@ final class HostClient {
 
     func close() async {
         closed = true; observer?.cancel()
+        deferredBackgroundScenes.removeAll()
+        endBackgroundTaskIfNeeded()
         for id in sceneIDs { await coordinator.removeScene(id) }
         await connection?.close()
         for session in sessions.values { await session.drain() }
@@ -1083,6 +1136,7 @@ struct OutboxPrompt: Identifiable, Equatable {
     var status: Status
     var detail: String?
     var retryable: Bool
+    var retryOnReconnect: Bool = false
     var baselineUserCount: Int = 0
 }
 
@@ -1230,7 +1284,24 @@ final class RemoteSession {
     }
 
     func resume() {
-        guard viewers > 0, poll == nil, let client, client.ready else { return }
+        guard let client, client.ready else { return }
+        let pendingRetries = outbox.filter { $0.retryOnReconnect }
+        if !pendingRetries.isEmpty {
+            for item in pendingRetries {
+                if let index = outbox.firstIndex(where: { $0.id == item.id }) {
+                    outbox[index].retryOnReconnect = false
+                    outbox[index].status = .sending
+                    outbox[index].detail = "正在继续发送…"
+                }
+            }
+            Task { [weak self] in
+                guard let self else { return }
+                for item in pendingRetries {
+                    await self.submit(item, retrying: false)
+                }
+            }
+        }
+        guard viewers > 0, poll == nil else { return }
         error = nil
         epoch += 1; let generation = epoch
         let revision = draftRevision
@@ -1475,10 +1546,22 @@ final class RemoteSession {
 
     private func submit(_ item: OutboxPrompt, retrying: Bool) async {
         guard let client else { return }
+        if !client.ready {
+            if let index = outbox.firstIndex(where: { $0.id == item.id }) {
+                outbox[index].status = .sending
+                outbox[index].retryable = true
+                outbox[index].retryOnReconnect = true
+                outbox[index].detail = "等待连接后自动发送…"
+            }
+            return
+        }
+        client.beginSend()
+        defer { client.endSend() }
         let inlineLimit = client.capabilities.maxAttachmentBytes ?? 256 * 1024
         let uploadLimit: Int64 = Int64(client.capabilities.maxUploadBytes ?? (2 * 1024 * 1024 * 1024))
         var promptText = item.text
         var inlineAttachments: [JSONValue] = []
+        var uploadCompleted = false
 
         do {
             if !item.attachments.isEmpty {
@@ -1487,6 +1570,7 @@ final class RemoteSession {
                     if let index = outbox.firstIndex(where: { $0.id == item.id }) {
                         outbox[index].status = .failed
                         outbox[index].retryable = false
+                        outbox[index].retryOnReconnect = false
                         outbox[index].detail = "附件超过 2GB 上限"
                         self.error = "附件超过 2GB 上限"
                     }
@@ -1513,6 +1597,7 @@ final class RemoteSession {
                     promptText = promptText.isEmpty ? notes : "\(promptText)\n\(notes)"
                 }
             }
+            uploadCompleted = true
             var payload: [String: JSONValue] = [
                 "text": .string(promptText),
                 "delivery": .string(item.queued ? "queue" : "steer"),
@@ -1529,12 +1614,29 @@ final class RemoteSession {
                 outbox.removeAll { $0.id == item.id }
             } else if let index = outbox.firstIndex(where: { $0.id == item.id }) {
                 outbox[index].status = .accepted
+                outbox[index].retryOnReconnect = false
                 outbox[index].detail = nil
                 reconcileAcceptedOutbox(in: timeline.messages)
             }
             error = nil
         } catch {
             guard let index = outbox.firstIndex(where: { $0.id == item.id }) else { return }
+            let transientPreAdmission: Bool
+            if !uploadCompleted {
+                if case RemoteRPCError.disconnected = error { transientPreAdmission = true }
+                else if case RemoteRPCError.timeout = error { transientPreAdmission = true }
+                else if error is URLError { transientPreAdmission = true }
+                else { transientPreAdmission = false }
+            } else {
+                transientPreAdmission = false
+            }
+            if transientPreAdmission {
+                outbox[index].status = .sending
+                outbox[index].retryable = true
+                outbox[index].retryOnReconnect = true
+                outbox[index].detail = "等待重连后继续发送…"
+                return
+            }
             let uncertain: Bool
             let retryable: Bool
             if case RemoteRPCError.rejected(let code) = error {
@@ -1546,6 +1648,7 @@ final class RemoteSession {
             }
             outbox[index].status = uncertain ? .uncertain : .failed
             outbox[index].retryable = retryable
+            outbox[index].retryOnReconnect = false
             outbox[index].detail = userMessage(error)
             self.error = userMessage(error)
         }

@@ -103,6 +103,7 @@ final class LocalAgent {
     /// never escape the app's own storage.
     let workspace: URL
     private var task: Task<Void, Never>?
+    private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
 
     init() {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -377,14 +378,36 @@ final class LocalAgent {
         }
     }
 
+    private func beginBackgroundRun() {
+        guard backgroundTaskID == .invalid else { return }
+        backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "miao.local.turn") { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.endBackgroundRun()
+            }
+        }
+    }
+
+    private func endBackgroundRun() {
+        guard backgroundTaskID != .invalid else { return }
+        let id = backgroundTaskID
+        backgroundTaskID = .invalid
+        UIApplication.shared.endBackgroundTask(id)
+    }
+
     private func run() async {
+        beginBackgroundRun()
+        defer { endBackgroundRun() }
         // The loop is bounded so a model that keeps asking for tools cannot spin forever.
-        for _ in 0..<8 {
+        for _ in 0..<12 {
             if Task.isCancelled { return }
             do {
                 let reply = try await complete()
-                if let call = reply.tool { try await perform(call) }
-                else {
+                if !reply.tools.isEmpty {
+                    for call in reply.tools {
+                        if Task.isCancelled { return }
+                        try await perform(call)
+                    }
+                } else {
                     // Streaming already grew the bubble; only a quiet reply needs one.
                     if !reply.streamed { messages.append(LocalMessage(role: .assistant, text: reply.text)) }
                     persist()
@@ -400,11 +423,11 @@ final class LocalAgent {
     }
 
     private struct ToolCall { let id: String; let name: String; let arguments: String }
-    private struct Reply { let text: String; let tool: ToolCall?; let streamed: Bool }
+    private struct Reply { let text: String; let tools: [ToolCall]; let streamed: Bool }
 
     /// Streams the provider response so text appears as it arrives, and folds
-    /// tool-call deltas back into one call. `stream: true` is the only change to
-    /// the request body; the wire format stays OpenAI's chat completions.
+    /// indexed tool-call deltas back into ordered calls. `stream: true` is the
+    /// only change to the request body; the wire format stays OpenAI's chat completions.
     private func complete() async throws -> Reply {
         var request = URLRequest(url: try endpoint())
         request.httpMethod = "POST"
@@ -425,9 +448,7 @@ final class LocalAgent {
         }
 
         var text = ""
-        var callID: String?
-        var callName: String?
-        var callArguments = ""
+        var builders: [Int: (id: String?, name: String, arguments: String)] = [:]
         var streamed = false
 
         for try await line in bytes.lines {
@@ -445,27 +466,42 @@ final class LocalAgent {
                 if streamed { messages[messages.count - 1].text = text }
                 else { messages.append(LocalMessage(role: .assistant, text: text)); streamed = true }
             }
-            if let calls = delta["tool_calls"] as? [[String: Any]], let call = calls.first {
-                if let id = call["id"] as? String { callID = id }
-                if let function = call["function"] as? [String: Any] {
-                    if let name = function["name"] as? String { callName = name }
-                    if let arguments = function["arguments"] as? String { callArguments += arguments }
+            if let calls = delta["tool_calls"] as? [[String: Any]] {
+                for call in calls {
+                    let index = call["index"] as? Int ?? 0
+                    var entry = builders[index] ?? (id: nil, name: "", arguments: "")
+                    if let id = call["id"] as? String, !id.isEmpty { entry.id = id }
+                    if let function = call["function"] as? [String: Any] {
+                        if let name = function["name"] as? String, !name.isEmpty {
+                            if entry.name.isEmpty { entry.name = name }
+                            else if name != entry.name { entry.name += name }
+                        }
+                        if let arguments = function["arguments"] as? String { entry.arguments += arguments }
+                    }
+                    builders[index] = entry
                 }
             }
             if Task.isCancelled { break }
         }
 
-        if let name = callName, text.isEmpty, streamed {
+        let tools: [ToolCall] = builders.keys.sorted().compactMap { index in
+            guard let entry = builders[index], !entry.name.isEmpty else { return nil }
+            let trimmedArgs = entry.arguments.trimmingCharacters(in: .whitespacesAndNewlines)
+            return ToolCall(
+                id: entry.id ?? UUID().uuidString,
+                name: entry.name,
+                arguments: trimmedArgs.isEmpty ? "{}" : trimmedArgs
+            )
+        }
+        if !tools.isEmpty, text.isEmpty, streamed {
             // A turn that only calls a tool must not leave an empty bubble behind.
             messages.removeLast()
             streamed = false
         }
-        if let name = callName {
-            return Reply(text: text, tool: ToolCall(id: callID ?? UUID().uuidString, name: name,
-                                                    arguments: callArguments.isEmpty ? "{}" : callArguments),
-                         streamed: streamed)
+        if !tools.isEmpty {
+            return Reply(text: text, tools: tools, streamed: streamed)
         }
-        return Reply(text: text.isEmpty ? "（模型没有返回内容）" : text, tool: nil, streamed: streamed)
+        return Reply(text: text.isEmpty ? "（模型没有返回内容）" : text, tools: [], streamed: streamed)
     }
 
     /// Phone photos are far larger than a model needs; shrink once, then keep
@@ -487,12 +523,18 @@ final class LocalAgent {
     }
 
     private func wireMessages() -> [[String: Any]] {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "yyyy-MM-dd HH:mm (EEEE)"
+        let now = "\(formatter.string(from: Date())) [\(TimeZone.current.identifier)]"
         var wire: [[String: Any]] = [[
             "role": "system",
             "content": """
-            You are miao running inside the user's phone. You can read, list and write files in your \
-            workspace and fetch a URL. Paths are relative to the workspace. Be concise. When you change \
-            a file, say which file you changed.
+            You are miao running inside the user's phone. Current local time: \(now). \
+            You can search the internet with web_search for news and real-time information, fetch a \
+            specific webpage with fetch_url, and read, list and write files in your workspace. \
+            Paths are relative to the workspace. Be concise. When you change a file, say which file \
+            you changed.
             """,
         ]]
         for message in messages {
@@ -519,10 +561,11 @@ final class LocalAgent {
     // MARK: tools
 
     private static let tools: [[String: Any]] = [
+        tool("web_search", "Search the web for up-to-date news, facts, and real-time information. Returns titles, URLs, and snippets.", ["query": "string"]),
+        tool("fetch_url", "Fetch an HTTP(S) URL and return its readable text content", ["url": "string"]),
         tool("list_files", "List files under a workspace directory", ["path": "string"]),
         tool("read_file", "Read a UTF-8 text file from the workspace", ["path": "string"]),
         tool("write_file", "Write a UTF-8 text file in the workspace", ["path": "string", "content": "string"]),
-        tool("fetch_url", "Fetch an HTTP(S) URL and return its text", ["url": "string"]),
     ]
 
     /// Built-in tools plus whatever the configured MCP server advertises.
@@ -568,7 +611,15 @@ final class LocalAgent {
 
     private func perform(_ call: ToolCall) async throws {
         let arguments = (try? JSONSerialization.jsonObject(with: Data(call.arguments.utf8))) as? [String: Any] ?? [:]
-        messages.append(LocalMessage(role: .tool, text: "调用 \(call.name)", toolName: call.name))
+        let summary: String
+        if call.name == "web_search", let query = arguments["query"] as? String, !query.isEmpty {
+            summary = "调用 web_search：\(query)"
+        } else if call.name == "fetch_url", let url = arguments["url"] as? String, !url.isEmpty {
+            summary = "调用 fetch_url：\(url)"
+        } else {
+            summary = "调用 \(call.name)"
+        }
+        messages.append(LocalMessage(role: .tool, text: summary, toolName: call.name))
         persist()
         let result: String
         do {
@@ -582,6 +633,7 @@ final class LocalAgent {
                 result = try await callMCP(call)
             } else {
                 switch call.name {
+                case "web_search": result = try await webSearch(arguments["query"] as? String ?? "")
                 case "list_files": result = try list(arguments["path"] as? String ?? ".")
                 case "read_file": result = try read(arguments["path"] as? String ?? "")
                 case "write_file": result = try write(arguments["path"] as? String ?? "",
@@ -626,14 +678,167 @@ final class LocalAgent {
         return "已写入 \(url.lastPathComponent)（\(content.utf8.count) 字节）"
     }
 
-    private func fetch(_ value: String) async throws -> String {
-        guard let url = URL(string: value), let scheme = url.scheme?.lowercased(),
-              scheme == "https" || scheme == "http" else { throw LocalAgentError.badEndpoint }
+    private static let browserUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+
+    private static func browserRequest(url: URL) -> URLRequest {
         var request = URLRequest(url: url)
         request.timeoutInterval = 30
-        let (data, response) = try await URLSession.shared.data(for: request)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        return "HTTP \(status)\n\(String(decoding: data.prefix(20_000), as: UTF8.self))"
+        request.setValue(browserUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue("zh-CN,zh;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
+        return request
+    }
+
+    private static func parseHTTPURL(_ raw: String) throws -> URL {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if (cleaned.hasPrefix("<") && cleaned.hasSuffix(">"))
+            || (cleaned.hasPrefix("\"") && cleaned.hasSuffix("\""))
+            || (cleaned.hasPrefix("'") && cleaned.hasSuffix("'")) {
+            cleaned = String(cleaned.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !cleaned.isEmpty else { throw LocalAgentError.badEndpoint }
+        if !cleaned.contains("://"), cleaned.contains(".") {
+            cleaned = "https://\(cleaned)"
+        }
+        let parsed = URL(string: cleaned) ?? URL(string: cleaned, encodingInvalidCharacters: true)
+        guard let url = parsed,
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "https" || scheme == "http"),
+              let host = url.host, !host.isEmpty
+        else { throw LocalAgentError.badEndpoint }
+        return url
+    }
+
+    private static func encodeQuery(_ value: String) -> String {
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "&+=?#")
+        return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+    }
+
+    private static func decodeText(_ data: Data) -> String {
+        if let utf8 = String(data: data, encoding: .utf8) { return utf8 }
+        var converted: NSString?
+        _ = NSString.stringEncoding(for: data, encodingOptions: nil, convertedString: &converted, usedLossyConversion: nil)
+        if let converted { return converted as String }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private static func stripHTML(_ html: String) -> String {
+        var text = html
+        let blockPatterns = [
+            "<script[\\s\\S]*?</script>",
+            "<style[\\s\\S]*?</style>",
+            "<noscript[\\s\\S]*?</noscript>",
+            "<svg[\\s\\S]*?</svg>",
+            "<!--[\\s\\S]*?-->",
+        ]
+        for pattern in blockPatterns {
+            if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
+                let range = NSRange(text.startIndex..<text.endIndex, in: text)
+                text = regex.stringByReplacingMatches(in: text, range: range, withTemplate: " ")
+            }
+        }
+        if let brRegex = try? NSRegularExpression(pattern: "<(?:br|/p|/div|/li|/h[1-6]|/tr)[^>]*>", options: [.caseInsensitive]) {
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            text = brRegex.stringByReplacingMatches(in: text, range: range, withTemplate: "\n")
+        }
+        if let tagRegex = try? NSRegularExpression(pattern: "<[^>]+>", options: []) {
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            text = tagRegex.stringByReplacingMatches(in: text, range: range, withTemplate: " ")
+        }
+        text = decodeHTMLEntities(text)
+        let lines = text
+            .components(separatedBy: .newlines)
+            .map { $0.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression).trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        return lines.joined(separator: "\n")
+    }
+
+    private static func decodeHTMLEntities(_ value: String) -> String {
+        value
+            .replacingOccurrences(of: "&nbsp;", with: " ")
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&#x27;", with: "'")
+            .replacingOccurrences(of: "&ldquo;", with: "“")
+            .replacingOccurrences(of: "&rdquo;", with: "”")
+    }
+
+    private static func extractBingResults(from html: String) -> [String] {
+        guard let itemRegex = try? NSRegularExpression(pattern: "<li class=\"b_algo\"[\\s\\S]*?</li>", options: [.caseInsensitive]),
+              let hrefRegex = try? NSRegularExpression(pattern: "href=\"(https?://[^\"]+)\"", options: [.caseInsensitive])
+        else { return [] }
+        let fullRange = NSRange(html.startIndex..<html.endIndex, in: html)
+        let matches = itemRegex.matches(in: html, range: fullRange)
+        var results: [String] = []
+        for match in matches.prefix(8) {
+            guard let blockRange = Range(match.range, in: html) else { continue }
+            let block = String(html[blockRange])
+            let blockNSRange = NSRange(block.startIndex..<block.endIndex, in: block)
+            let link: String?
+            if let hrefMatch = hrefRegex.firstMatch(in: block, range: blockNSRange),
+               let urlRange = Range(hrefMatch.range(at: 1), in: block) {
+                link = decodeHTMLEntities(String(block[urlRange]))
+            } else {
+                link = nil
+            }
+            let summary = stripHTML(block)
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !summary.isEmpty else { continue }
+            let entry = link.map { "\(summary)\nURL: \($0)" } ?? summary
+            results.append("\(results.count + 1). \(entry)")
+        }
+        return results
+    }
+
+    private func webSearch(_ rawQuery: String) async throws -> String {
+        let query = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { throw LocalAgentError.badEndpoint }
+        let encoded = Self.encodeQuery(query)
+        let endpoints = [
+            "https://cn.bing.com/search?q=\(encoded)&setlang=zh-Hans&mkt=zh-CN",
+            "https://www.bing.com/search?q=\(encoded)&setlang=zh-Hans",
+            "https://html.duckduckgo.com/html/?q=\(encoded)",
+        ]
+        var lastError: Error?
+        for endpoint in endpoints {
+            guard let url = URL(string: endpoint) else { continue }
+            do {
+                let (data, response) = try await URLSession.shared.data(for: Self.browserRequest(url: url))
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                guard (200..<300).contains(status), !data.isEmpty else { continue }
+                let html = Self.decodeText(data.prefix(350_000))
+                let structured = Self.extractBingResults(from: html)
+                if !structured.isEmpty {
+                    return "搜索结果（\(query)）：\n\n" + structured.joined(separator: "\n\n")
+                }
+                let plain = Self.stripHTML(html)
+                if !plain.isEmpty {
+                    return "搜索结果（\(query)）：\n\n\(String(plain.prefix(12_000)))"
+                }
+            } catch {
+                lastError = error
+            }
+        }
+        if let lastError { throw lastError }
+        return "未找到与「\(query)」相关的搜索结果"
+    }
+
+    private func fetch(_ value: String) async throws -> String {
+        let url = try Self.parseHTTPURL(value)
+        let (data, response) = try await URLSession.shared.data(for: Self.browserRequest(url: url))
+        let http = response as? HTTPURLResponse
+        let status = http?.statusCode ?? 0
+        let contentType = http?.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
+        let raw = Self.decodeText(data.prefix(300_000))
+        let looksHTML = contentType.contains("html")
+            || raw.prefix(256).lowercased().contains("<html")
+            || raw.prefix(256).lowercased().contains("<!doctype")
+        let body = looksHTML ? Self.stripHTML(raw) : raw
+        return "HTTP \(status)\n\(String(body.prefix(20_000)))"
     }
 
     private func message(_ error: Error) -> String {
