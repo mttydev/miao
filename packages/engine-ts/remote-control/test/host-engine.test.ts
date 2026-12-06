@@ -252,6 +252,132 @@ describe("ControlHostEngine session reads", () => {
     expect(pending.execution.type).toBe("running")
   })
 
+  test("detects idle/interrupted/exited terminal screens and clears canceled agy transcript activity", () => {
+    expect(
+      MttyBridge.isTerminalIdle("⡿ Running command...\n>\n────────────\nesc to cancel"),
+    ).toBe(false)
+    expect(
+      MttyBridge.isTerminalIdle(
+        "> 你改改 我自己上传\n⎿  Interrupted · What should Antigravity CLI do instead?\n────────────\n? for shortcuts",
+      ),
+    ).toBe(true)
+    expect(MttyBridge.isTerminalIdle("C:\\workspace\\github\\miao>")).toBe(true)
+    expect(MttyBridge.isTerminalIdle("")).toBe(false)
+
+    const canceled = MttyBridge.parseAgyTranscript(
+      [
+        JSON.stringify({
+          step_index: 20,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          created_at: "2026-12-06T12:00:00Z",
+          content: "<USER_REQUEST>\n停一下\n</USER_REQUEST>",
+        }),
+        JSON.stringify({
+          step_index: 21,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          status: "CANCELED",
+          created_at: "2026-12-06T12:00:01Z",
+        }),
+      ].join("\n"),
+    )
+    expect(canceled.turns).toHaveLength(1)
+    expect(canceled.activity).toBeUndefined()
+  })
+
+  test("interrupting a mtty transcript pane immediately clears running state, closes live activity, and ignores duplicate taps", async () => {
+    let interruptCalls = 0
+    let transcript: MttyBridge.TranscriptSnapshot = {
+      id: "conv-stop",
+      title: "Anvil",
+      turns: [{ step: 1678, role: "user", text: "你改改 我自己上传", timestamp: 1_700_000_000_000 }],
+      activity: "正在思考分析…",
+      activityStep: 1678,
+    }
+    const mtty: MttyBridge.Client = {
+      listPanes: async () => [{ sessionID: "mtty:pane61", paneID: "pane61", title: "[终端] Anvil" }],
+      readScreen: async () => ({ text: "", truncated: false }),
+      readTranscript: async () => transcript,
+      sendPrompt: async () => {
+        transcript = {
+          ...transcript,
+          turns: [
+            ...transcript.turns,
+            { step: 1679, role: "user", text: "继续", timestamp: 1_700_000_005_000 },
+          ],
+          activity: "正在思考分析…",
+          activityStep: 1679,
+        }
+      },
+      interrupt: async () => {
+        interruptCalls += 1
+      },
+    }
+    const { engine } = fixture({ session_catalog: () => rows })
+    const methods = ControlHostEngine.methods(engine, { mtty, runtimeID: "runtime-test-0001" })
+
+    const first = (await methods["session.events"]!(
+      request({ after: 0, limit: 100 }, { method: "session.events", sessionID: "mtty:pane61" }),
+      context,
+    )) as { cursor: number; live?: { messageID: string } }
+    expect(first.live?.messageID).toBe("agy_live_1678")
+
+    const beforePending = (await methods["session.pending"]!(
+      request({}, { method: "session.pending", sessionID: "mtty:pane61" }),
+      context,
+    )) as { execution: { type: string } }
+    expect(beforePending.execution.type).toBe("running")
+
+    // First interrupt sends once and clears execution state immediately.
+    await methods["session.interrupt"]!(
+      request({ executionID: "mtty:pane61" }, { method: "session.interrupt", sessionID: "mtty:pane61" }),
+      context,
+    )
+    expect(interruptCalls).toBe(1)
+
+    // Rapid second interrupt is ignored so it cannot double-signal and exit the CLI session.
+    await methods["session.interrupt"]!(
+      request({ executionID: "mtty:pane61" }, { method: "session.interrupt", sessionID: "mtty:pane61" }),
+      context,
+    )
+    expect(interruptCalls).toBe(1)
+
+    const afterPending = (await methods["session.pending"]!(
+      request({}, { method: "session.pending", sessionID: "mtty:pane61" }),
+      context,
+    )) as { execution: { type: string } }
+    expect(afterPending.execution.type).toBe("idle")
+
+    // Follow-up events close the in-progress live assistant step even if the transcript file did not change.
+    const closed = (await methods["session.events"]!(
+      request({ after: first.cursor, limit: 100, waitMs: 50 }, { method: "session.events", sessionID: "mtty:pane61" }),
+      context,
+    )) as { data: Array<{ type: string; data: Record<string, unknown> }>; live?: unknown }
+    expect(closed.live).toBeUndefined()
+    expect(closed.data.map((event) => event.type)).toEqual([
+      "session.next.reasoning.ended",
+      "session.next.step.ended",
+    ])
+    expect(closed.data[1]?.data).toMatchObject({ assistantMessageID: "agy_live_1678", finish: "cancelled" })
+
+    // A new prompt clears the interrupt guard so the new turn can run and be interrupted normally.
+    await methods["session.prompt"]!(
+      request({ text: "继续" }, { method: "session.prompt", sessionID: "mtty:pane61" }),
+      context,
+    )
+    const resumed = (await methods["session.events"]!(
+      request({ after: 0, limit: 100 }, { method: "session.events", sessionID: "mtty:pane61" }),
+      context,
+    )) as { live?: { messageID: string } }
+    expect(resumed.live?.messageID).toBe("agy_live_1679")
+    await methods["session.interrupt"]!(
+      request({ executionID: "mtty:pane61" }, { method: "session.interrupt", sessionID: "mtty:pane61" }),
+      context,
+    )
+    expect(interruptCalls).toBe(2)
+  })
+
   test("promotes a miao session hosted inside a mtty tab to active and omits the duplicate terminal pane", async () => {
     const mtty: MttyBridge.Client = {
       listPanes: async () => [

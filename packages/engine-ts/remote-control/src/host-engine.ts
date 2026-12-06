@@ -53,8 +53,22 @@ const OPEN_UPLOAD_IDLE_MS = 60_000
 
 type Row = Record<string, unknown>
 
+const MTTY_INTERRUPT_COOLDOWN_MS = 3_000
+
+type MttyPaneState = {
+  revision: number
+  text: string
+  activity: string
+  activityStep?: number
+  liveStep?: number
+  endedLiveSteps: number[]
+  interruptedStep?: number
+  interruptedAt?: number
+  updatedAt: number
+}
+
 export function methods(engine: Engine, options: Options = {}) {
-  const mttyState = new Map<string, { revision: number; text: string; activity: string; updatedAt: number }>()
+  const mttyState = new Map<string, MttyPaneState>()
   const createdSessions = new Map<string, { projectID: string; createdAt: number }>()
   const mttyEpoch = options.runtimeID ?? "mtty-terminal"
   const host = ControlHost.methods({
@@ -65,7 +79,17 @@ export function methods(engine: Engine, options: Options = {}) {
       guard(true, async () => {
         const inputID = ControlHost.inputID(request.operationID!)
         if (options.mtty && MttyBridge.isSessionID(request.sessionID)) {
-          await options.mtty.sendPrompt(MttyBridge.paneIDFromSession(request.sessionID), admission.text)
+          const paneID = MttyBridge.paneIDFromSession(request.sessionID)
+          await options.mtty.sendPrompt(paneID, admission.text)
+          const prev = mttyState.get(paneID)
+          if (prev) {
+            mttyState.set(paneID, {
+              ...prev,
+              interruptedStep: undefined,
+              interruptedAt: undefined,
+              updatedAt: Date.now(),
+            })
+          }
           return {
             status: "accepted",
             messageID: inputID,
@@ -571,17 +595,88 @@ export function methods(engine: Engine, options: Options = {}) {
                 )
               }
               let live: Record<string, unknown> | undefined
-              const activityText = snapshot.activity ?? ""
               const prev = mttyState.get(paneID)
-              const changed = !prev || prev.activity !== activityText || prev.text !== String(events.length)
-              const next = changed
-                ? { revision: (prev?.revision ?? 0) + 1, text: String(events.length), activity: activityText, updatedAt: Date.now() }
+              const normalizedSnapshotStep =
+                snapshot.activityStep !== undefined ? Math.max(1, snapshot.activityStep) : undefined
+              const suppressed =
+                prev?.interruptedStep !== undefined &&
+                normalizedSnapshotStep !== undefined &&
+                normalizedSnapshotStep === prev.interruptedStep
+              const activityText = suppressed ? "" : (snapshot.activity ?? "")
+              const activeStep = activityText && normalizedSnapshotStep !== undefined ? normalizedSnapshotStep : undefined
+              const endedLiveSteps = prev ? [...prev.endedLiveSteps] : []
+              if (prev?.liveStep !== undefined && prev.liveStep !== activeStep && !endedLiveSteps.includes(prev.liveStep)) {
+                endedLiveSteps.push(prev.liveStep)
+              }
+              const endedKey = endedLiveSteps.join(",")
+              const prevEndedKey = prev ? prev.endedLiveSteps.join(",") : ""
+              const stateKey = `${events.length}:${endedKey}`
+              const changed = !prev || prev.activity !== activityText || prev.text !== stateKey || prevEndedKey !== endedKey
+              const next: MttyPaneState = changed
+                ? {
+                    revision: (prev?.revision ?? 0) + 1,
+                    text: stateKey,
+                    activity: activityText,
+                    activityStep: activeStep,
+                    liveStep: activeStep,
+                    endedLiveSteps,
+                    interruptedStep: activeStep !== undefined ? undefined : prev?.interruptedStep,
+                    interruptedAt: activeStep !== undefined ? undefined : prev?.interruptedAt,
+                    updatedAt: Date.now(),
+                  }
                 : prev
               mttyState.set(paneID, next)
-              if (snapshot.activity && snapshot.activityStep !== undefined) {
-                const liveStep = Math.max(1, snapshot.activityStep)
-                const liveBase = liveStep * 10 + 5
-                const liveMessageID = `agy_live_${liveStep}`
+              for (const endedStep of endedLiveSteps) {
+                const liveBase = endedStep * 10 + 5
+                const liveMessageID = `agy_live_${endedStep}`
+                events.push(
+                  {
+                    type: "session.next.step.started",
+                    durable: { seq: liveBase, aggregateID: request.sessionID!, version: 1 },
+                    data: {
+                      sessionID: request.sessionID!,
+                      assistantMessageID: liveMessageID,
+                      agent: "agy",
+                      model: "antigravity",
+                      timestamp: next.updatedAt,
+                    },
+                  },
+                  {
+                    type: "session.next.reasoning.started",
+                    durable: { seq: liveBase + 1, aggregateID: request.sessionID!, version: 1 },
+                    data: {
+                      sessionID: request.sessionID!,
+                      assistantMessageID: liveMessageID,
+                      reasoningID: "activity",
+                      timestamp: next.updatedAt,
+                    },
+                  },
+                  {
+                    type: "session.next.reasoning.ended",
+                    durable: { seq: liveBase + 2, aggregateID: request.sessionID!, version: 1 },
+                    data: {
+                      sessionID: request.sessionID!,
+                      assistantMessageID: liveMessageID,
+                      reasoningID: "activity",
+                      text: "",
+                      timestamp: next.updatedAt,
+                    },
+                  },
+                  {
+                    type: "session.next.step.ended",
+                    durable: { seq: liveBase + 3, aggregateID: request.sessionID!, version: 1 },
+                    data: {
+                      sessionID: request.sessionID!,
+                      assistantMessageID: liveMessageID,
+                      finish: "cancelled",
+                      timestamp: next.updatedAt,
+                    },
+                  },
+                )
+              }
+              if (activeStep !== undefined) {
+                const liveBase = activeStep * 10 + 5
+                const liveMessageID = `agy_live_${activeStep}`
                 events.push(
                   {
                     type: "session.next.step.started",
@@ -609,9 +704,10 @@ export function methods(engine: Engine, options: Options = {}) {
                   epoch: mttyEpoch,
                   revision: next.revision,
                   messageID: liveMessageID,
-                  parts: [{ id: "activity", kind: "reasoning", text: snapshot.activity, truncated: false }],
+                  parts: [{ id: "activity", kind: "reasoning", text: activityText, truncated: false }],
                 }
               }
+              events.sort((a, b) => a.durable.seq - b.durable.seq)
               return { events, changed, live }
             }
             const first = await buildTranscript()
@@ -638,11 +734,21 @@ export function methods(engine: Engine, options: Options = {}) {
           const readLive = async () => {
             const screen = await options.mtty!.readScreen(paneID)
             const displayText = screen.text || "(等待输出…)"
-            const activityText = screen.activity ?? ""
             const prev = mttyState.get(paneID)
+            const inInterruptCooldown =
+              prev?.interruptedAt !== undefined && Date.now() - prev.interruptedAt < MTTY_INTERRUPT_COOLDOWN_MS
+            const activityText = inInterruptCooldown ? "" : (screen.activity ?? "")
             const changed = !prev || prev.text !== displayText || prev.activity !== activityText
-            const next = changed
-              ? { revision: (prev?.revision ?? 0) + 1, text: displayText, activity: activityText, updatedAt: Date.now() }
+            const next: MttyPaneState = changed
+              ? {
+                  revision: (prev?.revision ?? 0) + 1,
+                  text: displayText,
+                  activity: activityText,
+                  endedLiveSteps: prev?.endedLiveSteps ?? [],
+                  interruptedStep: activityText ? undefined : prev?.interruptedStep,
+                  interruptedAt: activityText ? undefined : prev?.interruptedAt,
+                  updatedAt: Date.now(),
+                }
               : prev
             mttyState.set(paneID, next)
             return {
@@ -815,7 +921,32 @@ export function methods(engine: Engine, options: Options = {}) {
     "session.interrupt": (request: ControlAgent.Request, _context: ControlAgent.Context) =>
       guard(true, async () => {
         if (options.mtty && MttyBridge.isSessionID(request.sessionID)) {
-          await options.mtty.interrupt(MttyBridge.paneIDFromSession(request.sessionID))
+          const paneID = MttyBridge.paneIDFromSession(request.sessionID)
+          const prev = mttyState.get(paneID)
+          const now = Date.now()
+          // Guard against duplicate interrupts (e.g. rapid double-taps or already-idle
+          // panes) so a second signal cannot trigger double-Esc / double-Ctrl+C exit.
+          const recentlyInterrupted = prev?.interruptedAt !== undefined && now - prev.interruptedAt < MTTY_INTERRUPT_COOLDOWN_MS
+          const alreadyStopped = prev?.interruptedAt !== undefined && !prev.activity
+          if (recentlyInterrupted || alreadyStopped) {
+            return { status: "completed" }
+          }
+          await options.mtty.interrupt(paneID)
+          const endedLiveSteps = prev ? [...prev.endedLiveSteps] : []
+          if (prev?.liveStep !== undefined && !endedLiveSteps.includes(prev.liveStep)) {
+            endedLiveSteps.push(prev.liveStep)
+          }
+          mttyState.set(paneID, {
+            revision: (prev?.revision ?? 0) + 1,
+            text: prev?.text ?? "",
+            activity: "",
+            activityStep: undefined,
+            liveStep: undefined,
+            endedLiveSteps,
+            interruptedStep: prev?.activityStep ?? prev?.liveStep,
+            interruptedAt: now,
+            updatedAt: now,
+          })
           return { status: "completed" }
         }
         const payload = record(request.payload) ?? {}
