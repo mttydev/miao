@@ -861,26 +861,29 @@ struct CreateSessionView: View {
     var onCreated: (String) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var creating = false
+    @State private var createError: String?
     var body: some View {
         NavigationStack {
             List {
                 ForEach(Array(client.projects.enumerated()), id: \.offset) { _, project in
-                    if let projectID = project["id"]?.string {
+                    if let projectID = project["id"]?.string,
+                       let directories = project["directories"]?.array, !directories.isEmpty {
                         Section(project["name"]?.string ?? "项目") {
-                            ForEach(Array((project["directories"]?.array ?? []).enumerated()), id: \.offset) { _, directory in
+                            ForEach(Array(directories.enumerated()), id: \.offset) { _, directory in
                                 if let directoryID = directory["id"]?.string {
                                     Button(directory["name"]?.string ?? "目录") {
                                         creating = true
+                                        createError = nil
                                         Task {
                                             do {
                                                 let created = try await client.mutate(.sessionCreate, kind: .sessionCreate,
                                                     target: OperationTarget(hostID: client.record.host.target.hostID,
-                                                        runtimeID: client.record.host.target.runtimeID, projectID: projectID),
+                                                        runtimeID: client.runtimeID, projectID: projectID),
                                                     payload: .object(["directoryID": .string(directoryID)]))
                                                 await client.refreshLists()
                                                 if let id = created["data"]?["id"]?.string { onCreated(id) }
                                                 dismiss()
-                                            } catch { client.error = userMessage(error) }
+                                            } catch { createError = userMessage(error) }
                                             creating = false
                                         }
                                     }.disabled(creating || !client.ready)
@@ -889,7 +892,7 @@ struct CreateSessionView: View {
                         }
                     }
                 }
-                if let error = client.error { Text(error).foregroundStyle(.red) }
+                if let createError { Text(createError).foregroundStyle(.red) }
             }
             .navigationTitle("选择工作目录")
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } } }

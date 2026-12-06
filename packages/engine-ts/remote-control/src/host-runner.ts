@@ -92,11 +92,19 @@ export async function start(options: Options): Promise<Runner> {
       (entry): entry is Record<string, unknown> => typeof entry === "object" && entry !== null,
     )
   }
+  const createdProjects = new Map<string, string>()
   const projectForSession = async (sessionID: string) => {
     if (mtty && MttyBridge.isSessionID(sessionID)) return MttyBridge.PROJECT_ID
+    const known = createdProjects.get(sessionID)
+    if (known) return known
     const rows = await catalogRows()
     const row = rows.find((entry) => entry.session_id === sessionID)
-    return typeof row?.location === "string" ? row.location : undefined
+    if (typeof row?.location === "string" && row.location.length > 0) return row.location
+    if (row) {
+      const firstLoc = rows.find((entry) => typeof entry.location === "string" && entry.location.length > 0)
+      return typeof firstLoc?.location === "string" ? firstLoc.location : "default"
+    }
+    return undefined
   }
   const state = { stopped: false }
   const pairing = ControlPairing.make({
@@ -109,6 +117,10 @@ export async function start(options: Options): Promise<Runner> {
     visible,
     mtty,
     runtimeID: options.runtimeID,
+    onSessionCreated: (sessionID, projectID) => {
+      published.add(sessionID)
+      createdProjects.set(sessionID, projectID)
+    },
   })
   const agent = ControlAgent.connect({
     hubURL: options.hubURL,
@@ -124,14 +136,20 @@ export async function start(options: Options): Promise<Runner> {
     accountScope: async () => {
       if (publishAll) {
         const rows = await catalogRows()
-        const sessionIDs = rows
-          .map((row) => row.session_id)
-          .filter((id): id is string => typeof id === "string" && id.length > 0)
-        const projectSet = new Set(
-          rows
+        const sessionIDs = [
+          ...new Set([
+            ...rows
+              .map((row) => row.session_id)
+              .filter((id): id is string => typeof id === "string" && id.length > 0),
+            ...createdProjects.keys(),
+          ]),
+        ]
+        const projectSet = new Set([
+          ...rows
             .map((row) => row.location)
             .filter((projectID): projectID is string => typeof projectID === "string" && projectID.length > 0),
-        )
+          ...createdProjects.values(),
+        ])
         const projectList = await options.engine.command("project_list").catch(() => undefined)
         if (Array.isArray(projectList)) {
           for (const item of projectList) {

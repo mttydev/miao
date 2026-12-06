@@ -364,6 +364,42 @@ describe("ControlHostEngine session reads", () => {
       await rm(dir, { recursive: true, force: true })
     }
   })
+
+  test("creates a new miao session via session.create and omits creatable directories for virtual mtty project", async () => {
+    const created: Array<{ id: string; projectID: string }> = []
+    const renamed: Array<{ session_id: string; title: string }> = []
+    const mtty: MttyBridge.Client = {
+      listPanes: async () => [{ sessionID: "mtty:pane50", paneID: "pane50", title: "[终端] agy" }],
+      readScreen: async () => ({ text: "", truncated: false }),
+      sendPrompt: async () => {},
+      interrupt: async () => {},
+    }
+    const { engine } = fixture({
+      session_catalog: () => rows,
+      rename: (params) => {
+        renamed.push(params as { session_id: string; title: string })
+        return { accepted: true }
+      },
+    })
+    const methods = ControlHostEngine.methods(engine, {
+      mtty,
+      onSessionCreated: (id, projectID) => created.push({ id, projectID }),
+    })
+    const projects = (await methods["project.list"]!(request({}), context)) as {
+      data: Array<{ id: string; directories: unknown[] }>
+    }
+    expect(projects.data.find((p) => p.id === "mtty")?.directories).toEqual([])
+    const res = (await methods["session.create"]!(
+      request({ directoryID: "/repo/alpha" }, { method: "session.create", projectID: "/repo/alpha" }),
+      context,
+    )) as { status: string; data: { id: string; projectID: string; active: boolean } }
+    expect(res.status).toBe("completed")
+    expect(res.data.id.startsWith("ses_")).toBe(true)
+    expect(res.data.projectID).toBe("/repo/alpha")
+    expect(res.data.active).toBe(true)
+    expect(renamed).toHaveLength(1)
+    expect(created).toEqual([{ id: res.data.id, projectID: "/repo/alpha" }])
+  })
 })
 
 describe("ControlHostEngine events and pending", () => {

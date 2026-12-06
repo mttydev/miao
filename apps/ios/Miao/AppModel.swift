@@ -917,11 +917,15 @@ final class HostClient {
         defer { writes -= 1 }
         // Query uncertain operations with their original IDs and payloads. Never resend them here.
         for operation in try await store.reconciliation() {
-            let result = try await connection.request(.operationGet, sessionID: operation.target.sessionID,
-                projectID: operation.target.projectID, payload: .object(["operationID": .string(operation.id.uuidString.lowercased())]))
-            guard !closed else { throw CancellationError() }
-            if let status = operationStatus(result["status"]?.string) {
-                try await store.resolve(operation.id, status: status, result: JSONEncoder().encode(result))
+            do {
+                let result = try await connection.request(.operationGet, sessionID: operation.target.sessionID,
+                    projectID: operation.target.projectID, payload: .object(["operationID": .string(operation.id.uuidString.lowercased())]))
+                guard !closed else { throw CancellationError() }
+                if let status = operationStatus(result["status"]?.string) {
+                    try await store.resolve(operation.id, status: status, result: JSONEncoder().encode(result))
+                }
+            } catch RemoteRPCError.rejected(let code) where code != "uncertain" {
+                try? await store.resolve(operation.id, status: .rejected)
             }
         }
         operations = try await store.snapshot().operations
@@ -1014,11 +1018,15 @@ final class HostClient {
         defer { writes -= 1 }
         do {
             for operation in try await store.reconciliation() {
-                let result = try await connection.request(.operationGet, sessionID: operation.target.sessionID,
-                    projectID: operation.target.projectID, payload: .object(["operationID": .string(operation.id.uuidString.lowercased())]))
-                guard !closed else { throw CancellationError() }
-                if let status = operationStatus(result["status"]?.string) {
-                    try await store.resolve(operation.id, status: status, result: JSONEncoder().encode(result))
+                do {
+                    let result = try await connection.request(.operationGet, sessionID: operation.target.sessionID,
+                        projectID: operation.target.projectID, payload: .object(["operationID": .string(operation.id.uuidString.lowercased())]))
+                    guard !closed else { throw CancellationError() }
+                    if let status = operationStatus(result["status"]?.string) {
+                        try await store.resolve(operation.id, status: status, result: JSONEncoder().encode(result))
+                    }
+                } catch RemoteRPCError.rejected(let code) where code != "uncertain" {
+                    try? await store.resolve(operation.id, status: .rejected)
                 }
             }
             operations = try await store.snapshot().operations
@@ -1054,6 +1062,9 @@ final class HostClient {
             if status == .rejected || status == .outcomeUnknown { throw RemoteRPCError.rejected(result["code"]?.string ?? "uncertain") }
             return result
         } catch {
+            if case RemoteRPCError.rejected(let code) = error, code != "uncertain" {
+                try? await store.resolve(prepared.id, status: .rejected)
+            }
             operations = (try? await store.snapshot().operations) ?? operations
             throw error
         }
@@ -1397,7 +1408,9 @@ final class RemoteSession {
 
     private func uploadChunked(_ attachment: ComposerAttachment, client: HostClient, outboxID: UUID) async throws -> String {
         let uploadID = "up_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-        let chunkSize = 128 * 1024
+        // HubConnection enforces a 128 KB JSON request frame limit; 64 KB raw
+        // encodes to ~87 KB base64 so every chunk stays well below the cap.
+        let chunkSize = 64 * 1024
         let total = attachment.byteSize
         guard total > 0 else { throw RemoteRPCError.malformed }
 
@@ -1480,7 +1493,7 @@ final class RemoteSession {
                     return
                 }
                 let canSendInline = item.attachments.allSatisfy { $0.fileURL == nil && $0.mimeType.hasPrefix("image/") }
-                    && item.attachments.reduce(0) { $0 + $1.data.base64EncodedString().utf8.count } <= inlineLimit
+                    && item.attachments.reduce(0) { $0 + $1.data.base64EncodedString().utf8.count } <= min(inlineLimit, 80 * 1024)
                 if canSendInline {
                     inlineAttachments = item.attachments.map { attachment in
                         .object([
@@ -1540,6 +1553,8 @@ final class RemoteSession {
 
     func refresh() async {
         guard viewers > 0, client?.ready == true else { return }
+        error = nil
+        client?.error = nil
         let previous = poll
         pause()
         await previous?.value
