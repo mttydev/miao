@@ -2570,7 +2570,9 @@ impl App {
                 self.notice("/recall <tool_use_id> restores an archived tool output")
             }
             Builtin::Lang => self.run_lang(""),
-            Builtin::Goal => self.notice("/goal budget <turns> raises this Session's Goal budget"),
+            Builtin::Goal => self.notice(
+                "/goal <objective> starts an autonomous Goal; /goal budget <turns> raises its budget",
+            ),
             Builtin::TurnTimings => self.open_turn_timings(),
             Builtin::Tag => match self.session.as_ref() {
                 Some(session) => self.open_dialog(Dialog::tag(&session.id, "")),
@@ -6323,7 +6325,7 @@ impl App {
             // names it on the launcher too: a person starting work under
             // `--auto` should not have to open a Session to find that out.
             self.shell.status.hints.push(self.approval_hint());
-            self.mtty_state.update(crate::mtty_state::State::Idle);
+            self.mtty_state.reset_idle();
             // The landing screen already names the model, so it carries that
             // model's plan meter through the same filter the Session view uses.
             let view = self.quota_view();
@@ -6964,17 +6966,27 @@ impl App {
         // other slash text is a plain prompt, like the TS composer.
         if let Some((name, arguments)) = commands::split(&text) {
             if Builtin::from_name(&name) == Some(Builtin::Goal) {
-                // A spent Goal budget stops every drain before its first
-                // provider turn, so the tool that could rewrite it is
-                // unreachable; this is the operator's way to lift the bound and
-                // let the inputs already in the durable inbox continue.
-                let Some(turns) = commands::goal_budget(&arguments) else {
-                    self.shell.composer.restore_with(&text, attachments);
-                    self.shell.composer.notice =
-                        Some("/goal budget <turns> raises this Session's Goal budget".to_string());
-                    return;
-                };
-                engine.goal_budget(&session_id, turns);
+                match commands::parse_goal(&arguments) {
+                    commands::GoalCommand::Budget(turns) => {
+                        // A spent Goal budget stops every drain before its first
+                        // provider turn, so the tool that could rewrite it is
+                        // unreachable; this is the operator's way to lift the bound and
+                        // let the inputs already in the durable inbox continue.
+                        engine.goal_budget(&session_id, turns);
+                    }
+                    commands::GoalCommand::Start(objective) => {
+                        self.name_session_from_prompt(&session_id, &objective);
+                        let prompt = commands::goal_prompt(&objective);
+                        engine.command(&session_id, &prompt, &text, &name, &arguments);
+                    }
+                    commands::GoalCommand::InvalidBudget | commands::GoalCommand::Empty => {
+                        self.shell.composer.restore_with(&text, attachments);
+                        self.shell.composer.notice = Some(
+                            "/goal <objective> starts an autonomous Goal; /goal budget <turns> raises its budget"
+                                .to_string(),
+                        );
+                    }
+                }
                 return;
             }
             if Builtin::from_name(&name) == Some(Builtin::Tag) {
