@@ -16,6 +16,17 @@ at `docs/releases/vX.Y.Z.md` and `docs/releases/vX.Y.Z.zh.md`; both are required
 
 ## [Unreleased]
 
+## [0.5.33] - 2026-12-06
+
+### Added
+
+- TUI `/goal <objective>` autonomous Goal shortcut, live composer-border phase shimmer highlight, and explicit `completed` state reporting for `mtty` green badges (#3549)
+- Remote Control & iOS: `mtty` terminal pane bridging, 2 GB chunked uploads, `ask_question` sync, smooth streaming reveal, iMessage-style send handoff, and unified open/closed session grouping (#3545, #3547, #3548, #3550)
+
+### Fixed
+
+- Remote Control auth extended to 30 days with preserved `accountID`, rotated host runtime reconnect handling, orphaned sidecar cleanup, and `host-engine` `project.list` / `pending.list` / `operation.get` (#3543, #3544, #3546)
+
 ## [0.5.32] - 2026-12-05
 
 ### Added
