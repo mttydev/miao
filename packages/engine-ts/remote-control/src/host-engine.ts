@@ -1,5 +1,6 @@
 export * as ControlHostEngine from "./host-engine"
 
+import { createHash } from "node:crypto"
 import { mkdir, open } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
@@ -33,6 +34,8 @@ export type Options = {
   readonly runtimeID?: string
   /** Directory where chunked remote file uploads (up to 2 GB) are stored. */
   readonly uploadDir?: string
+  /** Callback invoked when `session.create` creates a new engine session. */
+  readonly onSessionCreated?: (sessionID: string, projectID: string) => void
 }
 
 const DEFAULT_WAIT_MS_CEILING = 2_000
@@ -45,6 +48,7 @@ type Row = Record<string, unknown>
 
 export function methods(engine: Engine, options: Options = {}) {
   const mttyState = new Map<string, { revision: number; text: string; activity: string; updatedAt: number }>()
+  const createdSessions = new Map<string, { projectID: string; createdAt: number }>()
   const mttyEpoch = options.runtimeID ?? "mtty-terminal"
   const host = ControlHost.methods({
     commands: options.commands,
@@ -98,9 +102,33 @@ export function methods(engine: Engine, options: Options = {}) {
       return {
         ...base,
         maxUploadBytes: MAX_UPLOAD_BYTES,
-        maxUploadChunkBytes: 128 * 1024,
+        maxUploadChunkBytes: 64 * 1024,
       }
     },
+    "session.create": (request: ControlAgent.Request, _context: ControlAgent.Context) =>
+      guard(true, async () => {
+        const payload = record(request.payload) ?? {}
+        const projectID = request.projectID?.trim() || text(payload.directoryID)?.trim() || ""
+        if (!projectID || projectID === MttyBridge.PROJECT_ID) {
+          throw new ControlAgent.RequestError("invalid_request")
+        }
+        const id = `ses_${createHash("sha256").update(request.operationID ?? `${Date.now()}`).digest("hex").slice(0, 24)}`
+        const title = text(payload.title)?.trim() || "新会话"
+        await engine.request("rename", { session_id: id, title })
+        const now = Date.now()
+        createdSessions.set(id, { projectID, createdAt: now })
+        options.onSessionCreated?.(id, projectID)
+        return {
+          status: "completed",
+          data: {
+            id,
+            title,
+            projectID,
+            active: true,
+            time: { created: now, updated: now },
+          },
+        }
+      }),
     "session.upload": (request: ControlAgent.Request, _context: ControlAgent.Context) =>
       guard(true, async () => {
         const payload = record(request.payload) ?? {}
@@ -175,7 +203,7 @@ export function methods(engine: Engine, options: Options = {}) {
             projects.unshift({
               id: MttyBridge.PROJECT_ID,
               name: MttyBridge.PROJECT_NAME,
-              directories: [{ id: MttyBridge.PROJECT_ID, name: MttyBridge.PROJECT_NAME }],
+              directories: [],
             })
           }
         }
@@ -189,7 +217,15 @@ export function methods(engine: Engine, options: Options = {}) {
       guard(false, async () => {
         const payload = record(request.payload) ?? {}
         const operationID = text(payload.operationID) ?? request.operationID
-        if (!operationID || !request.sessionID) return { status: "outcome_unknown" }
+        if (!operationID) return { status: "outcome_unknown" }
+        if (!request.sessionID) {
+          const createdID = `ses_${createHash("sha256").update(operationID).digest("hex").slice(0, 24)}`
+          const rows = catalog(await engine.command("session_catalog"))
+          const row = rows.find((entry) => entry.session_id === createdID)
+          const created = createdSessions.get(createdID)
+          if (row) return { status: "completed", data: info(row, created !== undefined, created?.projectID) }
+          return { status: "rejected", code: "not_found" }
+        }
         const result = record(
           await engine
             .request("input_status", {
@@ -243,7 +279,11 @@ export function methods(engine: Engine, options: Options = {}) {
           }))
         const scoped = rows
           .filter((row) => visible(String(row.session_id)))
-          .filter((row) => (request.projectID ? row.location === request.projectID : true))
+          .filter((row) => {
+            if (!request.projectID) return true
+            const project = text(row.location) ?? createdSessions.get(String(row.session_id))?.projectID
+            return project === request.projectID
+          })
         const matched = search
           ? scoped.filter(
               (row) =>
@@ -251,7 +291,11 @@ export function methods(engine: Engine, options: Options = {}) {
                 text(record(row.preview)?.text)?.toLowerCase().includes(search) === true,
             )
           : scoped
-        const miaoInfos = matched.map((row) => info(row, openMiaoSessionIDs.has(String(row.session_id))))
+        const miaoInfos = matched.map((row) => {
+          const id = String(row.session_id)
+          const created = createdSessions.get(id)
+          return info(row, openMiaoSessionIDs.has(id) || created !== undefined, created?.projectID)
+        })
         const openMiao = miaoInfos.filter((item) => item.active)
         const closedMiao = miaoInfos.filter((item) => !item.active)
         const all = [...openMiao, ...mttyInfos, ...closedMiao]
@@ -281,7 +325,8 @@ export function methods(engine: Engine, options: Options = {}) {
         const row = rows.find((entry) => entry.session_id === request.sessionID)
         if (row && (options.visible ?? (() => true))(String(row.session_id)) === false) throw new ControlAgent.RequestError("not_found")
         if (!row) throw new ControlAgent.RequestError("not_found")
-        return info(row)
+        const created = createdSessions.get(String(row.session_id))
+        return info(row, created !== undefined, created?.projectID)
       }),
     "session.events": (request: ControlAgent.Request, _context: ControlAgent.Context) =>
       guard(false, async () => {
@@ -663,13 +708,13 @@ function matchMiaoSessionID(pane: MttyBridge.Pane, rows: readonly Row[]): string
   return best?.id
 }
 
-function info(row: Row, openInMtty = false) {
+function info(row: Row, openInMtty = false, fallbackProjectID?: string) {
   const updated = number(row.updated_at_ms)
   const active = openInMtty || Boolean(text(row.active_run))
   return {
     id: String(row.session_id),
     title: text(row.title) ?? "",
-    projectID: text(row.location) ?? "",
+    projectID: text(row.location) ?? fallbackProjectID ?? "",
     active,
     time: {
       ...(updated === undefined ? {} : { created: updated, updated }),
