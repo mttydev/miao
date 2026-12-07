@@ -1565,9 +1565,9 @@ final class RemoteSession {
                 status: .sending,
                 detail: nil,
                 retryable: false,
-                baselineUserCount: current.baselineUserCount,
+                retryOnReconnect: false,
                 uploadedPaths: current.uploadedPaths,
-                retryOnReconnect: false
+                baselineUserCount: current.baselineUserCount
             )
             outbox[index] = fresh
             error = nil
