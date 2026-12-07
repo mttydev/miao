@@ -16,6 +16,21 @@ at `docs/releases/vX.Y.Z.md` and `docs/releases/vX.Y.Z.zh.md`; both are required
 
 ## [Unreleased]
 
+## [0.5.35] - 2026-12-07
+
+### Added
+- **ios**: allow selecting videos alongside photos in remote composer (#3573) (`6096c84644`)
+
+### Fixed
+- **ios**: improve Hub OAuth login reliability, retries, and error reporting (#3572) (`894774624e`)
+- **tui**: resolve dragged file paths and guard orphan file markers (#3570) (`55c5236e13`)
+- **llm**: carry PDF attachments natively on Anthropic, Gemini, and OpenAI Responses (#3571) (`9fdeee4aae`)
+- **remote**: prevent video upload stall behind long-poll and stuck reconnect state (#3568) (`648c486428`)
+- **remote**: keep upload chunks within SecureChannel 128 KiB frame limit (#3567) (`a8c87f050b`)
+- **ios**: add one-tap copy and native selectable text sheet for chat messages (#3569) (`6edfedfa47`)
+- **remote**: honor HTTPS_PROXY/HTTP_PROXY for ControlAgent WebSocket (#3564) (`ad0dfd661c`)
+- **remote**: avoid duplicate seq for 0-indexed mtty transcript steps (#3563) (`5b35898016`)
+
 ## [0.5.34] - 2026-12-07
 
 ### Added
