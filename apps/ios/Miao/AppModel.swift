@@ -1300,6 +1300,10 @@ final class RemoteSession {
         await flushDraft()
     }
 
+    func markRevealComplete(_ messageID: String) {
+        streamingIDs.remove(messageID)
+    }
+
     private func install(_ value: SessionTimeline, live projection: LiveSessionProjection?) {
         let nextDisplayed = projection?.displaying(value.messages) ?? value.messages
         for message in nextDisplayed where message["type"]?.string == "assistant" {

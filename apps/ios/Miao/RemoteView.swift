@@ -1014,9 +1014,11 @@ struct SessionView: View {
                                 .padding(.vertical, 6)
                         }
                         MessageView(
+                            sessionID: session.summary.id,
                             message: message,
                             animateStreaming: session.streamingIDs.contains(message.messageID),
-                            onRevealTick: { pin(proxy) }
+                            onRevealTick: { pin(proxy) },
+                            onRevealComplete: { session.markRevealComplete(message.messageID) }
                         )
                     }
                     ForEach(session.outbox) { item in
@@ -1897,14 +1899,16 @@ private struct OutboxView: View {
 
 @MainActor
 private struct MessageView: View, Equatable {
+    let sessionID: String
     let message: JSONValue
     var animateStreaming: Bool = false
     var onRevealTick: (() -> Void)? = nil
+    var onRevealComplete: (() -> Void)? = nil
     @State private var copied = false
     @State private var selectingText = false
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.message == rhs.message && lhs.animateStreaming == rhs.animateStreaming
+        lhs.sessionID == rhs.sessionID && lhs.message == rhs.message && lhs.animateStreaming == rhs.animateStreaming
     }
 
     var body: some View {
@@ -1984,6 +1988,25 @@ private struct MessageView: View, Equatable {
         }
         .sheet(isPresented: $selectingText) {
             SelectableTextSheet(text: plainText)
+        }
+        .onChange(of: isRunning) { _, running in
+            if !running, animateStreaming, allTextPartsRevealed {
+                onRevealComplete?()
+            }
+        }
+    }
+
+    private var allTextPartsRevealed: Bool {
+        let parts = message["content"]?.array ?? []
+        return parts.enumerated().allSatisfy { partIndex, part in
+            guard part["type"]?.string == "text",
+                  let text = part["text"]?.string,
+                  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return true
+            }
+            let partKey = part["id"]?.string ?? "\(partIndex)"
+            let revealKey = "remote:\(sessionID):\(message.messageID):\(partKey)"
+            return (StreamingRevealStore.shared.revealedCount(for: revealKey) ?? 0) >= text.count
         }
     }
 
@@ -2099,10 +2122,21 @@ private struct MessageView: View, Equatable {
             }
             if let text = message["text"]?.string { Text(text).textSelection(.enabled) }
             if let summary = message["summary"]?.string { LocalMarkdown(text: summary) }
-            ForEach(Array((message["content"]?.array ?? []).enumerated()), id: \.offset) { _, part in
+            ForEach(Array((message["content"]?.array ?? []).enumerated()), id: \.offset) { partIndex, part in
                 let type = part["type"]?.string ?? ""
                 if type == "text", let text = part["text"]?.string, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    StreamingMarkdown(text: text, animate: animateStreaming, onTick: onRevealTick)
+                    let partKey = part["id"]?.string ?? "\(partIndex)"
+                    StreamingMarkdown(
+                        revealKey: "remote:\(sessionID):\(message.messageID):\(partKey)",
+                        text: text,
+                        animate: animateStreaming,
+                        onTick: onRevealTick,
+                        onComplete: {
+                            if !isRunning {
+                                onRevealComplete?()
+                            }
+                        }
+                    )
                 } else if type == "tool", part["state"]?["status"]?.string == "error" {
                     ToolPartView(part: part)
                 }
@@ -2136,10 +2170,12 @@ private struct MessageView: View, Equatable {
 @MainActor
 struct SendFloatModifier: ViewModifier {
     let enabled: Bool
+    var onAppeared: (() -> Void)? = nil
     @State private var appeared: Bool
 
-    init(enabled: Bool) {
+    init(enabled: Bool, onAppeared: (() -> Void)? = nil) {
         self.enabled = enabled
+        self.onAppeared = onAppeared
         _appeared = State(initialValue: !enabled)
     }
 
@@ -2153,23 +2189,86 @@ struct SendFloatModifier: ViewModifier {
                 withAnimation(.spring(response: 0.36, dampingFraction: 0.82)) {
                     appeared = true
                 }
+                onAppeared?()
             }
+    }
+}
+
+/// Persists per-message reveal progress outside `LazyVStack` row `@State`, so
+/// scrolling off-screen and back never replays the typewriter animation for
+/// content that has already been revealed once.
+@MainActor
+final class StreamingRevealStore {
+    static let shared = StreamingRevealStore()
+
+    private var revealedCounts: [String: Int] = [:]
+    private var order: [String] = []
+    private let capacity = 2048
+
+    func revealedCount(for key: String) -> Int? {
+        revealedCounts[key]
+    }
+
+    func record(count: Int, for key: String) {
+        let clamped = max(0, count)
+        if let existing = revealedCounts[key] {
+            if clamped > existing {
+                revealedCounts[key] = clamped
+            }
+            return
+        }
+        revealedCounts[key] = clamped
+        order.append(key)
+        if order.count > capacity {
+            let overflow = order.count - capacity
+            for evicted in order.prefix(overflow) {
+                revealedCounts.removeValue(forKey: evicted)
+            }
+            order.removeFirst(overflow)
+        }
+    }
+
+    func initialCount(for key: String, textCount: Int, animate: Bool) -> Int {
+        guard animate else {
+            record(count: textCount, for: key)
+            return textCount
+        }
+        if let recorded = revealedCounts[key] {
+            return min(recorded, textCount)
+        }
+        return 0
     }
 }
 
 @MainActor
 struct StreamingMarkdown: View {
+    let revealKey: String
     let text: String
     let animate: Bool
     var onTick: (() -> Void)? = nil
+    var onComplete: (() -> Void)? = nil
     @State private var revealedCount: Int
     @State private var task: Task<Void, Never>?
 
-    init(text: String, animate: Bool, onTick: (() -> Void)? = nil) {
+    init(
+        revealKey: String,
+        text: String,
+        animate: Bool,
+        onTick: (() -> Void)? = nil,
+        onComplete: (() -> Void)? = nil
+    ) {
+        self.revealKey = revealKey
         self.text = text
         self.animate = animate
         self.onTick = onTick
-        _revealedCount = State(initialValue: animate ? 0 : text.count)
+        self.onComplete = onComplete
+        _revealedCount = State(
+            initialValue: StreamingRevealStore.shared.initialCount(
+                for: revealKey,
+                textCount: text.count,
+                animate: animate
+            )
+        )
     }
 
     var body: some View {
@@ -2177,27 +2276,62 @@ struct StreamingMarkdown: View {
             ? text
             : String(text.prefix(revealedCount))
         LocalMarkdown(text: shown)
-            .onAppear { syncReveal() }
+            .onAppear {
+                if let recorded = StreamingRevealStore.shared.revealedCount(for: revealKey) {
+                    revealedCount = max(revealedCount, min(recorded, text.count))
+                }
+                syncReveal()
+            }
+            .onChange(of: revealKey) { _, nextKey in
+                task?.cancel()
+                task = nil
+                revealedCount = StreamingRevealStore.shared.initialCount(
+                    for: nextKey,
+                    textCount: text.count,
+                    animate: animate
+                )
+                syncReveal()
+            }
             .onChange(of: text) { _, _ in syncReveal() }
             .onChange(of: animate) { _, next in
                 if !next {
                     task?.cancel()
+                    task = nil
                     revealedCount = text.count
+                    StreamingRevealStore.shared.record(count: text.count, for: revealKey)
                 } else {
                     syncReveal()
                 }
             }
-            .onDisappear { task?.cancel() }
+            .onDisappear {
+                task?.cancel()
+                task = nil
+                StreamingRevealStore.shared.record(count: text.count, for: revealKey)
+            }
     }
 
     private func syncReveal() {
         guard animate else {
+            task?.cancel()
+            task = nil
             revealedCount = text.count
+            StreamingRevealStore.shared.record(count: text.count, for: revealKey)
             return
         }
         if revealedCount > text.count { revealedCount = text.count }
-        guard revealedCount < text.count else { return }
+        if let recorded = StreamingRevealStore.shared.revealedCount(for: revealKey) {
+            let clamped = min(recorded, text.count)
+            if clamped > revealedCount {
+                revealedCount = clamped
+            }
+        }
+        guard revealedCount < text.count else {
+            StreamingRevealStore.shared.record(count: text.count, for: revealKey)
+            onComplete?()
+            return
+        }
         guard task == nil else { return }
+        let key = revealKey
         task = Task { @MainActor in
             defer { task = nil }
             var tickCount = 0
@@ -2212,11 +2346,18 @@ struct StreamingMarkdown: View {
                     step = max(3, remaining / 28)
                 }
                 revealedCount = min(text.count, revealedCount + step)
+                StreamingRevealStore.shared.record(count: revealedCount, for: key)
                 tickCount += 1
                 if tickCount % 4 == 0 { onTick?() }
                 try? await Task.sleep(for: .milliseconds(20))
             }
-            onTick?()
+            if !Task.isCancelled {
+                StreamingRevealStore.shared.record(count: revealedCount, for: key)
+                onTick?()
+                if revealedCount >= text.count {
+                    onComplete?()
+                }
+            }
         }
     }
 }
