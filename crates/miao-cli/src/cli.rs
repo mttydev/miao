@@ -2992,7 +2992,7 @@ fn prepare_tui_engine(launch: &mut miao_tui::Launch) {
             "instructions": instructions,
             "permission_mode": "auto",
         });
-        let path = std::env::temp_dir().join(format!("miao-tui-agent-{}.json", std::process::id()));
+        let path = manifest_dir().join(format!("miao-tui-agent-{}.json", std::process::id()));
         if std::fs::write(&path, manifest.to_string()).is_ok() {
             std::env::set_var("MIAO_ENGINE_AGENT_CONFIG", path);
         }
@@ -3023,6 +3023,26 @@ fn prepare_tui_engine(launch: &mut miao_tui::Launch) {
     }
 }
 
+/// The directory a launch stages its derived manifests in.
+///
+/// A manifest is written once at start and re-read only when a reload
+/// re-derives its section, so an idle Session — the state these files most
+/// need to survive — is exactly the state that leaves them untouched. The OS
+/// sweeps the temp directory of such files (three untouched days on macOS),
+/// and the next reload then fails with `No such file or directory`, which the
+/// TUI paints as a failed reload of a configuration nobody changed. Stage
+/// under the storage root instead, which nothing sweeps; a launch with no
+/// home keeps the temp directory answer it always gave.
+fn manifest_dir() -> PathBuf {
+    if let Some(root) = miao_engine::placement::storage_root() {
+        let dir = root.join("runtime");
+        if std::fs::create_dir_all(&dir).is_ok() {
+            return dir;
+        }
+    }
+    std::env::temp_dir()
+}
+
 /// Write the derived routes where the engine reads them and answer the path.
 ///
 /// The engine takes a path and reads the file itself, so the 64 KiB ceiling
@@ -3033,7 +3053,7 @@ fn prepare_tui_engine(launch: &mut miao_tui::Launch) {
 /// list from scratch.
 fn write_routes_manifest(name: &str, routes: &[serde_json::Value]) -> Option<std::path::PathBuf> {
     let encoded = serde_json::to_string(routes).ok()?;
-    let path = std::env::temp_dir().join(format!("{name}-{}.json", std::process::id()));
+    let path = manifest_dir().join(format!("{name}-{}.json", std::process::id()));
     std::fs::write(&path, encoded).ok()?;
     Some(path)
 }
@@ -5233,7 +5253,7 @@ fn assemble_skills(
     if roots.is_empty() {
         return None;
     }
-    let path = std::env::temp_dir().join(format!("miao-skills-{}.json", std::process::id()));
+    let path = manifest_dir().join(format!("miao-skills-{}.json", std::process::id()));
     std::fs::write(&path, serde_json::json!(roots).to_string()).ok()?;
     Some(path)
 }
@@ -5274,7 +5294,7 @@ fn assemble_references_from(
     if grants.is_empty() {
         return None;
     }
-    let path = std::env::temp_dir().join(format!("miao-references-{}.json", std::process::id()));
+    let path = manifest_dir().join(format!("miao-references-{}.json", std::process::id()));
     std::fs::write(&path, reference_manifest(grants).to_string()).ok()?;
     Some(path)
 }
@@ -5474,7 +5494,7 @@ fn resolve_reference_path(
 
 /// Write the assembled instructions as the agent manifest the engine reads.
 fn agent_manifest(instructions: &str) -> Result<PathBuf, String> {
-    let path = std::env::temp_dir().join(format!("miao-agent-{}.json", std::process::id()));
+    let path = manifest_dir().join(format!("miao-agent-{}.json", std::process::id()));
     // `auto` lets the engine's own classifier settle the asks it can prove
     // safe (read-only bash, ordinary workspace edits); an operator rule still
     // wins, and a deny is never consulted.
@@ -5642,8 +5662,7 @@ fn engine_argv_with(
     if let Ok(servers) = lsp_servers(&layers) {
         if !servers.is_empty() {
             if let Ok(encoded) = serde_json::to_string(&servers) {
-                let path =
-                    std::env::temp_dir().join(format!("miao-lsp-{}.json", std::process::id()));
+                let path = manifest_dir().join(format!("miao-lsp-{}.json", std::process::id()));
                 if std::fs::write(&path, encoded).is_ok() {
                     argv.push("--lsp-config".into());
                     argv.push(path.display().to_string());
@@ -6749,8 +6768,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                         }),
                     };
                     if let Some(text) = manifest {
-                        let path = std::env::temp_dir()
-                            .join(format!("miao-agent-{}.json", std::process::id()));
+                        let path =
+                            manifest_dir().join(format!("miao-agent-{}.json", std::process::id()));
                         if std::fs::write(&path, text).is_ok() {
                             argv.push("--agent-config".into());
                             argv.push(path.display().to_string());
@@ -7571,18 +7590,29 @@ mod tests {
     /// nothing to append to and the provider only appeared after restarting miao.
     #[test]
     fn a_route_list_past_the_environment_ceiling_still_gets_a_manifest() {
+        let guard = env_guard();
+        let root = std::env::temp_dir().join(format!("miao-routes-test-{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::create_dir_all(&root).unwrap();
+        std::env::set_var("MIAO_ENGINE_STORAGE", &root);
         let routes = (0..4_000)
             .map(|index| serde_json::json!({"id": format!("provider/model-{index}")}))
             .collect::<Vec<_>>();
         let path =
             write_routes_manifest("miao-routes-test", &routes).expect("the manifest is written");
+        assert!(
+            path.starts_with(root.join("runtime")),
+            "the manifest stages under the storage root's runtime directory"
+        );
         let written = std::fs::read_to_string(&path).expect("the manifest reads back");
         assert!(
             written.len() > 65_536,
             "the fixture must clear the old ceiling"
         );
         assert!(written.contains("provider/model-3999"));
-        let _ = std::fs::remove_file(path);
+        std::env::remove_var("MIAO_ENGINE_STORAGE");
+        drop(guard);
+        std::fs::remove_dir_all(root).ok();
     }
     use std::io::Write;
     use std::path::PathBuf;
