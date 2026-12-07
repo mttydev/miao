@@ -873,4 +873,73 @@ describe("ControlHostEngine writes", () => {
       await rm(uploadDir, { recursive: true, force: true })
     }
   })
+
+  test("executes session.command for both miao engine sessions and mtty terminal panes", async () => {
+    const bridge: MttyBridge.Client = {
+      listPanes: async () => [{ sessionID: "mtty:pane1", paneID: "pane1", title: "[终端] codex", rawTitle: "codex" }],
+      readScreen: async () => ({ text: "", truncated: false }),
+      sendPrompt: async () => {},
+      runCommand: async (_paneID, cmd) => ({
+        rawText:
+          cmd === "/usage"
+            ? "5h limit: [██████████] 97% left (resets in 39m)\nWeekly limit: [███████░░░] 74% left (resets Thu 15:38)"
+            : "ok",
+        agent: { id: "codex", label: "Codex" },
+      }),
+      interrupt: async () => {},
+    }
+    const methods = ControlHostEngine.methods(
+      {
+        request: async (method) => {
+          if (method === "usage") {
+            return {
+              turns: 3,
+              context: { tokens: 10000, window: 100000 },
+              tokens: { input: 5000, output: 1200, cacheRead: 2000 },
+              cost: { spend: [{ currency: "USD", amount: 0.05 }] },
+            }
+          }
+          if (method === "snapshot") return { model: "claude-sonnet" }
+          return {}
+        },
+        command: async (method) => {
+          if (method === "quota") {
+            return {
+              providers: [
+                {
+                  provider: "zhipuai-coding-plan",
+                  plan: "pro",
+                  windows: [{ id: "5h", label: "5 Hours", percent: 12, resets_at_ms: Date.now() + 30 * 60_000 }],
+                },
+              ],
+            }
+          }
+          return []
+        },
+        admit: async () => ({}),
+      },
+      { visible: () => true, mtty: bridge, sleep: async () => {} },
+    )
+
+    const termRes = await methods["session.command"]!(
+      request({ command: "/usage" }, { sessionID: "mtty:pane1", method: "session.command" }),
+      context,
+    )
+    expect(termRes.status).toBe("completed")
+    expect(termRes.title).toBe("智能体使用限额")
+    expect(termRes.subtitle).toBe("Codex")
+    expect(termRes.windows[0]?.label).toBe("5 小时使用限额")
+    expect(termRes.windows[0]?.remainingPercent).toBe(97)
+    expect(termRes.windows[1]?.label).toBe("每周使用限额")
+    expect(termRes.windows[1]?.remainingPercent).toBe(74)
+
+    const miaoRes = await methods["session.command"]!(
+      request({ command: "/usage" }, { sessionID: "one", method: "session.command" }),
+      context,
+    )
+    expect(miaoRes.status).toBe("completed")
+    expect(miaoRes.subtitle).toBe("miao · zhipuai-coding-plan (pro)")
+    expect(miaoRes.windows[0]?.remainingPercent).toBe(88)
+    expect(miaoRes.metrics.some((m) => m.label === "当前模型" && m.value === "claude-sonnet")).toBe(true)
+  })
 })

@@ -4,6 +4,13 @@ import { existsSync } from "node:fs"
 import { open, readdir, readFile, stat } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
+import {
+  detectAgentFromPane,
+  extractCommandOverlay,
+  hasModalDismissHint,
+  isUnknownCommandOutput,
+  normalizeCommandName,
+} from "./usage-parser"
 
 export const PROJECT_ID = "mtty"
 export const PROJECT_NAME = "mtty 终端"
@@ -44,11 +51,18 @@ export type TranscriptSnapshot = {
   readonly activityStep?: number
 }
 
+export type CommandOutput = {
+  readonly rawText: string
+  readonly agent: { readonly id: string; readonly label: string }
+  readonly busy?: boolean
+}
+
 export type Client = {
   readonly listPanes: () => Promise<Pane[]>
   readonly readScreen: (paneID: string) => Promise<Screen>
   readonly readTranscript?: (pane: Pane) => Promise<TranscriptSnapshot | undefined>
   readonly sendPrompt: (paneID: string, text: string) => Promise<void>
+  readonly runCommand?: (paneID: string, command: string) => Promise<CommandOutput>
   readonly interrupt: (paneID: string) => Promise<void>
   readonly openSession?: (sessionID: string, cwd: string) => Promise<void>
 }
@@ -552,6 +566,99 @@ export function make(options: { cli?: string; scrollbackDir?: string; agyRoot?: 
       await new Promise((resolve) => setTimeout(resolve, 60))
       const submitted = await runCli(cli, ["pane", "send", "--pane", paneID, "--data", "\r"], 3000)
       if (submitted === undefined) throw new Error("mtty-cli pane submit failed")
+    },
+    runCommand: async (paneID: string, command: string): Promise<CommandOutput> => {
+      if (!cli) throw new Error("mtty-cli unavailable")
+      const beforeRaw = await readRawScreen(paneID)
+      const beforePlain = stripAnsi(beforeRaw)
+      const pane = paneCache?.panes.find((entry) => entry.paneID === paneID)
+      const rawTitle = pane?.rawTitle ?? pane?.title ?? ""
+      const agent = detectAgentFromPane(rawTitle, beforePlain)
+      const tailLines = beforePlain
+        .split("\n")
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .slice(-12)
+      if (tailLines.length > 0 && !isTerminalIdle(beforePlain) && tailLines.some((line) => TUI_RUNNING_MARKER.test(line))) {
+        return {
+          rawText: "当前终端正在执行任务，请等待本轮结束后再执行该指令。",
+          agent,
+          busy: true,
+        }
+      }
+
+      const LOADING_RE = /(?:loading|fetching|正在加载|正在获取|[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏])/i
+      const executeOnce = async (cmd: string, baselinePlain: string) => {
+        const sent = await runCli(cli, ["pane", "send", "--pane", paneID, "--data", cmd], 3000)
+        if (sent === undefined) throw new Error("mtty-cli pane send failed")
+        await new Promise((resolve) => setTimeout(resolve, 80))
+        const submitted = await runCli(cli, ["pane", "send", "--pane", paneID, "--data", "\r"], 3000)
+        if (submitted === undefined) throw new Error("mtty-cli pane submit failed")
+
+        const deadline = Date.now() + 3400
+        let latestPlain = baselinePlain
+        let lastPlain = baselinePlain
+        let stableTicks = 0
+        let retriedSubmit = false
+        let startedAt = Date.now()
+
+        while (Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 160))
+          const currentRaw = await readRawScreen(paneID)
+          const currentPlain = stripAnsi(currentRaw)
+          latestPlain = currentPlain
+          const overlay = extractCommandOverlay(baselinePlain, currentPlain, cmd)
+
+          // Some TUIs (agy / Claude Code / Codex) accept the first Enter to confirm
+          // the slash autocomplete popup and need a second Enter to execute.
+          if (!retriedSubmit && Date.now() - startedAt >= 420) {
+            const bottomLines = currentPlain
+              .split("\n")
+              .map((line) => line.trim())
+              .filter(Boolean)
+              .slice(-8)
+            const stillInInput = bottomLines.some((line) => line.toLowerCase().endsWith(cmd.toLowerCase()))
+            if ((currentPlain === baselinePlain || !overlay || stillInInput) && !hasModalDismissHint(currentPlain)) {
+              retriedSubmit = true
+              await runCli(cli, ["pane", "send", "--pane", paneID, "--data", "\r"], 3000)
+              startedAt = Date.now()
+              stableTicks = 0
+              lastPlain = currentPlain
+              continue
+            }
+          }
+
+          const changed = currentPlain !== baselinePlain && overlay.length > 0
+          if (changed && currentPlain === lastPlain && !LOADING_RE.test(overlay)) {
+            stableTicks += 1
+            if (stableTicks >= 2) break
+          } else {
+            stableTicks = 0
+          }
+          lastPlain = currentPlain
+        }
+
+        const overlay = extractCommandOverlay(baselinePlain, latestPlain, cmd)
+        if (hasModalDismissHint(latestPlain)) {
+          await runCli(cli, ["pane", "send", "--pane", paneID, "--data", "\x1b"], 2000).catch(() => {})
+        }
+        return { overlay, latestPlain }
+      }
+
+      const normalized = normalizeCommandName(command)
+      let result = await executeOnce(normalized, beforePlain)
+      if (
+        normalized === "/usage" &&
+        agent.id === "codex" &&
+        (!result.overlay || isUnknownCommandOutput(result.overlay))
+      ) {
+        const refreshedBefore = stripAnsi(await readRawScreen(paneID))
+        result = await executeOnce("/status", refreshedBefore)
+      }
+      return {
+        rawText: result.overlay || "终端未返回可显示的命令输出。",
+        agent,
+      }
     },
     interrupt: async (paneID: string) => {
       if (!cli) throw new Error("mtty-cli unavailable")

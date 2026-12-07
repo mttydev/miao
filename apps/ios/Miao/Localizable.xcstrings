@@ -208,7 +208,11 @@
     "使用与电脑端 mtty 相同的 GitHub 账号登录，自动通过 mhub 连接在线电脑，无需填写中继地址或扫码。" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Sign in with the same GitHub account used in mtty to automatically connect online computers via mhub — no relay URL or QR scan needed." } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "使用与电脑端 mtty 相同的 GitHub 账号登录，自动通过 mhub 连接在线电脑，无需填写中继地址或扫码。" } } } },
     "选择照片或视频" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Choose photos or videos" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "选择照片或视频" } } } },
     "正在准备媒体…" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Preparing media…" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "正在准备媒体…" } } } },
-    "无法读取部分所选照片或视频" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Could not read some selected photos or videos" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "无法读取部分所选照片或视频" } } } }
+    "无法读取部分所选照片或视频" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Could not read some selected photos or videos" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "无法读取部分所选照片或视频" } } } },
+    "智能体使用限额" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Agent usage limits" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "智能体使用限额" } } } },
+    "使用限额与用量" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Usage limits" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "使用限额与用量" } } } },
+    "查看终端原文" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "View raw terminal output" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "查看终端原文" } } } },
+    "改为直接发送到对话" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Send directly to chat" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "改为直接发送到对话" } } } }
   },
   "version" : "1.0"
 }
