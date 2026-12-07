@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import AVFoundation
 import PhotosUI
 import UniformTypeIdentifiers
 import MiaoCore
@@ -799,17 +800,77 @@ struct ComposerAttachment: Identifiable, Equatable, Sendable {
     let data: Data
     let fileURL: URL?
     let byteSize: Int64
+    let thumbnailData: Data?
+    let isTemporaryFile: Bool
 
-    init(id: UUID = UUID(), name: String, mimeType: String, data: Data = Data(), fileURL: URL? = nil, byteSize: Int64? = nil) {
+    init(
+        id: UUID = UUID(),
+        name: String,
+        mimeType: String,
+        data: Data = Data(),
+        fileURL: URL? = nil,
+        byteSize: Int64? = nil,
+        thumbnailData: Data? = nil,
+        isTemporaryFile: Bool = false
+    ) {
         self.id = id
         self.name = name
         self.mimeType = mimeType
         self.data = data
         self.fileURL = fileURL
         self.byteSize = byteSize ?? Int64(data.count)
+        self.thumbnailData = thumbnailData
+        self.isTemporaryFile = isTemporaryFile
     }
 
-    var image: UIImage? { data.isEmpty ? nil : UIImage(data: data) }
+    var isVideo: Bool { mimeType.hasPrefix("video/") }
+    var image: UIImage? {
+        if !data.isEmpty, let image = UIImage(data: data) { return image }
+        if let thumbnailData, !thumbnailData.isEmpty, let image = UIImage(data: thumbnailData) { return image }
+        return nil
+    }
+}
+
+private struct PickedMovie: Transferable, Sendable {
+    let url: URL
+    let originalFilename: String
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(importedContentType: .movie) { received in
+            try Self.copyReceivedFile(received.file)
+        }
+        FileRepresentation(importedContentType: .video) { received in
+            try Self.copyReceivedFile(received.file)
+        }
+    }
+
+    private static func copyReceivedFile(_ sourceURL: URL) throws -> Self {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        let dir = caches.appendingPathComponent("PickedMedia", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        Self.sweepStaleFiles(in: dir)
+        let ext = sourceURL.pathExtension.isEmpty ? "mov" : sourceURL.pathExtension.lowercased()
+        let destination = dir.appendingPathComponent("\(UUID().uuidString).\(ext)")
+        if FileManager.default.fileExists(atPath: destination.path) {
+            try FileManager.default.removeItem(at: destination)
+        }
+        try FileManager.default.copyItem(at: sourceURL, to: destination)
+        return Self(url: destination, originalFilename: sourceURL.lastPathComponent)
+    }
+
+    private static func sweepStaleFiles(in dir: URL) {
+        let cutoff = Date().addingTimeInterval(-24 * 60 * 60)
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.contentModificationDateKey]
+        ) else { return }
+        for entry in entries {
+            let modified = (try? entry.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            if modified < cutoff {
+                try? FileManager.default.removeItem(at: entry)
+            }
+        }
+    }
 }
 
 @MainActor
@@ -911,6 +972,7 @@ struct SessionView: View {
     @State private var pickedPhotos: [PhotosPickerItem] = []
     @State private var photosPresented = false
     @State private var fileImporterPresented = false
+    @State private var loadingMedia = false
     @State private var attachments: [ComposerAttachment] = []
     @State private var diffPresented = false
     @State private var renamePresented = false
@@ -1216,19 +1278,28 @@ struct SessionView: View {
                 QueuedPromptsView(prompts: session.queuedPrompts)
             }
             if client.record.grant.permissions.contains(.prompt) {
-                if !attachments.isEmpty {
+                if !attachments.isEmpty || loadingMedia {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
                             ForEach(attachments) { item in
                                 ZStack(alignment: .topTrailing) {
                                     if let image = item.image {
-                                        Image(uiImage: image)
-                                            .resizable().scaledToFill()
-                                            .frame(width: 56, height: 56)
-                                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                                        ZStack {
+                                            Image(uiImage: image)
+                                                .resizable().scaledToFill()
+                                                .frame(width: 56, height: 56)
+                                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                                            if item.isVideo {
+                                                Image(systemName: "play.fill")
+                                                    .font(.system(size: 14, weight: .semibold))
+                                                    .foregroundStyle(.white)
+                                                    .frame(width: 24, height: 24)
+                                                    .background(.black.opacity(0.55), in: Circle())
+                                            }
+                                        }
                                     } else {
                                         VStack(alignment: .leading, spacing: 2) {
-                                            Image(systemName: "doc.fill")
+                                            Image(systemName: item.isVideo ? "video.fill" : "doc.fill")
                                                 .font(.caption)
                                                 .foregroundStyle(Color.accentColor)
                                             Text(item.name)
@@ -1244,6 +1315,9 @@ struct SessionView: View {
                                     }
                                     Button {
                                         attachments.removeAll { $0.id == item.id }
+                                        if item.isTemporaryFile, let fileURL = item.fileURL {
+                                            try? FileManager.default.removeItem(at: fileURL)
+                                        }
                                     } label: {
                                         Image(systemName: "xmark.circle.fill")
                                             .foregroundStyle(.white, .black.opacity(0.55))
@@ -1251,6 +1325,17 @@ struct SessionView: View {
                                     .padding(2)
                                     .accessibilityLabel("移除附件 \(item.name)")
                                 }
+                            }
+                            if loadingMedia {
+                                HStack(spacing: 6) {
+                                    ProgressView().controlSize(.small)
+                                    Text("正在准备媒体…")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .padding(.horizontal, 10)
+                                .frame(height: 56)
+                                .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
                             }
                         }
                     }
@@ -1276,7 +1361,7 @@ struct SessionView: View {
                         if client.capabilities.supportsAttachments, !speech.active {
                             Menu {
                                 Button { photosPresented = true } label: {
-                                    Label("选择照片", systemImage: "photo.on.rectangle")
+                                    Label("选择照片或视频", systemImage: "photo.on.rectangle")
                                 }
                                 Button { fileImporterPresented = true } label: {
                                     Label("选择文件（最大 2GB）", systemImage: "doc")
@@ -1383,7 +1468,13 @@ struct SessionView: View {
                 guard !items.isEmpty else { return }
                 Task { await loadPhotos(items) }
             }
-            .photosPicker(isPresented: $photosPresented, selection: $pickedPhotos, maxSelectionCount: 4, matching: .images)
+            .photosPicker(
+                isPresented: $photosPresented,
+                selection: $pickedPhotos,
+                maxSelectionCount: 4,
+                matching: .any(of: [.images, .videos]),
+                preferredAssetRepresentationMode: .current
+            )
             .fileImporter(isPresented: $fileImporterPresented, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
                 if case .success(let urls) = result {
                     loadFiles(urls)
@@ -1519,7 +1610,7 @@ struct SessionView: View {
     }
 
     @ViewBuilder private func sendButton(session: RemoteSession, client: HostClient, running: Bool) -> some View {
-        let disabled = !client.ready || client.sending(session.summary.id)
+        let disabled = !client.ready || client.sending(session.summary.id) || loadingMedia
             || (session.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.isEmpty)
             || session.draft.utf16.count > (client.capabilities.maxPromptCharacters ?? 65_536)
         Button {
@@ -1591,19 +1682,123 @@ struct SessionView: View {
         attachments = next
     }
 
+    private enum VideoLoadResult {
+        case loaded(ComposerAttachment)
+        case tooLarge
+        case failed
+    }
+
     private func loadPhotos(_ items: [PhotosPickerItem]) async {
-        var next = attachments
-        for item in items.prefix(max(0, 4 - next.count)) {
-            guard let data = try? await item.loadTransferable(type: Data.self) else { continue }
-            let jpeg = await Task.detached(priority: .userInitiated) {
-                Self.downscaledJPEG(data)
-            }.value
-            guard let jpeg else { continue }
-            next.append(ComposerAttachment(id: UUID(), name: "图片 \(next.count + 1).jpg",
-                                           mimeType: "image/jpeg", data: jpeg))
-        }
-        attachments = next
         pickedPhotos = []
+        notice = nil
+        let maxBytes: Int64 = 2 * 1024 * 1024 * 1024
+        let capacity = max(0, 8 - attachments.count)
+        guard capacity > 0 else { return }
+        loadingMedia = true
+        defer { loadingMedia = false }
+        var failedCount = 0
+        var sizeExceeded = false
+        for item in items.prefix(capacity) {
+            guard attachments.count < 8 else { break }
+            let isVideo = item.supportedContentTypes.contains {
+                $0.conforms(to: .movie) || $0.conforms(to: .video)
+            }
+            if isVideo {
+                switch await loadVideoAttachment(from: item, index: attachments.count + 1, maxBytes: maxBytes) {
+                case .loaded(let attachment):
+                    attachments.append(attachment)
+                case .tooLarge:
+                    sizeExceeded = true
+                case .failed:
+                    failedCount += 1
+                }
+                continue
+            }
+            if let data = try? await item.loadTransferable(type: Data.self),
+               let jpeg = await Task.detached(priority: .userInitiated, operation: {
+                   Self.downscaledJPEG(data)
+               }).value {
+                attachments.append(ComposerAttachment(
+                    id: UUID(),
+                    name: "图片 \(attachments.count + 1).jpg",
+                    mimeType: "image/jpeg",
+                    data: jpeg
+                ))
+            } else {
+                switch await loadVideoAttachment(from: item, index: attachments.count + 1, maxBytes: maxBytes) {
+                case .loaded(let attachment):
+                    attachments.append(attachment)
+                case .tooLarge:
+                    sizeExceeded = true
+                case .failed:
+                    failedCount += 1
+                }
+            }
+        }
+        if sizeExceeded {
+            notice = "单个文件不能超过 2GB"
+        } else if failedCount > 0 {
+            notice = "无法读取部分所选照片或视频"
+        }
+    }
+
+    private func loadVideoAttachment(from item: PhotosPickerItem, index: Int, maxBytes: Int64) async -> VideoLoadResult {
+        guard let picked = try? await item.loadTransferable(type: PickedMovie.self) else {
+            return .failed
+        }
+        let size = (try? picked.url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
+        guard size > 0 else {
+            try? FileManager.default.removeItem(at: picked.url)
+            return .failed
+        }
+        guard size <= maxBytes else {
+            try? FileManager.default.removeItem(at: picked.url)
+            return .tooLarge
+        }
+        let ext = Self.videoExtension(url: picked.url, contentTypes: item.supportedContentTypes)
+        let name = Self.videoDisplayName(original: picked.originalFilename, ext: ext, fallbackIndex: index)
+        let mime = UTType(filenameExtension: ext)?.preferredMIMEType
+            ?? item.supportedContentTypes.first(where: { $0.conforms(to: .movie) || $0.conforms(to: .video) })?.preferredMIMEType
+            ?? "video/quicktime"
+        let thumbnail = await Self.videoThumbnailJPEG(for: picked.url)
+        return .loaded(ComposerAttachment(
+            id: UUID(),
+            name: name,
+            mimeType: mime,
+            data: Data(),
+            fileURL: picked.url,
+            byteSize: size,
+            thumbnailData: thumbnail,
+            isTemporaryFile: true
+        ))
+    }
+
+    private nonisolated static func videoExtension(url: URL, contentTypes: [UTType]) -> String {
+        let urlExt = url.pathExtension.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !urlExt.isEmpty { return urlExt }
+        if let typeExt = contentTypes.first(where: { $0.conforms(to: .movie) || $0.conforms(to: .video) })?.preferredFilenameExtension,
+           !typeExt.isEmpty {
+            return typeExt.lowercased()
+        }
+        return "mov"
+    }
+
+    private nonisolated static func videoDisplayName(original: String, ext: String, fallbackIndex: Int) -> String {
+        let stem = URL(fileURLWithPath: original).deletingPathExtension().lastPathComponent
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if stem.isEmpty || UUID(uuidString: stem) != nil {
+            return "视频 \(fallbackIndex).\(ext)"
+        }
+        return "\(stem).\(ext)"
+    }
+
+    private nonisolated static func videoThumbnailJPEG(for url: URL) async -> Data? {
+        let asset = AVURLAsset(url: url)
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 240, height: 240)
+        guard let result = try? await generator.image(at: .zero) else { return nil }
+        return UIImage(cgImage: result.image).jpegData(compressionQuality: 0.7)
     }
 
     private nonisolated static func downscaledJPEG(_ raw: Data) -> Data? {
@@ -2045,7 +2240,8 @@ private struct AttachmentStrip: View {
                             .clipShape(RoundedRectangle(cornerRadius: 10))
                             .accessibilityLabel(attachment["name"]?.string ?? "图片")
                     } else if let name = attachment["name"]?.string {
-                        Label(name, systemImage: "doc")
+                        let isVideo = attachment["mimeType"]?.string?.hasPrefix("video/") == true
+                        Label(name, systemImage: isVideo ? "video" : "doc")
                             .font(.footnote)
                     }
                 }
