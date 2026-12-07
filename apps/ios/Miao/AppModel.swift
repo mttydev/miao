@@ -1535,12 +1535,25 @@ final class RemoteSession {
         if let operation = client.operations.first(where: { $0.id == item.id }),
            [.accepted, .completed, .rejected, .expired].contains(operation.status) {
             outbox.removeAll { $0.id == item.id }
+            cleanupTemporaryFiles(in: item.attachments)
         }
     }
 
     func dismissOutbox(_ id: UUID) {
+        let removed = outbox.filter { $0.id == id }
         outbox.removeAll { $0.id == id }
+        for item in removed {
+            cleanupTemporaryFiles(in: item.attachments)
+        }
         if outbox.allSatisfy({ $0.status == .sending }) { error = nil }
+    }
+
+    private func cleanupTemporaryFiles(in attachments: [ComposerAttachment]) {
+        for attachment in attachments where attachment.isTemporaryFile {
+            if let url = attachment.fileURL {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
     }
 
     private func sendUploadChunk(
@@ -1873,6 +1886,7 @@ final class RemoteSession {
                         if let index = outbox.firstIndex(where: { $0.id == item.id }) {
                             outbox[index].uploadedPaths = savedPaths
                         }
+                        cleanupTemporaryFiles(in: item.attachments)
                         let notes = savedPaths.map { "[附件已保存到电脑: \($0)]" }.joined(separator: "\n")
                         promptText = promptText.isEmpty ? notes : "\(promptText)\n\(notes)"
                     }
