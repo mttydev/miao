@@ -1454,6 +1454,14 @@ impl Composer {
                 self.attach_binary(&mime, &data, &name);
             }
             None => {
+                // The paste named an attachable file the engine could never
+                // admit (its base64 would pass 8 MiB): keep the path as text,
+                // which the model can read with tools, and say why.
+                if let Some(name) = oversized_attachment(&self.workspace, text) {
+                    self.notice = Some(format!(
+                        "{name} exceeds the 6 MiB attachment limit; the path stays as text for the model to read with tools"
+                    ));
+                }
                 let normalized = normalize_paste(text);
                 // Three lines or 150 characters is where a paste stops reading
                 // as something the operator typed; it is the same threshold the
@@ -1810,45 +1818,154 @@ fn attachment_mime(path: &Path) -> Option<&'static str> {
 
 /// How large a pasted file may be before it is not worth attaching. A prompt is
 /// a message, not a transfer channel.
-const ATTACHMENT_LIMIT: u64 = 20 * 1024 * 1024;
+// The engine refuses an attachment whose base64 exceeds 8 MiB, which is
+// 6 MiB of raw bytes: a larger file would fail admission with an opaque
+// error after the operator already saw it attach.
+const ATTACHMENT_LIMIT: u64 = 6 * 1024 * 1024;
 
 fn read_local_attachment(workspace: &Path, text: &str) -> Option<LocalAttachment> {
+    for resolved in paste_path_candidates(workspace, text) {
+        let Some(mime) = attachment_mime(&resolved) else {
+            continue;
+        };
+        let Ok(meta) = std::fs::metadata(&resolved) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > ATTACHMENT_LIMIT {
+            continue;
+        }
+        let name = resolved
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| resolved.display().to_string());
+        if mime == "image/svg+xml" {
+            // An SVG is text an author can edit, so it goes in as content rather
+            // than as an opaque attachment.
+            return std::fs::read_to_string(&resolved)
+                .ok()
+                .map(LocalAttachment::Text);
+        }
+        let bytes = std::fs::read(&resolved).ok()?;
+        let data = {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        };
+        return Some(LocalAttachment::Binary {
+            mime: mime.to_string(),
+            data,
+            name,
+        });
+    }
+    None
+}
+
+/// The attached-file name a paste is pointing at when every candidate path
+/// exists and is attachable but fails the size limit, so the paste can fall
+/// back to text with a reason instead of silently.
+fn oversized_attachment(workspace: &Path, text: &str) -> Option<String> {
+    for resolved in paste_path_candidates(workspace, text) {
+        if attachment_mime(&resolved).is_none() {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(&resolved) else {
+            continue;
+        };
+        if meta.is_file() && meta.len() > ATTACHMENT_LIMIT {
+            return resolved
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+/// Every spelling a terminal may hand over for one dragged file: the raw
+/// paste, a quoted form (paths with spaces), or a `file://` URL with percent
+/// escapes. Each resolves against the workspace like a typed relative path,
+/// in first-match order.
+fn paste_path_candidates(workspace: &Path, text: &str) -> Vec<PathBuf> {
     let trimmed = text.trim();
     if trimmed.is_empty() || trimmed.contains('\n') || trimmed.len() > 4096 {
+        return Vec::new();
+    }
+    let unquoted = unquote(trimmed);
+    let mut spelled = vec![trimmed.to_string()];
+    if let Some(unquoted) = unquoted {
+        spelled.push(unquoted.to_string());
+    }
+    for form in [trimmed, unquoted.unwrap_or(trimmed)] {
+        spelled.extend(file_url_path(form));
+    }
+    spelled.dedup();
+    spelled
+        .into_iter()
+        .map(|candidate| {
+            let path = Path::new(&candidate);
+            if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                workspace.join(path)
+            }
+        })
+        .collect()
+}
+
+/// One matching pair of surrounding quotes, which terminals wrap around a
+/// dragged path containing spaces. A leftover inner quote means this is shell
+/// syntax the operator typed rather than a dragged path.
+fn unquote(text: &str) -> Option<&str> {
+    let quote = text.chars().next()?;
+    if quote != '"' && quote != '\'' {
         return None;
     }
-    let path = Path::new(trimmed);
-    let resolved = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        workspace.join(path)
-    };
-    let mime = attachment_mime(&resolved)?;
-    let meta = std::fs::metadata(&resolved).ok()?;
-    if !meta.is_file() || meta.len() > ATTACHMENT_LIMIT {
+    let stripped = text.strip_prefix(quote)?.strip_suffix(quote)?;
+    if stripped.is_empty() || stripped.contains(quote) {
         return None;
     }
-    let name = resolved
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| trimmed.to_string());
-    if mime == "image/svg+xml" {
-        // An SVG is text an author can edit, so it goes in as content rather
-        // than as an opaque attachment.
-        return std::fs::read_to_string(&resolved)
-            .ok()
-            .map(LocalAttachment::Text);
-    }
-    let bytes = std::fs::read(&resolved).ok()?;
-    let data = {
-        use base64::Engine as _;
-        base64::engine::general_purpose::STANDARD.encode(bytes)
+    Some(stripped)
+}
+
+/// The local path spellings behind a `file://` URL, which some terminals
+/// paste for a dragged file. `file:///abs` keeps its root slash for Unix and
+/// sheds it for Windows drive URLs; a named host (`file://server/…`) is not
+/// a local file.
+fn file_url_path(text: &str) -> Vec<String> {
+    let Some(rest) = text.strip_prefix("file://") else {
+        return Vec::new();
     };
-    Some(LocalAttachment::Binary {
-        mime: mime.to_string(),
-        data,
-        name,
-    })
+    if !rest.starts_with('/') {
+        return Vec::new();
+    }
+    vec![percent_decode(rest), percent_decode(&rest[1..])]
+}
+
+/// Decode the %XX escapes a file URL uses for spaces and non-ASCII names. A
+/// stray percent that is not a valid escape stays literal, and `+` is a plus
+/// and not a space: path URLs are not form encoding.
+fn percent_decode(text: &str) -> String {
+    if !text.contains('%') {
+        return text.to_string();
+    }
+    let bytes = text.as_bytes();
+    let hex = |digit: u8| (digit as char).to_digit(16);
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && hex(bytes[index + 1]).is_some()
+            && hex(bytes[index + 2]).is_some()
+        {
+            let high = hex(bytes[index + 1]).expect("checked above");
+            let low = hex(bytes[index + 2]).expect("checked above");
+            decoded.push((high * 16 + low) as u8);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
 }
 
 /// Bracketed paste reaches us with either line ending; ConPTY sends CR-only.
@@ -2133,6 +2250,63 @@ mod tests {
         composer.clear();
         composer.paste("one\ntwo");
         assert_eq!(composer.editor.text(), "one\ntwo");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Terminals wrap a dragged path containing spaces in quotes; the quotes
+    /// are paste dressing, not part of the file name.
+    #[test]
+    fn pasting_a_quoted_path_attaches_the_file() {
+        let dir = std::env::temp_dir().join(format!("miao-paste-quoted-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(dir.join("my plan.pdf"), b"%PDF-1.4").expect("write pdf");
+        let mut composer = composer(&dir);
+        composer.paste(&format!("'{}'", dir.join("my plan.pdf").display()));
+        assert_eq!(composer.editor.text(), "[File my plan.pdf] ");
+        assert_eq!(composer.attachments.len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Some terminals paste a dragged file as a percent-encoded file URL;
+    /// it must resolve to the same attachment as the raw path.
+    #[test]
+    fn pasting_a_file_url_attaches_the_file() {
+        let dir = std::env::temp_dir().join(format!("miao-paste-url-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(dir.join("my plan.pdf"), b"%PDF-1.4").expect("write pdf");
+        let mut composer = composer(&dir);
+        composer.paste(&format!("file://{}/my%20plan.pdf", dir.display()));
+        assert_eq!(composer.editor.text(), "[File my plan.pdf] ");
+        assert_eq!(composer.attachments.len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A file whose base64 would exceed the engine's admission bound must not
+    /// be queued for a guaranteed refusal: the path stays as text and a notice
+    /// names the reason.
+    #[test]
+    fn pasting_an_oversized_pdf_keeps_the_path_with_a_notice() {
+        let dir = std::env::temp_dir().join(format!("miao-paste-large-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(
+            dir.join("big.pdf"),
+            vec![0u8; ATTACHMENT_LIMIT as usize + 1],
+        )
+        .expect("write pdf");
+        let mut composer = composer(&dir);
+        composer.paste(&dir.join("big.pdf").display().to_string());
+        assert_eq!(
+            composer.editor.text(),
+            dir.join("big.pdf").display().to_string()
+        );
+        assert!(composer.attachments.is_empty());
+        assert!(
+            composer
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("big.pdf")),
+            "the notice must name the file"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
