@@ -6879,6 +6879,35 @@ impl App {
         count
     }
 
+    /// Count the `[File name]` markers in a draft whose bytes never arrived.
+    /// Unlike an image, a missing file cannot still be on its way from the
+    /// clipboard, and a marker copied out of the transcript has no attachment
+    /// behind it at all: the model would only see the bracketed name.
+    fn file_orphans(text: &str, attachments: &[Value]) -> usize {
+        let mut names: Vec<&str> = attachments
+            .iter()
+            .map(|attachment| attachment["metadata"]["name"].as_str().unwrap_or(""))
+            .collect();
+        let mut orphans = 0;
+        let mut cursor = 0;
+        while let Some(offset) = text[cursor..].find("[File") {
+            let start = cursor + offset;
+            let Some(close) = text[start..].find(']') else {
+                break;
+            };
+            let close = start + close;
+            let name = text[start + "[File".len()..close].trim();
+            match names.iter().position(|candidate| *candidate == name) {
+                Some(index) => {
+                    names.remove(index);
+                }
+                None => orphans += 1,
+            }
+            cursor = close + 1;
+        }
+        orphans
+    }
+
     /// The composer's exit words (`exit`, `quit`, with or without the slash)
     /// quit instead of becoming prompts, the way the TS composer answers them.
     fn accept_exit_word(&mut self, text: &str) -> bool {
@@ -7111,6 +7140,16 @@ impl App {
                 self.notice("finishing the image attachment…");
             }
             self.shell.composer.restore_with(&text, attachments);
+            return;
+        }
+        let orphans = Self::file_orphans(&text, &attachments);
+        if orphans > 0 {
+            self.shell.composer.restore_with(&text, attachments);
+            self.notice(&format!(
+                "{orphans} file marker{} in this draft {} no attachment: drag the file in again or remove the marker",
+                if orphans == 1 { "" } else { "s" },
+                if orphans == 1 { "has" } else { "have" },
+            ));
             return;
         }
         let input_id = engine.prompt(&session_id, &text, attachments);
@@ -9949,6 +9988,66 @@ mod tests {
             "no stray marker may be left behind"
         );
         assert!(app.held_prompt.is_none());
+    }
+
+    /// A `[File name]` marker with no attachment behind it is refused with a
+    /// notice instead of reaching the model as bare text. Unlike an image,
+    /// no clipboard read can still deliver the bytes, so there is nothing to
+    /// hold for and the draft stays for the operator to fix.
+    #[test]
+    fn an_orphan_file_marker_is_refused_without_sending() {
+        let mut app = session_app();
+        let (handle, mut requests) = engine::Handle::recording();
+        app.attach_engine(handle);
+        app.handle(AppEvent::SessionOpened {
+            summary: Some(summary("ses_file_orphan", 1)),
+            transcript: Box::new(Transcript::default()),
+            state: Box::new(SessionState::default()),
+        });
+        app.submit("[File report.pdf] summarize this".into(), Vec::new());
+        let sent = control_requests(&mut requests);
+        assert!(
+            sent.iter()
+                .all(|request| !matches!(request, engine::Request::Prompt { .. })),
+            "an orphan file marker must not send: {} request(s)",
+            sent.len()
+        );
+        assert!(app.held_prompt.is_none());
+        let notice = app.shell.composer.notice.clone().expect("a refusal notice");
+        assert!(notice.contains("file marker"), "{notice}");
+        assert_eq!(
+            app.shell.composer.editor.text(),
+            "[File report.pdf] summarize this"
+        );
+    }
+
+    /// A `[File name]` marker that pairs with its attachment goes out with
+    /// the bytes, the same rule the image guard uses.
+    #[test]
+    fn a_matched_file_marker_sends_with_its_attachment() {
+        let mut app = session_app();
+        let (handle, mut requests) = engine::Handle::recording();
+        app.attach_engine(handle);
+        app.handle(AppEvent::SessionOpened {
+            summary: Some(summary("ses_file_match", 1)),
+            transcript: Box::new(Transcript::default()),
+            state: Box::new(SessionState::default()),
+        });
+        let attachment = serde_json::json!({
+            "mime": "application/pdf",
+            "data": "JVBERi0=",
+            "metadata": { "name": "report.pdf" },
+        });
+        app.submit("[File report.pdf] summarize this".into(), vec![attachment]);
+        let prompt = control_requests(&mut requests)
+            .into_iter()
+            .find_map(|request| match request {
+                engine::Request::Prompt { attachments, .. } => Some(attachments),
+                _ => None,
+            })
+            .expect("a matched file marker must send");
+        assert_eq!(prompt.len(), 1);
+        assert_eq!(prompt[0]["metadata"]["name"], "report.pdf");
     }
 
     /// No picture on the clipboard: the hold blocks with a notice instead of
