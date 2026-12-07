@@ -22,7 +22,7 @@ export type EngineAttachment = {
 
 export type Admission = {
   readonly text: string
-  readonly delivery: "steer" | "queue"
+  readonly delivery: "steer" | "queue" | "immediate"
   readonly attachments: ReadonlyArray<EngineAttachment>
 }
 
@@ -69,7 +69,7 @@ const AttachmentInput = Schema.Struct({
 })
 const Prompt = Schema.Struct({
   text: Schema.String,
-  delivery: Schema.optional(Schema.Literals(["steer", "queue"])),
+  delivery: Schema.optional(Schema.Literals(["steer", "queue", "immediate"])),
   attachments: Schema.optional(Schema.Array(AttachmentInput)),
 })
 
@@ -101,7 +101,8 @@ export function parsePrompt(payload: unknown, options: Limits = {}): Admission {
   if (Option.isNone(decoded)) throw new ControlAgent.RequestError("invalid_request")
   const prompt = decoded.value
   const maxCharacters = options.maxPromptCharacters ?? MAX_PROMPT_CHARACTERS
-  if (prompt.text.length < 1 || prompt.text.length > maxCharacters)
+  const isImmediate = prompt.delivery === "immediate"
+  if ((!isImmediate && prompt.text.length < 1) || prompt.text.length > maxCharacters)
     throw new ControlAgent.RequestError("invalid_request")
   if ((options.attachments ?? true) === false && prompt.attachments?.length)
     throw new ControlAgent.RequestError("invalid_request")

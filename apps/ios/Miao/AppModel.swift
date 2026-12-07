@@ -1196,6 +1196,7 @@ struct OutboxPrompt: Identifiable, Equatable {
     let id: UUID
     let text: String
     let queued: Bool
+    var immediate: Bool = false
     let attachments: [ComposerAttachment]
     var status: Status
     var detail: String?
@@ -1502,7 +1503,7 @@ final class RemoteSession {
         await draftTail?.value
     }
 
-    func send(queue: Bool, attachments: [ComposerAttachment] = []) async {
+    func send(queue: Bool, immediate: Bool = false, attachments: [ComposerAttachment] = []) async {
         guard client != nil,
               !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
         else { return }
@@ -1512,7 +1513,7 @@ final class RemoteSession {
         let displayText = trimmedText.isEmpty
             ? attachments.map(\.name).joined(separator: ", ")
             : (trimmedText.hasPrefix("/") ? trimmedText : text)
-        let item = OutboxPrompt(id: UUID(), text: displayText, queued: queue, attachments: attachments, status: .sending,
+        let item = OutboxPrompt(id: UUID(), text: displayText, queued: queue, immediate: immediate, attachments: attachments, status: .sending,
                                 detail: nil, retryable: false, baselineUserCount: baseline)
         withAnimation(.spring(response: 0.36, dampingFraction: 0.82)) {
             outbox.append(item)
@@ -1521,6 +1522,27 @@ final class RemoteSession {
         // make one message look like two.
         if draft == text { edit("") }
         await submit(item, retrying: false)
+    }
+
+    @discardableResult
+    func triggerImmediateSend() async -> Bool {
+        guard let client, client.ready else { return false }
+        error = nil
+        do {
+            _ = try await client.mutate(
+                .sessionPrompt,
+                kind: .prompt,
+                target: OperationTarget(session: address),
+                payload: .object([
+                    "text": .string(""),
+                    "delivery": .string("immediate"),
+                ])
+            )
+            return true
+        } catch {
+            self.error = userMessage(error)
+            return false
+        }
     }
 
     func retry(_ item: OutboxPrompt) async {
@@ -1908,7 +1930,7 @@ final class RemoteSession {
             uploadCompleted = true
             var payload: [String: JSONValue] = [
                 "text": .string(promptText),
-                "delivery": .string(item.queued ? "queue" : "steer"),
+                "delivery": .string(item.immediate ? "immediate" : (item.queued ? "queue" : "steer")),
             ]
             if !inlineAttachments.isEmpty {
                 payload["attachments"] = .array(inlineAttachments)

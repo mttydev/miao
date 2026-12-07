@@ -923,40 +923,140 @@ struct CreateSessionView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var creating = false
     @State private var createError: String?
+    @State private var customDirectory = ""
+
+    private struct DirectoryChoice: Identifiable, Equatable {
+        let id: String
+        let name: String
+        let path: String
+    }
+
+    private var availableDirectories: [DirectoryChoice] {
+        var result: [DirectoryChoice] = []
+        var seen = Set<String>()
+        for project in client.projects {
+            for directory in project["directories"]?.array ?? [] {
+                guard let rawID = directory["id"]?.string else { continue }
+                let trimmed = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                let key = trimmed.lowercased()
+                guard seen.insert(key).inserted else { continue }
+                let path = directory["path"]?.string ?? trimmed
+                let name = directory["name"]?.string ?? trimmed
+                result.append(DirectoryChoice(id: trimmed, name: name, path: path))
+            }
+        }
+        return result
+    }
+
     var body: some View {
         NavigationStack {
             List {
-                ForEach(Array(client.projects.enumerated()), id: \.offset) { _, project in
-                    if let projectID = project["id"]?.string,
-                       let directories = project["directories"]?.array, !directories.isEmpty {
-                        Section(project["name"]?.string ?? "项目") {
-                            ForEach(Array(directories.enumerated()), id: \.offset) { _, directory in
-                                if let directoryID = directory["id"]?.string {
-                                    Button(directory["name"]?.string ?? "目录") {
-                                        creating = true
-                                        createError = nil
-                                        Task {
-                                            do {
-                                                let created = try await client.mutate(.sessionCreate, kind: .sessionCreate,
-                                                    target: OperationTarget(hostID: client.record.host.target.hostID,
-                                                        runtimeID: client.runtimeID, projectID: projectID),
-                                                    payload: .object(["directoryID": .string(directoryID)]))
-                                                await client.refreshLists()
-                                                if let id = created["data"]?["id"]?.string { onCreated(id) }
-                                                dismiss()
-                                            } catch { createError = userMessage(error) }
-                                            creating = false
-                                        }
-                                    }.disabled(creating || !client.ready)
-                                }
+                Section("新建 mtty 终端") {
+                    Button {
+                        createTerminal(in: "")
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "terminal")
+                                .foregroundStyle(Color.accentColor)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("打开新终端（默认目录）")
+                                    .foregroundStyle(.primary)
+                                Text("进入电脑端 mtty 终端，可直接输入 miao 或电脑上的任意快捷指令")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 4)
+                            if creating {
+                                ProgressView().controlSize(.small)
                             }
                         }
                     }
+                    .disabled(creating || !client.ready)
+
+                    HStack(spacing: 8) {
+                        TextField("输入文件夹路径（如 D:\\workspace）", text: $customDirectory)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.footnote.monospaced())
+                        Button("打开") {
+                            createTerminal(in: customDirectory.trimmingCharacters(in: .whitespacesAndNewlines))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(creating || !client.ready || customDirectory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
                 }
-                if let createError { Text(createError).foregroundStyle(.red) }
+
+                if !availableDirectories.isEmpty {
+                    Section("常用工作目录") {
+                        ForEach(availableDirectories) { choice in
+                            Button {
+                                createTerminal(in: choice.id)
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "folder")
+                                        .foregroundStyle(Color.accentColor)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(choice.name)
+                                            .foregroundStyle(.primary)
+                                        Text(choice.path)
+                                            .font(.caption.monospaced())
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
+                                    Spacer(minLength: 4)
+                                }
+                            }
+                            .disabled(creating || !client.ready)
+                        }
+                    }
+                }
+
+                if let createError {
+                    Section {
+                        Text(createError).foregroundStyle(.red).font(.footnote)
+                    }
+                }
             }
-            .navigationTitle("选择工作目录")
+            .navigationTitle("新建终端窗口")
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } } }
+            .task {
+                if client.ready {
+                    await client.refreshLists()
+                }
+            }
+        }
+    }
+
+    private func createTerminal(in directoryID: String) {
+        creating = true
+        createError = nil
+        Task {
+            do {
+                let created = try await client.mutate(
+                    .sessionCreate,
+                    kind: .sessionCreate,
+                    target: OperationTarget(
+                        hostID: client.record.host.target.hostID,
+                        runtimeID: client.runtimeID,
+                        projectID: "mtty"
+                    ),
+                    payload: .object([
+                        "kind": .string("terminal"),
+                        "directoryID": .string(directoryID),
+                    ])
+                )
+                await client.refreshLists()
+                if let id = created["data"]?["id"]?.string { onCreated(id) }
+                dismiss()
+            } catch RemoteRPCError.rejected(let code) where code == "mtty_pane_new_unavailable" {
+                createError = "电脑端 mtty 暂不支持远程新建终端，请先更新电脑端 mtty 后重试。"
+            } catch {
+                createError = userMessage(error)
+            }
+            creating = false
         }
     }
 }
@@ -1092,15 +1192,17 @@ struct SessionView: View {
                         .accessibilityLabel("会话侧栏").accessibilityIdentifier("sessionSidebar")
                 }
             }
-            if let executionID {
+            if executionID != nil {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button(role: .destructive) {
-                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                        Task { _ = await session.command(.sessionInterrupt, kind: .interrupt,
-                            payload: .object(["executionID": .string(executionID)])) }
-                    } label: { Image(systemName: "stop.circle.fill") }
-                        .accessibilityLabel("停止执行")
-                        .disabled(!client.ready || client.sending(session.summary.id))
+                    Button {
+                        sendImmediately()
+                    } label: {
+                        Image(systemName: "paperplane.circle.fill")
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    .accessibilityIdentifier("immediateSend")
+                    .accessibilityLabel("立即发送")
+                    .disabled(!client.ready || client.sending(session.summary.id) || loadingMedia)
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {
@@ -1496,9 +1598,9 @@ struct SessionView: View {
             } label: {
                 Image(systemName: "stop.fill")
                     .font(.system(size: 13, weight: .bold))
-                    .foregroundStyle(Color(uiColor: .systemBackground))
+                    .foregroundStyle(.white)
                     .frame(width: 34, height: 34)
-                    .background(Color.primary, in: Circle())
+                    .background(Color.accentColor, in: Circle())
             }
             .buttonStyle(.plain)
             .disabled(!client.ready || client.sending(session.summary.id))
@@ -1740,6 +1842,28 @@ struct SessionView: View {
         .keyboardShortcut(.return, modifiers: .command)
         .accessibilityIdentifier("sendMessage")
         .accessibilityLabel("发送")
+    }
+
+    private func sendImmediately() {
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        speech.stop()
+        queue = false
+        let trimmedDraft = session.draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedDraft.isEmpty && attachments.isEmpty {
+            notice = "已触发立即发送"
+            Task {
+                _ = await session.triggerImmediateSend()
+                try? await Task.sleep(for: .seconds(2))
+                if notice == "已触发立即发送" { notice = nil }
+            }
+            return
+        }
+        notice = nil
+        let sendingAttachments = attachments
+        attachments = []
+        Task {
+            await session.send(queue: false, immediate: true, attachments: sendingAttachments)
+        }
     }
 
     private func startDictation() {

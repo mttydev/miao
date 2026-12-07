@@ -738,9 +738,9 @@ struct LocalView: View {
                         Button { tap(); agent.stop() } label: {
                             Image(systemName: "stop.fill")
                                 .font(.system(size: 13, weight: .bold))
-                                .foregroundStyle(Color(uiColor: .systemBackground))
+                                .foregroundStyle(.white)
                                 .frame(width: 34, height: 34)
-                                .background(Color.primary, in: Circle())
+                                .background(tint, in: Circle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityIdentifier("localStop")

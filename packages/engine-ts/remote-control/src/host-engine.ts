@@ -103,7 +103,15 @@ export function methods(engine: Engine, options: Options = {}) {
             }
           }
           const promptText = [admission.text.trim(), ...savedNotes].filter(Boolean).join("\n")
-          await options.mtty.sendPrompt(paneID, promptText)
+          if (admission.delivery === "immediate") {
+            if (options.mtty.sendImmediate) {
+              await options.mtty.sendImmediate(paneID, promptText)
+            } else if (promptText) {
+              await options.mtty.sendPrompt(paneID, promptText)
+            }
+          } else {
+            await options.mtty.sendPrompt(paneID, promptText)
+          }
           const prev = mttyState.get(paneID)
           if (prev) {
             mttyState.set(paneID, {
@@ -119,13 +127,20 @@ export function methods(engine: Engine, options: Options = {}) {
             sessionID: request.sessionID,
           }
         }
+        if (admission.delivery === "immediate" && !admission.text.trim() && admission.attachments.length === 0) {
+          return {
+            status: "accepted",
+            messageID: inputID,
+            sessionID: request.sessionID,
+          }
+        }
         const result = record(
           await engine.admit(
             {
               session_id: request.sessionID!,
               input_id: inputID,
               prompt: admission.text,
-              delivery: admission.delivery,
+              delivery: admission.delivery === "queue" ? "queue" : "steer",
             },
             true,
             admission.attachments,
@@ -247,6 +262,8 @@ export function methods(engine: Engine, options: Options = {}) {
         maxUploadChunkBytes: ADVERTISED_UPLOAD_CHUNK_BYTES,
         directUpload: !options.disableDirectUpload,
         sessionCommands: true,
+        immediateSend: true,
+        terminalCreate: Boolean(options.mtty?.createPane),
       }
     },
     "session.command": (request: ControlAgent.Request, _context: ControlAgent.Context) =>
@@ -294,7 +311,37 @@ export function methods(engine: Engine, options: Options = {}) {
     "session.create": (request: ControlAgent.Request, _context: ControlAgent.Context) =>
       guard(true, async () => {
         const payload = record(request.payload) ?? {}
-        const projectID = request.projectID?.trim() || text(payload.directoryID)?.trim() || ""
+        const kind = text(payload.kind)?.trim().toLowerCase()
+        const rawProjectID = request.projectID?.trim() || ""
+        const rawDir = text(payload.directoryID)?.trim() ?? ""
+        const normalizedDir = /^[A-Za-z]:$/.test(rawDir) ? `${rawDir}\\` : rawDir
+        const wantsTerminal = kind === "terminal" || rawProjectID === MttyBridge.PROJECT_ID
+        if (options.mtty && (wantsTerminal || (kind !== "miao" && Boolean(options.mtty.createPane)))) {
+          if (!options.mtty.createPane) {
+            if (wantsTerminal) {
+              return { status: "rejected", code: "mtty_pane_new_unavailable" }
+            }
+          } else {
+            const targetCwd =
+              normalizedDir || (rawProjectID && rawProjectID !== MttyBridge.PROJECT_ID ? rawProjectID : undefined)
+            const pane = await options.mtty.createPane(targetCwd)
+            if (!pane) {
+              return { status: "rejected", code: "mtty_pane_new_unavailable" }
+            }
+            const now = Date.now()
+            return {
+              status: "completed",
+              data: {
+                id: pane.sessionID,
+                title: pane.title,
+                projectID: MttyBridge.PROJECT_ID,
+                active: true,
+                time: { created: now, updated: now },
+              },
+            }
+          }
+        }
+        const projectID = rawProjectID || normalizedDir || ""
         if (!projectID || projectID === MttyBridge.PROJECT_ID) {
           throw new ControlAgent.RequestError("invalid_request")
         }
@@ -416,22 +463,30 @@ export function methods(engine: Engine, options: Options = {}) {
               .filter((loc): loc is string => Boolean(loc && (!allowedProjects || allowedProjects.has(loc)))),
           ),
         ]
-        const projects = locations.map((loc) => {
-          const trimmed = loc.replace(/[\\/]+$/, "")
-          const name = trimmed.split(/[\\/]/).filter(Boolean).at(-1) || loc
+        const projects: Array<{
+          id: string
+          name: string
+          directories: Array<{ id: string; name: string; path?: string }>
+        }> = locations.map((loc) => {
+          const normalized = /^[A-Za-z]:$/.test(loc) ? `${loc}\\` : loc
+          const trimmed = normalized.replace(/[\\/]+$/, "")
+          const name = trimmed.split(/[\\/]/).filter(Boolean).at(-1) || normalized
           return {
             id: loc,
             name,
-            directories: [{ id: loc, name }],
+            directories: [{ id: normalized, name, path: normalized }],
           }
         })
         if (options.mtty && (!allowedProjects || allowedProjects.has(MttyBridge.PROJECT_ID))) {
-          const panes = await options.mtty.listPanes()
-          if (panes.length > 0) {
+          const [panes, mttyDirs] = await Promise.all([
+            options.mtty.listPanes(),
+            options.mtty.listDirectories ? options.mtty.listDirectories().catch(() => []) : Promise.resolve([]),
+          ])
+          if (panes.length > 0 || mttyDirs.length > 0) {
             projects.unshift({
               id: MttyBridge.PROJECT_ID,
               name: MttyBridge.PROJECT_NAME,
-              directories: [],
+              directories: mttyDirs,
             })
           }
         }
