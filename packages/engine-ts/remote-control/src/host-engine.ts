@@ -1,7 +1,7 @@
 export * as ControlHostEngine from "./host-engine"
 
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto"
-import { type FileHandle, mkdir, open } from "node:fs/promises"
+import { type FileHandle, mkdir, open, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { ControlAgent } from "./agent"
@@ -47,7 +47,9 @@ const MAX_PAGE_BYTES = 48 * 1024
 const MAX_EVENT_TEXT_CHARS = 32_000
 const MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024
 const MAX_UPLOAD_CHUNK_BYTES = 256 * 1024
-const ADVERTISED_UPLOAD_CHUNK_BYTES = 110 * 1024
+// SecureChannel caps each sealed plaintext frame at 128 KiB. A 92 KiB raw chunk
+// base64-encodes to ~122.7 KiB, leaving ~5.3 KiB headroom for the JSON envelope.
+const ADVERTISED_UPLOAD_CHUNK_BYTES = 92 * 1024
 const DIRECT_TICKET_TTL_MS = 30 * 60_000
 const OPEN_UPLOAD_IDLE_MS = 60_000
 
@@ -71,6 +73,7 @@ export function methods(engine: Engine, options: Options = {}) {
   const mttyState = new Map<string, MttyPaneState>()
   const createdSessions = new Map<string, { projectID: string; createdAt: number }>()
   const mttyEpoch = options.runtimeID ?? "mtty-terminal"
+  const uploadsRoot = options.uploadDir ?? path.join(os.homedir(), ".local", "share", "miao", "uploads")
   const host = ControlHost.methods({
     commands: options.commands,
     maxAttachmentBytes: options.maxAttachmentBytes,
@@ -80,7 +83,22 @@ export function methods(engine: Engine, options: Options = {}) {
         const inputID = ControlHost.inputID(request.operationID!)
         if (options.mtty && MttyBridge.isSessionID(request.sessionID)) {
           const paneID = MttyBridge.paneIDFromSession(request.sessionID)
-          await options.mtty.sendPrompt(paneID, admission.text)
+          const savedNotes: string[] = []
+          if (admission.attachments.length > 0) {
+            const dir = path.join(uploadsRoot, sanitizeUploadName(inputID))
+            await mkdir(dir, { recursive: true })
+            for (let index = 0; index < admission.attachments.length; index += 1) {
+              const attachment = admission.attachments[index]!
+              const fallbackExt = attachment.mime.split("/")[1]?.replace(/[^a-zA-Z0-9]/g, "") || "bin"
+              const rawName = attachment.metadata?.name || `attachment-${index + 1}.${fallbackExt}`
+              const safeName = sanitizeUploadName(rawName)
+              const destination = path.join(dir, `${index + 1}-${safeName}`)
+              await writeFile(destination, Buffer.from(attachment.data, "base64"))
+              savedNotes.push(`[附件已保存到电脑: ${destination}]`)
+            }
+          }
+          const promptText = [admission.text.trim(), ...savedNotes].filter(Boolean).join("\n")
+          await options.mtty.sendPrompt(paneID, promptText)
           const prev = mttyState.get(paneID)
           if (prev) {
             mttyState.set(paneID, {
@@ -117,7 +135,6 @@ export function methods(engine: Engine, options: Options = {}) {
         }
       }),
   })
-  const uploadsRoot = options.uploadDir ?? path.join(os.homedir(), ".local", "share", "miao", "uploads")
   const openUploads = new Map<
     string,
     { handle: FileHandle; destination: string; safeName: string; timer: ReturnType<typeof setTimeout> }

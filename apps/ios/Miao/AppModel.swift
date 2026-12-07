@@ -1609,7 +1609,7 @@ final class RemoteSession {
             if let advertised = initResult["maxChunkBytes"]?.number {
                 let bounded = Int(advertised)
                 if bounded >= 16 * 1024 {
-                    negotiatedChunkSize = min(bounded, 110 * 1024)
+                    negotiatedChunkSize = min(bounded, 92 * 1024)
                 }
             }
             if let rawURLs = initResult["directURLs"]?.array?.compactMap(\.string),
@@ -1646,8 +1646,8 @@ final class RemoteSession {
             }
         }
 
-        // HubConnection enforces a 160 KB JSON request cap and the relay caps frames at 256 KB;
-        // 110 KB raw -> ~147 KB base64 JSON -> ~201 KB sealed frame, pipelined 4 at a time.
+        // SecureChannel enforces a 128 KiB plaintext frame cap (180 KiB sealed);
+        // 92 KiB raw -> ~123 KiB base64 JSON -> ~168 KiB sealed frame, pipelined 4 at a time.
         let chunkSize = negotiatedChunkSize
         var uploadedBytes: Int64 = 0
 
