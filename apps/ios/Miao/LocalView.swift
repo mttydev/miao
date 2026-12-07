@@ -1062,11 +1062,82 @@ private struct SessionDrawer: View {
     @State private var pendingMoveSessionID: UUID?
     @State private var renamingGroup: LocalSessionGroup?
     @State private var groupNameDraft = ""
-    @State private var collapsedGroups: Set<UUID> = []
-    @State private var collapsedHosts: Set<UUID> = []
-    @State private var collapsedClosedHosts: Set<UUID> = []
+    @AppStorage("miao.sidebar.collapsedGroups") private var collapsedGroupsRaw = ""
+    @AppStorage("miao.sidebar.collapsedHosts") private var collapsedHostsRaw = ""
+    @AppStorage("miao.sidebar.collapsedClosedHosts") private var collapsedClosedHostsRaw = ""
     @State private var query = ""
     @State private var searching = false
+
+    private static func decodeIDSet(_ raw: String) -> Set<String> {
+        guard !raw.isEmpty,
+              let data = raw.data(using: .utf8),
+              let list = try? JSONDecoder().decode([String].self, from: data) else {
+            return []
+        }
+        return Set(list)
+    }
+
+    private static func encodeIDSet(_ set: Set<String>) -> String {
+        guard !set.isEmpty,
+              let data = try? JSONEncoder().encode(Array(set).sorted()),
+              let text = String(data: data, encoding: .utf8) else {
+            return ""
+        }
+        return text
+    }
+
+    private var collapsedGroups: Set<String> { Self.decodeIDSet(collapsedGroupsRaw) }
+    private var collapsedHosts: Set<String> { Self.decodeIDSet(collapsedHostsRaw) }
+    private var collapsedClosedHosts: Set<String> { Self.decodeIDSet(collapsedClosedHostsRaw) }
+
+    private func isGroupCollapsed(_ id: UUID) -> Bool {
+        collapsedGroups.contains(id.uuidString)
+    }
+
+    private func toggleGroupCollapsed(_ id: UUID) {
+        var next = collapsedGroups
+        let key = id.uuidString
+        if next.contains(key) { next.remove(key) } else { next.insert(key) }
+        collapsedGroupsRaw = Self.encodeIDSet(next)
+    }
+
+    private func expandGroup(_ id: UUID) {
+        var next = collapsedGroups
+        guard next.remove(id.uuidString) != nil else { return }
+        collapsedGroupsRaw = Self.encodeIDSet(next)
+    }
+
+    private func hostCollapseKey(_ record: AuthorizedHost) -> String {
+        record.host.target.hostID
+    }
+
+    private func isHostCollapsed(_ record: AuthorizedHost) -> Bool {
+        collapsedHosts.contains(hostCollapseKey(record))
+    }
+
+    private func toggleHostCollapsed(_ record: AuthorizedHost) {
+        var next = collapsedHosts
+        let key = hostCollapseKey(record)
+        if next.contains(key) { next.remove(key) } else { next.insert(key) }
+        collapsedHostsRaw = Self.encodeIDSet(next)
+    }
+
+    private func expandHost(_ record: AuthorizedHost) {
+        var next = collapsedHosts
+        guard next.remove(hostCollapseKey(record)) != nil else { return }
+        collapsedHostsRaw = Self.encodeIDSet(next)
+    }
+
+    private func isClosedGroupCollapsed(_ record: AuthorizedHost) -> Bool {
+        collapsedClosedHosts.contains(hostCollapseKey(record))
+    }
+
+    private func toggleClosedGroupCollapsed(_ record: AuthorizedHost) {
+        var next = collapsedClosedHosts
+        let key = hostCollapseKey(record)
+        if next.contains(key) { next.remove(key) } else { next.insert(key) }
+        collapsedClosedHostsRaw = Self.encodeIDSet(next)
+    }
 
     private var trimmedQuery: String {
         query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1236,7 +1307,7 @@ private struct SessionDrawer: View {
                     } else {
                         ForEach(agent.groups) { group in
                             let items = sessions(in: group.id)
-                            let isExpanded = !collapsedGroups.contains(group.id) || !trimmedQuery.isEmpty
+                            let isExpanded = !isGroupCollapsed(group.id) || !trimmedQuery.isEmpty
                             if trimmedQuery.isEmpty || !items.isEmpty || group.name.localizedCaseInsensitiveContains(trimmedQuery) {
                                 groupHeader(group, count: items.count, isExpanded: isExpanded)
                                 if isExpanded {
@@ -1365,7 +1436,7 @@ private struct SessionDrawer: View {
                     if let targetID = pendingMoveSessionID {
                         agent.moveSession(targetID, to: group.id)
                     }
-                    collapsedGroups.remove(group.id)
+                    expandGroup(group.id)
                 }
                 pendingMoveSessionID = nil
             }
@@ -1386,7 +1457,7 @@ private struct SessionDrawer: View {
         ForEach(remote.hosts) { record in
             if let client = remote.clients[record.id] {
                 let items = remoteSessions(for: client)
-                let isExpanded = !collapsedHosts.contains(record.id) || !trimmedQuery.isEmpty
+                let isExpanded = !isHostCollapsed(record) || !trimmedQuery.isEmpty
                 let matchesHost = trimmedQuery.isEmpty
                     || !items.isEmpty
                     || record.host.label.localizedCaseInsensitiveContains(trimmedQuery)
@@ -1409,14 +1480,10 @@ private struct SessionDrawer: View {
                                 }
                             }
                             if !closedItems.isEmpty {
-                                let closedExpanded = !collapsedClosedHosts.contains(record.id) || !trimmedQuery.isEmpty
+                                let closedExpanded = !isClosedGroupCollapsed(record) || !trimmedQuery.isEmpty
                                 Button {
                                     withAnimation(.snappy(duration: 0.2)) {
-                                        if collapsedClosedHosts.contains(record.id) {
-                                            collapsedClosedHosts.remove(record.id)
-                                        } else {
-                                            collapsedClosedHosts.insert(record.id)
-                                        }
+                                        toggleClosedGroupCollapsed(record)
                                     }
                                 } label: {
                                     remoteGroupHeader(title: "已关闭", count: closedItems.count, isOpenGroup: false, isExpanded: closedExpanded)
@@ -1478,11 +1545,7 @@ private struct SessionDrawer: View {
         HStack(spacing: 6) {
             Button {
                 withAnimation(.snappy(duration: 0.2)) {
-                    if collapsedHosts.contains(record.id) {
-                        collapsedHosts.remove(record.id)
-                    } else {
-                        collapsedHosts.insert(record.id)
-                    }
+                    toggleHostCollapsed(record)
                 }
             } label: {
                 HStack(spacing: 6) {
@@ -1511,7 +1574,7 @@ private struct SessionDrawer: View {
 
             if client.ready && client.record.grant.permissions.contains(.sessionCreate) {
                 Button {
-                    collapsedHosts.remove(record.id)
+                    expandHost(record)
                     onCreateRemoteSession(record.id)
                 } label: {
                     Image(systemName: "plus")
@@ -1593,11 +1656,7 @@ private struct SessionDrawer: View {
         HStack(spacing: 6) {
             Button {
                 withAnimation(.snappy(duration: 0.2)) {
-                    if collapsedGroups.contains(group.id) {
-                        collapsedGroups.remove(group.id)
-                    } else {
-                        collapsedGroups.insert(group.id)
-                    }
+                    toggleGroupCollapsed(group.id)
                 }
             } label: {
                 HStack(spacing: 6) {
@@ -1622,7 +1681,7 @@ private struct SessionDrawer: View {
             .buttonStyle(.plain)
 
             Button {
-                collapsedGroups.remove(group.id)
+                expandGroup(group.id)
                 activeRemote = nil
                 agent.newSession(in: group.id)
                 close()
@@ -1640,7 +1699,7 @@ private struct SessionDrawer: View {
         .padding(.top, 6)
         .contextMenu {
             Button {
-                collapsedGroups.remove(group.id)
+                expandGroup(group.id)
                 activeRemote = nil
                 agent.newSession(in: group.id)
                 close()
@@ -1654,7 +1713,7 @@ private struct SessionDrawer: View {
                 Label("重命名分组", systemImage: "pencil")
             }
             Button(role: .destructive) {
-                collapsedGroups.remove(group.id)
+                expandGroup(group.id)
                 agent.deleteGroup(group.id)
             } label: {
                 Label("删除分组", systemImage: "trash")
