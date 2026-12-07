@@ -468,24 +468,41 @@ export function connect(options: Options) {
     const decoded = decodeRequest(new TextDecoder().decode(await peer.channel.open(encoded)))
     if (Option.isNone(decoded)) return closePeer(id)
     const request = decoded.value
-    try {
-      const context = await authorize(options, peer, request)
-      const handler = options.methods[request.method]
-      if (!handler) throw new RequestError("invalid_request")
-      context.authorize()
-      const data = await handler(request, context)
-      context.authorize()
-      await reply(id, peer, { version: 1, type: "result", requestID: request.requestID, data }, context.authorize)
-    } catch (error) {
-      if (peer.abort.signal.aborted || (!peer.accountGrant && !options.grants.active(peer.key!).length))
-        return closePeer(id)
-      await reply(id, peer, {
-        version: 1,
-        type: "error",
-        requestID: request.requestID,
-        code: error instanceof RequestError ? error.code : "unavailable",
-      })
+    const runRequest = async () => {
+      try {
+        const context = await authorize(options, peer, request)
+        const handler = options.methods[request.method]
+        if (!handler) throw new RequestError("invalid_request")
+        context.authorize()
+        const data = await handler(request, context)
+        context.authorize()
+        await reply(id, peer, { version: 1, type: "result", requestID: request.requestID, data }, context.authorize)
+      } catch (error) {
+        if (peer.abort.signal.aborted || (!peer.accountGrant && !options.grants.active(peer.key!).length))
+          return closePeer(id)
+        await reply(id, peer, {
+          version: 1,
+          type: "error",
+          requestID: request.requestID,
+          code: error instanceof RequestError ? error.code : "unavailable",
+        })
+      }
     }
+    if (request.method === "session.events") {
+      // session.events long-polls up to waitMs (10s). Running it off the serial
+      // frame queue after in-order decryption prevents it from stalling uploads,
+      // prompts, and interrupts while still enforcing peer.queue bounds.
+      peer.queue.count++
+      peer.queue.bytes += encoded.length
+      void runRequest()
+        .catch(() => closePeer(id))
+        .finally(() => {
+          peer.queue.count--
+          peer.queue.bytes -= encoded.length
+        })
+      return
+    }
+    await runRequest()
   }
   function start() {
     if (state.stopped) return

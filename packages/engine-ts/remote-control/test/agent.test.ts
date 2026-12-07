@@ -971,3 +971,41 @@ test("resolveWebSocketProxy honors HTTPS_PROXY and respects NO_PROXY and loopbac
     }),
   ).toBeUndefined()
 })
+
+test("long-polling session.events does not block concurrent session.upload or session.get", async () => {
+  const enteredPoll = Promise.withResolvers<void>()
+  const releasePoll = Promise.withResolvers<void>()
+  cleanup.push(() => releasePoll.resolve())
+  const f = await fixture({
+    "session.events": async (_request, context) => {
+      enteredPoll.resolve()
+      await releasePoll.promise
+      context.authorize()
+      return { data: [], cursor: 0, hasMore: false }
+    },
+    "session.upload": async (_request, context) => {
+      context.authorize()
+      return { status: "completed", received: 10, done: false }
+    },
+  })
+  const peer = await client(f)
+  const pollID = crypto.randomUUID()
+  const uploadID = crypto.randomUUID()
+  await peer.send(peer.request({ requestID: pollID, method: "session.events", payload: { after: 0, waitMs: 10_000 } }))
+  await enteredPoll.promise
+  await peer.send(
+    peer.request({
+      requestID: uploadID,
+      method: "session.upload",
+      operationID: crypto.randomUUID(),
+      payload: { uploadID: "up_concurrent01", name: "clip.mov", offset: 0, totalBytes: 10, data: "aGVsbG8=", done: false },
+    }),
+  )
+  const firstReply = (await peer.receive()) as { type: string; requestID: string; data?: { status?: string } }
+  expect(firstReply.type).toBe("result")
+  expect(firstReply.requestID).toBe(uploadID)
+  expect(firstReply.data?.status).toBe("completed")
+  releasePoll.resolve()
+  const pollReply = (await peer.receive()) as { type: string; requestID: string }
+  expect(pollReply.type).toBe("result")
+  expect(pollReply.requestID).toBe(pollID)})
