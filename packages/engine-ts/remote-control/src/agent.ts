@@ -150,7 +150,6 @@ type Peer = {
 }
 const required: Partial<Record<Method, DeviceGrants.Permission>> = {
   "session.archive": "session.rename",
-  "fs.list": "session.create",
   "session.create": "session.create",
   "session.prompt": "prompt",
   "session.command": "prompt",

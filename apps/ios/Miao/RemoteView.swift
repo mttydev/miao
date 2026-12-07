@@ -1289,7 +1289,11 @@ struct CreateSessionView: View {
                 }
             } else {
                 entries = []
-                loadError = "无法打开该目录（可能无权限或已移动）。"
+                if case RemoteRPCError.rejected(let code) = error, code == "invalid_request" || code == "forbidden" {
+                    loadError = "电脑端 miao-remote 版本较旧，暂不支持浏览子目录；可直接点右上角「确定」使用当前目录，或更新电脑端后重试。"
+                } else {
+                    loadError = "无法打开该目录（可能无权限或已移动）。"
+                }
             }
         }
         loading = false

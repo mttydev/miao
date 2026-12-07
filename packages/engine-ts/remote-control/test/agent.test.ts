@@ -1009,3 +1009,34 @@ test("long-polling session.events does not block concurrent session.upload or se
   const pollReply = (await peer.receive()) as { type: string; requestID: string }
   expect(pollReply.type).toBe("result")
   expect(pollReply.requestID).toBe(pollID)})
+
+test("read-only fs.list succeeds without a mutation operationID", async () => {
+  const f = await fixture({
+    "fs.list": async (_request, context) => {
+      context.authorize()
+      return {
+        status: "completed",
+        path: "",
+        name: "win-host",
+        parent: "",
+        isRoot: true,
+        entries: [
+          { name: "C:", path: "C:\\", kind: "drive" },
+          { name: "D:", path: "D:\\", kind: "drive" },
+        ],
+      }
+    },
+  })
+  const peer = await client(f)
+  const reqID = crypto.randomUUID()
+  await peer.send(peer.request({ requestID: reqID, method: "fs.list", payload: { path: "" } }))
+  const reply = (await peer.receive()) as {
+    type: string
+    requestID: string
+    data?: { isRoot?: boolean; entries?: Array<{ name: string; path: string }> }
+  }
+  expect(reply.type).toBe("result")
+  expect(reply.requestID).toBe(reqID)
+  expect(reply.data?.isRoot).toBe(true)
+  expect(reply.data?.entries?.map((e) => e.name)).toEqual(["C:", "D:"])
+})
