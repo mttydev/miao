@@ -292,15 +292,8 @@ Recent work
       Effect.runPromise(
         LLMClient.prepare(LLM.request({ id: "req", model: target, messages: toLLMMessages([prompt(files)], target) })),
       )
-    const routes = [
-      ["OpenAI Chat", OpenAIChat.route],
-      ["OpenAI Responses", OpenAIResponses.route],
-      ["Anthropic Messages", AnthropicMessages.route],
-      ["Gemini", Gemini.route],
-    ] as const
-
-    test.each(routes)("%s receives a PDF as a note naming its local path", async (_, route) => {
-      const target = Model.make({ id: "model", provider: "provider", route })
+    test("OpenAI Chat receives a PDF as a note naming its local path", async () => {
+      const target = Model.make({ id: "model", provider: "provider", route: OpenAIChat.route })
       const content = toLLMMessages([prompt([pdf])], target)[0].content
       expect(content.some((part) => part.type === "media")).toBe(false)
       expect(content[1]).toEqual({
@@ -314,6 +307,34 @@ Recent work
       const body = JSON.stringify((await prepare(target, [pdf])).body)
       expect(body).toContain("/home/me/report.pdf")
       expect(body).not.toContain("JVBERi0=")
+    })
+
+    test("Anthropic Messages receives the PDF as a document block", async () => {
+      const target = Model.make({ id: "model", provider: "provider", route: AnthropicMessages.route })
+      const content = toLLMMessages([prompt([pdf])], target)[0].content
+      expect(content[1]).toMatchObject({ type: "media", mediaType: "application/pdf" })
+      const body = JSON.stringify((await prepare(target, [pdf])).body)
+      expect(body).toContain('"document"')
+      expect(body).toContain("JVBERi0=")
+    })
+
+    test("Gemini receives the PDF as inline data", async () => {
+      const target = Model.make({ id: "model", provider: "provider", route: Gemini.route })
+      const content = toLLMMessages([prompt([pdf])], target)[0].content
+      expect(content[1]).toMatchObject({ type: "media", mediaType: "application/pdf" })
+      const body = JSON.stringify((await prepare(target, [pdf])).body)
+      expect(body).toContain('"inlineData"')
+      expect(body).toContain("JVBERi0=")
+    })
+
+    test("OpenAI Responses receives the PDF as an input_file", async () => {
+      const target = Model.make({ id: "model", provider: "provider", route: OpenAIResponses.route })
+      const content = toLLMMessages([prompt([pdf])], target)[0].content
+      expect(content[1]).toMatchObject({ type: "media", mediaType: "application/pdf" })
+      const body = JSON.stringify((await prepare(target, [pdf])).body)
+      expect(body).toContain('"input_file"')
+      expect(body).toContain('"filename":"report.pdf"')
+      expect(body).toContain("JVBERi0=")
     })
 
     test("Bedrock Converse still receives the PDF as a document block", async () => {
