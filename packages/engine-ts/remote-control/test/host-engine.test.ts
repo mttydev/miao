@@ -4,6 +4,7 @@ import os from "node:os"
 import path from "node:path"
 import { ControlAgent } from "../src/agent"
 import { ControlHostEngine } from "../src/host-engine"
+import { SecureChannel } from "../src/secure-channel"
 import { MttyBridge } from "../src/mtty-bridge"
 
 const id = crypto.randomUUID()
@@ -552,7 +553,7 @@ describe("ControlHostEngine session reads", () => {
       expect(init.status).toBe("completed")
       expect(init.directURLs?.length).toBe(1)
       expect(init.token?.length).toBe(64)
-      expect(init.maxChunkBytes).toBe(110 * 1024)
+      expect(init.maxChunkBytes).toBe(92 * 1024)
 
       const uploadURL = init.directURLs![0]!
       const health = await fetch(new URL("/health", uploadURL))
@@ -778,6 +779,98 @@ describe("ControlHostEngine writes", () => {
     expect(seqs).toEqual([1, 11, 21, 22, 23, 24])
     for (let i = 1; i < seqs.length; i += 1) {
       expect(seqs[i]!).toBeGreaterThan(seqs[i - 1]!)
+    }
+  })
+
+  test("advertised upload chunk fits inside SecureChannel 128 KiB plaintext frame", async () => {
+    const uploadDir = await mkdtemp(path.join(os.tmpdir(), "miao-upload-frame-"))
+    try {
+      const methods = ControlHostEngine.methods(
+        { request: async () => ({}), command: async () => [], admit: async () => ({}) },
+        { visible: () => true, uploadDir, disableDirectUpload: true },
+      )
+      const init = (await methods["session.upload"]!(
+        request(
+          { mode: "init", uploadID: "up_framecheck01", name: "photo.png", mimeType: "image/png", totalBytes: 200_000 },
+          { sessionID: "one", method: "session.upload", operationID: "11111111-1111-4111-8111-111111111111" },
+        ),
+        context,
+      )) as { maxChunkBytes: number }
+      expect(init.maxChunkBytes).toBe(92 * 1024)
+      const raw = new Uint8Array(init.maxChunkBytes)
+      const wire = new TextEncoder().encode(
+        JSON.stringify({
+          version: 1,
+          requestID: "11111111-1111-4111-8111-111111111112",
+          hostID: "edd24bfd-3ad3-43b8-9f74-ad02cd7da34b",
+          runtimeID: "ec8e1954-327a-4aa7-a5e7-040f884b8cfa",
+          grantID: "grant-00000000000000000000000000000000000000",
+          grantVersion: 1,
+          method: "session.upload",
+          sessionID: "mtty:pane1",
+          operationID: "11111111-1111-4111-8111-111111111113",
+          payload: {
+            uploadID: "up_framecheck01",
+            name: "a-very-long-screenshot-filename-from-ios-photos-library.png",
+            mimeType: "image/png",
+            offset: 0,
+            totalBytes: 200_000,
+            data: Buffer.from(raw).toString("base64"),
+            done: false,
+          },
+        }),
+      )
+      expect(wire.byteLength).toBeLessThanOrEqual(128 * 1024)
+      const host = await SecureChannel.createIdentity()
+      const client = await SecureChannel.createIdentity()
+      const target = { hostID: "host-frame-000001", runtimeID: "runtime-frame-0001" }
+      const started = await SecureChannel.startClient(client, target)
+      const accepted = await SecureChannel.acceptClient(host, target, "conn-frame-00001", started.hello, client.publicKey)
+      const connected = await started.finish(accepted.hello, host.publicKey)
+      const sealed = await connected.channel.seal(wire)
+      expect(sealed.length).toBeLessThanOrEqual(180 * 1024)
+      const opened = await accepted.channel.open(sealed)
+      expect(opened.byteLength).toBe(wire.byteLength)
+    } finally {
+      await rm(uploadDir, { recursive: true, force: true })
+    }
+  })
+
+  test("persists inline attachments to disk when forwarding prompt to mtty pane", async () => {
+    const uploadDir = await mkdtemp(path.join(os.tmpdir(), "miao-mtty-inline-"))
+    const sent: Array<{ paneID: string; text: string }> = []
+    try {
+      const bridge: MttyBridge.Client = {
+        listPanes: async () => [{ sessionID: "mtty:pane1", paneID: "pane1", title: "[终端] shell 1", rawTitle: "shell 1" }],
+        readScreen: async () => ({ text: "", truncated: false }),
+        sendPrompt: async (paneID, text) => {
+          sent.push({ paneID, text })
+        },
+        interrupt: async () => {},
+      }
+      const methods = ControlHostEngine.methods(
+        { request: async () => ({}), command: async () => [], admit: async () => ({}) },
+        { visible: () => true, mtty: bridge, uploadDir },
+      )
+      await methods["session.prompt"]!(
+        request(
+          {
+            text: "看看这张图",
+            attachments: [
+              { type: "image", name: "shot.png", mimeType: "image/png", data: Buffer.from("hello-img").toString("base64") },
+            ],
+          },
+          { sessionID: "mtty:pane1", method: "session.prompt", operationID: "22222222-2222-4222-8222-222222222222" },
+        ),
+        context,
+      )
+      expect(sent.length).toBe(1)
+      expect(sent[0]!.paneID).toBe("pane1")
+      expect(sent[0]!.text).toContain("看看这张图")
+      expect(sent[0]!.text).toContain("[附件已保存到电脑: ")
+      expect(sent[0]!.text).toContain("shot.png]")
+    } finally {
+      await rm(uploadDir, { recursive: true, force: true })
     }
   })
 })
