@@ -16,6 +16,24 @@ at `docs/releases/vX.Y.Z.md` and `docs/releases/vX.Y.Z.zh.md`; both are required
 
 ## [Unreleased]
 
+## [0.5.34] - 2026-12-07
+
+### Added
+- **ios**: make app icon cat pupils cross-eyed (#3561) (`e2e05011ae`)
+- **ios**: update app icon to official website top-hat cat mark (#3560) (`e5212d5758`)
+- **ios**: add alphabetical slash-command autocomplete bar for terminal and remote sessions (#3559) (`b0fe47a4fa`)
+- **ios**: describe build and plan agent modes in SessionSelectionView (#3558) (`9efd6a1519`)
+- **remote**: implement selection.list, session.switchModel, and session.switchAgent (#3557) (`849b50681e`)
+- **remote**: open a matching miao tab in mtty on session.create (#3556) (`6a9f815ba7`)
+- **ios**: polish composer and keyboard layout to match ChatGPT style (#3555) (`1f40983a87`)
+- **remote**: add direct LAN background uploads and accelerate relay chunk pipeline (#3554) (`9a64e53bdb`)
+
+### Fixed
+- **miao**: stage derived manifests under the storage root (#3565) (`058bae5f59`)
+- **remote**: stop terminal sessions safely and clear idle state immediately (#3562) (`2c5f2613de`)
+- **ios**: fix local agent web search/fetch and preserve uploads when backgrounded (#3553) (`d5405d4aab`)
+- **remote**: implement session.create, fix upload chunk frame cap, and isolate create errors (#3552) (`c47d306ba1`)
+
 ## [0.5.33] - 2026-12-06
 
 ### Added
