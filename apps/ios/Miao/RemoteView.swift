@@ -1301,7 +1301,7 @@ struct SessionView: View {
                 selection: $pickedPhotos,
                 maxSelectionCount: 4,
                 matching: .any(of: [.images, .videos]),
-                preferredAssetRepresentationMode: .current
+                preferredItemEncoding: .current
             )
             .fileImporter(isPresented: $fileImporterPresented, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
                 if case .success(let urls) = result {
