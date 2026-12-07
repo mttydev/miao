@@ -427,8 +427,11 @@ final class AppModel {
             pendingPair?.cancel(); await pendingPair?.value
             for client in clients.values { await client.close() }
             clients.removeAll()
-            if let account { try await account.signOut(); await account.close() }
-            if try await next.restore() { try await next.signOut() }
+            if let previous = account {
+                account = nil
+                await previous.close()
+            }
+            try? await next.clearLocal()
             let authorize = try await next.oauthAuthorizeURL(provider: provider, callbackURL: "miao://auth")
             let code = try await Self.presentOAuth(url: authorize, scheme: "miao")
             try await next.signInWithOAuth(code: code)
@@ -444,7 +447,11 @@ final class AppModel {
             await restoreNotifications()
         } catch {
             if generation == accountEpoch {
-                accountError = accountMessage(error)
+                if let authError = error as? ASWebAuthenticationSessionError, authError.code == .canceledLogin {
+                    accountError = nil
+                } else {
+                    accountError = accountMessage(error)
+                }
                 try? await reload()
                 connectionEpoch += 1
             }
@@ -453,18 +460,29 @@ final class AppModel {
 
     private static func presentOAuth(url: URL, scheme: String) async throws -> String {
         try await withCheckedThrowingContinuation { continuation in
+            let anchor = OAuthPresentationAnchor.shared
             let session = ASWebAuthenticationSession(url: url, callbackURLScheme: scheme) { callback, error in
+                Task { @MainActor in anchor.activeSession = nil }
                 if let error { continuation.resume(throwing: error); return }
                 guard let callback,
-                      let components = URLComponents(url: callback, resolvingAgainstBaseURL: false),
-                      let code = components.queryItems?.first(where: { $0.name == "code" })?.value else {
+                      let components = URLComponents(url: callback, resolvingAgainstBaseURL: false) else {
+                    continuation.resume(throwing: HubAccountError.malformed); return
+                }
+                if components.queryItems?.first(where: { $0.name == "error" }) != nil {
+                    continuation.resume(throwing: HubAccountError.authenticationRequired); return
+                }
+                guard let code = components.queryItems?.first(where: { $0.name == "code" })?.value, !code.isEmpty else {
                     continuation.resume(throwing: HubAccountError.malformed); return
                 }
                 continuation.resume(returning: code)
             }
-            session.presentationContextProvider = OAuthPresentationAnchor.shared
+            session.presentationContextProvider = anchor
             session.prefersEphemeralWebBrowserSession = false
-            if !session.start() { continuation.resume(throwing: HubAccountError.authenticationRequired) }
+            anchor.activeSession = session
+            if !session.start() {
+                anchor.activeSession = nil
+                continuation.resume(throwing: HubAccountError.authenticationRequired)
+            }
         }
     }
 
@@ -705,11 +723,22 @@ final class AppModel {
     }
 
     private func accountMessage(_ error: Error) -> String {
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .timedOut: return "连接中继超时，请检查网络或代理设置后重试"
+            case .notConnectedToInternet: return "当前无网络连接，请检查网络后重试"
+            case .cannotFindHost, .dnsLookupFailed: return "无法解析中继域名，请检查 DNS 或切换网络后重试"
+            case .secureConnectionFailed, .serverCertificateUntrusted: return "与中继建立安全连接失败，请检查网络或代理设置"
+            default: return "暂时无法连接中继，请检查网络后重试"
+            }
+        }
         switch error {
         case HubAccountError.invalidEndpoint: return "请输入电脑配置的 HTTPS 中继地址"
         case HubAccountError.authenticationRequired: return "登录已失效，请重新登录中继"
         case HubAccountError.invalidCredentials, HubAccountError.rejected(401), HubAccountError.rejected(403): return "登录未成功，请核对邮箱、密码和中继地址"
         case HubAccountError.rejected(404): return "这个中继不支持此功能，请更新 App 或核对中继地址"
+        case HubAccountError.rejected(let status): return "中继服务响应异常（HTTP \(status)），请稍后重试"
+        case HubAccountError.malformed: return "中继返回数据异常，请稍后重试或更新 App"
         case HubAccountError.storage: return "设备凭证暂时不可用，请解锁后重试"
         case RemoteConnectionError.authorizationBlocked: return "账号远控接入被拒绝，请确认电脑与中继支持账号接入，且两端登录的是同一账号"
         case RemoteConnectionError.protocolIncompatible: return "请更新电脑和 App 后重试账号远控"
@@ -1963,11 +1992,17 @@ func userMessage(_ error: Error) -> String {
     return "连接暂时不可用，已保留输入，请重新连接后核对结果"
 }
 
+@MainActor
 private final class OAuthPresentationAnchor: NSObject, ASWebAuthenticationPresentationContextProviding {
     static let shared = OAuthPresentationAnchor()
+    var activeSession: ASWebAuthenticationSession?
     func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        return scenes.flatMap { $0.windows }.first { $0.isKeyWindow } ?? ASPresentationAnchor()
+        let active = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+        return active?.windows.first { $0.isKeyWindow }
+            ?? active?.windows.first
+            ?? scenes.flatMap(\.windows).first
+            ?? ASPresentationAnchor()
     }
 }
 
