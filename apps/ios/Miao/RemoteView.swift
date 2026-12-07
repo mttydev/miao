@@ -1279,67 +1279,7 @@ struct SessionView: View {
             }
             if client.record.grant.permissions.contains(.prompt) {
                 if !attachments.isEmpty || loadingMedia {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(attachments) { item in
-                                ZStack(alignment: .topTrailing) {
-                                    if let image = item.image {
-                                        ZStack {
-                                            Image(uiImage: image)
-                                                .resizable().scaledToFill()
-                                                .frame(width: 56, height: 56)
-                                                .clipShape(RoundedRectangle(cornerRadius: 8))
-                                            if item.isVideo {
-                                                Image(systemName: "play.fill")
-                                                    .font(.system(size: 14, weight: .semibold))
-                                                    .foregroundStyle(.white)
-                                                    .frame(width: 24, height: 24)
-                                                    .background(.black.opacity(0.55), in: Circle())
-                                            }
-                                        }
-                                    } else {
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Image(systemName: item.isVideo ? "video.fill" : "doc.fill")
-                                                .font(.caption)
-                                                .foregroundStyle(Color.accentColor)
-                                            Text(item.name)
-                                                .font(.caption2)
-                                                .lineLimit(1)
-                                            Text(ByteCountFormatter.string(fromByteCount: item.byteSize, countStyle: .file))
-                                                .font(.caption2)
-                                                .foregroundStyle(.secondary)
-                                        }
-                                        .padding(8)
-                                        .frame(width: 112, height: 56, alignment: .leading)
-                                        .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
-                                    }
-                                    Button {
-                                        attachments.removeAll { $0.id == item.id }
-                                        if item.isTemporaryFile, let fileURL = item.fileURL {
-                                            try? FileManager.default.removeItem(at: fileURL)
-                                        }
-                                    } label: {
-                                        Image(systemName: "xmark.circle.fill")
-                                            .foregroundStyle(.white, .black.opacity(0.55))
-                                    }
-                                    .padding(2)
-                                    .accessibilityLabel("移除附件 \(item.name)")
-                                }
-                            }
-                            if loadingMedia {
-                                HStack(spacing: 6) {
-                                    ProgressView().controlSize(.small)
-                                    Text("正在准备媒体…")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                }
-                                .padding(.horizontal, 10)
-                                .frame(height: 56)
-                                .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
-                            }
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    composerAttachmentStrip
                 }
                 if !speech.active, let slashMatch = activeSlashToken(in: session.draft) {
                     let suggestions = matchingSlashCommands(for: slashMatch.query)
@@ -1348,119 +1288,7 @@ struct SessionView: View {
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
                 }
-                VStack(spacing: 10) {
-                    TextField("给 miao 的消息", text: Binding(get: { session.draft }, set: { session.edit($0) }), axis: .vertical)
-                        .focused($composing)
-                        .lineLimit(1...6)
-                        .font(.body)
-                        .textFieldStyle(.plain)
-                        .disabled(speech.active)
-                        .padding(.horizontal, 2)
-                        .accessibilityIdentifier("messageDraft")
-                    HStack(spacing: 8) {
-                        if client.capabilities.supportsAttachments, !speech.active {
-                            Menu {
-                                Button { photosPresented = true } label: {
-                                    Label("选择照片或视频", systemImage: "photo.on.rectangle")
-                                }
-                                Button { fileImporterPresented = true } label: {
-                                    Label("选择文件（最大 2GB）", systemImage: "doc")
-                                }
-                            } label: {
-                                Image(systemName: "plus")
-                                    .font(.system(size: 19, weight: .medium))
-                                    .foregroundStyle(.primary)
-                                    .frame(width: 32, height: 32)
-                            }
-                            .accessibilityLabel("添加附件")
-                            .accessibilityIdentifier("attachImage")
-                        }
-                        if !allSlashCommands.isEmpty, !speech.active {
-                            Menu {
-                                ForEach(allSlashCommands) { command in
-                                    Button {
-                                        let prefix = session.draft.isEmpty || session.draft.hasSuffix(" ") ? "" : " "
-                                        session.edit(session.draft + prefix + "/" + command.name + " ")
-                                    } label: {
-                                        Text("/" + command.name + (command.description.isEmpty ? "" : " · " + command.description))
-                                    }
-                                }
-                            } label: {
-                                Image(systemName: "slash.circle")
-                                    .font(.system(size: 18))
-                                    .foregroundStyle(.secondary)
-                                    .frame(width: 32, height: 32)
-                            }
-                            .accessibilityLabel("插入命令")
-                        }
-                        Spacer(minLength: 4)
-                        if running {
-                            Toggle("排队", isOn: $queue)
-                                .toggleStyle(.button)
-                                .controlSize(.mini)
-                                .font(.caption.weight(.medium))
-                                .accessibilityIdentifier("queueInput")
-                        }
-                        if client.record.grant.permissions.contains(.sessionSelection), !speech.active {
-                            Button { selectionPresented = true } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "cpu")
-                                        .font(.caption)
-                                    Text("模型")
-                                        .font(.footnote.weight(.medium))
-                                }
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 5)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("切换 Agent 或模型")
-                        }
-                        if !speech.active {
-                            SpeechMicButton(speech: speech, identifier: "remoteDictate", action: startDictation)
-                            let hasPayload = !session.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
-                            if hasPayload {
-                                sendButton(session: session, client: client, running: running)
-                            } else if let executionID {
-                                Button {
-                                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                                    Task {
-                                        _ = await session.command(.sessionInterrupt, kind: .interrupt,
-                                            payload: .object(["executionID": .string(executionID)]))
-                                    }
-                                } label: {
-                                    Image(systemName: "stop.fill")
-                                        .font(.system(size: 13, weight: .bold))
-                                        .foregroundStyle(Color(uiColor: .systemBackground))
-                                        .frame(width: 34, height: 34)
-                                        .background(Color.primary, in: Circle())
-                                }
-                                .buttonStyle(.plain)
-                                .disabled(!client.ready || client.sending(session.summary.id))
-                                .accessibilityLabel("停止执行")
-                            } else {
-                                Button(action: startDictation) {
-                                    Image(systemName: "waveform")
-                                        .font(.system(size: 15, weight: .semibold))
-                                        .foregroundStyle(.white)
-                                        .frame(width: 34, height: 34)
-                                        .background(Color.accentColor, in: Circle())
-                                }
-                                .buttonStyle(.plain)
-                                .disabled(speech.requesting)
-                                .accessibilityLabel("语音对话输入")
-                            }
-                        }
-                    }
-                }
-                .padding(.horizontal, 14)
-                .padding(.top, 12)
-                .padding(.bottom, 10)
-                .background(drawerSurface, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 24, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
-                )
+                composerInputCard
             } else { Text("此设备拥有只读会话权限").font(.footnote).foregroundStyle(.secondary) }
         }.padding(.horizontal, 12).padding(.top, 4).padding(.bottom, 6)
             .animation(.snappy(duration: 0.22), value: speech.active)
@@ -1480,6 +1308,195 @@ struct SessionView: View {
                     loadFiles(urls)
                 }
             }
+    }
+
+    private var composerAttachmentStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(attachments) { item in
+                    attachmentChip(for: item)
+                }
+                if loadingMedia {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("正在准备媒体…")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(height: 56)
+                    .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func attachmentChip(for item: ComposerAttachment) -> some View {
+        ZStack(alignment: .topTrailing) {
+            if let image = item.image {
+                ZStack {
+                    Image(uiImage: image)
+                        .resizable().scaledToFill()
+                        .frame(width: 56, height: 56)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                    if item.isVideo {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 24, height: 24)
+                            .background(.black.opacity(0.55), in: Circle())
+                    }
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 2) {
+                    Image(systemName: item.isVideo ? "video.fill" : "doc.fill")
+                        .font(.caption)
+                        .foregroundStyle(Color.accentColor)
+                    Text(item.name)
+                        .font(.caption2)
+                        .lineLimit(1)
+                    Text(ByteCountFormatter.string(fromByteCount: item.byteSize, countStyle: .file))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(8)
+                .frame(width: 112, height: 56, alignment: .leading)
+                .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+            }
+            Button {
+                attachments.removeAll { $0.id == item.id }
+                if item.isTemporaryFile, let fileURL = item.fileURL {
+                    try? FileManager.default.removeItem(at: fileURL)
+                }
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .foregroundStyle(.white, .black.opacity(0.55))
+            }
+            .padding(2)
+            .accessibilityLabel("移除附件 \(item.name)")
+        }
+    }
+
+    private var composerInputCard: some View {
+        VStack(spacing: 10) {
+            TextField("给 miao 的消息", text: Binding(get: { session.draft }, set: { session.edit($0) }), axis: .vertical)
+                .focused($composing)
+                .lineLimit(1...6)
+                .font(.body)
+                .textFieldStyle(.plain)
+                .disabled(speech.active)
+                .padding(.horizontal, 2)
+                .accessibilityIdentifier("messageDraft")
+            HStack(spacing: 8) {
+                if client.capabilities.supportsAttachments, !speech.active {
+                    Menu {
+                        Button { photosPresented = true } label: {
+                            Label("选择照片或视频", systemImage: "photo.on.rectangle")
+                        }
+                        Button { fileImporterPresented = true } label: {
+                            Label("选择文件（最大 2GB）", systemImage: "doc")
+                        }
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 19, weight: .medium))
+                            .foregroundStyle(.primary)
+                            .frame(width: 32, height: 32)
+                    }
+                    .accessibilityLabel("添加附件")
+                    .accessibilityIdentifier("attachImage")
+                }
+                if !allSlashCommands.isEmpty, !speech.active {
+                    Menu {
+                        ForEach(allSlashCommands) { command in
+                            Button {
+                                let prefix = session.draft.isEmpty || session.draft.hasSuffix(" ") ? "" : " "
+                                session.edit("\(session.draft)\(prefix)/\(command.name) ")
+                            } label: {
+                                Text(command.description.isEmpty ? "/\(command.name)" : "/\(command.name) · \(command.description)")
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "slash.circle")
+                            .font(.system(size: 18))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 32, height: 32)
+                    }
+                    .accessibilityLabel("插入命令")
+                }
+                Spacer(minLength: 4)
+                if running {
+                    Toggle("排队", isOn: $queue)
+                        .toggleStyle(.button)
+                        .controlSize(.mini)
+                        .font(.caption.weight(.medium))
+                        .accessibilityIdentifier("queueInput")
+                }
+                if client.record.grant.permissions.contains(.sessionSelection), !speech.active {
+                    Button { selectionPresented = true } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "cpu")
+                                .font(.caption)
+                            Text("模型")
+                                .font(.footnote.weight(.medium))
+                        }
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 5)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("切换 Agent 或模型")
+                }
+                if !speech.active {
+                    composerTrailingAction
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 12)
+        .padding(.bottom, 10)
+        .background(drawerSurface, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+        )
+    }
+
+    @ViewBuilder
+    private var composerTrailingAction: some View {
+        SpeechMicButton(speech: speech, identifier: "remoteDictate", action: startDictation)
+        let hasPayload = !session.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
+        if hasPayload {
+            sendButton(session: session, client: client, running: running)
+        } else if let executionID {
+            Button {
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                Task {
+                    _ = await session.command(.sessionInterrupt, kind: .interrupt,
+                        payload: .object(["executionID": .string(executionID)]))
+                }
+            } label: {
+                Image(systemName: "stop.fill")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(Color(uiColor: .systemBackground))
+                    .frame(width: 34, height: 34)
+                    .background(Color.primary, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!client.ready || client.sending(session.summary.id))
+            .accessibilityLabel("停止执行")
+        } else {
+            Button(action: startDictation) {
+                Image(systemName: "waveform")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 34, height: 34)
+                    .background(Color.accentColor, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .disabled(speech.requesting)
+            .accessibilityLabel("语音对话输入")
+        }
     }
 
     private struct SlashSuggestion: Identifiable, Equatable {
