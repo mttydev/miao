@@ -1523,20 +1523,28 @@ final class RemoteSession {
         done: Bool,
         client: HostClient
     ) async throws -> JSONValue {
-        try await client.request(
-            .sessionUpload,
-            sessionID: summary.id,
-            operationID: UUID(),
-            payload: .object([
-                "uploadID": .string(uploadID),
-                "name": .string(attachment.name),
-                "mimeType": .string(attachment.mimeType),
-                "offset": .number(Double(offset)),
-                "totalBytes": .number(Double(total)),
-                "data": .string(bytes.base64EncodedString()),
-                "done": .bool(done),
-            ])
-        )
+        let payload: JSONValue = .object([
+            "uploadID": .string(uploadID),
+            "name": .string(attachment.name),
+            "mimeType": .string(attachment.mimeType),
+            "offset": .number(Double(offset)),
+            "totalBytes": .number(Double(total)),
+            "data": .string(bytes.base64EncodedString()),
+            "done": .bool(done),
+        ])
+        for attempt in 0..<3 {
+            do {
+                return try await client.request(
+                    .sessionUpload,
+                    sessionID: summary.id,
+                    operationID: UUID(),
+                    payload: payload
+                )
+            } catch RemoteRPCError.timeout where attempt < 2 && client.ready {
+                try await Task.sleep(for: .seconds(attempt + 1))
+            }
+        }
+        throw RemoteRPCError.timeout
     }
 
     private func reportUploadProgress(outboxID: UUID, name: String, uploaded: Int64, total: Int64, done: Bool, direct: Bool = false) {
@@ -1692,7 +1700,7 @@ final class RemoteSession {
                         finalSlice = (currentOffset, chunk)
                         break
                     }
-                    if inFlight >= 4, let completed = try await group.next() {
+                    if inFlight >= 2, let completed = try await group.next() {
                         inFlight -= 1
                         uploadedBytes += completed
                         reportUploadProgress(outboxID: outboxID, name: attachment.name, uploaded: uploadedBytes, total: total, done: false)
@@ -1751,7 +1759,7 @@ final class RemoteSession {
             var inFlight = 0
             for slice in slices {
                 try Task.checkCancellation()
-                if inFlight >= 4, let completed = try await group.next() {
+                if inFlight >= 2, let completed = try await group.next() {
                     inFlight -= 1
                     uploadedBytes += completed
                     reportUploadProgress(outboxID: outboxID, name: attachment.name, uploaded: uploadedBytes, total: total, done: false)
@@ -1874,16 +1882,16 @@ final class RemoteSession {
             error = nil
         } catch {
             guard let index = outbox.firstIndex(where: { $0.id == item.id }) else { return }
-            let transientPreAdmission: Bool
-            if !uploadCompleted {
-                if case RemoteRPCError.disconnected = error { transientPreAdmission = true }
-                else if case RemoteRPCError.timeout = error { transientPreAdmission = true }
-                else if error is URLError { transientPreAdmission = true }
-                else { transientPreAdmission = false }
+            let waitingForReconnect: Bool
+            if !uploadCompleted && !client.ready {
+                if case RemoteRPCError.disconnected = error { waitingForReconnect = true }
+                else if case RemoteRPCError.timeout = error { waitingForReconnect = true }
+                else if error is URLError { waitingForReconnect = true }
+                else { waitingForReconnect = false }
             } else {
-                transientPreAdmission = false
+                waitingForReconnect = false
             }
-            if transientPreAdmission {
+            if waitingForReconnect {
                 outbox[index].status = .sending
                 outbox[index].retryable = true
                 outbox[index].retryOnReconnect = true
