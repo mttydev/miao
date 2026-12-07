@@ -35,6 +35,8 @@ struct LocalView: View {
     @State private var creatingGroupForCurrent = false
     @State private var newGroupDraft = ""
     @State private var viewing: String?
+    @State private var selectingMessageText: String?
+    @State private var copiedMessageID: UUID?
     @State private var liveAssistantIDs = Set<UUID>()
     @State private var liveUserIDs = Set<UUID>()
     @AppStorage("localAccent") private var accent = 0
@@ -124,7 +126,15 @@ struct LocalView: View {
                 }
                 .onTapGesture { viewing = nil }
             }
-            .sheet(isPresented: $appearance) {
+            .sheet(isPresented: Binding(
+            get: { selectingMessageText != nil },
+            set: { if !$0 { selectingMessageText = nil } }
+        )) {
+            if let text = selectingMessageText {
+                SelectableTextSheet(text: text)
+            }
+        }
+        .sheet(isPresented: $appearance) {
                 NavigationStack {
                     Form {
                         Section {
@@ -560,6 +570,12 @@ struct LocalView: View {
                             .foregroundStyle(.white)
                             .background(Color.blue, in: ChatBubbleShape(isFromCurrentUser: true))
                             .contextMenu {
+                                Button { UIPasteboard.general.string = message.text } label: {
+                                    Label("复制", systemImage: "doc.on.doc")
+                                }
+                                Button { selectingMessageText = message.text } label: {
+                                    Label("选择文本", systemImage: "text.cursor")
+                                }
                                 Button {
                                     if let text = agent.rewind(before: message.id) {
                                         draft = text
@@ -573,30 +589,61 @@ struct LocalView: View {
             .background(Color(.systemBackground))
             .modifier(SendFloatModifier(enabled: liveUserIDs.contains(message.id)))
         case .assistant:
-            HStack(alignment: .top, spacing: 0) {
-                StreamingMarkdown(
-                    text: message.text,
-                    animate: liveAssistantIDs.contains(message.id),
-                    onTick: onRevealTick
-                )
-                    .padding(.leading, 18)
-                    .padding(.trailing, 12)
-                    .padding(.vertical, 12)
-                    .background(Color.secondary.opacity(0.10), in: ChatBubbleShape(isFromCurrentUser: false))
-                Spacer(minLength: 40)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .top, spacing: 0) {
+                    StreamingMarkdown(
+                        text: message.text,
+                        animate: liveAssistantIDs.contains(message.id),
+                        onTick: onRevealTick
+                    )
+                        .padding(.leading, 18)
+                        .padding(.trailing, 12)
+                        .padding(.vertical, 12)
+                        .background(Color.secondary.opacity(0.10), in: ChatBubbleShape(isFromCurrentUser: false))
+                    Spacer(minLength: 40)
+                }
+                if !message.text.isEmpty && !liveAssistantIDs.contains(message.id) {
+                    HStack(spacing: 14) {
+                        Button {
+                            UIPasteboard.general.string = message.text
+                            copiedMessageID = message.id
+                            Task {
+                                try? await Task.sleep(for: .seconds(1.5))
+                                if copiedMessageID == message.id { copiedMessageID = nil }
+                            }
+                        } label: {
+                            Label(
+                                copiedMessageID == message.id ? "已复制" : "复制",
+                                systemImage: copiedMessageID == message.id ? "checkmark" : "doc.on.doc"
+                            )
+                        }
+                        Button {
+                            selectingMessageText = message.text
+                        } label: {
+                            Label("选择文本", systemImage: "text.cursor")
+                        }
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .buttonStyle(.plain)
+                    .padding(.leading, 14)
+                }
             }
             .background(Color(.systemBackground))
             .transition(.opacity)
             .contextMenu {
-                    Button { UIPasteboard.general.string = message.text } label: {
-                        Label("复制回答", systemImage: "doc.on.doc")
-                    }
-                    if message.id == agent.messages.last(where: { $0.role == .assistant })?.id {
-                        Button { agent.retryLast() } label: {
-                            Label("重新生成", systemImage: "arrow.clockwise")
-                        }
+                Button { UIPasteboard.general.string = message.text } label: {
+                    Label("复制回答", systemImage: "doc.on.doc")
+                }
+                Button { selectingMessageText = message.text } label: {
+                    Label("选择文本", systemImage: "text.cursor")
+                }
+                if message.id == agent.messages.last(where: { $0.role == .assistant })?.id {
+                    Button { agent.retryLast() } label: {
+                        Label("重新生成", systemImage: "arrow.clockwise")
                     }
                 }
+            }
         case .tool:
             EmptyView()
         }
