@@ -27,6 +27,7 @@ import { ToolStream } from "./utils/tool-stream"
 
 const ADAPTER = "anthropic-messages"
 const IMAGE_MIMES = new Set<string>(ProviderShared.IMAGE_MIMES)
+const DOCUMENT_MIMES = new Set<string>([...ProviderShared.IMAGE_MIMES, "application/pdf"])
 export const DEFAULT_BASE_URL = "https://api.anthropic.com/v1"
 export const PATH = "/messages"
 
@@ -55,6 +56,17 @@ const AnthropicImageBlock = Schema.Struct({
   cache_control: Schema.optional(AnthropicCacheControl),
 })
 type AnthropicImageBlock = Schema.Schema.Type<typeof AnthropicImageBlock>
+
+const AnthropicDocumentBlock = Schema.Struct({
+  type: Schema.tag("document"),
+  source: Schema.Struct({
+    type: Schema.tag("base64"),
+    media_type: Schema.String,
+    data: Schema.String,
+  }),
+  cache_control: Schema.optional(AnthropicCacheControl),
+})
+type AnthropicDocumentBlock = Schema.Schema.Type<typeof AnthropicDocumentBlock>
 
 const AnthropicThinkingBlock = Schema.Struct({
   type: Schema.tag("thinking"),
@@ -117,7 +129,7 @@ const AnthropicToolResultBlock = Schema.Struct({
   cache_control: Schema.optional(AnthropicCacheControl),
 })
 
-const AnthropicUserBlock = Schema.Union([AnthropicTextBlock, AnthropicImageBlock, AnthropicToolResultBlock])
+const AnthropicUserBlock = Schema.Union([AnthropicTextBlock, AnthropicImageBlock, AnthropicDocumentBlock, AnthropicToolResultBlock])
 type AnthropicUserBlock = Schema.Schema.Type<typeof AnthropicUserBlock>
 const AnthropicAssistantBlock = Schema.Union([
   AnthropicTextBlock,
@@ -306,7 +318,17 @@ const lowerServerToolResult = Effect.fn("AnthropicMessages.lowerServerToolResult
 })
 
 const lowerImage = Effect.fn("AnthropicMessages.lowerImage")(function* (part: MediaPart) {
-  const media = yield* ProviderShared.validateMedia("Anthropic Messages", part, IMAGE_MIMES)
+  const media = yield* ProviderShared.validateMedia("Anthropic Messages", part, DOCUMENT_MIMES)
+  if (media.mime === "application/pdf") {
+    return {
+      type: "document" as const,
+      source: {
+        type: "base64" as const,
+        media_type: media.mime,
+        data: media.base64,
+      },
+    } satisfies AnthropicDocumentBlock
+  }
   return {
     type: "image" as const,
     source: {
@@ -828,7 +850,7 @@ export const protocol = Protocol.make({
     schema: AnthropicMessagesBody,
     from: fromRequest,
   },
-  media: IMAGE_MIMES,
+  media: DOCUMENT_MIMES,
   // Counting shares the streaming request lowering, minus the fields that only make
   // sense for a completion: `/messages/count_tokens` rejects `max_tokens` and `stream`.
   count: {

@@ -28,6 +28,7 @@ import { responsesCachePolicy } from "../cache-capabilities"
 
 const ADAPTER = "openai-responses"
 const IMAGE_MIMES = new Set<string>(ProviderShared.IMAGE_MIMES)
+const DOCUMENT_MIMES = new Set<string>([...ProviderShared.IMAGE_MIMES, "application/pdf"])
 export const DEFAULT_BASE_URL = "https://api.openai.com/v1"
 export const PATH = "/responses"
 
@@ -43,7 +44,12 @@ const OpenAIResponsesInputImage = Schema.Struct({
   type: Schema.tag("input_image"),
   image_url: Schema.String,
 })
-const OpenAIResponsesInputContent = Schema.Union([OpenAIResponsesInputText, OpenAIResponsesInputImage])
+const OpenAIResponsesInputFile = Schema.Struct({
+  type: Schema.tag("input_file"),
+  filename: Schema.optional(Schema.String),
+  file_data: Schema.String,
+})
+const OpenAIResponsesInputContent = Schema.Union([OpenAIResponsesInputText, OpenAIResponsesInputImage, OpenAIResponsesInputFile])
 type OpenAIResponsesInputContent = Schema.Schema.Type<typeof OpenAIResponsesInputContent>
 
 const OpenAIResponsesOutputText = Schema.Struct({
@@ -328,7 +334,14 @@ const lowerUserContent = Effect.fn("OpenAIResponses.lowerUserContent")(function*
 ) {
   if (part.type === "text") return { type: "input_text" as const, text: part.text }
   if (part.type === "media") {
-    const media = yield* ProviderShared.validateMedia("OpenAI Responses", part, IMAGE_MIMES)
+    const media = yield* ProviderShared.validateMedia("OpenAI Responses", part, DOCUMENT_MIMES)
+    if (media.mime === "application/pdf") {
+      return {
+        type: "input_file" as const,
+        filename: part.filename ?? "attachment.pdf",
+        file_data: ProviderShared.mediaDataUrl(media),
+      }
+    }
     return { type: "input_image" as const, image_url: ProviderShared.mediaDataUrl(media) }
   }
   return yield* ProviderShared.unsupportedContent("OpenAI Responses", "user", ["text", "media"])
@@ -1001,7 +1014,7 @@ export const protocol = Protocol.make({
     schema: OpenAIResponsesBody,
     from: fromRequest,
   },
-  media: IMAGE_MIMES,
+  media: DOCUMENT_MIMES,
   stream: {
     event: Protocol.jsonEvent(OpenAIResponsesEvent),
     initial: (request) => ({

@@ -1342,17 +1342,21 @@ describe("OpenAI Responses route", () => {
     }),
   )
 
-  it.effect("rejects unsupported user media content", () =>
+  it.effect("lowers a PDF media part to an input_file", () =>
     Effect.gen(function* () {
-      const error = yield* LLMClient.prepare(
+      const prepared = yield* LLMClient.prepare(
         LLM.request({
           id: "req_media",
           model,
-          messages: [Message.user({ type: "media", mediaType: "application/pdf", data: "AAECAw==" })],
+          messages: [
+            Message.user({ type: "media", mediaType: "application/pdf", data: "AAECAw==", filename: "report.pdf" }),
+          ],
         }),
-      ).pipe(Effect.flip)
-
-      expect(error.message).toContain("OpenAI Responses does not support media type application/pdf")
+      )
+      const body = JSON.stringify(prepared.body)
+      expect(body).toContain('"type":"input_file"')
+      expect(body).toContain('"filename":"report.pdf"')
+      expect(body).toContain('"file_data":"data:application/pdf;base64,AAECAw=="')
     }),
   )
 

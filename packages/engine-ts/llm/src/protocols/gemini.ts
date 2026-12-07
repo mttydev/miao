@@ -24,6 +24,9 @@ import { ToolSchemaProjection } from "./utils/tool-schema"
 
 const ADAPTER = "gemini"
 const MEDIA_MIMES = new Set<string>(ProviderShared.MEDIA_MIMES)
+// A PDF rides as inlineData on a user turn, which the API accepts; the
+// document block of a tool result keeps the narrower media set.
+const USER_MEDIA_MIMES = new Set<string>([...ProviderShared.MEDIA_MIMES, "application/pdf"])
 export const DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 
 // =============================================================================
@@ -184,7 +187,7 @@ const lowerToolConfig = (toolChoice: NonNullable<LLMRequest["toolChoice"]>) =>
 
 const lowerUserPart = Effect.fn("Gemini.lowerUserPart")(function* (part: TextPart | MediaPart) {
   if (part.type === "text") return { text: part.text }
-  const media = yield* ProviderShared.validateMedia("Gemini", part, MEDIA_MIMES)
+  const media = yield* ProviderShared.validateMedia("Gemini", part, USER_MEDIA_MIMES)
   return { inlineData: { mimeType: media.mime, data: media.base64 } }
 })
 
@@ -489,7 +492,7 @@ export const protocol = Protocol.make({
     schema: GeminiBody,
     from: fromRequest,
   },
-  media: MEDIA_MIMES,
+  media: USER_MEDIA_MIMES,
   // Counting shares the streaming request lowering minus `generationConfig`, which
   // `:countTokens` does not accept; the model travels in the path.
   count: {
