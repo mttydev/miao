@@ -401,6 +401,35 @@ describe("outbound authorized encrypted Agent", () => {
     expect(await deleter.receive()).toMatchObject({ type: "error", code: "forbidden" })
     expect(calls.map((call) => call.method)).toEqual(["session.pin", "session.archive", "session.remove"])
   })
+  test("allows fs.list and session.command without operationID while still enforcing permissions", async () => {
+    const calls: ControlAgent.Request[] = []
+    const handler: ControlAgent.Handler = async (request) => {
+      calls.push(request)
+      return { status: "completed", entries: [] }
+    }
+    const methods = { "fs.list": handler, "session.command": handler }
+    const readOnly = await client(await fixture(methods, ["read"]))
+    await readOnly.send(readOnly.request({ method: "fs.list", sessionID: undefined, payload: { path: "" } }))
+    expect(await readOnly.receive()).toMatchObject({ type: "error", code: "forbidden" })
+    await readOnly.send(readOnly.request({ method: "session.command", payload: { command: "/usage" } }))
+    expect(await readOnly.receive()).toMatchObject({ type: "error", code: "forbidden" })
+
+    const creator = await client(await fixture(methods, ["read", "session.create", "prompt"]))
+    await creator.send(creator.request({ method: "fs.list", sessionID: undefined, payload: { path: "" } }))
+    expect(await creator.receive()).toMatchObject({ type: "result", data: { status: "completed" } })
+    await creator.send(
+      creator.request({
+        method: "fs.list",
+        sessionID: undefined,
+        operationID: crypto.randomUUID(),
+        payload: { path: "" },
+      }),
+    )
+    expect(await creator.receive()).toMatchObject({ type: "result", data: { status: "completed" } })
+    await creator.send(creator.request({ method: "session.command", payload: { command: "/usage" } }))
+    expect(await creator.receive()).toMatchObject({ type: "result", data: { status: "completed" } })
+    expect(calls.map((call) => call.method)).toEqual(["fs.list", "fs.list", "session.command"])
+  })
   test("routes approved requests through real Hub and rejects out-of-scope or stale Runtime targets", async () => {
     const calls: ControlAgent.Request[] = []
     const f = await fixture({

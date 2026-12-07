@@ -946,6 +946,7 @@ struct CreateSessionView: View {
 
     private var canGoBack: Bool { historyIndex > 0 }
     private var canGoForward: Bool { historyIndex + 1 < history.count }
+    private var supportsFileBrowse: Bool { client.capabilities.supports("fsBrowse") }
 
     private var headerTitle: String {
         if currentPath.isEmpty {
@@ -973,6 +974,9 @@ struct CreateSessionView: View {
         VStack(spacing: 0) {
             filesTopBar
             filesSearchBar
+            if !supportsFileBrowse {
+                legacyHostBanner
+            }
             if !currentPath.isEmpty {
                 currentPathBar
             }
@@ -1108,6 +1112,25 @@ struct CreateSessionView: View {
         .padding(.bottom, 10)
     }
 
+    private var legacyHostBanner: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.caption)
+                .foregroundStyle(.orange)
+                .padding(.top, 1)
+            Text("此电脑端 miao-remote 尚未更新，暂不支持浏览全部盘符和子目录；更新电脑端后即可浏览，当前可点选已知目录后点「确定」。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .padding(.horizontal, 16)
+        .padding(.bottom, 8)
+    }
+
     private var currentPathBar: some View {
         HStack(spacing: 6) {
             Image(systemName: "folder")
@@ -1156,7 +1179,9 @@ struct CreateSessionView: View {
                 Image(systemName: "folder")
                     .font(.system(size: 40))
                     .foregroundStyle(.secondary.opacity(0.5))
-                Text(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "暂无子文件夹" : "没有匹配的文件夹")
+                Text(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                     ? (supportsFileBrowse ? "暂无子文件夹" : "电脑端暂不支持浏览子文件夹")
+                     : "没有匹配的文件夹")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                 Text("点击右上角「确定」即可在当前目录打开终端")
@@ -1257,9 +1282,25 @@ struct CreateSessionView: View {
     private func loadDirectory(_ path: String) async {
         loading = true
         loadError = nil
+        guard supportsFileBrowse else {
+            if path.isEmpty {
+                currentName = client.record.host.label
+                let fallback = fallbackProjectEntries()
+                entries = fallback
+                if fallback.isEmpty {
+                    loadError = "此电脑端 miao-remote 尚未更新，暂不支持浏览目录。"
+                }
+            } else {
+                entries = []
+                loadError = nil
+            }
+            loading = false
+            return
+        }
         do {
             let response = try await client.request(
                 .fsList,
+                operationID: UUID(),
                 payload: .object(["path": .string(path)])
             )
             guard currentPath == path else { return }
@@ -1278,18 +1319,16 @@ struct CreateSessionView: View {
             }
         } catch {
             guard currentPath == path else { return }
-            if path.isEmpty {
-                let fallback = fallbackProjectEntries()
-                if !fallback.isEmpty {
-                    entries = fallback
-                    loadError = nil
-                } else {
-                    entries = []
-                    loadError = "无法读取电脑目录，请确认电脑端 miao-remote 已更新后重试。"
-                }
-            } else {
-                entries = []
-                loadError = "无法打开该目录（可能无权限或已移动）。"
+            entries = []
+            switch error {
+            case RemoteRPCError.rejected("forbidden"):
+                loadError = "没有权限访问该目录，请检查电脑端授权或目录权限。"
+            case RemoteRPCError.disconnected, RemoteRPCError.timeout:
+                loadError = "与电脑连接已断开，请稍后重试。"
+            default:
+                loadError = path.isEmpty
+                    ? "无法读取电脑目录，请确认电脑端 miao-remote 已更新后重试。"
+                    : "无法打开该目录（可能无权限或已移动）。"
             }
         }
         loading = false
@@ -2049,6 +2088,16 @@ struct SessionView: View {
     private func runInspectionCommand(_ command: String) {
         let requestID = UUID()
         composing = false
+        guard client.capabilities.supports("sessionCommands") else {
+            commandInspection = CommandInspectionState(
+                id: requestID,
+                command: command,
+                title: Self.inspectionTitle(for: command),
+                loading: false,
+                errorMessage: "此电脑端 miao-remote 尚未更新，暂不支持 \(command) 查询，请更新电脑端后重试。"
+            )
+            return
+        }
         commandInspection = CommandInspectionState(
             id: requestID,
             command: command,
@@ -2060,6 +2109,7 @@ struct SessionView: View {
                 let response = try await client.request(
                     .sessionCommand,
                     sessionID: session.summary.id,
+                    operationID: UUID(),
                     payload: .object(["command": .string(command)])
                 )
                 guard commandInspection?.id == requestID else { return }

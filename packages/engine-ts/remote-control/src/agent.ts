@@ -167,6 +167,7 @@ const required: Partial<Record<Method, DeviceGrants.Permission>> = {
   "permission.reply": "permission.reply",
   "question.reply": "question.reply",
 }
+const noOperationIDRequired = new Set<Method>(["fs.list", "session.command"])
 const sessionMethods = new Set<Method>([
   "session.archive",
   "session.get",
@@ -615,7 +616,10 @@ async function authorize(options: Options, peer: Peer, request: Request): Promis
   )
     throw new RequestError("forbidden")
   const permission = required[request.method] ?? "read"
-  if (!grant.permissions.includes(permission) || (required[request.method] && !request.operationID))
+  if (
+    !grant.permissions.includes(permission) ||
+    (required[request.method] && !noOperationIDRequired.has(request.method) && !request.operationID)
+  )
     throw new RequestError("forbidden")
   if (sessionMethods.has(request.method) && !request.sessionID) throw new RequestError("invalid_request")
   if (request.projectID && !grant.projectIDs.includes(request.projectID)) throw new RequestError("forbidden")

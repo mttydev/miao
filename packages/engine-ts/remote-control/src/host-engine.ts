@@ -283,7 +283,11 @@ export function methods(engine: Engine, options: Options = {}) {
           }
         }
         const resolved = resolveBrowsePath(rawPath)
-        const dirEntries = await readdir(resolved, { withFileTypes: true }).catch(() => {
+        const dirEntries = await readdir(resolved, { withFileTypes: true }).catch((error) => {
+          const code = record(error)?.code
+          if (code === "EACCES" || code === "EPERM") {
+            throw new ControlAgent.RequestError("forbidden")
+          }
           throw new ControlAgent.RequestError("not_found")
         })
         const folders = dirEntries
@@ -1217,10 +1221,12 @@ async function listRootEntries(): Promise<BrowseEntry[]> {
   const pushUnique = async (name: string, target: string, kind: "drive" | "home" | "folder") => {
     const key = process.platform === "win32" ? target.toLowerCase() : target
     if (seen.has(key)) return
-    const info = await stat(target).catch(() => undefined)
-    if (!info || !info.isDirectory()) return
+    const [info, children] = await Promise.all([
+      stat(target).catch(() => undefined),
+      readdir(target).catch(() => undefined),
+    ])
+    if ((!info || !info.isDirectory()) && !children) return
     seen.add(key)
-    const children = await readdir(target).catch(() => undefined)
     entries.push({
       name,
       path: target,
