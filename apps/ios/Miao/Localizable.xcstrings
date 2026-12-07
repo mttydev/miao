@@ -212,7 +212,16 @@
     "智能体使用限额" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Agent usage limits" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "智能体使用限额" } } } },
     "使用限额与用量" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Usage limits" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "使用限额与用量" } } } },
     "查看终端原文" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "View raw terminal output" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "查看终端原文" } } } },
-    "改为直接发送到对话" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Send directly to chat" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "改为直接发送到对话" } } } }
+    "改为直接发送到对话" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Send directly to chat" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "改为直接发送到对话" } } } },
+    "新建终端窗口" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "New terminal window" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "新建终端窗口" } } } },
+    "打开新终端（默认目录）" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Open new terminal (default folder)" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "打开新终端（默认目录）" } } } },
+    "常用工作目录" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Recent directories" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "常用工作目录" } } } },
+    "立即发送" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Send now" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "立即发送" } } } },
+    "确定" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Done" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "确定" } } } },
+    "搜索" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Search" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "搜索" } } } },
+    "暂无子文件夹" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "No subfolders" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "暂无子文件夹" } } } },
+    "返回上一级" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Back" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "返回上一级" } } } },
+    "前进到下一级" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Forward" } }, "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "前进到下一级" } } } }
   },
   "version" : "1.0"
 }

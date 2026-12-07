@@ -942,4 +942,103 @@ describe("ControlHostEngine writes", () => {
     expect(miaoRes.windows[0]?.remainingPercent).toBe(88)
     expect(miaoRes.metrics.some((m) => m.label === "当前模型" && m.value === "claude-sonnet")).toBe(true)
   })
+
+  test("creates a new mtty terminal pane and routes immediate delivery to sendImmediate", async () => {
+    const createdDirs: Array<string | undefined> = []
+    const immediateCalls: Array<{ paneID: string; text: string }> = []
+    const bridge: MttyBridge.Client = {
+      listPanes: async () => [{ sessionID: "mtty:pane1", paneID: "pane1", title: "[终端] agy", rawTitle: "agy" }],
+      readScreen: async () => ({ text: "", truncated: false }),
+      sendPrompt: async () => {},
+      sendImmediate: async (paneID, text) => {
+        immediateCalls.push({ paneID, text })
+      },
+      createPane: async (cwd) => {
+        createdDirs.push(cwd)
+        return { sessionID: "mtty:pane99", paneID: "pane99", title: "[终端] shell 2", rawTitle: "shell 2" }
+      },
+      listDirectories: async () => [{ id: "D:\\workspace", name: "workspace", path: "D:\\workspace" }],
+      interrupt: async () => {},
+    }
+    const methods = ControlHostEngine.methods(
+      { request: async () => ({}), command: async () => [], admit: async () => ({}) },
+      { visible: () => true, mtty: bridge },
+    )
+
+    const projects = (await methods["project.list"]!(request({}, { method: "project.list" }), context)) as {
+      data: Array<{ id: string; directories: Array<{ id: string; name: string; path?: string }> }>
+    }
+    expect(projects.data[0]?.id).toBe(MttyBridge.PROJECT_ID)
+    expect(projects.data[0]?.directories).toEqual([{ id: "D:\\workspace", name: "workspace", path: "D:\\workspace" }])
+
+    const created = (await methods["session.create"]!(
+      request({ kind: "terminal", directoryID: "D:" }, { projectID: MttyBridge.PROJECT_ID, method: "session.create" }),
+      context,
+    )) as { status: string; data: { id: string; projectID: string } }
+    expect(created.status).toBe("completed")
+    expect(created.data.id).toBe("mtty:pane99")
+    expect(created.data.projectID).toBe(MttyBridge.PROJECT_ID)
+    expect(createdDirs).toEqual(["D:\\"])
+
+    await methods["session.prompt"]!(
+      request(
+        { text: "立刻处理这个", delivery: "immediate" },
+        { sessionID: "mtty:pane1", method: "session.prompt", operationID: "33333333-3333-4333-8333-333333333331" },
+      ),
+      context,
+    )
+    await methods["session.prompt"]!(
+      request(
+        { text: "", delivery: "immediate" },
+        { sessionID: "mtty:pane1", method: "session.prompt", operationID: "33333333-3333-4333-8333-333333333332" },
+      ),
+      context,
+    )
+    expect(immediateCalls).toEqual([
+      { paneID: "pane1", text: "立刻处理这个" },
+      { paneID: "pane1", text: "" },
+    ])
+
+    const snippets = MttyBridge.parseMttySnippetsToml(
+      '[[snippet]]\nname = "miao"\ncommand = "miao --auto"\n\n[[snippet]]\nname = "disk"\ncommand = "df -h"\n',
+    )
+    expect(snippets).toEqual([
+      { name: "miao", command: "miao --auto" },
+      { name: "disk", command: "df -h" },
+    ])
+  })
+
+  test("lists host root drives and nested subdirectories via fs.list", async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "miao-fs-browse-"))
+    try {
+      const { mkdir } = await import("node:fs/promises")
+      await mkdir(path.join(tmpRoot, "alpha", "child1"), { recursive: true })
+      await mkdir(path.join(tmpRoot, "beta"), { recursive: true })
+      await mkdir(path.join(tmpRoot, ".hidden"), { recursive: true })
+
+      const { methods } = fixture()
+      const rootRes = (await methods["fs.list"]!(request({}, { method: "fs.list" }), context)) as {
+        status: string
+        isRoot: boolean
+        entries: Array<{ name: string; path: string; kind: string }>
+      }
+      expect(rootRes.status).toBe("completed")
+      expect(rootRes.isRoot).toBe(true)
+      expect(rootRes.entries.length).toBeGreaterThan(0)
+
+      const dirRes = (await methods["fs.list"]!(request({ path: tmpRoot }, { method: "fs.list" }), context)) as {
+        status: string
+        isRoot: boolean
+        path: string
+        entries: Array<{ name: string; path: string; kind: string; childCount?: number }>
+      }
+      expect(dirRes.status).toBe("completed")
+      expect(dirRes.isRoot).toBe(false)
+      expect(dirRes.entries.map((e) => e.name)).toEqual(["alpha", "beta"])
+      expect(dirRes.entries[0]?.childCount).toBe(1)
+      expect(dirRes.entries[1]?.childCount).toBe(0)
+    } finally {
+      await rm(tmpRoot, { recursive: true, force: true })
+    }
+  })
 })

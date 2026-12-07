@@ -921,42 +921,424 @@ struct CreateSessionView: View {
     @Bindable var client: HostClient
     var onCreated: (String) -> Void
     @Environment(\.dismiss) private var dismiss
+    @State private var history: [String] = [""]
+    @State private var historyIndex = 0
+    @State private var currentName = ""
+    @State private var entries: [BrowseEntry] = []
+    @State private var loading = false
+    @State private var loadError: String?
+    @State private var query = ""
     @State private var creating = false
     @State private var createError: String?
+
+    private struct BrowseEntry: Identifiable, Equatable, Sendable {
+        let name: String
+        let path: String
+        let kind: String
+        let childCount: Int?
+        var id: String { path }
+    }
+
+    private var currentPath: String {
+        guard history.indices.contains(historyIndex) else { return "" }
+        return history[historyIndex]
+    }
+
+    private var canGoBack: Bool { historyIndex > 0 }
+    private var canGoForward: Bool { historyIndex + 1 < history.count }
+
+    private var headerTitle: String {
+        if currentPath.isEmpty {
+            let label = client.record.host.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            return label.isEmpty ? "我的电脑" : label
+        }
+        return currentName.isEmpty ? currentPath : currentName
+    }
+
+    private var filteredEntries: [BrowseEntry] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return entries }
+        return entries.filter {
+            $0.name.localizedCaseInsensitiveContains(trimmed) || $0.path.localizedCaseInsensitiveContains(trimmed)
+        }
+    }
+
+    private let gridColumns = [
+        GridItem(.flexible(), spacing: 14),
+        GridItem(.flexible(), spacing: 14),
+        GridItem(.flexible(), spacing: 14),
+    ]
+
     var body: some View {
-        NavigationStack {
-            List {
-                ForEach(Array(client.projects.enumerated()), id: \.offset) { _, project in
-                    if let projectID = project["id"]?.string,
-                       let directories = project["directories"]?.array, !directories.isEmpty {
-                        Section(project["name"]?.string ?? "项目") {
-                            ForEach(Array(directories.enumerated()), id: \.offset) { _, directory in
-                                if let directoryID = directory["id"]?.string {
-                                    Button(directory["name"]?.string ?? "目录") {
-                                        creating = true
-                                        createError = nil
-                                        Task {
-                                            do {
-                                                let created = try await client.mutate(.sessionCreate, kind: .sessionCreate,
-                                                    target: OperationTarget(hostID: client.record.host.target.hostID,
-                                                        runtimeID: client.runtimeID, projectID: projectID),
-                                                    payload: .object(["directoryID": .string(directoryID)]))
-                                                await client.refreshLists()
-                                                if let id = created["data"]?["id"]?.string { onCreated(id) }
-                                                dismiss()
-                                            } catch { createError = userMessage(error) }
-                                            creating = false
-                                        }
-                                    }.disabled(creating || !client.ready)
-                                }
-                            }
-                        }
+        VStack(spacing: 0) {
+            filesTopBar
+            filesSearchBar
+            if !currentPath.isEmpty {
+                currentPathBar
+            }
+            if let createError {
+                Text(createError)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 18)
+                    .padding(.bottom, 6)
+            }
+            filesGridContent
+        }
+        .background(Color(uiColor: .systemBackground))
+        .task {
+            await loadDirectory("")
+        }
+    }
+
+    private var filesTopBar: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 0) {
+                Button {
+                    guard canGoBack else { return }
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    historyIndex -= 1
+                    query = ""
+                    Task { await loadDirectory(currentPath) }
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(canGoBack ? Color.primary : Color.secondary.opacity(0.35))
+                        .frame(width: 38, height: 34)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!canGoBack || loading)
+                .accessibilityLabel("返回上一级")
+
+                Divider()
+                    .frame(height: 16)
+                    .opacity(0.3)
+
+                Button {
+                    guard canGoForward else { return }
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    historyIndex += 1
+                    query = ""
+                    Task { await loadDirectory(currentPath) }
+                } label: {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(canGoForward ? Color.primary : Color.secondary.opacity(0.35))
+                        .frame(width: 38, height: 34)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!canGoForward || loading)
+                .accessibilityLabel("前进到下一级")
+            }
+            .background(Color.primary.opacity(0.08), in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75))
+
+            Spacer(minLength: 6)
+
+            Text(headerTitle)
+                .font(.headline)
+                .lineLimit(1)
+                .truncationMode(.middle)
+
+            Spacer(minLength: 6)
+
+            HStack(spacing: 8) {
+                Button {
+                    createTerminal(in: currentPath)
+                } label: {
+                    if creating {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(.white)
+                            .frame(width: 48, height: 32)
+                            .background(Color.accentColor, in: Capsule())
+                    } else {
+                        Text("确定")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14)
+                            .frame(height: 32)
+                            .background(client.ready ? Color.accentColor : Color.secondary.opacity(0.35), in: Capsule())
                     }
                 }
-                if let createError { Text(createError).foregroundStyle(.red) }
+                .buttonStyle(.plain)
+                .disabled(creating || !client.ready)
+                .accessibilityIdentifier("confirmDirectory")
+
+                Button { dismiss() } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 32, height: 32)
+                        .background(Color.primary.opacity(0.08), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭")
             }
-            .navigationTitle("选择工作目录")
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } } }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 14)
+        .padding(.bottom, 10)
+    }
+
+    private var filesSearchBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            TextField("搜索", text: $query)
+                .textFieldStyle(.plain)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+            if !query.isEmpty {
+                Button { query = "" } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(Color.primary.opacity(0.07), in: Capsule())
+        .padding(.horizontal, 16)
+        .padding(.bottom, 10)
+    }
+
+    private var currentPathBar: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "folder")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            Text(currentPath)
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer(minLength: 4)
+        }
+        .padding(.horizontal, 18)
+        .padding(.bottom, 8)
+    }
+
+    @ViewBuilder
+    private var filesGridContent: some View {
+        if loading && entries.isEmpty {
+            VStack(spacing: 12) {
+                ProgressView()
+                Text("正在读取电脑目录…")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if let loadError, entries.isEmpty {
+            VStack(spacing: 12) {
+                Image(systemName: "folder.badge.questionmark")
+                    .font(.largeTitle)
+                    .foregroundStyle(.secondary)
+                Text(loadError)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
+                Button("重试") {
+                    Task { await loadDirectory(currentPath) }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if filteredEntries.isEmpty {
+            VStack(spacing: 10) {
+                Image(systemName: "folder")
+                    .font(.system(size: 40))
+                    .foregroundStyle(.secondary.opacity(0.5))
+                Text(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "暂无子文件夹" : "没有匹配的文件夹")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Text("点击右上角「确定」即可在当前目录打开终端")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ScrollView {
+                LazyVGrid(columns: gridColumns, spacing: 22) {
+                    ForEach(filteredEntries) { item in
+                        Button {
+                            navigate(to: item)
+                        } label: {
+                            folderTile(item)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 24)
+            }
+        }
+    }
+
+    private func folderTile(_ item: BrowseEntry) -> some View {
+        VStack(spacing: 6) {
+            ZStack {
+                if item.kind == "drive" {
+                    Image(systemName: "internaldrive.fill")
+                        .font(.system(size: 44))
+                        .foregroundStyle(
+                            LinearGradient(
+                                colors: [Color.cyan, Color.blue],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                } else if item.kind == "home" {
+                    Image(systemName: "folder.fill")
+                        .font(.system(size: 48))
+                        .foregroundStyle(
+                            LinearGradient(
+                                colors: [Color(red: 0.36, green: 0.78, blue: 0.99), Color(red: 0.16, green: 0.56, blue: 0.96)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                        .overlay(
+                            Image(systemName: "house.fill")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.9))
+                                .offset(y: 4)
+                        )
+                } else {
+                    Image(systemName: "folder.fill")
+                        .font(.system(size: 48))
+                        .foregroundStyle(
+                            LinearGradient(
+                                colors: [Color(red: 0.36, green: 0.78, blue: 0.99), Color(red: 0.16, green: 0.56, blue: 0.96)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                }
+            }
+            .frame(height: 54)
+
+            Text(item.name)
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+                .multilineTextAlignment(.center)
+
+            if let count = item.childCount {
+                Text("\(count) 项")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .contentShape(Rectangle())
+    }
+
+    private func navigate(to entry: BrowseEntry) {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        if historyIndex + 1 < history.count {
+            history.removeSubrange((historyIndex + 1)...)
+        }
+        history.append(entry.path)
+        historyIndex = history.count - 1
+        currentName = entry.name
+        query = ""
+        Task { await loadDirectory(entry.path) }
+    }
+
+    private func loadDirectory(_ path: String) async {
+        loading = true
+        loadError = nil
+        do {
+            let response = try await client.request(
+                .fsList,
+                payload: .object(["path": .string(path)])
+            )
+            guard currentPath == path else { return }
+            if let name = response["name"]?.string, !name.isEmpty {
+                currentName = name
+            } else if path.isEmpty {
+                currentName = client.record.host.label
+            }
+            entries = (response["entries"]?.array ?? []).compactMap { item in
+                guard let name = item["name"]?.string,
+                      let itemPath = item["path"]?.string,
+                      !name.isEmpty, !itemPath.isEmpty else { return nil }
+                let kind = item["kind"]?.string ?? "folder"
+                let count = item["childCount"]?.number.map { Int($0) }
+                return BrowseEntry(name: name, path: itemPath, kind: kind, childCount: count)
+            }
+        } catch {
+            guard currentPath == path else { return }
+            if path.isEmpty {
+                let fallback = fallbackProjectEntries()
+                if !fallback.isEmpty {
+                    entries = fallback
+                    loadError = nil
+                } else {
+                    entries = []
+                    loadError = "无法读取电脑目录，请确认电脑端 miao-remote 已更新后重试。"
+                }
+            } else {
+                entries = []
+                loadError = "无法打开该目录（可能无权限或已移动）。"
+            }
+        }
+        loading = false
+    }
+
+    private func fallbackProjectEntries() -> [BrowseEntry] {
+        var result: [BrowseEntry] = []
+        var seen = Set<String>()
+        for project in client.projects {
+            for directory in project["directories"]?.array ?? [] {
+                guard let rawID = directory["id"]?.string else { continue }
+                let trimmed = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty, seen.insert(trimmed.lowercased()).inserted else { continue }
+                let path = directory["path"]?.string ?? trimmed
+                let name = directory["name"]?.string ?? trimmed
+                let kind = path.count <= 3 && path.contains(":") ? "drive" : "folder"
+                result.append(BrowseEntry(name: name, path: path, kind: kind, childCount: nil))
+            }
+        }
+        return result
+    }
+
+    private func createTerminal(in directoryID: String) {
+        creating = true
+        createError = nil
+        Task {
+            do {
+                let created = try await client.mutate(
+                    .sessionCreate,
+                    kind: .sessionCreate,
+                    target: OperationTarget(
+                        hostID: client.record.host.target.hostID,
+                        runtimeID: client.runtimeID,
+                        projectID: "mtty"
+                    ),
+                    payload: .object([
+                        "kind": .string("terminal"),
+                        "directoryID": .string(directoryID),
+                    ])
+                )
+                await client.refreshLists()
+                if let id = created["data"]?["id"]?.string { onCreated(id) }
+                dismiss()
+            } catch RemoteRPCError.rejected(let code) where code == "mtty_pane_new_unavailable" {
+                createError = "电脑端 mtty 暂不支持远程新建终端，请先更新电脑端 mtty 后重试。"
+            } catch {
+                createError = userMessage(error)
+            }
+            creating = false
         }
     }
 }
@@ -1092,15 +1474,17 @@ struct SessionView: View {
                         .accessibilityLabel("会话侧栏").accessibilityIdentifier("sessionSidebar")
                 }
             }
-            if let executionID {
+            if executionID != nil {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button(role: .destructive) {
-                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                        Task { _ = await session.command(.sessionInterrupt, kind: .interrupt,
-                            payload: .object(["executionID": .string(executionID)])) }
-                    } label: { Image(systemName: "stop.circle.fill") }
-                        .accessibilityLabel("停止执行")
-                        .disabled(!client.ready || client.sending(session.summary.id))
+                    Button {
+                        sendImmediately()
+                    } label: {
+                        Image(systemName: "paperplane.circle.fill")
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    .accessibilityIdentifier("immediateSend")
+                    .accessibilityLabel("立即发送")
+                    .disabled(!client.ready || client.sending(session.summary.id) || loadingMedia)
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {
@@ -1496,9 +1880,9 @@ struct SessionView: View {
             } label: {
                 Image(systemName: "stop.fill")
                     .font(.system(size: 13, weight: .bold))
-                    .foregroundStyle(Color(uiColor: .systemBackground))
+                    .foregroundStyle(.white)
                     .frame(width: 34, height: 34)
-                    .background(Color.primary, in: Circle())
+                    .background(Color.accentColor, in: Circle())
             }
             .buttonStyle(.plain)
             .disabled(!client.ready || client.sending(session.summary.id))
@@ -1740,6 +2124,28 @@ struct SessionView: View {
         .keyboardShortcut(.return, modifiers: .command)
         .accessibilityIdentifier("sendMessage")
         .accessibilityLabel("发送")
+    }
+
+    private func sendImmediately() {
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        speech.stop()
+        queue = false
+        let trimmedDraft = session.draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedDraft.isEmpty && attachments.isEmpty {
+            notice = "已触发立即发送"
+            Task {
+                _ = await session.triggerImmediateSend()
+                try? await Task.sleep(for: .seconds(2))
+                if notice == "已触发立即发送" { notice = nil }
+            }
+            return
+        }
+        notice = nil
+        let sendingAttachments = attachments
+        attachments = []
+        Task {
+            await session.send(queue: false, immediate: true, attachments: sendingAttachments)
+        }
     }
 
     private func startDictation() {

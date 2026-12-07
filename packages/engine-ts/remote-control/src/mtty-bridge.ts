@@ -57,12 +57,27 @@ export type CommandOutput = {
   readonly busy?: boolean
 }
 
+export type DirectoryEntry = {
+  readonly id: string
+  readonly name: string
+  readonly path: string
+}
+
+export type SnippetEntry = {
+  readonly name: string
+  readonly command: string
+}
+
 export type Client = {
   readonly listPanes: () => Promise<Pane[]>
   readonly readScreen: (paneID: string) => Promise<Screen>
   readonly readTranscript?: (pane: Pane) => Promise<TranscriptSnapshot | undefined>
   readonly sendPrompt: (paneID: string, text: string) => Promise<void>
+  readonly sendImmediate?: (paneID: string, text: string) => Promise<void>
   readonly runCommand?: (paneID: string, command: string) => Promise<CommandOutput>
+  readonly createPane?: (cwd?: string) => Promise<Pane | undefined>
+  readonly listDirectories?: () => Promise<DirectoryEntry[]>
+  readonly listSnippets?: () => Promise<SnippetEntry[]>
   readonly interrupt: (paneID: string) => Promise<void>
   readonly openSession?: (sessionID: string, cwd: string) => Promise<void>
 }
@@ -561,12 +576,131 @@ export function make(options: { cli?: string; scrollbackDir?: string; agyRoot?: 
     readTranscript: resolveTranscript,
     sendPrompt: async (paneID: string, text: string) => {
       if (!cli) throw new Error("mtty-cli unavailable")
-      const sent = await runCli(cli, ["pane", "send", "--pane", paneID, "--data", text], 3000)
+      let outbound = text
+      const trimmed = text.trim()
+      if (trimmed && !trimmed.startsWith("/")) {
+        const snippets = await loadMttySnippets()
+        const exact = snippets.find((entry) => entry.name.toLowerCase() === trimmed.toLowerCase())
+        if (exact) {
+          const rawScreen = await readRawScreen(paneID)
+          const plainScreen = stripAnsi(rawScreen)
+          const pane = paneCache?.panes.find((entry) => entry.paneID === paneID)
+          if (!isAiTuiPane(pane?.rawTitle ?? pane?.title ?? "", plainScreen)) {
+            outbound = exact.command
+          }
+        }
+      }
+      const sent = await runCli(cli, ["pane", "send", "--pane", paneID, "--data", outbound], 3000)
       if (sent === undefined) throw new Error("mtty-cli pane send failed")
       await new Promise((resolve) => setTimeout(resolve, 60))
       const submitted = await runCli(cli, ["pane", "send", "--pane", paneID, "--data", "\r"], 3000)
       if (submitted === undefined) throw new Error("mtty-cli pane submit failed")
     },
+    sendImmediate: async (paneID: string, text: string) => {
+      if (!cli) throw new Error("mtty-cli unavailable")
+      const rawScreen = await readRawScreen(paneID)
+      const plainScreen = stripAnsi(rawScreen)
+      const pane = paneCache?.panes.find((entry) => entry.paneID === paneID)
+      const rawTitle = pane?.rawTitle ?? pane?.title ?? ""
+      const agent = detectAgentFromPane(rawTitle, plainScreen)
+      const trimmed = text.trim()
+      if (agent.id === "agy") {
+        if (trimmed) {
+          const sent = await runCli(cli, ["pane", "send", "--pane", paneID, "--data", trimmed], 3000)
+          if (sent === undefined) throw new Error("mtty-cli pane send failed")
+          await new Promise((resolve) => setTimeout(resolve, 60))
+        }
+        // Alt+M triggers immediate send / steer in Antigravity CLI (Windows & Linux).
+        const triggered = await runCli(cli, ["pane", "send", "--pane", paneID, "--data", "\x1bm"], 3000)
+        if (triggered === undefined) throw new Error("mtty-cli pane immediate send failed")
+        return
+      }
+      if (trimmed) {
+        if (plainScreen.trim() && !isTerminalIdle(plainScreen)) {
+          const signal = isAiTuiPane(rawTitle, plainScreen) ? "\x1b" : "\x03"
+          await runCli(cli, ["pane", "send", "--pane", paneID, "--data", signal], 2000).catch(() => {})
+          await new Promise((resolve) => setTimeout(resolve, 120))
+        }
+        const sent = await runCli(cli, ["pane", "send", "--pane", paneID, "--data", trimmed], 3000)
+        if (sent === undefined) throw new Error("mtty-cli pane send failed")
+        await new Promise((resolve) => setTimeout(resolve, 60))
+      }
+      const submitted = await runCli(cli, ["pane", "send", "--pane", paneID, "--data", "\r"], 3000)
+      if (submitted === undefined) throw new Error("mtty-cli pane submit failed")
+    },
+    createPane: async (cwd?: string): Promise<Pane | undefined> => {
+      if (!cli) return undefined
+      paneCache = undefined
+      const before = await listPanes()
+      const beforeIDs = new Set(before.map((entry) => entry.paneID))
+      const normalizedCwd = normalizeDirPath(cwd)
+      const args = ["pane", "new"]
+      if (normalizedCwd) args.push("--cwd", normalizedCwd)
+      const created = await runCli(cli, args, 3000)
+      if (created === undefined) return undefined
+      const deadline = Date.now() + 2500
+      while (Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 120))
+        paneCache = undefined
+        const current = await listPanes()
+        const fresh = current.find((entry) => !beforeIDs.has(entry.paneID))
+        if (fresh) return fresh
+      }
+      return undefined
+    },
+    listDirectories: async (): Promise<DirectoryEntry[]> => {
+      const results: DirectoryEntry[] = []
+      const seen = new Set<string>()
+      const addDir = (raw: string | undefined, customName?: string) => {
+        const normalized = normalizeDirPath(raw)
+        if (!normalized || !existsSync(normalized)) return
+        const key = process.platform === "win32" ? normalized.toLowerCase() : normalized
+        if (seen.has(key)) return
+        seen.add(key)
+        const trimmed = normalized.replace(/[\\/]+$/, "")
+        const fallbackName = trimmed.split(/[\\/]/).filter(Boolean).at(-1) || normalized
+        results.push({ id: normalized, name: customName ?? fallbackName, path: normalized })
+      }
+      const home = os.homedir()
+      addDir(home, "主目录")
+      if (cli) {
+        const [sessionsOut, statesOut] = await Promise.all([
+          runCli(cli, ["agent", "sessions"], 1500),
+          runCli(cli, ["state", "list"], 1500),
+        ])
+        for (const rawOut of [sessionsOut, statesOut]) {
+          const parsed = rawOut ? parseJson(rawOut) : undefined
+          const rows = Array.isArray(parsed?.sessions)
+            ? parsed.sessions
+            : Array.isArray(parsed?.states)
+              ? parsed.states
+              : []
+          for (const row of rows) {
+            if (typeof row === "object" && row !== null && typeof (row as Record<string, unknown>).cwd === "string") {
+              addDir(String((row as Record<string, unknown>).cwd))
+            }
+          }
+        }
+      }
+      const roots = [
+        path.join(home, "workspace"),
+        path.join(home, "workspace", "github"),
+        path.join(home, "projects"),
+        path.join(home, "code"),
+      ]
+      for (const root of roots) {
+        if (!existsSync(root)) continue
+        addDir(root)
+        const entries = await readdir(root, { withFileTypes: true }).catch(() => [])
+        for (const entry of entries) {
+          if (results.length >= 16) break
+          if (!entry.isDirectory() || entry.name.startsWith(".")) continue
+          addDir(path.join(root, entry.name))
+        }
+      }
+      return results
+    },
+    listSnippets: loadMttySnippets,
     runCommand: async (paneID: string, command: string): Promise<CommandOutput> => {
       if (!cli) throw new Error("mtty-cli unavailable")
       const beforeRaw = await readRawScreen(paneID)
@@ -815,6 +949,42 @@ async function runCli(cli: string, args: string[], timeoutMs: number): Promise<s
   } finally {
     clearTimeout(timer)
   }
+}
+
+function normalizeDirPath(raw: string | undefined): string {
+  const trimmed = raw?.trim() ?? ""
+  if (!trimmed) return ""
+  if (/^[A-Za-z]:$/.test(trimmed)) return `${trimmed}\\`
+  return trimmed
+}
+
+function defaultMttySnippetsPath(): string {
+  if (process.platform === "win32") {
+    const appData = process.env.APPDATA?.trim() || path.join(os.homedir(), "AppData", "Roaming")
+    return path.join(appData, "mtty", "snippets.toml")
+  }
+  const xdg = process.env.XDG_CONFIG_HOME?.trim()
+  return path.join(xdg || path.join(os.homedir(), ".config"), "mtty", "snippets.toml")
+}
+
+export function parseMttySnippetsToml(raw: string): SnippetEntry[] {
+  const results: SnippetEntry[] = []
+  const blocks = raw.split(/^\s*\[\[snippet\]\]\s*$/m).slice(1)
+  for (const block of blocks) {
+    const nameMatch = block.match(/^\s*name\s*=\s*"((?:[^"\\]|\\.)*)"/m)
+    const cmdMatch = block.match(/^\s*command\s*=\s*"((?:[^"\\]|\\.)*)"/m)
+    if (!nameMatch?.[1] || !cmdMatch?.[1]) continue
+    const unescape = (value: string) => value.replace(/\\"/g, '"').replace(/\\\\/g, "\\").replace(/\\n/g, "\n")
+    const name = unescape(nameMatch[1]).trim()
+    const command = unescape(cmdMatch[1]).trim()
+    if (name && command) results.push({ name, command })
+  }
+  return results
+}
+
+async function loadMttySnippets(): Promise<SnippetEntry[]> {
+  const raw = await readFile(defaultMttySnippetsPath(), "utf8").catch(() => "")
+  return raw ? parseMttySnippetsToml(raw) : []
 }
 
 function parseJson(text: string): Record<string, unknown> | undefined {
