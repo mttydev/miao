@@ -533,7 +533,7 @@ export function methods(engine: Engine, options: Options = {}) {
                 },
               ]
               for (const turn of snapshot.turns) {
-                const base = Math.max(1, turn.step) * 10
+                const base = (Math.max(0, turn.step) + 1) * 10
                 if (turn.role === "user") {
                   events.push({
                     type: "session.next.prompted",
@@ -597,7 +597,7 @@ export function methods(engine: Engine, options: Options = {}) {
               let live: Record<string, unknown> | undefined
               const prev = mttyState.get(paneID)
               const normalizedSnapshotStep =
-                snapshot.activityStep !== undefined ? Math.max(1, snapshot.activityStep) : undefined
+                snapshot.activityStep !== undefined ? Math.max(0, snapshot.activityStep) : undefined
               const suppressed =
                 prev?.interruptedStep !== undefined &&
                 normalizedSnapshotStep !== undefined &&
@@ -627,7 +627,7 @@ export function methods(engine: Engine, options: Options = {}) {
                 : prev
               mttyState.set(paneID, next)
               for (const endedStep of endedLiveSteps) {
-                const liveBase = endedStep * 10 + 5
+                const liveBase = (endedStep + 1) * 10 + 5
                 const liveMessageID = `agy_live_${endedStep}`
                 events.push(
                   {
@@ -675,7 +675,7 @@ export function methods(engine: Engine, options: Options = {}) {
                 )
               }
               if (activeStep !== undefined) {
-                const liveBase = activeStep * 10 + 5
+                const liveBase = (activeStep + 1) * 10 + 5
                 const liveMessageID = `agy_live_${activeStep}`
                 events.push(
                   {
