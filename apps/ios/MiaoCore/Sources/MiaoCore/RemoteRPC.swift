@@ -31,7 +31,7 @@ public enum RemoteMethod: String, Codable, Sendable {
     case sessionGet = "session.get", sessionHistory = "session.history", sessionEvents = "session.events"
     case sessionPending = "session.pending", sessionDiff = "session.diff", selectionList = "selection.list"
     case operationGet = "operation.get", sessionCreate = "session.create", sessionPrompt = "session.prompt"
-    case sessionUpload = "session.upload"
+    case sessionCommand = "session.command", sessionUpload = "session.upload"
     case sessionInterrupt = "session.interrupt", sessionRename = "session.rename"
     case sessionSwitchAgent = "session.switchAgent", sessionSwitchModel = "session.switchModel"
     case permissionReply = "permission.reply", questionReply = "question.reply"

@@ -985,6 +985,7 @@ struct SessionView: View {
     @State private var viewport: CGFloat = 0
     @State private var searchPresented = false
     @State private var jumpTarget: String?
+    @State private var commandInspection: CommandInspectionState?
     private let bottomID = "session-bottom"
     /// Queueing is only meaningful while a turn is running.
     private var running: Bool { session.pending["execution"]?["type"]?.string == "running" }
@@ -1127,6 +1128,7 @@ struct SessionView: View {
                 renamePresented = true
             }
             if action == "selection" { selectionPresented = true }
+            if action == "usage" { runInspectionCommand("/usage") }
             if action == "search" { searchPresented = true }
             if action == "diff" { Task { await session.loadDiff(); diffPresented = session.diff != nil } }
         }) {
@@ -1135,6 +1137,7 @@ struct SessionView: View {
                     if client.record.grant.permissions.contains(.sessionSelection) {
                         Button("Agent / 模型") { selectedAction = "selection"; menuPresented = false }
                     }
+                    Button("使用限额与用量") { selectedAction = "usage"; menuPresented = false }
                     Button("搜索消息") { selectedAction = "search"; menuPresented = false }
                         .accessibilityIdentifier("searchMessages")
                     Button("查看文件变化") { selectedAction = "diff"; menuPresented = false }
@@ -1183,6 +1186,19 @@ struct SessionView: View {
             RenameSessionView(initialTitle: title) { value in
                 Task { _ = await session.command(.sessionRename, kind: .sessionRename, payload: .object(["title": .string(value)])) }
             }
+        }
+        .sheet(item: $commandInspection) { state in
+            CommandInspectionSheet(
+                state: state,
+                onRefresh: { runInspectionCommand(state.command) },
+                onSendAsPrompt: {
+                    commandInspection = nil
+                    session.edit(state.command)
+                    Task { await session.send(queue: false, attachments: []) }
+                }
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
         }
     }
 
@@ -1516,6 +1532,7 @@ struct SessionView: View {
         SlashSuggestion(name: "compact", description: "压缩当前会话上下文"),
         SlashSuggestion(name: "context", description: "查看上下文占用"),
         SlashSuggestion(name: "copy", description: "复制内容"),
+        SlashSuggestion(name: "cost", description: "查看当前会话费用与用量"),
         SlashSuggestion(name: "debug", description: "查看诊断信息"),
         SlashSuggestion(name: "diff", description: "查看文件变更"),
         SlashSuggestion(name: "exit", description: "退出当前终端会话"),
@@ -1525,6 +1542,7 @@ struct SessionView: View {
         SlashSuggestion(name: "help", description: "查看帮助与命令列表"),
         SlashSuggestion(name: "init", description: "初始化项目说明"),
         SlashSuggestion(name: "learn", description: "沉淀经验为长期规则"),
+        SlashSuggestion(name: "limits", description: "查看配额与速率限制"),
         SlashSuggestion(name: "mcp", description: "查看 MCP 服务状态"),
         SlashSuggestion(name: "memory", description: "查看工作区记忆"),
         SlashSuggestion(name: "model", description: "切换或查看当前模型"),
@@ -1533,6 +1551,7 @@ struct SessionView: View {
         SlashSuggestion(name: "permissions", description: "查看或调整权限"),
         SlashSuggestion(name: "plan", description: "规划模式 / 制定计划"),
         SlashSuggestion(name: "quit", description: "退出当前程序"),
+        SlashSuggestion(name: "quota", description: "查看当前套餐与配额限额"),
         SlashSuggestion(name: "recall", description: "检索历史消息"),
         SlashSuggestion(name: "redo", description: "重做上一步"),
         SlashSuggestion(name: "rename", description: "重命名当前会话"),
@@ -1544,6 +1563,7 @@ struct SessionView: View {
         SlashSuggestion(name: "teamwork", description: "多 Agent 协作模式"),
         SlashSuggestion(name: "theme", description: "切换外观主题"),
         SlashSuggestion(name: "undo", description: "撤销上一步"),
+        SlashSuggestion(name: "usage", description: "查看智能体使用限额与用量"),
         SlashSuggestion(name: "worktrees", description: "管理 Git Worktree"),
     ]
 
@@ -1628,6 +1648,58 @@ struct SessionView: View {
         )
     }
 
+    private static let inspectionSlashCommands: Set<String> = [
+        "/usage", "/quota", "/limits", "/status", "/context", "/cost",
+    ]
+
+    private static func inspectionTitle(for command: String) -> String {
+        switch command.lowercased() {
+        case "/usage", "/quota", "/limits": return "智能体使用限额"
+        case "/context": return "上下文占用"
+        case "/cost": return "会话费用与用量"
+        case "/status": return "会话状态与用量"
+        default: return command
+        }
+    }
+
+    private func runInspectionCommand(_ command: String) {
+        let requestID = UUID()
+        composing = false
+        commandInspection = CommandInspectionState(
+            id: requestID,
+            command: command,
+            title: Self.inspectionTitle(for: command),
+            loading: true
+        )
+        Task {
+            do {
+                let response = try await client.request(
+                    .sessionCommand,
+                    sessionID: session.summary.id,
+                    payload: .object(["command": .string(command)])
+                )
+                guard commandInspection?.id == requestID else { return }
+                let parsed = CommandInspectionResult(from: response, fallbackCommand: command)
+                commandInspection = CommandInspectionState(
+                    id: requestID,
+                    command: command,
+                    title: parsed.title,
+                    loading: false,
+                    result: parsed
+                )
+            } catch {
+                guard commandInspection?.id == requestID else { return }
+                commandInspection = CommandInspectionState(
+                    id: requestID,
+                    command: command,
+                    title: Self.inspectionTitle(for: command),
+                    loading: false,
+                    errorMessage: "无法从电脑获取 \(command) 结果，请确认电脑端 miao-remote 已更新或重试。"
+                )
+            }
+        }
+    }
+
     @ViewBuilder private func sendButton(session: RemoteSession, client: HostClient, running: Bool) -> some View {
         let disabled = !client.ready || client.sending(session.summary.id) || loadingMedia
             || (session.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.isEmpty)
@@ -1635,6 +1707,13 @@ struct SessionView: View {
         Button {
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
             speech.stop()
+            let trimmedDraft = session.draft.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedCommand = trimmedDraft.lowercased()
+            if attachments.isEmpty, Self.inspectionSlashCommands.contains(normalizedCommand) {
+                session.edit("")
+                runInspectionCommand(normalizedCommand)
+                return
+            }
             // Queueing is a per-message choice, not a mode: a sticky toggle
             // silently queued every later message.
             let queued = running && queue
@@ -3037,5 +3116,381 @@ struct MiaoSettingsView: View {
             }
         }
         .presentationDetents([.medium])
+    }
+}
+
+private struct UsageWindowItem: Identifiable, Equatable, Sendable {
+    let id: String
+    let label: String
+    let remainingPercent: Double?
+    let usedPercent: Double?
+    let valueText: String
+    let resetText: String?
+    let detail: String?
+
+    var progressFraction: Double {
+        if let remainingPercent {
+            return max(0, min(1, remainingPercent / 100.0))
+        }
+        if let usedPercent {
+            return max(0, min(1, (100.0 - usedPercent) / 100.0))
+        }
+        return 0
+    }
+
+    var isWarning: Bool {
+        guard let remaining = remainingPercent else { return false }
+        return remaining <= 20 && remaining > 5
+    }
+
+    var isCritical: Bool {
+        guard let remaining = remainingPercent else { return false }
+        return remaining <= 5
+    }
+}
+
+private struct UsageMetricItem: Identifiable, Equatable, Sendable {
+    let id: String
+    let label: String
+    let value: String
+}
+
+private struct CommandInspectionResult: Equatable, Sendable {
+    let command: String
+    let title: String
+    let subtitle: String?
+    let windows: [UsageWindowItem]
+    let metrics: [UsageMetricItem]
+    let rawText: String?
+
+    init(from value: JSONValue, fallbackCommand: String) {
+        command = value["command"]?.string ?? fallbackCommand
+        title = value["title"]?.string ?? "智能体使用限额"
+        subtitle = value["subtitle"]?.string
+        windows = (value["windows"]?.array ?? []).enumerated().compactMap { index, entry in
+            guard let label = entry["label"]?.string, !label.isEmpty else { return nil }
+            let remaining = entry["remainingPercent"]?.number
+            let used = entry["usedPercent"]?.number
+            let valueText = entry["valueText"]?.string ?? (remaining.map { "剩余 \(Int($0.rounded()))%" } ?? "")
+            return UsageWindowItem(
+                id: "\(index)-\(label)",
+                label: label,
+                remainingPercent: remaining,
+                usedPercent: used,
+                valueText: valueText,
+                resetText: entry["resetText"]?.string,
+                detail: entry["detail"]?.string
+            )
+        }
+        metrics = (value["metrics"]?.array ?? []).enumerated().compactMap { index, entry in
+            guard let label = entry["label"]?.string,
+                  let text = entry["value"]?.string,
+                  !label.isEmpty, !text.isEmpty else { return nil }
+            return UsageMetricItem(id: "\(index)-\(label)", label: label, value: text)
+        }
+        if let raw = value["rawText"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            rawText = raw
+        } else {
+            rawText = nil
+        }
+    }
+}
+
+private struct CommandInspectionState: Identifiable, Equatable, Sendable {
+    let id: UUID
+    let command: String
+    let title: String
+    let loading: Bool
+    let result: CommandInspectionResult?
+    let errorMessage: String?
+
+    init(
+        id: UUID = UUID(),
+        command: String,
+        title: String,
+        loading: Bool,
+        result: CommandInspectionResult? = nil,
+        errorMessage: String? = nil
+    ) {
+        self.id = id
+        self.command = command
+        self.title = title
+        self.loading = loading
+        self.result = result
+        self.errorMessage = errorMessage
+    }
+}
+
+@MainActor
+private struct CommandInspectionSheet: View {
+    let state: CommandInspectionState
+    let onRefresh: () -> Void
+    let onSendAsPrompt: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var showInfo = false
+    @State private var showRaw = false
+    @State private var copied = false
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                headerRow
+                if showInfo {
+                    infoBanner
+                }
+                if state.loading {
+                    loadingCard
+                } else if let errorMessage = state.errorMessage {
+                    errorCard(errorMessage)
+                } else if let result = state.result {
+                    resultContent(result)
+                }
+            }
+            .padding(20)
+        }
+        .background(Color(uiColor: .systemGroupedBackground))
+    }
+
+    private var headerRow: some View {
+        HStack(spacing: 8) {
+            Text(state.title)
+                .font(.title3.weight(.bold))
+            Button {
+                withAnimation(.snappy(duration: 0.2)) { showInfo.toggle() }
+            } label: {
+                Image(systemName: "info.circle")
+                    .font(.body)
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("查看来源说明")
+            Spacer(minLength: 8)
+            Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                onRefresh()
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 30, height: 30)
+                    .background(Color.primary.opacity(0.06), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .disabled(state.loading)
+            .accessibilityLabel("刷新")
+            Button { dismiss() } label: {
+                Image(systemName: "xmark")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 30, height: 30)
+                    .background(Color.primary.opacity(0.06), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("关闭")
+        }
+    }
+
+    private var infoBanner: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "desktopcomputer")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text(infoDescription)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private var infoDescription: String {
+        if let subtitle = state.result?.subtitle, !subtitle.isEmpty {
+            return "数据来自电脑端 \(subtitle)（指令：\(state.command)）"
+        }
+        return "数据实时同步自电脑端会话（指令：\(state.command)）"
+    }
+
+    private var loadingCard: some View {
+        HStack(spacing: 12) {
+            ProgressView()
+            Text("正在从电脑获取 \(state.command)…")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(20)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+
+    private func errorCard(_ message: String) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(message)
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            HStack(spacing: 10) {
+                Button("重试") { onRefresh() }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                Button("改为直接发送到对话") { onSendAsPrompt() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(18)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+
+    @ViewBuilder
+    private func resultContent(_ result: CommandInspectionResult) -> some View {
+        if !result.windows.isEmpty {
+            quotaCard(result.windows)
+        }
+        if !result.metrics.isEmpty {
+            metricsCard(result.metrics)
+        }
+        if let rawText = result.rawText {
+            if result.windows.isEmpty && result.metrics.isEmpty {
+                rawOutputBox(rawText)
+            } else {
+                DisclosureGroup("查看终端原文", isExpanded: $showRaw) {
+                    rawOutputBox(rawText)
+                        .padding(.top, 8)
+                }
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            }
+        }
+    }
+
+    private func quotaCard(_ windows: [UsageWindowItem]) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(windows.enumerated()), id: \.element.id) { index, item in
+                windowRow(item)
+                if index < windows.count - 1 {
+                    Divider()
+                        .opacity(0.5)
+                        .padding(.vertical, 14)
+                }
+            }
+        }
+        .padding(18)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+
+    private func windowRow(_ item: UsageWindowItem) -> some View {
+        let barColor: Color = item.isCritical ? .red : (item.isWarning ? .orange : .blue)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(item.label)
+                    .font(.headline)
+                    .foregroundStyle(.primary)
+                Spacer(minLength: 8)
+                Text(item.valueText)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(item.isCritical ? .red : (item.isWarning ? .orange : .secondary))
+            }
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(barColor.opacity(0.18))
+                    Capsule()
+                        .fill(barColor)
+                        .frame(width: max(item.progressFraction > 0 ? 6 : 0, geo.size.width * item.progressFraction))
+                }
+            }
+            .frame(height: 8)
+            if item.resetText != nil || item.detail != nil {
+                HStack(spacing: 8) {
+                    if let resetText = item.resetText {
+                        Text(resetText)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 8)
+                    if let detail = item.detail {
+                        Text(detail)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+    }
+
+    private func metricsCard(_ metrics: [UsageMetricItem]) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(Array(metrics.enumerated()), id: \.element.id) { index, metric in
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    Text(metric.label)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 8)
+                    Text(metric.value)
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .multilineTextAlignment(.trailing)
+                        .textSelection(.enabled)
+                }
+                if index < metrics.count - 1 {
+                    Divider().opacity(0.45)
+                }
+            }
+        }
+        .padding(16)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+
+    private func rawOutputBox(_ text: String) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(text)
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(.primary)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            HStack {
+                Spacer()
+                Button {
+                    UIPasteboard.general.string = text
+                    copied = true
+                    Task {
+                        try? await Task.sleep(for: .seconds(1.5))
+                        copied = false
+                    }
+                } label: {
+                    Label(copied ? "已复制" : "复制", systemImage: copied ? "checkmark" : "doc.on.doc")
+                        .font(.caption)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
+        }
+        .padding(14)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        )
     }
 }

@@ -8,6 +8,11 @@ import { ControlAgent } from "./agent"
 import { ControlHost } from "./host"
 import { MttyBridge } from "./mtty-bridge"
 import { ControlProjection } from "./projection"
+import {
+  buildMiaoUsageInspection,
+  normalizeCommandName,
+  parseTerminalCommandOutput,
+} from "./usage-parser"
 
 /** The slice of the engine HTTP attachment this adapter needs. */
 export type Engine = {
@@ -241,8 +246,51 @@ export function methods(engine: Engine, options: Options = {}) {
         maxUploadBytes: MAX_UPLOAD_BYTES,
         maxUploadChunkBytes: ADVERTISED_UPLOAD_CHUNK_BYTES,
         directUpload: !options.disableDirectUpload,
+        sessionCommands: true,
       }
     },
+    "session.command": (request: ControlAgent.Request, _context: ControlAgent.Context) =>
+      guard(true, async () => {
+        if (!request.sessionID) throw new ControlAgent.RequestError("invalid_request")
+        const payload = record(request.payload) ?? {}
+        const rawCommand = text(payload.command) ?? ""
+        const command = normalizeCommandName(rawCommand)
+        if (!/^\/[a-z0-9][a-z0-9._:-]{0,63}$/i.test(command)) {
+          throw new ControlAgent.RequestError("invalid_request")
+        }
+        if (options.mtty && MttyBridge.isSessionID(request.sessionID)) {
+          const paneID = MttyBridge.paneIDFromSession(request.sessionID)
+          if (options.mtty.runCommand) {
+            const output = await options.mtty.runCommand(paneID, command)
+            return {
+              status: "completed",
+              ...parseTerminalCommandOutput(command, output.rawText, output.agent),
+            }
+          }
+          await options.mtty.sendPrompt(paneID, command)
+          const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)))
+          await sleep(600)
+          const screen = await options.mtty.readScreen(paneID)
+          return {
+            status: "completed",
+            ...parseTerminalCommandOutput(command, screen.text),
+          }
+        }
+        const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)))
+        let quota = await engine.command("quota").catch(() => undefined)
+        if (record(quota)?.pending === true) {
+          await sleep(600)
+          quota = (await engine.command("quota").catch(() => undefined)) ?? quota
+        }
+        const [usage, snapshot] = await Promise.all([
+          engine.request("usage", { session_id: request.sessionID }).catch(() => undefined),
+          engine.request("snapshot", { session_id: request.sessionID, metadata_only: true }).catch(() => undefined),
+        ])
+        return {
+          status: "completed",
+          ...buildMiaoUsageInspection(command, quota, usage, snapshot),
+        }
+      }),
     "session.create": (request: ControlAgent.Request, _context: ControlAgent.Context) =>
       guard(true, async () => {
         const payload = record(request.payload) ?? {}
