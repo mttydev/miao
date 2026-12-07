@@ -125,16 +125,46 @@ public actor CheckpointStore {
         return saved
     }
 
-    private func persist(_ next: ClientCheckpoint) throws {
+    private func compact(_ value: ClientCheckpoint) -> ClientCheckpoint {
+        var next = value
+        let terminal: Set<OperationStatus> = [.completed, .rejected, .expired, .accepted]
+        if next.operations.count > 1024 {
+            let active = next.operations.filter { !terminal.contains($0.status) }
+            let finished = next.operations.filter { terminal.contains($0.status) }
+                .sorted { $0.createdAt < $1.createdAt }
+            let keepFinished = max(0, 512 - active.count)
+            next.operations = active + finished.suffix(keepFinished)
+        }
+        if next.sessions.count > 256 {
+            next.sessions = Array(next.sessions.sorted { $0.updatedAt < $1.updatedAt }.suffix(128))
+        }
+        if next.drafts.count > 256 {
+            next.drafts = Array(next.drafts.suffix(128))
+        }
+        return next
+    }
+
+    private func persist(_ candidate: ClientCheckpoint) throws {
+        var next = compact(candidate)
         try next.validate()
-        let data = try JSONEncoder().encode(next)
+        let encoder = JSONEncoder()
+        var data = try encoder.encode(next)
+        if data.count > maximumBytes {
+            let terminal: Set<OperationStatus> = [.completed, .rejected, .expired, .accepted]
+            next.operations.removeAll { terminal.contains($0.status) }
+            if next.sessions.count > 1 {
+                next.sessions = Array(next.sessions.sorted { $0.updatedAt < $1.updatedAt }.suffix(1))
+            }
+            try next.validate()
+            data = try encoder.encode(next)
+        }
         guard data.count <= maximumBytes else { throw ClientStateError.limitExceeded }
         let directory = file.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                  attributes: [.posixPermissions: 0o700])
         let temporary = directory.appendingPathComponent(".checkpoint-" + UUID().uuidString)
         #if os(iOS)
-        let attributes: [FileAttributeKey: Any] = [.posixPermissions: 0o600, .protectionKey: FileProtectionType.complete]
+        let attributes: [FileAttributeKey: Any] = [.posixPermissions: 0o600, .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
         #else
         let attributes: [FileAttributeKey: Any] = [.posixPermissions: 0o600]
         #endif

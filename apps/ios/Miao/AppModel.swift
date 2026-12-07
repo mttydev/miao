@@ -1480,6 +1480,8 @@ final class RemoteSession {
         do {
             let state = try await offMain { try JSONEncoder().encode(value) }
             try await client.store.save(SessionCheckpoint(address: address, state: state, cursor: value.cursor))
+        } catch ClientStateError.staleCursor {
+            // Terminal panes can reset seq when switching between transcript and live screen modes.
         } catch { self.error = userMessage(error) }
     }
 
@@ -1547,10 +1549,35 @@ final class RemoteSession {
 
     func retry(_ item: OutboxPrompt) async {
         guard item.retryable, let index = outbox.firstIndex(where: { $0.id == item.id }) else { return }
+        let prior = client?.operations.first(where: { $0.id == item.id })
+        let needsFreshID = prior.map { op in
+            [.rejected, .expired, .completed, .accepted].contains(op.status)
+                || op.target != OperationTarget(session: address)
+        } ?? false
+        if needsFreshID {
+            let current = outbox[index]
+            let fresh = OutboxPrompt(
+                id: UUID(),
+                text: current.text,
+                queued: current.queued,
+                immediate: current.immediate,
+                attachments: current.attachments,
+                status: .sending,
+                detail: nil,
+                retryable: false,
+                baselineUserCount: current.baselineUserCount,
+                uploadedPaths: current.uploadedPaths,
+                retryOnReconnect: false
+            )
+            outbox[index] = fresh
+            error = nil
+            await submit(fresh, retrying: false)
+            return
+        }
         outbox[index].status = .sending
         outbox[index].detail = nil
         error = nil
-        await submit(item, retrying: true)
+        await submit(outbox[index], retrying: prior != nil)
     }
 
     /// An uncertain admission is reconciled by operation id; it is never
@@ -2024,7 +2051,15 @@ private func operationStatus(_ value: String?) -> OperationStatus? {
 }
 func userMessage(_ error: Error) -> String {
     if error is PairingError { return "配对未完成或授权结果待核对，请在电脑上检查设备状态" }
-    if error is ClientStateError { return "设备数据无法读取或保存，请解锁设备后重试" }
+    if let stateError = error as? ClientStateError {
+        switch stateError {
+        case .operationConflict, .invalidTransition: return "上一条操作状态已变更，请重新发送或删除后重试"
+        case .limitExceeded: return "本地缓存记录已达上限，请重试或重新进入会话"
+        case .staleCursor: return "会话进度已重置，请刷新会话"
+        case .scopeMismatch, .incompatibleCheckpoint: return "本地授权状态已更新，请重新连接主机"
+        default: return "设备数据无法读取或保存，请解锁设备后重试"
+        }
+    }
     if error is RemoteConnectionError { return "授权或协议需要核对，请检查电脑上的设备接入状态" }
     if case RemoteRPCError.rejected(let code) = error {
         return code == "uncertain" ? "操作结果待核对，不会自动重新发送" : "状态或授权已更新，请刷新后再试"
