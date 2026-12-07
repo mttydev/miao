@@ -510,6 +510,16 @@ struct LocalView: View {
                 }
                 withAnimation(.easeOut(duration: 0.25)) { pin(proxy) }
             }
+            .onChange(of: agent.busy) { _, busy in
+                if !busy {
+                    for message in agent.messages where liveAssistantIDs.contains(message.id) {
+                        let key = "local:\(message.id.uuidString)"
+                        if (StreamingRevealStore.shared.revealedCount(for: key) ?? 0) >= message.text.count {
+                            liveAssistantIDs.remove(message.id)
+                        }
+                    }
+                }
+            }
             .onChange(of: agent.messages.last?.text) { _, _ in pin(proxy) }
             .onChange(of: focused) { _, _ in
                 followsLatest = true
@@ -587,14 +597,22 @@ struct LocalView: View {
                 }
             }
             .background(Color(.systemBackground))
-            .modifier(SendFloatModifier(enabled: liveUserIDs.contains(message.id)))
+            .modifier(SendFloatModifier(enabled: liveUserIDs.contains(message.id)) {
+                liveUserIDs.remove(message.id)
+            })
         case .assistant:
             VStack(alignment: .leading, spacing: 6) {
                 HStack(alignment: .top, spacing: 0) {
                     StreamingMarkdown(
+                        revealKey: "local:\(message.id.uuidString)",
                         text: message.text,
                         animate: liveAssistantIDs.contains(message.id),
-                        onTick: onRevealTick
+                        onTick: onRevealTick,
+                        onComplete: {
+                            if !agent.busy {
+                                liveAssistantIDs.remove(message.id)
+                            }
+                        }
                     )
                         .padding(.leading, 18)
                         .padding(.trailing, 12)
