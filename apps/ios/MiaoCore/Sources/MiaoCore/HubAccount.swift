@@ -64,14 +64,14 @@ public actor HubAccount {
         configuration.httpShouldSetCookies = false
         configuration.httpCookieStorage = nil
         configuration.urlCache = nil
-        configuration.timeoutIntervalForRequest = 15
-        configuration.timeoutIntervalForResource = 20
+        configuration.timeoutIntervalForRequest = 30
+        configuration.timeoutIntervalForResource = 45
         self.session = URLSession(configuration: configuration, delegate: HubAccountRedirects(), delegateQueue: nil)
         let relayConfiguration = URLSessionConfiguration.ephemeral
         relayConfiguration.httpShouldSetCookies = false
         relayConfiguration.httpCookieStorage = nil
         relayConfiguration.urlCache = nil
-        relayConfiguration.timeoutIntervalForRequest = 15
+        relayConfiguration.timeoutIntervalForRequest = 30
         // The HTTP account resource deadline must not terminate a foreground relay after twenty seconds.
         relayConfiguration.timeoutIntervalForResource = 30 * 24 * 60 * 60
         self.relaySession = URLSession(configuration: relayConfiguration, delegate: HubAccountRedirects(), delegateQueue: nil)
@@ -128,7 +128,7 @@ public actor HubAccount {
             throw HubAccountError.invalidEndpoint
         }
         let body = try JSONEncoder().encode(SocialSignIn(provider: provider, callbackURL: callbackURL))
-        let (data, _) = try await send("/api/auth/sign-in/social", body: body)
+        let (data, _) = try await send("/api/auth/sign-in/social", body: body, retryable: true)
         let start = try JSONDecoder().decode(SocialStart.self, from: data)
         guard let url = URL(string: start.url), url.scheme?.lowercased() == "https" else {
             throw HubAccountError.malformed
@@ -144,7 +144,7 @@ public actor HubAccount {
         generation &+= 1
         let expected = generation
         let body = try JSONEncoder().encode(Exchange(code: code, client: "ios"))
-        let (data, _) = try await send("/api/auth/exchange", body: body)
+        let (data, _) = try await send("/api/auth/exchange", body: body, retryTransportOnly: true)
         let token = try JSONDecoder().decode(ExchangeResult.self, from: data).token
         guard generation == expected else { throw HubAccountError.superseded }
         guard Self.validCredential(token) else { throw HubAccountError.malformed }
@@ -332,6 +332,13 @@ public actor HubAccount {
         if pendingLogout == credential { pendingLogout = nil }
     }
 
+    /// Clear locally persisted credentials immediately without blocking on a
+    /// remote sign-out round trip (used before starting a fresh OAuth login).
+    public func clearLocal() throws {
+        pendingLogout = nil
+        try clear()
+    }
+
     public func close() {
         generation &+= 1
         login = nil
@@ -386,7 +393,7 @@ public actor HubAccount {
         var request = URLRequest(url: endpoint)
         request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        request.timeoutInterval = 15
+        request.timeoutInterval = 30
         return request
     }
 
@@ -416,30 +423,62 @@ public actor HubAccount {
     private struct PushRevocation: Encodable { let deviceID: String }
     private struct PushRevoked: Decodable { let revoked: Bool }
 
+    private static func isTransientTransportError(_ error: Error) -> Bool {
+        guard let urlError = error as? URLError else { return false }
+        switch urlError.code {
+        case .timedOut, .networkConnectionLost, .cannotConnectToHost,
+             .cannotFindHost, .dnsLookupFailed, .secureConnectionFailed:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func isTransientGatewayStatus(_ status: Int) -> Bool {
+        status == 502 || status == 503 || status == 504 || (520...524).contains(status)
+    }
+
     private func send(_ path: String, credential: String? = nil, body: Data? = nil,
-                      query: [URLQueryItem] = [], method: String? = nil) async throws -> (Data, HTTPURLResponse) {
+                      query: [URLQueryItem] = [], method: String? = nil,
+                      retryable: Bool = false, retryTransportOnly: Bool = false) async throws -> (Data, HTTPURLResponse) {
         var components = URLComponents(url: origin.appendingPathComponent(String(path.dropFirst())), resolvingAgainstBaseURL: false)!
         if !query.isEmpty { components.queryItems = query }
         guard let url = components.url else { throw HubAccountError.invalidEndpoint }
+        let resolvedMethod = method ?? (body == nil ? "GET" : "POST")
         var request = URLRequest(url: url)
-        request.httpMethod = method ?? (body == nil ? "GET" : "POST")
+        request.httpMethod = resolvedMethod
         request.httpBody = body
         request.setValue(origin.absoluteString, forHTTPHeaderField: "Origin")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if body != nil { request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
         if let credential { request.setValue("Bearer " + credential, forHTTPHeaderField: "Authorization") }
-        let (bytes, response) = try await session.bytes(for: request)
-        guard let response = response as? HTTPURLResponse else { throw HubAccountError.malformed }
-        guard (200..<300).contains(response.statusCode) else {
-            if response.statusCode == 401 { throw HubAccountError.authenticationRequired }
-            throw HubAccountError.rejected(response.statusCode)
+
+        let canRetryHTTP = retryable || resolvedMethod == "GET"
+        let canRetryTransport = canRetryHTTP || retryTransportOnly
+        let maxAttempts = canRetryTransport ? 3 : 1
+        for attempt in 0..<maxAttempts {
+            do {
+                let (data, response) = try await session.data(for: request)
+                guard let response = response as? HTTPURLResponse else { throw HubAccountError.malformed }
+                guard (200..<300).contains(response.statusCode) else {
+                    if response.statusCode == 401 { throw HubAccountError.authenticationRequired }
+                    if canRetryHTTP && attempt + 1 < maxAttempts && Self.isTransientGatewayStatus(response.statusCode) {
+                        try await Task.sleep(for: .milliseconds(attempt == 0 ? 500 : 1200))
+                        continue
+                    }
+                    throw HubAccountError.rejected(response.statusCode)
+                }
+                guard data.count < 128 * 1024 else { throw HubAccountError.malformed }
+                return (data, response)
+            } catch {
+                if canRetryTransport && attempt + 1 < maxAttempts && Self.isTransientTransportError(error) {
+                    try await Task.sleep(for: .milliseconds(attempt == 0 ? 500 : 1200))
+                    continue
+                }
+                throw error
+            }
         }
-        var data = Data()
-        for try await byte in bytes {
-            guard data.count < 128 * 1024 else { throw HubAccountError.malformed }
-            data.append(byte)
-        }
-        return (data, response)
+        throw HubAccountError.malformed
     }
 
     private static func validCredential(_ value: String) -> Bool {
