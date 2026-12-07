@@ -977,7 +977,7 @@ struct SessionView: View {
             }
             .coordinateSpace(name: "session")
             .scrollDismissesKeyboard(.interactively)
-            .onTapGesture { composing = false }
+            .simultaneousGesture(TapGesture().onEnded { if composing { composing = false } })
             .refreshable { await session.refresh() }
             .onChange(of: composing) { _, active in
                 if active {
@@ -1688,6 +1688,8 @@ private struct MessageView: View, Equatable {
     let message: JSONValue
     var animateStreaming: Bool = false
     var onRevealTick: (() -> Void)? = nil
+    @State private var copied = false
+    @State private var selectingText = false
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.message == rhs.message && lhs.animateStreaming == rhs.animateStreaming
@@ -1723,13 +1725,38 @@ private struct MessageView: View, Equatable {
                     }
                 }
             } else {
-                HStack(alignment: .top, spacing: 0) {
-                    content
-                        .padding(.leading, 18)
-                        .padding(.trailing, 12)
-                        .padding(.vertical, 12)
-                        .background(Color.secondary.opacity(0.10), in: ChatBubbleShape(isFromCurrentUser: false))
-                    Spacer(minLength: 40)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .top, spacing: 0) {
+                        content
+                            .padding(.leading, 18)
+                            .padding(.trailing, 12)
+                            .padding(.vertical, 12)
+                            .background(Color.secondary.opacity(0.10), in: ChatBubbleShape(isFromCurrentUser: false))
+                        Spacer(minLength: 40)
+                    }
+                    if !isRunning && !plainText.isEmpty {
+                        HStack(spacing: 14) {
+                            Button {
+                                UIPasteboard.general.string = plainText
+                                copied = true
+                                Task {
+                                    try? await Task.sleep(for: .seconds(1.5))
+                                    copied = false
+                                }
+                            } label: {
+                                Label(copied ? "已复制" : "复制", systemImage: copied ? "checkmark" : "doc.on.doc")
+                            }
+                            Button {
+                                selectingText = true
+                            } label: {
+                                Label("选择文本", systemImage: "text.cursor")
+                            }
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .buttonStyle(.plain)
+                        .padding(.leading, 14)
+                    }
                 }
             }
         }
@@ -1738,6 +1765,13 @@ private struct MessageView: View, Equatable {
                 Label("复制", systemImage: "doc.on.doc")
             }
             .disabled(plainText.isEmpty)
+            Button { selectingText = true } label: {
+                Label("选择文本", systemImage: "text.cursor")
+            }
+            .disabled(plainText.isEmpty)
+        }
+        .sheet(isPresented: $selectingText) {
+            SelectableTextSheet(text: plainText)
         }
     }
 
