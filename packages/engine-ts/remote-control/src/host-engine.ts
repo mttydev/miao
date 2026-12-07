@@ -1,7 +1,7 @@
 export * as ControlHostEngine from "./host-engine"
 
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto"
-import { type FileHandle, mkdir, open, writeFile } from "node:fs/promises"
+import { type FileHandle, mkdir, open, readdir, stat, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { ControlAgent } from "./agent"
@@ -264,8 +264,62 @@ export function methods(engine: Engine, options: Options = {}) {
         sessionCommands: true,
         immediateSend: true,
         terminalCreate: Boolean(options.mtty?.createPane),
+        fsBrowse: true,
       }
     },
+    "fs.list": (request: ControlAgent.Request, _context: ControlAgent.Context) =>
+      guard(false, async () => {
+        const payload = record(request.payload) ?? {}
+        const rawPath = text(payload.path)?.trim() ?? ""
+        if (!rawPath) {
+          const entries = await listRootEntries()
+          return {
+            status: "completed",
+            path: "",
+            name: os.hostname() || "电脑",
+            parent: "",
+            isRoot: true,
+            entries,
+          }
+        }
+        const resolved = resolveBrowsePath(rawPath)
+        const dirEntries = await readdir(resolved, { withFileTypes: true }).catch(() => {
+          throw new ControlAgent.RequestError("not_found")
+        })
+        const folders = dirEntries
+          .filter((entry) => entry.isDirectory())
+          .filter((entry) => !shouldSkipFolder(entry.name))
+          .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }))
+          .slice(0, 200)
+        const entries = await Promise.all(
+          folders.map(async (entry, index) => {
+            const fullPath = path.join(resolved, entry.name)
+            let childCount: number | undefined
+            if (index < 60) {
+              const children = await readdir(fullPath).catch(() => undefined)
+              if (children) childCount = children.length
+            }
+            return {
+              name: entry.name,
+              path: fullPath,
+              kind: "folder" as const,
+              ...(childCount !== undefined ? { childCount } : {}),
+            }
+          }),
+        )
+        const parentDir = path.dirname(resolved)
+        const parent = parentDir === resolved ? "" : parentDir
+        const trimmed = resolved.replace(/[\\/]+$/, "")
+        const name = trimmed.split(/[\\/]/).filter(Boolean).at(-1) || resolved
+        return {
+          status: "completed",
+          path: resolved,
+          name,
+          parent,
+          isRoot: false,
+          entries,
+        }
+      }),
     "session.command": (request: ControlAgent.Request, _context: ControlAgent.Context) =>
       guard(true, async () => {
         if (!request.sessionID) throw new ControlAgent.RequestError("invalid_request")
@@ -1126,6 +1180,79 @@ function compactEvent(event: ControlProjection.Event): ControlProjection.Event {
     })
   }
   return { ...event, data }
+}
+
+type BrowseEntry = {
+  readonly name: string
+  readonly path: string
+  readonly kind: "drive" | "home" | "folder"
+  readonly childCount?: number
+}
+
+function resolveBrowsePath(raw: string): string {
+  const trimmed = raw.trim()
+  if (trimmed === "~") return os.homedir()
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    return path.join(os.homedir(), trimmed.slice(2))
+  }
+  if (/^[A-Za-z]:$/.test(trimmed)) return `${trimmed}\\`
+  return path.resolve(trimmed)
+}
+
+function shouldSkipFolder(name: string): boolean {
+  if (!name || name === "." || name === "..") return true
+  if (name.startsWith(".")) return true
+  if (process.platform === "win32") {
+    const lower = name.toLowerCase()
+    if (lower === "$recycle.bin" || lower === "system volume information" || lower === "recovery") {
+      return true
+    }
+  }
+  return false
+}
+
+async function listRootEntries(): Promise<BrowseEntry[]> {
+  const entries: BrowseEntry[] = []
+  const seen = new Set<string>()
+  const pushUnique = async (name: string, target: string, kind: "drive" | "home" | "folder") => {
+    const key = process.platform === "win32" ? target.toLowerCase() : target
+    if (seen.has(key)) return
+    const info = await stat(target).catch(() => undefined)
+    if (!info || !info.isDirectory()) return
+    seen.add(key)
+    const children = await readdir(target).catch(() => undefined)
+    entries.push({
+      name,
+      path: target,
+      kind,
+      ...(children ? { childCount: children.length } : {}),
+    })
+  }
+
+  if (process.platform === "win32") {
+    const letters = "CDEFGHIJKLMNOPQRSTUVWXYZ".split("")
+    await Promise.all(
+      letters.map(async (letter) => {
+        const root = `${letter}:\\`
+        await pushUnique(`${letter}:`, root, "drive")
+      }),
+    )
+    entries.sort((a, b) => a.name.localeCompare(b.name))
+    const home = os.homedir()
+    if (home) await pushUnique("主目录", home, "home")
+    return entries
+  }
+
+  const home = os.homedir()
+  if (home) await pushUnique("主目录", home, "home")
+  await pushUnique("根目录 (/)", "/", "drive")
+  const mountRoot = process.platform === "darwin" ? "/Volumes" : "/mnt"
+  const mounts = await readdir(mountRoot, { withFileTypes: true }).catch(() => [])
+  for (const mount of mounts) {
+    if (!mount.isDirectory() || mount.name.startsWith(".")) continue
+    await pushUnique(mount.name, path.join(mountRoot, mount.name), "drive")
+  }
+  return entries
 }
 
 function sanitizeUploadName(raw: string): string {

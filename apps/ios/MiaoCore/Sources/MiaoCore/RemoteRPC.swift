@@ -27,7 +27,7 @@ public enum JSONValue: Codable, Sendable, Equatable {
 }
 
 public enum RemoteMethod: String, Codable, Sendable {
-    case capabilities, projectList = "project.list", sessionList = "session.list"
+    case capabilities, projectList = "project.list", fsList = "fs.list", sessionList = "session.list"
     case sessionGet = "session.get", sessionHistory = "session.history", sessionEvents = "session.events"
     case sessionPending = "session.pending", sessionDiff = "session.diff", selectionList = "selection.list"
     case operationGet = "operation.get", sessionCreate = "session.create", sessionPrompt = "session.prompt"
