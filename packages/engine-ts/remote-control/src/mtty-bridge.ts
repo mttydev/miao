@@ -889,19 +889,40 @@ export function make(options: { cli?: string; scrollbackDir?: string; agyRoot?: 
           }
           await sendKey("\r", 150)
         } else {
-          const first = chosen[0] ?? ""
-          const matchedIdx = first ? findOptionIndex(first) : 0
-          if (matchedIdx >= 0) {
-            for (let step = 0; step < matchedIdx; step += 1) {
-              await sendKey("\x1b[B", 50)
+          if (chosen.length === 1) {
+            const first = chosen[0]!
+            const matchedIdx = findOptionIndex(first)
+            if (matchedIdx >= 0) {
+              for (let step = 0; step < matchedIdx; step += 1) {
+                await sendKey("\x1b[B", 50)
+              }
+              await sendKey("\r", 150)
+            } else if (item.custom) {
+              for (let step = 0; step < item.options.length; step += 1) {
+                await sendKey("\x1b[B", 50)
+              }
+              await sendKey(first, 80)
+              await sendKey("\r", 150)
+            } else {
+              await sendKey("\r", 150)
             }
-            await sendKey("\r", 150)
-          } else if (first && item.custom) {
-            for (let step = 0; step < item.options.length; step += 1) {
-              await sendKey("\x1b[B", 50)
+          } else if (chosen.length > 1) {
+            // User selected multiple choices (or option + custom text) on a single-select agy prompt.
+            // Submit the combined answer via agy's "Other" row so none of the selections are lost.
+            const combined = chosen.join("；")
+            if (item.custom) {
+              for (let step = 0; step < item.options.length; step += 1) {
+                await sendKey("\x1b[B", 50)
+              }
+              await sendKey(combined, 80)
+              await sendKey("\r", 150)
+            } else {
+              const matchedIdx = findOptionIndex(chosen[0]!)
+              for (let step = 0; step < Math.max(0, matchedIdx); step += 1) {
+                await sendKey("\x1b[B", 50)
+              }
+              await sendKey("\r", 150)
             }
-            await sendKey(first, 80)
-            await sendKey("\r", 150)
           } else {
             await sendKey("\r", 150)
           }

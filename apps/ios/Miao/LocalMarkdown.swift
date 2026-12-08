@@ -177,23 +177,49 @@ struct QuestionPromptSheet: View {
     let sourceLabel: String
     let sourceIcon: String
     var busy: Bool = false
+    var submitted: Bool = false
     var error: String? = nil
     var canReply: Bool = true
     let onSubmit: ([[String]]) -> Void
     let onSkip: () -> Void
 
     @State private var selected: [Int: Set<String>] = [:]
+    @State private var customSelected: [Int: Bool] = [:]
     @State private var customAnswers: [Int: String] = [:]
+    @FocusState private var focusedCustomIndex: Int?
 
     private var sheetBackground: Color { Color(uiColor: .systemGroupedBackground) }
     private var cardBackground: Color { Color(uiColor: .secondarySystemGroupedBackground) }
 
+    private func trimmedCustom(at index: Int) -> String {
+        (customAnswers[index] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func isCustomChecked(at index: Int) -> Bool {
+        customSelected[index] == true
+    }
+
+    private func selectedCount(at index: Int, item: QuestionPromptItem) -> Int {
+        let pickedCount = item.options.filter { selected[index]?.contains($0.label) == true }.count
+        let customCount = (isCustomChecked(at: index) && !trimmedCustom(at: index).isEmpty) ? 1 : 0
+        return pickedCount + customCount
+    }
+
+    private var totalSelectedCount: Int {
+        request.questions.enumerated().reduce(0) { sum, pair in
+            sum + selectedCount(at: pair.offset, item: pair.element)
+        }
+    }
+
     private var canSubmit: Bool {
-        guard canReply, !busy, !request.questions.isEmpty else { return false }
-        return request.questions.indices.allSatisfy { index in
+        guard canReply, !busy, !submitted, !request.questions.isEmpty else { return false }
+        return request.questions.enumerated().allSatisfy { index, item in
             let picked = selected[index] ?? []
-            let custom = (customAnswers[index] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            return !picked.isEmpty || !custom.isEmpty
+            let customReady = isCustomChecked(at: index) && !trimmedCustom(at: index).isEmpty
+            if isCustomChecked(at: index), trimmedCustom(at: index).isEmpty, picked.isEmpty {
+                return false
+            }
+            return !picked.isEmpty || customReady || (!item.custom && !picked.isEmpty)
         }
     }
 
@@ -219,6 +245,7 @@ struct QuestionPromptSheet: View {
                 .padding(.bottom, 8)
             }
             .scrollBounceBehavior(.basedOnSize)
+            .scrollDismissesKeyboard(.interactively)
 
             if canReply {
                 footerButtons
@@ -233,7 +260,7 @@ struct QuestionPromptSheet: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(sheetBackground.ignoresSafeArea())
-        .disabled(busy)
+        .disabled(busy || submitted)
     }
 
     private var headerView: some View {
@@ -255,7 +282,8 @@ struct QuestionPromptSheet: View {
     }
 
     private func questionCard(index: Int, item: QuestionPromptItem) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let count = selectedCount(at: index, item: item)
+        return VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
                     if let header = item.header, !header.isEmpty {
@@ -266,12 +294,17 @@ struct QuestionPromptSheet: View {
                             .padding(.vertical, 2)
                             .background(Color.blue.opacity(0.12), in: Capsule())
                     }
-                    Text(item.multiSelect ? "多选" : "单选")
+                    Text("可单选/多选")
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
                         .background(Color.primary.opacity(0.06), in: Capsule())
+                    if count > 0 {
+                        Text("已选 \(count) 项")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Color.blue)
+                    }
                     Spacer()
                     if request.questions.count > 1 {
                         Text("\(index + 1) / \(request.questions.count)")
@@ -290,27 +323,18 @@ struct QuestionPromptSheet: View {
             if !item.options.isEmpty {
                 Divider().opacity(0.45)
                 ForEach(Array(item.options.enumerated()), id: \.element.id) { optIndex, option in
-                    optionRow(index: index, item: item, option: option)
-                    if optIndex < item.options.count - 1 {
+                    optionRow(index: index, option: option)
+                    if optIndex < item.options.count - 1 || item.custom {
                         Divider().opacity(0.45).padding(.leading, 46)
                     }
                 }
             }
 
             if item.custom {
-                Divider().opacity(0.45)
-                TextField(
-                    "其他补充或自定义回答…",
-                    text: Binding(
-                        get: { customAnswers[index] ?? "" },
-                        set: { customAnswers[index] = $0 }
-                    ),
-                    axis: .vertical
-                )
-                .lineLimit(1...4)
-                .font(.subheadline)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
+                if item.options.isEmpty {
+                    Divider().opacity(0.45)
+                }
+                customAnswerRow(index: index)
             }
         }
         .background(cardBackground, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
@@ -320,26 +344,20 @@ struct QuestionPromptSheet: View {
         )
     }
 
-    private func optionRow(index: Int, item: QuestionPromptItem, option: QuestionPromptOption) -> some View {
+    private func optionRow(index: Int, option: QuestionPromptOption) -> some View {
         let isPicked = selected[index]?.contains(option.label) == true
-        let iconName = item.multiSelect
-            ? (isPicked ? "checkmark.square.fill" : "square")
-            : (isPicked ? "checkmark.circle.fill" : "circle")
         return Button {
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
             var values = selected[index] ?? []
             if values.contains(option.label) {
                 values.remove(option.label)
-            } else if item.multiSelect {
-                values.insert(option.label)
             } else {
-                values = [option.label]
-                customAnswers[index] = ""
+                values.insert(option.label)
             }
             selected[index] = values
         } label: {
             HStack(alignment: .top, spacing: 11) {
-                Image(systemName: iconName)
+                Image(systemName: isPicked ? "checkmark.square.fill" : "square")
                     .font(.system(size: 19))
                     .foregroundStyle(isPicked ? Color.blue : Color.secondary.opacity(0.45))
                     .padding(.top, 1)
@@ -365,9 +383,75 @@ struct QuestionPromptSheet: View {
         .buttonStyle(.plain)
     }
 
+    private func customAnswerRow(index: Int) -> some View {
+        let checked = isCustomChecked(at: index)
+        return VStack(alignment: .leading, spacing: 10) {
+            Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                let next = !checked
+                customSelected[index] = next
+                if next {
+                    focusedCustomIndex = index
+                } else if focusedCustomIndex == index {
+                    focusedCustomIndex = nil
+                }
+            } label: {
+                HStack(alignment: .center, spacing: 11) {
+                    Image(systemName: checked ? "checkmark.square.fill" : "square")
+                        .font(.system(size: 19))
+                        .foregroundStyle(checked ? Color.blue : Color.secondary.opacity(0.45))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("其他（自定义回答）")
+                            .font(.body)
+                            .foregroundStyle(.primary)
+                        if !checked {
+                            Text("勾选后可输入补充或自定义答案")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if checked {
+                TextField(
+                    "输入你的自定义回答…",
+                    text: Binding(
+                        get: { customAnswers[index] ?? "" },
+                        set: { value in
+                            customAnswers[index] = value
+                            if !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                customSelected[index] = true
+                            }
+                        }
+                    ),
+                    axis: .vertical
+                )
+                .focused($focusedCustomIndex, equals: index)
+                .lineLimit(1...4)
+                .font(.subheadline)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color.blue.opacity(0.35), lineWidth: 1)
+                )
+                .padding(.leading, 30)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 13)
+        .background(checked ? Color.blue.opacity(0.08) : Color.clear)
+    }
+
     private var footerButtons: some View {
         HStack(spacing: 12) {
             Button {
+                focusedCustomIndex = nil
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 onSkip()
             } label: {
@@ -379,29 +463,43 @@ struct QuestionPromptSheet: View {
                     .background(Color.primary.opacity(0.08), in: Capsule())
             }
             .buttonStyle(.plain)
-            .frame(maxWidth: 112)
+            .frame(maxWidth: 108)
 
             Button {
+                focusedCustomIndex = nil
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 onSubmit(collectedAnswers())
             } label: {
-                Group {
-                    if busy {
+                HStack(spacing: 8) {
+                    if submitted {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.body.weight(.semibold))
+                        Text("已提交")
+                            .font(.body.weight(.semibold))
+                    } else if busy {
                         ProgressView()
                             .tint(.white)
-                    } else {
-                        Text("提交回答")
+                        Text("正在提交…")
                             .font(.body.weight(.semibold))
-                            .foregroundStyle(.white)
+                    } else {
+                        Text(totalSelectedCount > 1 ? "提交回答（\(totalSelectedCount) 项）" : "提交回答")
+                            .font(.body.weight(.semibold))
                     }
                 }
+                .foregroundStyle(.white)
                 .frame(maxWidth: .infinity)
                 .frame(height: 50)
-                .background(canSubmit ? Color.blue : Color.blue.opacity(0.35), in: Capsule())
+                .background(submitButtonBackground, in: Capsule())
             }
             .buttonStyle(.plain)
-            .disabled(!canSubmit)
+            .disabled(!canSubmit && !submitted)
         }
+    }
+
+    private var submitButtonBackground: Color {
+        if submitted { return .green }
+        if busy || canSubmit { return .blue }
+        return Color.blue.opacity(0.35)
     }
 
     private func collectedAnswers() -> [[String]] {
@@ -409,14 +507,11 @@ struct QuestionPromptSheet: View {
             let pickedLabels = item.options
                 .map(\.label)
                 .filter { selected[index]?.contains($0) == true }
-            let custom = (customAnswers[index] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let custom = isCustomChecked(at: index) ? trimmedCustom(at: index) : ""
             if custom.isEmpty {
                 return pickedLabels
             }
-            if item.multiSelect {
-                return pickedLabels + [custom]
-            }
-            return [custom]
+            return pickedLabels + [custom]
         }
     }
 }

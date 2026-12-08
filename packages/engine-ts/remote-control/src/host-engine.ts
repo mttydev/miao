@@ -1157,9 +1157,22 @@ export function methods(engine: Engine, options: Options = {}) {
             rejection: { question_id: questionID, input_hash: inputHash },
           })
         } else {
+          const normalizedMatched = normalizePendingQuestion(matched)
+          const questionMeta = Array.isArray(normalizedMatched.questions)
+            ? normalizedMatched.questions.filter(isRow)
+            : []
+          const coercedAnswers = (rawAnswers ?? []).map((ans, index) => {
+            const meta = questionMeta[index]
+            const isMulti = meta?.multiSelect === true
+            const allowCustom = meta?.custom !== false
+            if (!isMulti && ans.length > 1) {
+              return allowCustom ? [ans.join("；")] : [ans[0]!]
+            }
+            return ans
+          })
           await engine.request("answer_question", {
             session_id: request.sessionID,
-            answer: { question_id: questionID, input_hash: inputHash, answers: rawAnswers ?? [] },
+            answer: { question_id: questionID, input_hash: inputHash, answers: coercedAnswers },
           })
         }
         return { status: "completed" }

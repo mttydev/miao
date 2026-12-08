@@ -1220,6 +1220,18 @@ describe("ControlHostEngine writes", () => {
 
     await methods["question.reply"]!(
       request(
+        { requestID: "q-native-1", answers: [["生产环境", "仅部署前端"]] },
+        { method: "question.reply", sessionID: "ses-native", operationID: "11111111-1111-4111-8111-111111111117" },
+      ),
+      context,
+    )
+    expect(engineCalls.filter((c) => c.method === "answer_question").at(-1)?.params).toEqual({
+      session_id: "ses-native",
+      answer: { question_id: "q-native-1", input_hash: nativeHash, answers: [["生产环境；仅部署前端"]] },
+    })
+
+    await methods["question.reply"]!(
+      request(
         { requestID: "q-native-1", reject: true },
         { method: "question.reply", sessionID: "ses-native", operationID: "11111111-1111-4111-8111-111111111116" },
       ),
