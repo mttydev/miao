@@ -159,11 +159,9 @@ export async function start(options: Options): Promise<Runner> {
           }
         }
         if (mtty) {
+          projectSet.add(MttyBridge.PROJECT_ID)
           const panes = await mtty.listPanes().catch(() => [])
-          if (panes.length > 0) {
-            projectSet.add(MttyBridge.PROJECT_ID)
-            for (const pane of panes) sessionIDs.push(pane.sessionID)
-          }
+          for (const pane of panes) sessionIDs.push(pane.sessionID)
         }
         return { projectIDs: [...projectSet], sessionIDs }
       }

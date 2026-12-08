@@ -929,6 +929,7 @@ struct CreateSessionView: View {
     @State private var entries: [BrowseEntry] = []
     @State private var loading = false
     @State private var loadError: String?
+    @State private var loadEpoch = 0
     @State private var query = ""
     @State private var creating = false
     @State private var createError: String?
@@ -1006,6 +1007,9 @@ struct CreateSessionView: View {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     historyIndex -= 1
                     query = ""
+                    entries = []
+                    createError = nil
+                    loadError = nil
                     Task { await loadDirectory(currentPath) }
                 } label: {
                     Image(systemName: "chevron.left")
@@ -1027,6 +1031,9 @@ struct CreateSessionView: View {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     historyIndex += 1
                     query = ""
+                    entries = []
+                    createError = nil
+                    loadError = nil
                     Task { await loadDirectory(currentPath) }
                 } label: {
                     Image(systemName: "chevron.right")
@@ -1207,6 +1214,7 @@ struct CreateSessionView: View {
                 .padding(.top, 8)
                 .padding(.bottom, 24)
             }
+            .id(currentPath)
         }
     }
 
@@ -1278,10 +1286,15 @@ struct CreateSessionView: View {
         historyIndex = history.count - 1
         currentName = entry.name
         query = ""
+        entries = []
+        createError = nil
+        loadError = nil
         Task { await loadDirectory(entry.path) }
     }
 
     private func loadDirectory(_ path: String) async {
+        loadEpoch += 1
+        let epoch = loadEpoch
         loading = true
         loadError = nil
         guard supportsFileBrowse else {
@@ -1305,7 +1318,7 @@ struct CreateSessionView: View {
                 operationID: UUID(),
                 payload: .object(["path": .string(path)])
             )
-            guard currentPath == path else { return }
+            guard epoch == loadEpoch, currentPath == path else { return }
             if let name = response["name"]?.string, !name.isEmpty {
                 currentName = name
             } else if path.isEmpty {
@@ -1320,7 +1333,7 @@ struct CreateSessionView: View {
                 return BrowseEntry(name: name, path: itemPath, kind: kind, childCount: count)
             }
         } catch {
-            guard currentPath == path else { return }
+            guard epoch == loadEpoch, currentPath == path else { return }
             entries = []
             switch error {
             case RemoteRPCError.rejected("forbidden"):
@@ -1333,7 +1346,9 @@ struct CreateSessionView: View {
                     : "无法打开该目录（可能无权限或已移动）。"
             }
         }
-        loading = false
+        if epoch == loadEpoch {
+            loading = false
+        }
     }
 
     private func fallbackProjectEntries() -> [BrowseEntry] {
