@@ -23,8 +23,9 @@ message) as well as arbitrary files up to 2 GB each. Images are downscaled to
 JPEG, videos keep a thumbnail, and uploads use a direct LAN transfer when the
 phone can reach the computer's endpoint, otherwise the encrypted WebSocket;
 they keep running briefly when the app backgrounds. Voice input uses the
-on-device recognizer when available, and notification registration drives the
-Pending inbox and generic push alerts.
+on-device recognizer when available. Notification registration adds generic
+push alerts, while the Pending inbox refreshes with the foreground poll and
+when the sidebar opens.
 
 The secure channel uses CryptoKit and the [shared wire contract](../../packages/engine-ts/remote-control/SECURITY-PROTOCOL.md). P-256 public keys use CryptoKit's **x963Representation** for the 65-byte point expected by WebCrypto. Signatures use the 64-byte raw representation. Handshake and channel sequence state is actor-isolated. An authenticated device still needs an Agent-issued, current Grant before session access.
 
