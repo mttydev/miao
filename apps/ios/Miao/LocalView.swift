@@ -106,6 +106,8 @@ struct LocalView: View {
             }
             .sheet(isPresented: $configuring) {
                 LocalConfigView(agent: agent)
+                    .presentationDragIndicator(.visible)
+                    .presentationCornerRadius(28)
             }
             .fullScreenCover(isPresented: $settingsPresented) {
                 MiaoSettingsView(
@@ -746,15 +748,20 @@ struct LocalView: View {
 
                     if !agent.provider.model.isEmpty, !speech.active {
                         Button { configuring = true } label: {
-                            Text(agent.provider.model)
-                                .font(.footnote.weight(.medium))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                                .frame(maxWidth: 130, alignment: .trailing)
-                                .padding(.horizontal, 4)
-                                .padding(.vertical, 5)
+                            HStack(spacing: 4) {
+                                Image(systemName: "cpu")
+                                    .font(.caption2)
+                                Text(agent.provider.model)
+                                    .font(.caption.weight(.medium))
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            }
+                            .foregroundStyle(Color.primary.opacity(0.78))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(Color.primary.opacity(0.06), in: Capsule())
                         }
+                        .frame(maxWidth: 165, alignment: .trailing)
                         .buttonStyle(.plain)
                         .accessibilityLabel("切换本地模型")
                     }
@@ -903,63 +910,412 @@ struct LocalView: View {
 private struct LocalConfigView: View {
     @Bindable var agent: LocalAgent
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     @State private var editing: LocalProvider?
     @State private var mcp = ""
+    @State private var mcpExpanded = false
+
+    private struct ProviderGroup: Identifiable {
+        let key: String
+        let displayName: String
+        let baseURL: String
+        let items: [LocalProvider]
+        var id: String { key }
+    }
+
+    private func groupKey(for item: LocalProvider) -> String {
+        let url = item.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !url.isEmpty { return url }
+        let name = item.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return name.isEmpty ? item.id.uuidString : name
+    }
+
+    private func displayName(for item: LocalProvider) -> String {
+        let name = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !name.isEmpty { return name }
+        if let preset = LocalPresets.all.first(where: { $0.baseURL.caseInsensitiveCompare(item.baseURL) == .orderedSame }) {
+            return preset.name
+        }
+        return item.model.isEmpty ? "未命名服务商" : item.model
+    }
+
+    private var providerGroups: [ProviderGroup] {
+        var order: [String] = []
+        var grouped: [String: [LocalProvider]] = [:]
+        for item in agent.providers {
+            let key = groupKey(for: item)
+            if grouped[key] == nil {
+                order.append(key)
+                grouped[key] = []
+            }
+            grouped[key]?.append(item)
+        }
+        return order.compactMap { key in
+            guard let items = grouped[key], let first = items.first else { return nil }
+            return ProviderGroup(
+                key: key,
+                displayName: displayName(for: first),
+                baseURL: first.baseURL,
+                items: items
+            )
+        }
+    }
+
+    private var activeGroup: ProviderGroup? {
+        if let selected = agent.providers.first(where: { $0.id == agent.selectedID }) {
+            let key = groupKey(for: selected)
+            return providerGroups.first(where: { $0.key == key })
+        }
+        return providerGroups.first
+    }
+
+    private func modelsForGroup(_ group: ProviderGroup) -> [String] {
+        var seen = Set<String>()
+        var models: [String] = []
+        for item in group.items {
+            let m = item.model.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !m.isEmpty, seen.insert(m).inserted {
+                models.append(m)
+            }
+        }
+        if let preset = LocalPresets.all.first(where: { $0.baseURL.caseInsensitiveCompare(group.baseURL) == .orderedSame }) {
+            for m in preset.models where seen.insert(m).inserted {
+                models.append(m)
+            }
+        }
+        return models
+    }
+
+    private func selectModel(_ modelName: String, in group: ProviderGroup) {
+        if let existing = group.items.first(where: { $0.model == modelName }) {
+            agent.select(existing.id)
+            return
+        }
+        let target = group.items.first(where: { $0.id == agent.selectedID }) ?? group.items.first
+        guard var updated = target else { return }
+        updated.model = modelName
+        agent.save(updated)
+        agent.select(updated.id)
+    }
+
+    private var sheetBackground: Color { Color(uiColor: .systemGroupedBackground) }
+    private var cardBackground: Color { Color(uiColor: .secondarySystemGroupedBackground) }
 
     var body: some View {
-        NavigationStack {
-            List {
-                Section {
-                    ForEach(agent.providers) { item in
+        VStack(spacing: 16) {
+            Text("本机配置")
+                .font(.headline.weight(.semibold))
+                .padding(.top, 18)
+
+            ScrollView {
+                VStack(spacing: 14) {
+                    quickConfigCard
+                    savedProvidersCard
+                    mcpCard
+                }
+                .padding(.horizontal, 18)
+                .padding(.bottom, 8)
+            }
+
+            doneButton
+                .padding(.horizontal, 18)
+                .padding(.bottom, 16)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(sheetBackground.ignoresSafeArea())
+        .onAppear {
+            mcp = agent.mcpURL ?? ""
+            mcpExpanded = !(agent.mcpURL ?? "").isEmpty || agent.mcpError != nil
+        }
+        .sheet(item: $editing) { item in
+            ProviderEditor(agent: agent, item: item)
+        }
+    }
+
+    private var quickConfigCard: some View {
+        VStack(spacing: 0) {
+            providerPickerRow
+            Divider().opacity(0.45).padding(.leading, 16)
+            modelPickerRow
+            Divider().opacity(0.45).padding(.leading, 16)
+            HStack(spacing: 12) {
+                Text("自动允许工具")
+                    .font(.body)
+                Spacer(minLength: 8)
+                Toggle("", isOn: Binding(
+                    get: { agent.autoAllowTools },
+                    set: { agent.autoAllowTools = $0 }
+                ))
+                .labelsHidden()
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+        }
+        .background(cardBackground, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.75)
+        )
+    }
+
+    private var providerPickerRow: some View {
+        HStack(spacing: 12) {
+            Text("运营商")
+                .font(.body)
+            Spacer(minLength: 8)
+            if providerGroups.isEmpty {
+                Button {
+                    editing = LocalProvider()
+                } label: {
+                    Text("去添加")
+                        .font(.body)
+                        .foregroundStyle(Color.blue)
+                }
+                .buttonStyle(.plain)
+            } else {
+                Menu {
+                    ForEach(providerGroups) { group in
                         Button {
-                            editing = item
+                            if let first = group.items.first {
+                                agent.select(first.id)
+                            }
                         } label: {
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(item.name.isEmpty ? item.model : item.name).foregroundStyle(.primary)
-                                    Text(item.model).font(.caption).foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                if agent.selectedID == item.id {
-                                    Image(systemName: "checkmark").foregroundStyle(Color.accentColor)
-                                }
+                            if group.key == activeGroup?.key {
+                                Label(group.displayName, systemImage: "checkmark")
+                            } else {
+                                Text(group.displayName)
                             }
                         }
-                        .swipeActions {
-                            Button(role: .destructive) { agent.remove(item.id) } label: { Label("删除", systemImage: "trash") }
-                            Button { agent.select(item.id) } label: { Label("使用", systemImage: "checkmark") }
-                        }
                     }
-                } header: {
-                    Text("服务商")
-                } footer: {
-                    Text("点一条进行编辑；左滑可以删除或设为当前使用。密钥只保存在这台手机上。")
-                }
-                Section {
-                    Button { editing = LocalProvider() } label: { Label("添加服务商", systemImage: "plus") }
-                }
-                Section {
-                    TextField("MCP 服务地址（可选）", text: $mcp)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
-                        .accessibilityIdentifier("mcpURL")
-                    Button("保存并连接") { Task { await agent.setMCP(mcp) } }
-                        .disabled(mcp == (agent.mcpURL ?? ""))
-                    if let error = agent.mcpError {
-                        Text(error).font(.footnote).foregroundStyle(.red)
-                    } else if !agent.mcpURL.isNilOrEmpty {
-                        Text("已连接：\(agent.mcpURL ?? "")").font(.footnote).foregroundStyle(.secondary)
+                    Divider()
+                    Button {
+                        editing = LocalProvider()
+                    } label: {
+                        Label("添加新服务商…", systemImage: "plus")
                     }
-                } header: {
-                    Text("MCP 工具")
-                } footer: {
-                    Text("填一个走 HTTP 的 MCP 服务器地址；iOS 上没有 stdio 传输。")
+                } label: {
+                    menuValueLabel(activeGroup?.displayName ?? "请选择")
                 }
             }
-            .navigationTitle("本机服务商")
-            .navigationBarTitleDisplayMode(.inline)
-            .onAppear { mcp = agent.mcpURL ?? "" }
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
-            .sheet(item: $editing) { item in ProviderEditor(agent: agent, item: item) }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 15)
+    }
+
+    private var modelPickerRow: some View {
+        HStack(spacing: 12) {
+            Text("模型")
+                .font(.body)
+            Spacer(minLength: 8)
+            if let group = activeGroup {
+                let models = modelsForGroup(group)
+                Menu {
+                    ForEach(models, id: \.self) { modelName in
+                        Button {
+                            selectModel(modelName, in: group)
+                        } label: {
+                            if modelName == agent.provider.model {
+                                Label(modelName, systemImage: "checkmark")
+                            } else {
+                                Text(modelName)
+                            }
+                        }
+                    }
+                } label: {
+                    menuValueLabel(agent.provider.model.isEmpty ? "请选择" : agent.provider.model)
+                }
+            } else {
+                Text("请先添加运营商")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 15)
+    }
+
+    private var savedProvidersCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("已配置的服务商与密钥")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 6)
+
+            VStack(spacing: 0) {
+                if agent.providers.isEmpty {
+                    Text("还没有配置任何本机服务商，点下方添加即可直接使用。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 14)
+                } else {
+                    ForEach(Array(agent.providers.enumerated()), id: \.element.id) { index, item in
+                        let isSelected = agent.selectedID == item.id
+                        HStack(spacing: 10) {
+                            Button {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                agent.select(item.id)
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                        .font(.system(size: 18))
+                                        .foregroundStyle(isSelected ? Color.blue : Color.secondary.opacity(0.4))
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(displayName(for: item))
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(.primary)
+                                        Text(item.model.isEmpty ? "未选择模型" : item.model)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer(minLength: 4)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                editing = item
+                            } label: {
+                                Text("编辑")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(Color.blue)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(Color.blue.opacity(0.10), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+
+                        if index < agent.providers.count - 1 {
+                            Divider().opacity(0.45).padding(.leading, 44)
+                        }
+                    }
+                }
+
+                Divider().opacity(0.45)
+
+                Button {
+                    editing = LocalProvider()
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "plus.circle.fill")
+                            .font(.body)
+                        Text("添加服务商")
+                            .font(.body.weight(.medium))
+                        Spacer()
+                    }
+                    .foregroundStyle(Color.blue)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 14)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            .background(cardBackground, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.75)
+            )
+
+            Text("点选可直接切换当前模型，点右侧「编辑」可修改密钥或删除。所有密钥仅保存在本机。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 6)
+        }
+    }
+
+    private var mcpCard: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            DisclosureGroup(isExpanded: $mcpExpanded) {
+                VStack(alignment: .leading, spacing: 10) {
+                    TextField("MCP 服务地址（可选，HTTP）", text: $mcp)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .accessibilityIdentifier("mcpURL")
+
+                    HStack {
+                        Button("保存并连接") {
+                            Task { await agent.setMCP(mcp) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(mcp == (agent.mcpURL ?? ""))
+
+                        Spacer()
+                        if let error = agent.mcpError {
+                            Text(error)
+                                .font(.caption2)
+                                .foregroundStyle(.red)
+                                .lineLimit(2)
+                        } else if !agent.mcpURL.isNilOrEmpty {
+                            Label("已连接", systemImage: "checkmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.green)
+                        }
+                    }
+
+                    Text("仅支持 HTTP 协议的 MCP 服务器地址（iOS 不支持 stdio）。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.top, 12)
+            } label: {
+                HStack(spacing: 8) {
+                    Text("MCP 工具（可选）")
+                        .font(.body)
+                        .foregroundStyle(.primary)
+                    if !agent.mcpURL.isNilOrEmpty {
+                        Circle()
+                            .fill(Color.green)
+                            .frame(width: 7, height: 7)
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
+        }
+        .background(cardBackground, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.75)
+        )
+    }
+
+    private var doneButton: some View {
+        let bg: Color = colorScheme == .dark ? .white : .primary
+        let fg: Color = colorScheme == .dark ? .black : Color(uiColor: .systemBackground)
+        return Button {
+            dismiss()
+        } label: {
+            Text("完成")
+                .font(.body.weight(.semibold))
+                .foregroundStyle(fg)
+                .frame(maxWidth: .infinity)
+                .frame(height: 52)
+                .background(bg, in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func menuValueLabel(_ text: String) -> some View {
+        HStack(spacing: 5) {
+            Text(text)
+                .font(.body)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Image(systemName: "chevron.up.chevron.down")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
         }
     }
 }
@@ -1913,6 +2269,14 @@ private struct ProviderEditor: View {
                             .accessibilityIdentifier("localModelCustom")
                     } footer: {
                         Text("兼容 OpenAI 的 /chat/completions 接口。")
+                    }
+                }
+                if agent.providers.contains(where: { $0.id == draft.id }) {
+                    Section {
+                        Button("删除此服务商", role: .destructive) {
+                            agent.remove(draft.id)
+                            dismiss()
+                        }
                     }
                 }
             }
