@@ -444,12 +444,65 @@ function isPureProgressLine(line: string): boolean {
   return stripped.length === 0
 }
 
+function formatUsagePercent(value: number): string {
+  const rounded = Math.round(value * 10) / 10
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1)
+}
+
+function parseAgyUsageTsv(rawOutput: string, nowMs: number): UsageWindow[] {
+  const windows: UsageWindow[] = []
+  for (const rawLine of rawOutput.split("\n")) {
+    const trimmed = rawLine.trim()
+    if (!trimmed || !trimmed.includes("\t")) continue
+    const cols = trimmed.split("\t").map((col) => col.trim())
+    if (cols.length < 3) continue
+    const percentMatch = cols[2]!.match(/^(\d{1,3}(?:\.\d+)?)%$/)
+    if (!percentMatch?.[1]) continue
+    const remainingPercent = Math.max(0, Math.min(100, Number(percentMatch[1])))
+    const usedPercent = Math.round((100 - remainingPercent) * 10) / 10
+    const group = parseModelGroupHeader(cols[0]!.toUpperCase()) ?? cols[0]!
+    const baseLabel = localizeWindowLabel(cols[1]!)
+    const label =
+      group && !baseLabel.toLowerCase().startsWith(group.toLowerCase()) ? `${group} · ${baseLabel}` : baseLabel
+    const resetRaw = cols[3] ?? ""
+    const parsedMs = resetRaw ? Date.parse(resetRaw) : Number.NaN
+    const validResetAtMs = Number.isFinite(parsedMs) && parsedMs > 86_400_000 ? parsedMs : undefined
+    const resetText = validResetAtMs
+      ? formatResetAtMs(validResetAtMs, nowMs)
+      : remainingPercent >= 100
+        ? "额度充足"
+        : undefined
+    windows.push({
+      label,
+      remainingPercent,
+      usedPercent,
+      valueText: `剩余 ${formatUsagePercent(remainingPercent)}%`,
+      ...(resetText ? { resetText } : {}),
+      ...(validResetAtMs ? { resetAtMs: validResetAtMs } : {}),
+    })
+  }
+  return windows
+}
+
 export function parseTerminalCommandOutput(
   command: string,
   rawOutput: string,
   agent?: { id: string; label: string },
+  nowMs = Date.now(),
 ): CommandInspection {
   const normalizedCmd = normalizeCommandName(command)
+  const tsvWindows = parseAgyUsageTsv(rawOutput, nowMs)
+  if (tsvWindows.length > 0) {
+    const trimmedRaw = rawOutput.trim()
+    return {
+      command: normalizedCmd,
+      title: commandDisplayTitle(normalizedCmd),
+      ...(agent?.label ? { agent: agent.label } : {}),
+      windows: tsvWindows,
+      metrics: [],
+      ...(trimmedRaw ? { rawText: trimmedRaw } : {}),
+    }
+  }
   const lines = rawOutput
     .split("\n")
     .map((line) => line.trim())
