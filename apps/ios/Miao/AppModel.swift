@@ -1616,7 +1616,8 @@ final class RemoteSession {
         bytes: Data,
         total: Int64,
         done: Bool,
-        client: HostClient
+        client: HostClient,
+        outboxID: UUID
     ) async throws -> JSONValue {
         let payload: JSONValue = .object([
             "uploadID": .string(uploadID),
@@ -1636,6 +1637,9 @@ final class RemoteSession {
                     payload: payload
                 )
             } catch RemoteRPCError.timeout where attempt < 2 && client.ready {
+                if let idx = outbox.firstIndex(where: { $0.id == outboxID }) {
+                    outbox[idx].detail = "网络波动，正在重试上传 \(attachment.name) (\(attempt + 2)/3)…"
+                }
                 try await Task.sleep(for: .seconds(attempt + 1))
             }
         }
@@ -1689,10 +1693,48 @@ final class RemoteSession {
         }
     }
 
+    private func directUploadForeground(
+        attachment: ComposerAttachment,
+        to url: URL,
+        token: String
+    ) async throws -> String {
+        let bodyData: Data
+        if let fileURL = attachment.fileURL {
+            bodyData = try await Task.detached(priority: .userInitiated) {
+                let scoped = fileURL.startAccessingSecurityScopedResource()
+                defer { if scoped { fileURL.stopAccessingSecurityScopedResource() } }
+                return try Data(contentsOf: fileURL)
+            }.value
+        } else {
+            bodyData = attachment.data
+        }
+        let config = URLSessionConfiguration.ephemeral
+        config.waitsForConnectivity = false
+        config.timeoutIntervalForRequest = 10
+        config.timeoutIntervalForResource = 30
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        var request = URLRequest(url: url)
+        request.httpMethod = "PUT"
+        request.timeoutInterval = 15
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        let (data, response) = try await session.upload(for: request, from: bodyData)
+        guard let http = response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let path = json["path"] as? String, !path.isEmpty
+        else {
+            throw RemoteRPCError.malformed
+        }
+        return path
+    }
+
     private func uploadChunked(_ attachment: ComposerAttachment, client: HostClient, outboxID: UUID) async throws -> String {
         let uploadID = "up_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         let total = attachment.byteSize
         guard total > 0 else { throw RemoteRPCError.malformed }
+        reportUploadProgress(outboxID: outboxID, name: attachment.name, uploaded: 0, total: total, done: false)
 
         // Negotiate direct LAN streaming upload + optimal chunk size with the host.
         // Older hosts that do not recognize `mode: "init"` fall through cleanly.
@@ -1721,24 +1763,32 @@ final class RemoteSession {
                let lanURL = await probeReachableLANURL(rawURLs) {
                 let attachmentName = attachment.name
                 do {
-                    let saved = try await BackgroundUploadManager.shared.upload(
-                        attachment: attachment,
-                        uploadID: uploadID,
-                        to: lanURL,
-                        token: token,
-                        onProgress: { [weak self] sent, expected in
-                            Task { @MainActor [weak self] in
-                                self?.reportUploadProgress(
-                                    outboxID: outboxID,
-                                    name: attachmentName,
-                                    uploaded: sent,
-                                    total: expected > 0 ? expected : total,
-                                    done: false,
-                                    direct: true
-                                )
+                    let saved: String
+                    if total < 10 * 1024 * 1024 {
+                        // Use a bounded ephemeral foreground session for photos/small files
+                        // so nsurlsessiond background queueing can never stall an image send.
+                        reportUploadProgress(outboxID: outboxID, name: attachmentName, uploaded: 0, total: total, done: false, direct: true)
+                        saved = try await directUploadForeground(attachment: attachment, to: lanURL, token: token)
+                    } else {
+                        saved = try await BackgroundUploadManager.shared.upload(
+                            attachment: attachment,
+                            uploadID: uploadID,
+                            to: lanURL,
+                            token: token,
+                            onProgress: { [weak self] sent, expected in
+                                Task { @MainActor [weak self] in
+                                    self?.reportUploadProgress(
+                                        outboxID: outboxID,
+                                        name: attachmentName,
+                                        uploaded: sent,
+                                        total: expected > 0 ? expected : total,
+                                        done: false,
+                                        direct: true
+                                    )
+                                }
                             }
-                        }
-                    )
+                        )
+                    }
                     reportUploadProgress(outboxID: outboxID, name: attachment.name, uploaded: total, total: total, done: true, direct: true)
                     return saved
                 } catch is CancellationError {
@@ -1768,7 +1818,7 @@ final class RemoteSession {
             if chunkCount <= 1 || Int64(firstChunk.count) >= total {
                 let response = try await sendUploadChunk(
                     uploadID: uploadID, attachment: attachment, offset: 0,
-                    bytes: firstChunk, total: total, done: true, client: client
+                    bytes: firstChunk, total: total, done: true, client: client, outboxID: outboxID
                 )
                 reportUploadProgress(outboxID: outboxID, name: attachment.name, uploaded: total, total: total, done: true)
                 if let saved = response["path"]?.string { return saved }
@@ -1776,7 +1826,7 @@ final class RemoteSession {
             }
             _ = try await sendUploadChunk(
                 uploadID: uploadID, attachment: attachment, offset: 0,
-                bytes: firstChunk, total: total, done: false, client: client
+                bytes: firstChunk, total: total, done: false, client: client, outboxID: outboxID
             )
             uploadedBytes += Int64(firstChunk.count)
             reportUploadProgress(outboxID: outboxID, name: attachment.name, uploaded: uploadedBytes, total: total, done: false)
@@ -1804,7 +1854,7 @@ final class RemoteSession {
                     group.addTask { @MainActor in
                         _ = try await self.sendUploadChunk(
                             uploadID: uploadID, attachment: attachment, offset: currentOffset,
-                            bytes: chunk, total: total, done: false, client: client
+                            bytes: chunk, total: total, done: false, client: client, outboxID: outboxID
                         )
                         return Int64(chunk.count)
                     }
@@ -1817,7 +1867,7 @@ final class RemoteSession {
             guard let finalSlice else { throw RemoteRPCError.malformed }
             let response = try await sendUploadChunk(
                 uploadID: uploadID, attachment: attachment, offset: finalSlice.offset,
-                bytes: finalSlice.bytes, total: total, done: true, client: client
+                bytes: finalSlice.bytes, total: total, done: true, client: client, outboxID: outboxID
             )
             reportUploadProgress(outboxID: outboxID, name: attachment.name, uploaded: total, total: total, done: true)
             if let saved = response["path"]?.string { return saved }
@@ -1829,7 +1879,7 @@ final class RemoteSession {
         if Int64(firstEnd) >= total {
             let response = try await sendUploadChunk(
                 uploadID: uploadID, attachment: attachment, offset: 0,
-                bytes: firstChunk, total: total, done: true, client: client
+                bytes: firstChunk, total: total, done: true, client: client, outboxID: outboxID
             )
             reportUploadProgress(outboxID: outboxID, name: attachment.name, uploaded: total, total: total, done: true)
             if let saved = response["path"]?.string { return saved }
@@ -1837,7 +1887,7 @@ final class RemoteSession {
         }
         _ = try await sendUploadChunk(
             uploadID: uploadID, attachment: attachment, offset: 0,
-            bytes: firstChunk, total: total, done: false, client: client
+            bytes: firstChunk, total: total, done: false, client: client, outboxID: outboxID
         )
         uploadedBytes += Int64(firstChunk.count)
         reportUploadProgress(outboxID: outboxID, name: attachment.name, uploaded: uploadedBytes, total: total, done: false)
@@ -1863,7 +1913,7 @@ final class RemoteSession {
                 group.addTask { @MainActor in
                     _ = try await self.sendUploadChunk(
                         uploadID: uploadID, attachment: attachment, offset: slice.offset,
-                        bytes: slice.bytes, total: total, done: false, client: client
+                        bytes: slice.bytes, total: total, done: false, client: client, outboxID: outboxID
                     )
                     return Int64(slice.bytes.count)
                 }
@@ -1875,7 +1925,7 @@ final class RemoteSession {
         }
         let response = try await sendUploadChunk(
             uploadID: uploadID, attachment: attachment, offset: finalSlice.offset,
-            bytes: finalSlice.bytes, total: total, done: true, client: client
+            bytes: finalSlice.bytes, total: total, done: true, client: client, outboxID: outboxID
         )
         reportUploadProgress(outboxID: outboxID, name: attachment.name, uploaded: total, total: total, done: true)
         if let saved = response["path"]?.string { return saved }
@@ -2092,6 +2142,7 @@ final class BackgroundUploadManager: NSObject, URLSessionTaskDelegate, URLSessio
         let continuation: CheckedContinuation<String, Error>
         let stagedURL: URL
         let onProgress: @Sendable (Int64, Int64) -> Void
+        var lastActivityAt: Date
     }
 
     private let lock = NSLock()
@@ -2102,8 +2153,8 @@ final class BackgroundUploadManager: NSObject, URLSessionTaskDelegate, URLSessio
         let config = URLSessionConfiguration.background(withIdentifier: Self.sessionIdentifier)
         config.isDiscretionary = false
         config.sessionSendsLaunchEvents = true
-        config.waitsForConnectivity = true
-        config.timeoutIntervalForRequest = 60
+        config.waitsForConnectivity = false
+        config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 3600
         let queue = OperationQueue()
         queue.maxConcurrentOperationCount = 1
@@ -2140,10 +2191,27 @@ final class BackgroundUploadManager: NSObject, URLSessionTaskDelegate, URLSessio
         request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         let task = session.uploadTask(with: request, fromFile: stagedURL)
         let taskID = task.taskIdentifier
+        let watchdog = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(5))
+                if Task.isCancelled { return }
+                guard let self else { return }
+                if self.isStalled(taskID: taskID, maxIdleSeconds: 25) {
+                    task.cancel()
+                    return
+                }
+            }
+        }
+        defer { watchdog.cancel() }
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 lock.lock()
-                entries[taskID] = Entry(continuation: continuation, stagedURL: stagedURL, onProgress: onProgress)
+                entries[taskID] = Entry(
+                    continuation: continuation,
+                    stagedURL: stagedURL,
+                    onProgress: onProgress,
+                    lastActivityAt: Date()
+                )
                 buffers[taskID] = Data()
                 lock.unlock()
                 task.resume()
@@ -2151,6 +2219,13 @@ final class BackgroundUploadManager: NSObject, URLSessionTaskDelegate, URLSessio
         } onCancel: {
             task.cancel()
         }
+    }
+
+    private func isStalled(taskID: Int, maxIdleSeconds: TimeInterval) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let entry = entries[taskID] else { return false }
+        return Date().timeIntervalSince(entry.lastActivityAt) >= maxIdleSeconds
     }
 
     private static func stageFile(attachment: ComposerAttachment, uploadID: String) async throws -> URL {
@@ -2181,6 +2256,7 @@ final class BackgroundUploadManager: NSObject, URLSessionTaskDelegate, URLSessio
         totalBytesExpectedToSend: Int64
     ) {
         lock.lock()
+        entries[task.taskIdentifier]?.lastActivityAt = Date()
         let callback = entries[task.taskIdentifier]?.onProgress
         lock.unlock()
         callback?(totalBytesSent, totalBytesExpectedToSend)

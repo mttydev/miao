@@ -95,7 +95,7 @@ public actor HubConnection: ClientConnection {
         guard bytes.count <= 128 * 1024 else { throw RemoteRPCError.overloaded }
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                let seconds = method == .sessionUpload ? 45 : 15
+                let seconds = method == .sessionUpload ? 25 : 15
                 let timeout = Task {
                     do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
                     cancel(id, error: RemoteRPCError.timeout)
