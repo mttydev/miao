@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { ControlAgent } from "../src/agent"
-import { ControlHostEngine } from "../src/host-engine"
+import { ControlHostEngine, selectLanUploadURLs } from "../src/host-engine"
 import { SecureChannel } from "../src/secure-channel"
 import { MttyBridge } from "../src/mtty-bridge"
 
@@ -1040,5 +1040,19 @@ describe("ControlHostEngine writes", () => {
     } finally {
       await rm(tmpRoot, { recursive: true, force: true })
     }
+  })
+
+  test("selectLanUploadURLs skips container and virtual bridge interfaces", () => {
+    const urls = selectLanUploadURLs(
+      {
+        lo: [{ address: "127.0.0.1", netmask: "255.0.0.0", family: "IPv4", mac: "00:00:00:00:00:00", internal: true, cidr: "127.0.0.1/8" }],
+        docker0: [{ address: "172.17.0.1", netmask: "255.255.0.0", family: "IPv4", mac: "02:42:ac:11:00:01", internal: false, cidr: "172.17.0.1/16" }],
+        "br-81cb1b0b2d68": [{ address: "172.21.0.1", netmask: "255.255.0.0", family: "IPv4", mac: "02:42:ac:15:00:01", internal: false, cidr: "172.21.0.1/16" }],
+        wlp0s20f3: [{ address: "192.168.11.101", netmask: "255.255.255.0", family: "IPv4", mac: "aa:bb:cc:dd:ee:ff", internal: false, cidr: "192.168.11.101/24" }],
+      },
+      34733,
+      "up_test_1234",
+    )
+    expect(urls).toEqual(["http://192.168.11.101:34733/upload/up_test_1234"])
   })
 })

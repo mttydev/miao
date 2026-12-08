@@ -161,7 +161,15 @@ export function methods(engine: Engine, options: Options = {}) {
   >()
   const directTickets = new Map<
     string,
-    { token: Buffer; dir: string; destination: string; safeName: string; totalBytes: number; expiresAt: number }
+    {
+      token: Buffer
+      dir: string
+      destination: string
+      safeName: string
+      totalBytes: number
+      expiresAt: number
+      inFlight?: boolean
+    }
   >()
   let directServer: ReturnType<typeof Bun.serve> | undefined
 
@@ -196,8 +204,10 @@ export function methods(engine: Engine, options: Options = {}) {
             if (supplied.byteLength !== ticket.token.byteLength || !timingSafeEqual(supplied, ticket.token)) {
               return new Response("Unauthorized", { status: 401 })
             }
-            directTickets.delete(id)
+            if (ticket.inFlight) return new Response("Upload already in progress", { status: 409 })
             if (!req.body) return new Response("Empty body", { status: 400 })
+            ticket.inFlight = true
+            let completed = false
             await mkdir(ticket.dir, { recursive: true })
             const handle = await open(ticket.destination, "w")
             let written = 0
@@ -211,12 +221,20 @@ export function methods(engine: Engine, options: Options = {}) {
                 written += chunk.byteLength
                 if (written > MAX_UPLOAD_BYTES) {
                   await reader.cancel()
+                  directTickets.delete(id)
                   return new Response("Payload too large", { status: 413 })
                 }
                 await handle.write(chunk, 0, chunk.byteLength)
               }
+              completed = true
             } finally {
               await handle.close()
+              if (completed) {
+                directTickets.delete(id)
+              }
+              if (!completed) {
+                ticket.inFlight = false
+              }
             }
             return Response.json({
               ok: true,
@@ -1270,12 +1288,18 @@ function sanitizeUploadName(raw: string): string {
   return (cleaned || "attachment.bin").slice(0, 180)
 }
 
-function lanUploadURLs(port: number, uploadID: string): string[] {
-  const interfaces = os.networkInterfaces()
+const VIRTUAL_BRIDGE_IFACE_RE =
+  /^(?:lo\d*|docker\d*|br-[0-9a-f]+|veth|virbr|cni|flannel|podman|kube|bridge\d*|vmnet|vboxnet)/i
+
+export function selectLanUploadURLs(
+  interfaces: NodeJS.Dict<os.NetworkInterfaceInfo[]>,
+  port: number,
+  uploadID: string,
+): string[] {
   const primary: string[] = []
   const secondary: string[] = []
-  for (const entries of Object.values(interfaces)) {
-    if (!entries) continue
+  for (const [name, entries] of Object.entries(interfaces)) {
+    if (!entries || VIRTUAL_BRIDGE_IFACE_RE.test(name)) continue
     for (const entry of entries) {
       if (entry.family !== "IPv4" || entry.internal) continue
       const ip = entry.address
@@ -1283,12 +1307,16 @@ function lanUploadURLs(port: number, uploadID: string): string[] {
       const url = `http://${ip}:${port}/upload/${uploadID}`
       if (ip.startsWith("192.168.") || ip.startsWith("10.") || /^172\.(1[6-9]|2\d|3[0-1])\./.test(ip)) {
         primary.push(url)
-      } else {
-        secondary.push(url)
+        continue
       }
+      secondary.push(url)
     }
   }
   return [...new Set([...primary, ...secondary])]
+}
+
+function lanUploadURLs(port: number, uploadID: string): string[] {
+  return selectLanUploadURLs(os.networkInterfaces(), port, uploadID)
 }
 
 function matchMiaoSessionID(pane: MttyBridge.Pane, rows: readonly Row[]): string | undefined {
