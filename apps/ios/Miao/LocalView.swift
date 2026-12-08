@@ -40,6 +40,8 @@ struct LocalView: View {
     @State private var inlineSelectingID: UUID? = nil
     @State private var activeLocalQuestion: QuestionPromptRequest?
     @State private var dismissedLocalQuestionID: String?
+    @State private var localQuestionSubmitted = false
+    @State private var localQuestionNotice: String?
     @State private var copiedMessageID: UUID?
     @State private var liveAssistantIDs = Set<UUID>()
     @State private var liveUserIDs = Set<UUID>()
@@ -168,15 +170,12 @@ struct LocalView: View {
                     request: request,
                     sourceLabel: "来自本机 miao",
                     sourceIcon: "iphone",
+                    submitted: localQuestionSubmitted,
                     onSubmit: { answers in
-                        agent.resolveQuestion(answers: answers, rejected: false)
-                        dismissedLocalQuestionID = nil
-                        activeLocalQuestion = nil
+                        completeLocalQuestion(answers: answers, rejected: false)
                     },
                     onSkip: {
-                        agent.resolveQuestion(answers: [], rejected: true)
-                        dismissedLocalQuestionID = nil
-                        activeLocalQuestion = nil
+                        completeLocalQuestion(answers: [], rejected: true)
                     }
                 )
                 .presentationDetents([.medium, .large])
@@ -329,6 +328,19 @@ struct LocalView: View {
             if let approval = agent.approval { approvalCard(approval) }
             if let pending = agent.pendingQuestion {
                 pendingQuestionBar(pending)
+            } else if let notice = localQuestionNotice {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.green)
+                    Text(notice)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 4)
             }
             composer
         }
@@ -975,6 +987,27 @@ struct LocalView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(.thinMaterial)
         .accessibilityIdentifier("localApproval")
+    }
+
+    private func completeLocalQuestion(answers: [[String]], rejected: Bool) {
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        let summaryText = rejected
+            ? "已跳过该提问"
+            : {
+                let joined = answers.flatMap { $0 }.joined(separator: "、")
+                return joined.isEmpty ? "已提交回答" : "已提交回答：\(joined)"
+            }()
+        localQuestionSubmitted = true
+        agent.resolveQuestion(answers: answers, rejected: rejected)
+        dismissedLocalQuestionID = nil
+        localQuestionNotice = summaryText
+        Task {
+            try? await Task.sleep(for: .milliseconds(320))
+            activeLocalQuestion = nil
+            localQuestionSubmitted = false
+            try? await Task.sleep(for: .seconds(4))
+            if localQuestionNotice == summaryText { localQuestionNotice = nil }
+        }
     }
 
     private func pendingQuestionBar(_ request: QuestionPromptRequest) -> some View {

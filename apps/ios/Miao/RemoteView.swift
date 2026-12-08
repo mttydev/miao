@@ -1413,6 +1413,7 @@ struct SessionView: View {
     @State private var activeQuestionSheet: QuestionPromptRequest?
     @State private var dismissedQuestionIDs = Set<String>()
     @State private var questionSubmitting = false
+    @State private var questionSubmitted = false
     @State private var questionError: String?
     private let bottomID = "session-bottom"
     /// Queueing is only meaningful while a turn is running.
@@ -1633,6 +1634,7 @@ struct SessionView: View {
                 sourceLabel: remoteQuestionSourceLabel,
                 sourceIcon: "desktopcomputer",
                 busy: questionSubmitting,
+                submitted: questionSubmitted,
                 error: questionError,
                 canReply: client.record.grant.permissions.contains(.questionReply) && client.ready,
                 onSubmit: { answers in
@@ -1730,11 +1732,13 @@ struct SessionView: View {
         guard let pending = activePendingQuestion else {
             activeQuestionSheet = nil
             questionSubmitting = false
+            questionSubmitted = false
             questionError = nil
             return
         }
         if !dismissedQuestionIDs.contains(pending.id), activeQuestionSheet?.id != pending.id {
             questionError = nil
+            questionSubmitted = false
             activeQuestionSheet = pending
         }
     }
@@ -1742,6 +1746,7 @@ struct SessionView: View {
     private func submitRemoteQuestion(_ request: QuestionPromptRequest, answers: [[String]], reject: Bool) {
         guard !questionSubmitting else { return }
         questionSubmitting = true
+        questionSubmitted = false
         questionError = nil
         let payload: JSONValue
         if reject {
@@ -1755,14 +1760,28 @@ struct SessionView: View {
                 "answers": .array(answers.map { .array($0.map(JSONValue.string)) }),
             ])
         }
+        let summaryText = reject
+            ? "已跳过该提问"
+            : {
+                let joined = answers.flatMap { $0 }.joined(separator: "、")
+                return joined.isEmpty ? "已提交回答" : "已提交回答：\(joined)"
+            }()
         Task {
             let ok = await session.command(.questionReply, kind: .questionReply, payload: payload)
             questionSubmitting = false
             if ok {
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                questionSubmitted = true
                 dismissedQuestionIDs.insert(request.id)
+                notice = summaryText
+                try? await Task.sleep(for: .milliseconds(360))
                 activeQuestionSheet = nil
+                questionSubmitted = false
                 await session.refresh()
+                try? await Task.sleep(for: .seconds(4))
+                if notice == summaryText { notice = nil }
             } else {
+                UINotificationFeedbackGenerator().notificationOccurred(.error)
                 questionError = session.error ?? "提交回答失败，请稍后重试。"
             }
         }
