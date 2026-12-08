@@ -41,6 +41,7 @@ struct LocalView: View {
     @State private var liveAssistantIDs = Set<UUID>()
     @State private var liveUserIDs = Set<UUID>()
     @AppStorage("localAccent") private var accent = 0
+    @AppStorage("miao.hapticsEnabled") private var hapticsEnabled = true
 
     private var tint: Color {
         switch accent {
@@ -106,8 +107,23 @@ struct LocalView: View {
             .sheet(isPresented: $configuring) {
                 LocalConfigView(agent: agent)
             }
-            .sheet(isPresented: $settingsPresented) {
-                MiaoSettingsView(showsArchived: false)
+            .fullScreenCover(isPresented: $settingsPresented) {
+                MiaoSettingsView(
+                    showsArchived: true,
+                    agent: agent,
+                    remote: remote,
+                    onOpenProviders: {
+                        settingsPresented = false
+                        configuring = true
+                    },
+                    onOpenGuide: {
+                        settingsPresented = false
+                        guidePresented = true
+                    },
+                    onSyncRemote: {
+                        Task { await syncRemoteConnections() }
+                    }
+                )
             }
             .sheet(isPresented: $guidePresented) {
                 UserGuideView()
@@ -860,6 +876,7 @@ struct LocalView: View {
     }
 
     private func tap() {
+        guard hapticsEnabled else { return }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
 
