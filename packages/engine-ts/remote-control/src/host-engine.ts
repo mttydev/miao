@@ -308,21 +308,28 @@ export function methods(engine: Engine, options: Options = {}) {
           }
           throw new ControlAgent.RequestError("not_found")
         })
-        const folders = dirEntries
-          .filter((entry) => entry.isDirectory())
-          .filter((entry) => !shouldSkipFolder(entry.name))
-          .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }))
-          .slice(0, 200)
+        const resolvedFolders = (
+          await Promise.all(
+            dirEntries.map(async (entry) => {
+              if (shouldSkipFolder(entry.name)) return undefined
+              if (entry.isDirectory()) return entry.name
+              if (entry.isSymbolicLink()) {
+                const info = await stat(path.join(resolved, entry.name)).catch(() => undefined)
+                if (info?.isDirectory()) return entry.name
+              }
+              return undefined
+            }),
+          )
+        )
+          .filter((name): name is string => name !== undefined)
+          .sort(compareFolderNames)
+          .slice(0, 300)
         const entries = await Promise.all(
-          folders.map(async (entry, index) => {
-            const fullPath = path.join(resolved, entry.name)
-            let childCount: number | undefined
-            if (index < 60) {
-              const children = await readdir(fullPath).catch(() => undefined)
-              if (children) childCount = children.length
-            }
+          resolvedFolders.map(async (folderName, index) => {
+            const fullPath = path.join(resolved, folderName)
+            const childCount = index < 80 ? await countVisibleSubfolders(fullPath) : undefined
             return {
-              name: entry.name,
+              name: folderName,
               path: fullPath,
               kind: "folder" as const,
               ...(childCount !== undefined ? { childCount } : {}),
@@ -1284,7 +1291,6 @@ function resolveBrowsePath(raw: string): string {
 
 function shouldSkipFolder(name: string): boolean {
   if (!name || name === "." || name === "..") return true
-  if (name.startsWith(".")) return true
   if (process.platform === "win32") {
     const lower = name.toLowerCase()
     if (lower === "$recycle.bin" || lower === "system volume information" || lower === "recovery") {
@@ -1294,23 +1300,46 @@ function shouldSkipFolder(name: string): boolean {
   return false
 }
 
+function compareFolderNames(a: string, b: string): number {
+  const aHidden = a.startsWith(".")
+  const bHidden = b.startsWith(".")
+  if (aHidden !== bHidden) return aHidden ? 1 : -1
+  return a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" })
+}
+
+async function countVisibleSubfolders(dirPath: string): Promise<number | undefined> {
+  const entries = await readdir(dirPath, { withFileTypes: true }).catch(() => undefined)
+  if (!entries) return undefined
+  let count = 0
+  for (const entry of entries) {
+    if (shouldSkipFolder(entry.name)) continue
+    if (entry.isDirectory()) {
+      count += 1
+    } else if (entry.isSymbolicLink()) {
+      const info = await stat(path.join(dirPath, entry.name)).catch(() => undefined)
+      if (info?.isDirectory()) count += 1
+    }
+  }
+  return count
+}
+
 async function listRootEntries(): Promise<BrowseEntry[]> {
   const entries: BrowseEntry[] = []
   const seen = new Set<string>()
   const pushUnique = async (name: string, target: string, kind: "drive" | "home" | "folder") => {
     const key = process.platform === "win32" ? target.toLowerCase() : target
     if (seen.has(key)) return
-    const [info, children] = await Promise.all([
+    const [info, childCount] = await Promise.all([
       stat(target).catch(() => undefined),
-      readdir(target).catch(() => undefined),
+      countVisibleSubfolders(target),
     ])
-    if ((!info || !info.isDirectory()) && !children) return
+    if ((!info || !info.isDirectory()) && childCount === undefined) return
     seen.add(key)
     entries.push({
       name,
       path: target,
       kind,
-      ...(children ? { childCount: children.length } : {}),
+      ...(childCount !== undefined ? { childCount } : {}),
     })
   }
 

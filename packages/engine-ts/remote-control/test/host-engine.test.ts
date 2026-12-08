@@ -1011,10 +1011,11 @@ describe("ControlHostEngine writes", () => {
   test("lists host root drives and nested subdirectories via fs.list", async () => {
     const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "miao-fs-browse-"))
     try {
-      const { mkdir } = await import("node:fs/promises")
+      const { mkdir, writeFile } = await import("node:fs/promises")
       await mkdir(path.join(tmpRoot, "alpha", "child1"), { recursive: true })
+      await writeFile(path.join(tmpRoot, "alpha", "plain-file.txt"), "hello")
       await mkdir(path.join(tmpRoot, "beta"), { recursive: true })
-      await mkdir(path.join(tmpRoot, ".hidden"), { recursive: true })
+      await mkdir(path.join(tmpRoot, ".local"), { recursive: true })
 
       const { methods } = fixture()
       const rootRes = (await methods["fs.list"]!(request({}, { method: "fs.list" }), context)) as {
@@ -1034,9 +1035,10 @@ describe("ControlHostEngine writes", () => {
       }
       expect(dirRes.status).toBe("completed")
       expect(dirRes.isRoot).toBe(false)
-      expect(dirRes.entries.map((e) => e.name)).toEqual(["alpha", "beta"])
+      expect(dirRes.entries.map((e) => e.name)).toEqual(["alpha", "beta", ".local"])
       expect(dirRes.entries[0]?.childCount).toBe(1)
       expect(dirRes.entries[1]?.childCount).toBe(0)
+      expect(dirRes.entries[2]?.childCount).toBe(0)
     } finally {
       await rm(tmpRoot, { recursive: true, force: true })
     }
