@@ -99,8 +99,20 @@ export function isUnknownCommandOutput(text: string): boolean {
 }
 
 const NOISE_FOOTER_RE =
-  /^(?:\?\s+for shortcuts.*|esc to (?:cancel|close|dismiss|interrupt).*|press esc.*|ctrl\+o to expand.*|shift\+tab.*|tab to switch.*|←\/→.*|↑\/↓.*|[❯>]\s*)$/i
+  /^(?:\?\s+for shortcuts.*|esc\s+(?:to\s+)?(?:cancel|close|dismiss|interrupt|exit).*|press esc.*|ctrl\+o to expand.*|shift\+tab.*|tab to switch.*|←\/→.*|↑\/↓.*|\(\d+\s*[–-]\s*\d+\s+of\s+\d+\s+lines?\)|[❯>]\s*)$/i
 const PURE_BORDER_RE = /^[\s╭╮╰╯┌┐└┘├┤┬┴┼─━═┄┅┈┉│┃║|+]+$/
+const PANEL_HEADER_RE =
+  /^\s*(?:[└╰├┌╭▸▶•]\s*)?(?:Models\s*&\s*Quota|Model\s*&\s*Quota|Usage\s*(?:Limits|&?\s*Quota)?|Quota|Context\s+Usage|Session\s+(?:Status|Cost|Usage))\s*$/i
+
+function trimDismissFooter(lines: readonly string[]): string[] {
+  const startCheck = Math.max(0, lines.length - 10)
+  for (let i = startCheck; i < lines.length; i += 1) {
+    if (DISMISS_HINT_RE.test(lines[i]!.trim())) {
+      return lines.slice(0, i)
+    }
+  }
+  return [...lines]
+}
 
 function stripBoxEdges(line: string): string {
   return line
@@ -145,7 +157,36 @@ export function extractCommandOverlay(beforePlain: string, afterPlain: string, c
     return compactLines(bestBox)
   }
 
-  // 2. Otherwise collect the newly added / changed lines from the bottom of the screen.
+  // 2. Prefer a non-boxed TUI panel header (e.g. agy's "└ Models & Quota").
+  let panelStart = -1
+  let fallbackPanelStart = -1
+  for (let i = afterLines.length - 1; i >= 0; i -= 1) {
+    const trimmed = afterLines[i]!.trim()
+    if (!trimmed || !PANEL_HEADER_RE.test(trimmed)) continue
+    if (fallbackPanelStart < 0) fallbackPanelStart = i
+    if (!beforeSet.has(trimmed)) {
+      panelStart = i
+      break
+    }
+  }
+  if (panelStart < 0) panelStart = fallbackPanelStart
+  if (panelStart >= 0) {
+    const panelSlice = trimDismissFooter(afterLines.slice(panelStart)).map((line, index) => {
+      const stripped = stripBoxEdges(line)
+      return index === 0 ? stripped.replace(/^\s*[└╰├┌╭▸▶•]\s*/, "") : stripped
+    })
+    const cleanedPanel = panelSlice.filter((line) => {
+      const trimmed = line.trim()
+      if (!trimmed) return true
+      if (PURE_BORDER_RE.test(trimmed)) return false
+      if (NOISE_FOOTER_RE.test(trimmed)) return false
+      return true
+    })
+    const compacted = compactLines(cleanedPanel)
+    if (compacted) return compacted
+  }
+
+  // 3. Otherwise collect the newly added / changed lines from the bottom of the screen.
   let prefix = 0
   const minLen = Math.min(beforeLines.length, afterLines.length)
   while (prefix < minLen && beforeLines[prefix] === afterLines[prefix]) {
@@ -164,7 +205,21 @@ export function extractCommandOverlay(beforePlain: string, afterPlain: string, c
     }
   }
 
-  const cleaned = candidate
+  // Drop scrolled-up lines that were already visible before running the command.
+  let firstNovel = 0
+  while (firstNovel < candidate.length) {
+    const trimmed = candidate[firstNovel]!.trim()
+    if (!trimmed || beforeSet.has(trimmed)) {
+      firstNovel += 1
+      continue
+    }
+    break
+  }
+  if (firstNovel > 0 && firstNovel < candidate.length) {
+    candidate = candidate.slice(firstNovel)
+  }
+
+  const cleaned = trimDismissFooter(candidate)
     .map(stripBoxEdges)
     .filter((line) => {
       const trimmed = line.trim()
@@ -206,16 +261,27 @@ function localizeWindowLabel(raw: string): string {
     .trim()
   if (!cleaned) return "使用限额"
   const lower = cleaned.toLowerCase()
-  if (/^(?:5\s*h|5\s*-?\s*hour|5\s*小时)(?:\s*(?:usage\s*)?(?:limit|window|quota|使用限额|限额))?$/i.test(lower)) {
+  if (
+    /^(?:5\s*h|5\s*-?\s*hour|five\s*-?\s*hour|5\s*小时)(?:\s*(?:usage\s*)?(?:limit|window|quota|使用限额|限额))?(?:\s*(?:remaining|left|available|used|剩余|已用))?$/i.test(
+      lower,
+    )
+  ) {
     return "5 小时使用限额"
   }
-  if (/^(?:weekly|1\s*w|7\s*d|7\s*-?\s*day|current\s+week(?:\s*\(all\s+models\))?|每周)(?:\s*(?:usage\s*)?(?:limit|window|quota|使用限额|限额))?$/i.test(lower)) {
+  if (
+    /^(?:weekly|1\s*w|7\s*d|7\s*-?\s*day|current\s+week(?:\s*\(all\s+models\))?|每周)(?:\s*(?:usage\s*)?(?:limit|window|quota|使用限额|限额))?(?:\s*(?:remaining|left|available|used|剩余|已用))?$/i.test(
+      lower,
+    )
+  ) {
     return "每周使用限额"
   }
-  if (/^current\s+session(?:\s*(?:limit|usage))?$/i.test(lower) || /^session\s+(?:limit|quota)$/i.test(lower)) {
+  if (
+    /^current\s+session(?:\s*(?:limit|usage|remaining))?$/i.test(lower) ||
+    /^session\s+(?:limit|quota)(?:\s*remaining)?$/i.test(lower)
+  ) {
     return "当前会话限额"
   }
-  if (/^monthly(?:\s*(?:usage\s*)?(?:limit|quota))?$/i.test(lower)) {
+  if (/^monthly(?:\s*(?:usage\s*)?(?:limit|quota))?(?:\s*(?:remaining|left))?$/i.test(lower)) {
     return "每月使用限额"
   }
   if (/^extra\s+usage$/i.test(lower)) {
@@ -225,6 +291,26 @@ function localizeWindowLabel(raw: string): string {
     return "上下文窗口"
   }
   return cleaned
+}
+
+function parseModelGroupHeader(line: string): string | undefined {
+  const match = line.match(/^([A-Z0-9][A-Z0-9\s&/+-]{1,40}?)\s+MODELS$/)
+  if (!match?.[1]) return undefined
+  const raw = match[1].trim()
+  const normalized = raw.replace(/\s+/g, " ")
+  if (normalized === "GEMINI") return "Gemini"
+  if (normalized === "CLAUDE AND GPT") return "Claude & GPT"
+  if (normalized === "CLAUDE") return "Claude"
+  if (normalized === "OPENAI") return "OpenAI"
+  if (normalized === "GPT") return "GPT"
+  return normalized
+    .split(" ")
+    .map((word) => {
+      if (word === "AND") return "&"
+      if (word === "GPT" || word === "AI") return word
+      return word.charAt(0) + word.slice(1).toLowerCase()
+    })
+    .join(" ")
 }
 
 function localizeResetText(raw: string): string {
@@ -237,22 +323,62 @@ function localizeResetText(raw: string): string {
     trimmed = trimmed.slice(1, -1).trim()
   }
   if (!trimmed) return ""
+  if (/^quota\s+available$/i.test(trimmed)) return "额度充足"
   if (/重置|刷新/.test(trimmed)) return trimmed
   const rel = trimmed.match(/^(?:resets?\s+in|refreshes?\s+in)\s+(?:(\d+)\s*d(?:ays?)?\s*)?(?:(\d+)\s*h(?:ours?|rs?)?\s*)?(?:(\d+)\s*m(?:in(?:ute)?s?)?)?/i)
   if (rel && (rel[1] || rel[2] || rel[3])) {
     const parts: string[] = []
-    if (rel[1]) parts.push(`${rel[1]} 天`)
-    if (rel[2]) parts.push(`${rel[2]} 小时`)
-    if (rel[3]) parts.push(`${rel[3]} 分钟`)
+    if (rel[1] && Number(rel[1]) > 0) parts.push(`${Number(rel[1])} 天`)
+    if (rel[2] && Number(rel[2]) > 0) parts.push(`${Number(rel[2])} 小时`)
+    if (rel[3] && Number(rel[3]) > 0) parts.push(`${Number(rel[3])} 分钟`)
+    if (parts.length === 0) return "即将重置"
     return `${parts.join(" ")}后重置`
   }
   const stripped = trimmed.replace(/^resets?\s*(?:at|on)?\s*/i, "").trim()
   return stripped ? `重置时间：${stripped}` : trimmed
 }
 
-const RESET_LINE_RE = /(?:resets?\b|refreshes?\b|重置|刷新)/i
+const RESET_LINE_RE = /(?:resets?\b|refreshes?\b|quota\s+available\b|重置|刷新)/i
 const PERCENT_INFO_RE =
   /(?:剩余\s*(\d{1,3}(?:\.\d+)?)\s*%|(\d{1,3}(?:\.\d+)?)\s*%\s*(?:left|remaining|avail(?:able)?)|已用\s*(\d{1,3}(?:\.\d+)?)\s*%|(\d{1,3}(?:\.\d+)?)\s*%\s*(?:used|spent|consumed))/i
+const BAR_PERCENT_RE = /(?:\[[█▓▒░━─=\-#.\s]{4,}\]|[█▓▒░━]{4,})\s*(\d{1,3}(?:\.\d+)?)\s*%/
+
+function parseBarPercentToken(
+  line: string,
+  contextLabel?: string,
+): {
+  remainingPercent: number
+  usedPercent: number
+  valueText: string
+  detail?: string
+  matchIndex: number
+  afterMatch: string
+} | undefined {
+  const match = line.match(BAR_PERCENT_RE)
+  if (!match || match.index === undefined || match[1] === undefined) return undefined
+  const afterMatch = line.slice(match.index + match[0].length)
+  const prefix = line.slice(0, match.index).trim()
+  const labelHint = `${contextLabel ?? ""} ${prefix}`
+  const pct = clampPercent(Number(match[1]))
+  if (/\b(?:used|spent|consumed)\b|已用/i.test(labelHint)) {
+    const remaining = clampPercent(100 - pct)
+    return {
+      remainingPercent: remaining,
+      usedPercent: pct,
+      valueText: `剩余 ${formatPercent(remaining)}%`,
+      detail: `已用 ${formatPercent(pct)}%`,
+      matchIndex: match.index,
+      afterMatch,
+    }
+  }
+  return {
+    remainingPercent: pct,
+    usedPercent: clampPercent(100 - pct),
+    valueText: `剩余 ${formatPercent(pct)}%`,
+    matchIndex: match.index,
+    afterMatch,
+  }
+}
 
 function parsePercentToken(line: string): {
   remainingPercent: number
@@ -332,11 +458,19 @@ export function parseTerminalCommandOutput(
   const windows: UsageWindow[] = []
   const metrics: UsageMetric[] = []
   const consumed = new Set<number>()
+  let currentGroup: string | undefined
 
   for (let i = 0; i < lines.length; i += 1) {
     if (consumed.has(i)) continue
     const line = lines[i]!
-    const parsed = parsePercentToken(line)
+    const groupHeader = parseModelGroupHeader(line)
+    if (groupHeader) {
+      currentGroup = groupHeader
+      consumed.add(i)
+      continue
+    }
+    const prevCandidate = i > 0 && !consumed.has(i - 1) ? lines[i - 1]! : undefined
+    const parsed = parsePercentToken(line) ?? parseBarPercentToken(line, prevCandidate)
     if (!parsed) continue
 
     let rawLabel = line.slice(0, parsed.matchIndex)
@@ -344,10 +478,16 @@ export function parseTerminalCommandOutput(
       .replace(/[█▓▒░━─]{3,}/g, "")
       .trim()
 
-    if (!rawLabel && i > 0 && !consumed.has(i - 1)) {
-      const prev = lines[i - 1]!
-      if (!parsePercentToken(prev) && !RESET_LINE_RE.test(prev) && !isPureProgressLine(prev) && prev.length <= 64) {
-        rawLabel = prev
+    if (!rawLabel && prevCandidate) {
+      if (
+        !parsePercentToken(prevCandidate) &&
+        !parseBarPercentToken(prevCandidate) &&
+        !RESET_LINE_RE.test(prevCandidate) &&
+        !isPureProgressLine(prevCandidate) &&
+        !/^models\s+within\s+this\s+group\s*:/i.test(prevCandidate) &&
+        prevCandidate.length <= 64
+      ) {
+        rawLabel = prevCandidate
         consumed.add(i - 1)
       }
     }
@@ -359,13 +499,20 @@ export function parseTerminalCommandOutput(
       consumed.add(lookahead)
       lookahead += 1
     }
-    if (!resetText && lookahead < lines.length && !parsePercentToken(lines[lookahead]!) && RESET_LINE_RE.test(lines[lookahead]!)) {
+    if (
+      !resetText &&
+      lookahead < lines.length &&
+      !parsePercentToken(lines[lookahead]!) &&
+      !parseBarPercentToken(lines[lookahead]!) &&
+      RESET_LINE_RE.test(lines[lookahead]!)
+    ) {
       resetText = localizeResetText(lines[lookahead]!)
       consumed.add(lookahead)
     }
 
     consumed.add(i)
-    const label = localizeWindowLabel(rawLabel)
+    const baseLabel = localizeWindowLabel(rawLabel)
+    const label = currentGroup && !baseLabel.startsWith(currentGroup) ? `${currentGroup} · ${baseLabel}` : baseLabel
     windows.push({
       label,
       remainingPercent: parsed.remainingPercent,

@@ -117,6 +117,96 @@ describe("usage-parser", () => {
     expect(overlay).not.toContain("Esc to cancel")
   })
 
+  test("extracts agy Models & Quota panel without scrolled-up chat history and parses grouped limits", () => {
+    const before = [
+      "1. 主机端鉴权拦截",
+      "2. Windows 盘符探测与权限错误区分",
+      "miao-remote 即可。",
+      "> ",
+    ].join("\n")
+    const after = [
+      "2. Windows 盘符探测与权限错误区分",
+      "miao-remote 即可。",
+      "",
+      "└ Models & Quota",
+      "",
+      "Account: dingzhigang@gmail.com",
+      "",
+      "GEMINI MODELS",
+      "Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydro",
+      "",
+      "Weekly Limit Remaining",
+      "  [███████████████████████████████████░░░░░░░░░░░░░░░] 69.41%",
+      "  Refreshes in 4d 22h 17m",
+      "",
+      "Five Hour Limit Remaining",
+      "  [█████████████████████████████████████████████████░] 97.80%",
+      "  Refreshes in 4h 23m",
+      "",
+      "CLAUDE AND GPT MODELS",
+      "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
+      "",
+      "Weekly Limit Remaining",
+      "  [████████████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░] 23.95%",
+      "  Refreshes in 2d 0h 32m",
+      "",
+      "Five Hour Limit Remaining",
+      "  [██████████████████████████████████████████████████] 100.00%",
+      "  Quota available",
+      "",
+      "Within each group, models share a weekly limit and a 5-hour limit.",
+      "(1–25 of 30 lines)",
+      "",
+      "esc Close",
+      "                                                    Gemini 4 Neon · high",
+    ].join("\n")
+
+    expect(hasModalDismissHint(after)).toBe(true)
+    const overlay = extractCommandOverlay(before, after, "/usage")
+    expect(overlay).not.toContain("Windows 盘符")
+    expect(overlay).not.toContain("miao-remote 即可")
+    expect(overlay).not.toContain("esc Close")
+    expect(overlay).not.toContain("Gemini 4 Neon · high")
+    expect(overlay).not.toContain("(1–25 of 30 lines)")
+    expect(overlay).toContain("Models & Quota")
+    expect(overlay).toContain("Account: dingzhigang@gmail.com")
+
+    const result = parseTerminalCommandOutput("/usage", overlay, { id: "agy", label: "Antigravity" })
+    expect(result.title).toBe("智能体使用限额")
+    expect(result.subtitle).toBe("Antigravity")
+    expect(result.metrics).toEqual([{ label: "账号", value: "dingzhigang@gmail.com" }])
+    expect(result.windows).toEqual([
+      {
+        label: "Gemini · 每周使用限额",
+        remainingPercent: 69.4,
+        usedPercent: 30.6,
+        valueText: "剩余 69.4%",
+        resetText: "4 天 22 小时 17 分钟后重置",
+      },
+      {
+        label: "Gemini · 5 小时使用限额",
+        remainingPercent: 97.8,
+        usedPercent: 2.2,
+        valueText: "剩余 97.8%",
+        resetText: "4 小时 23 分钟后重置",
+      },
+      {
+        label: "Claude & GPT · 每周使用限额",
+        remainingPercent: 24,
+        usedPercent: 76,
+        valueText: "剩余 24%",
+        resetText: "2 天 32 分钟后重置",
+      },
+      {
+        label: "Claude & GPT · 5 小时使用限额",
+        remainingPercent: 100,
+        usedPercent: 0,
+        valueText: "剩余 100%",
+        resetText: "额度充足",
+      },
+    ])
+  })
+
   test("builds structured miao inspection from quota and usage reports", () => {
     const now = Date.UTC(2026, 11, 7, 14, 0, 0)
     const quota = {
