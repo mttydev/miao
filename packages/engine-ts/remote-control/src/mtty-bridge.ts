@@ -21,6 +21,7 @@ const MAX_SCREEN_LINES = 180
 const PANE_LIST_TTL_MS = 2_000
 const MAX_TRANSCRIPT_BYTES = 32 * 1024 * 1024
 const MAX_TRANSCRIPT_TURNS = 300
+const MODAL_INSPECT_COMMANDS = new Set(["/usage", "/quota", "/limits", "/context", "/status", "/cost"])
 
 export type Pane = {
   readonly sessionID: string
@@ -576,14 +577,20 @@ export function make(options: { cli?: string; scrollbackDir?: string; agyRoot?: 
     readTranscript: resolveTranscript,
     sendPrompt: async (paneID: string, text: string) => {
       if (!cli) throw new Error("mtty-cli unavailable")
+      const rawScreen = await readRawScreen(paneID)
+      const plainScreen = stripAnsi(rawScreen)
+      // Dismiss any leftover modal overlay (e.g. agy Models & Quota) so typed
+      // prompts reach the input box instead of being swallowed by the overlay.
+      if (hasModalDismissHint(plainScreen)) {
+        await runCli(cli, ["pane", "send", "--pane", paneID, "--data", "\x1b"], 2000).catch(() => {})
+        await new Promise((resolve) => setTimeout(resolve, 120))
+      }
       let outbound = text
       const trimmed = text.trim()
       if (trimmed && !trimmed.startsWith("/")) {
         const snippets = await loadMttySnippets()
         const exact = snippets.find((entry) => entry.name.toLowerCase() === trimmed.toLowerCase())
         if (exact) {
-          const rawScreen = await readRawScreen(paneID)
-          const plainScreen = stripAnsi(rawScreen)
           const pane = paneCache?.panes.find((entry) => entry.paneID === paneID)
           if (!isAiTuiPane(pane?.rawTitle ?? pane?.title ?? "", plainScreen)) {
             outbound = exact.command
@@ -600,6 +607,11 @@ export function make(options: { cli?: string; scrollbackDir?: string; agyRoot?: 
       if (!cli) throw new Error("mtty-cli unavailable")
       const rawScreen = await readRawScreen(paneID)
       const plainScreen = stripAnsi(rawScreen)
+      const modalDismissed = hasModalDismissHint(plainScreen)
+      if (modalDismissed) {
+        await runCli(cli, ["pane", "send", "--pane", paneID, "--data", "\x1b"], 2000).catch(() => {})
+        await new Promise((resolve) => setTimeout(resolve, 120))
+      }
       const pane = paneCache?.panes.find((entry) => entry.paneID === paneID)
       const rawTitle = pane?.rawTitle ?? pane?.title ?? ""
       const agent = detectAgentFromPane(rawTitle, plainScreen)
@@ -616,7 +628,7 @@ export function make(options: { cli?: string; scrollbackDir?: string; agyRoot?: 
         return
       }
       if (trimmed) {
-        if (plainScreen.trim() && !isTerminalIdle(plainScreen)) {
+        if (!modalDismissed && plainScreen.trim() && !isTerminalIdle(plainScreen)) {
           const signal = isAiTuiPane(rawTitle, plainScreen) ? "\x1b" : "\x03"
           await runCli(cli, ["pane", "send", "--pane", paneID, "--data", signal], 2000).catch(() => {})
           await new Promise((resolve) => setTimeout(resolve, 120))
@@ -703,11 +715,16 @@ export function make(options: { cli?: string; scrollbackDir?: string; agyRoot?: 
     listSnippets: loadMttySnippets,
     runCommand: async (paneID: string, command: string): Promise<CommandOutput> => {
       if (!cli) throw new Error("mtty-cli unavailable")
-      const beforeRaw = await readRawScreen(paneID)
-      const beforePlain = stripAnsi(beforeRaw)
+      let beforePlain = stripAnsi(await readRawScreen(paneID))
+      if (hasModalDismissHint(beforePlain)) {
+        await runCli(cli, ["pane", "send", "--pane", paneID, "--data", "\x1b"], 2000).catch(() => {})
+        await new Promise((resolve) => setTimeout(resolve, 120))
+        beforePlain = stripAnsi(await readRawScreen(paneID))
+      }
       const pane = paneCache?.panes.find((entry) => entry.paneID === paneID)
       const rawTitle = pane?.rawTitle ?? pane?.title ?? ""
       const agent = detectAgentFromPane(rawTitle, beforePlain)
+      const aiTui = agent.id !== "terminal" || isAiTuiPane(rawTitle, beforePlain)
       const tailLines = beforePlain
         .split("\n")
         .map((line) => line.trim())
@@ -773,7 +790,10 @@ export function make(options: { cli?: string; scrollbackDir?: string; agyRoot?: 
         }
 
         const overlay = extractCommandOverlay(baselinePlain, latestPlain, cmd)
-        if (hasModalDismissHint(latestPlain)) {
+        // Always dismiss known modal inspection commands on AI TUIs even when
+        // pane.screen falls back to periodic scrollback snapshots and misses
+        // the live "esc Close" footer within the polling window.
+        if (hasModalDismissHint(latestPlain) || (aiTui && MODAL_INSPECT_COMMANDS.has(cmd))) {
           await runCli(cli, ["pane", "send", "--pane", paneID, "--data", "\x1b"], 2000).catch(() => {})
         }
         return { overlay, latestPlain }
