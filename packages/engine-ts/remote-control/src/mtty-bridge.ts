@@ -33,7 +33,7 @@ const MAX_SCREEN_LINES = 180
 const PANE_LIST_TTL_MS = 2_000
 const MAX_TRANSCRIPT_BYTES = 32 * 1024 * 1024
 const MAX_TRANSCRIPT_TURNS = 300
-const MODAL_INSPECT_COMMANDS = new Set(["/usage", "/quota", "/limits", "/context", "/status", "/cost"])
+const AGY_USAGE_COMMANDS = new Set(["/usage", "/quota", "/limits"])
 
 export type Pane = {
   readonly sessionID: string
@@ -453,7 +453,7 @@ export function parseAgyTranscript(jsonl: string): {
   }
 }
 
-export function make(options: { cli?: string; scrollbackDir?: string; agyRoot?: string } = {}): Client {
+export function make(options: { cli?: string; scrollbackDir?: string; agyRoot?: string; agyCli?: string } = {}): Client {
   const cli = options.cli ?? resolveCli()
   const scrollback = options.scrollbackDir ?? defaultScrollbackDir()
   const agyRoot = options.agyRoot ?? defaultAgyRoot()
@@ -731,27 +731,56 @@ export function make(options: { cli?: string; scrollbackDir?: string; agyRoot?: 
     listSnippets: loadMttySnippets,
     runCommand: async (paneID: string, command: string): Promise<CommandOutput> => {
       if (!cli) throw new Error("mtty-cli unavailable")
-      let beforePlain = stripAnsi(await readRawScreen(paneID))
-      if (hasModalDismissHint(beforePlain)) {
-        await runCli(cli, ["pane", "send", "--pane", paneID, "--data", "\x1b"], 2000).catch(() => {})
-        await new Promise((resolve) => setTimeout(resolve, 120))
-        beforePlain = stripAnsi(await readRawScreen(paneID))
-      }
-      const pane = paneCache?.panes.find((entry) => entry.paneID === paneID)
+      const normalized = normalizeCommandName(command)
+      const panes = await listPanes().catch(() => paneCache?.panes ?? [])
+      const pane = panes.find((entry) => entry.paneID === paneID)
       const rawTitle = pane?.rawTitle ?? pane?.title ?? ""
-      const agent = detectAgentFromPane(rawTitle, beforePlain)
-      const aiTui = agent.id !== "terminal" || isAiTuiPane(rawTitle, beforePlain)
+      let beforePlain = stripAnsi(await readRawScreen(paneID))
+      const transcript = pane ? await resolveTranscript(pane).catch(() => undefined) : undefined
+      const runtime = detectTerminalRuntime({
+        title: rawTitle,
+        plainScreen: beforePlain,
+        hasAgyTranscript: Boolean(transcript),
+      })
+      const agent =
+        runtime.id === "agy"
+          ? { id: "agy", label: "Antigravity" }
+          : detectAgentFromPane(rawTitle, beforePlain)
+
+      // Query agy quota via its non-interactive `agy usage` CLI subcommand so
+      // checking /usage works while a task is actively running and never sends
+      // Escape or slash input into the live terminal pane.
+      if (agent.id === "agy" && AGY_USAGE_COMMANDS.has(normalized)) {
+        const agyBin = options.agyCli ?? resolveAgyCli()
+        if (agyBin) {
+          const rawUsage = await runCli(agyBin, ["usage"], 10_000)
+          if (rawUsage && rawUsage.trim()) {
+            return {
+              rawText: rawUsage.trim(),
+              agent,
+            }
+          }
+        }
+      }
+
       const tailLines = beforePlain
         .split("\n")
         .map((line) => line.trim())
         .filter(Boolean)
         .slice(-12)
-      if (tailLines.length > 0 && !isTerminalIdle(beforePlain) && tailLines.some((line) => TUI_RUNNING_MARKER.test(line))) {
+      const busyByScreen =
+        tailLines.length > 0 && !isTerminalIdle(beforePlain) && tailLines.some((line) => TUI_RUNNING_MARKER.test(line))
+      if (Boolean(transcript?.activity) || busyByScreen) {
         return {
           rawText: "当前终端正在执行任务，请等待本轮结束后再执行该指令。",
           agent,
           busy: true,
         }
+      }
+      if (hasModalDismissHint(beforePlain)) {
+        await runCli(cli, ["pane", "send", "--pane", paneID, "--data", "\x1b"], 2000).catch(() => {})
+        await new Promise((resolve) => setTimeout(resolve, 120))
+        beforePlain = stripAnsi(await readRawScreen(paneID))
       }
 
       const LOADING_RE = /(?:loading|fetching|正在加载|正在获取|[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏])/i
@@ -806,16 +835,13 @@ export function make(options: { cli?: string; scrollbackDir?: string; agyRoot?: 
         }
 
         const overlay = extractCommandOverlay(baselinePlain, latestPlain, cmd)
-        // Always dismiss known modal inspection commands on AI TUIs even when
-        // pane.screen falls back to periodic scrollback snapshots and misses
-        // the live "esc Close" footer within the polling window.
-        if (hasModalDismissHint(latestPlain) || (aiTui && MODAL_INSPECT_COMMANDS.has(cmd))) {
+        // Only send Escape when the screen actually shows a modal dismiss hint;
+        // sending Escape blindly into an AI TUI interrupts active tasks.
+        if (hasModalDismissHint(latestPlain)) {
           await runCli(cli, ["pane", "send", "--pane", paneID, "--data", "\x1b"], 2000).catch(() => {})
         }
         return { overlay, latestPlain }
       }
-
-      const normalized = normalizeCommandName(command)
       let result = await executeOnce(normalized, beforePlain)
       if (
         normalized === "/usage" &&

@@ -108,11 +108,50 @@ describe("MttyBridge modal dismissal", () => {
     expect(payloads).toEqual(["\x1b", "urgent follow-up", "\x1bm"])
   })
 
-  test("runCommand always sends Escape after /usage on AI TUIs even when pane.screen lags behind", async () => {
+  test("runCommand uses non-interactive agy usage even while pane is busy and never touches the live pane", async () => {
     const { dir, cliPath, readCalls } = await createFakeCli({ screenText: "" })
     const scrollbackDir = path.join(dir, "scrollback")
-    // Simulates standalone mtty where pane.screen returns "" and pane1.ansi
-    // has not yet hit its periodic 60s flush during the 3.4s command poll.
+    await Bun.write(
+      path.join(scrollbackDir, "pane1.ansi"),
+      [
+        "agy --dangerously-skip-permissions",
+        "○ Thought for 18.2s (Working on user request...)",
+        "● Ran (grep -rn SelectableText)",
+        "esc to interrupt                                      Gemini 4 Neon · high",
+      ].join("\n"),
+    )
+
+    const fakeAgy = path.join(dir, "fake-agy")
+    await writeFile(
+      fakeAgy,
+      [
+        "#!/usr/bin/env bash",
+        'if [ "$1" = "usage" ]; then',
+        '  printf "Gemini Models\tWeekly Limit Remaining\t64%%\t2026-12-13T00:17:05Z\n"',
+        '  printf "Gemini Models\tFive Hour Limit Remaining\t98%%\t2026-12-08T11:23:32Z\n"',
+        '  printf "Claude and GPT models\tWeekly Limit Remaining\t24%%\t2026-12-10T02:32:08Z\n"',
+        '  printf "Claude and GPT models\tFive Hour Limit Remaining\t100%%\t1970-01-01T00:00:00Z\n"',
+        "  exit 0",
+        "fi",
+        "exit 1",
+      ].join("\n"),
+      "utf8",
+    )
+    await chmod(fakeAgy, 0o755)
+
+    const bridge = MttyBridge.make({ cli: cliPath, scrollbackDir, agyCli: fakeAgy })
+    const output = await bridge.runCommand?.("pane1", "/usage")
+
+    expect(output?.busy).toBeUndefined()
+    expect(output?.agent.id).toBe("agy")
+    expect(output?.rawText).toContain("Gemini Models\tWeekly Limit Remaining\t64%")
+    // Must not send any keystrokes or Escape to the live pane.
+    expect(sentDataPayloads(await readCalls())).toEqual([])
+  })
+
+  test("runCommand does not send Escape blindly when no modal dismiss hint appeared", async () => {
+    const { dir, cliPath, readCalls } = await createFakeCli({ screenText: "" })
+    const scrollbackDir = path.join(dir, "scrollback")
     await Bun.write(
       path.join(scrollbackDir, "pane1.ansi"),
       [
@@ -124,11 +163,9 @@ describe("MttyBridge modal dismissal", () => {
     )
 
     const bridge = MttyBridge.make({ cli: cliPath, scrollbackDir })
-    await bridge.runCommand?.("pane1", "/usage")
+    await bridge.runCommand?.("pane1", "/context")
 
     const payloads = sentDataPayloads(await readCalls())
-    expect(payloads[0]).toBe("/usage")
-    expect(payloads[1]).toBe("\r")
-    expect(payloads[payloads.length - 1]).toBe("\x1b")
+    expect(payloads).not.toContain("\x1b")
   })
 })

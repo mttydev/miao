@@ -256,4 +256,30 @@ describe("usage-parser", () => {
     expect(result.metrics.some((m) => m.label === "会话费用" && m.value === "$0.14")).toBe(true)
     expect(formatResetAtMs(now + 15 * 60_000, now)).toBe("15 分钟后重置")
   })
+
+  test("parses agy usage CLI TSV output into grouped localized progress windows", () => {
+    const now = Date.parse("2026-12-08T07:00:00Z")
+    const raw = [
+      "Gemini Models\tWeekly Limit Remaining\t64%\t2026-12-13T00:17:05Z",
+      "Gemini Models\tFive Hour Limit Remaining\t98%\t2026-12-08T11:23:32Z",
+      "Claude and GPT models\tWeekly Limit Remaining\t24%\t2026-12-10T02:32:08Z",
+      "Claude and GPT models\tFive Hour Limit Remaining\t100%\t1970-01-01T00:00:00Z",
+    ].join("\n")
+
+    const inspection = parseTerminalCommandOutput(
+      "/usage",
+      raw,
+      { id: "agy", label: "Antigravity" },
+      now,
+    )
+
+    expect(inspection.windows.map((w) => [w.label, w.remainingPercent])).toEqual([
+      ["Gemini · 每周使用限额", 64],
+      ["Gemini · 5 小时使用限额", 98],
+      ["Claude & GPT · 每周使用限额", 24],
+      ["Claude & GPT · 5 小时使用限额", 100],
+    ])
+    expect(inspection.windows[1]?.resetText).toBe("4 小时 24 分钟后重置")
+    expect(inspection.windows[3]?.resetText).toBe("额度充足")
+  })
 })
