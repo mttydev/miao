@@ -1242,4 +1242,43 @@ describe("ControlHostEngine writes", () => {
       rejection: { question_id: "q-native-1", input_hash: nativeHash },
     })
   })
+
+  test("falls back to creating a native miao session when mtty pane.new is unavailable", async () => {
+    const renamed: Array<{ session_id: string; title: string }> = []
+    const created: Array<{ id: string; projectID: string }> = []
+    const methods = ControlHostEngine.methods(
+      {
+        request: async (method, params) => {
+          if (method === "rename") renamed.push(params as { session_id: string; title: string })
+          return { accepted: true }
+        },
+        command: async () => [],
+        admit: async () => ({}),
+      },
+      {
+        mtty: {
+          listPanes: async () => [{ sessionID: "mtty:pane1", paneID: "pane1", title: "[终端] shell 1" }],
+          readScreen: async () => ({ text: "", truncated: false }),
+          sendPrompt: async () => {},
+          interrupt: async () => {},
+          createPane: async () => undefined,
+        },
+        onSessionCreated: (id, projectID) => created.push({ id, projectID }),
+      },
+    )
+    const res = (await methods["session.create"]!(
+      request(
+        { kind: "terminal", directoryID: "/home/dingzg/.local" },
+        { method: "session.create", projectID: "mtty", operationID: "33333333-3333-4333-8333-333333333333" },
+      ),
+      context,
+    )) as { status: string; data: { id: string; title: string; projectID: string; active: boolean } }
+    expect(res.status).toBe("completed")
+    expect(res.data.id.startsWith("ses_")).toBe(true)
+    expect(res.data.projectID).toBe("/home/dingzg/.local")
+    expect(res.data.title).toBe(".local")
+    expect(res.data.active).toBe(true)
+    expect(renamed).toEqual([{ session_id: res.data.id, title: ".local" }])
+    expect(created).toEqual([{ id: res.data.id, projectID: "/home/dingzg/.local" }])
+  })
 })

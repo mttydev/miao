@@ -399,19 +399,12 @@ export function methods(engine: Engine, options: Options = {}) {
         const rawProjectID = request.projectID?.trim() || ""
         const rawDir = text(payload.directoryID)?.trim() ?? ""
         const normalizedDir = /^[A-Za-z]:$/.test(rawDir) ? `${rawDir}\\` : rawDir
+        const targetCwd =
+          normalizedDir || (rawProjectID && rawProjectID !== MttyBridge.PROJECT_ID ? rawProjectID : undefined)
         const wantsTerminal = kind === "terminal" || rawProjectID === MttyBridge.PROJECT_ID
-        if (options.mtty && (wantsTerminal || (kind !== "miao" && Boolean(options.mtty.createPane)))) {
-          if (!options.mtty.createPane) {
-            if (wantsTerminal) {
-              return { status: "rejected", code: "mtty_pane_new_unavailable" }
-            }
-          } else {
-            const targetCwd =
-              normalizedDir || (rawProjectID && rawProjectID !== MttyBridge.PROJECT_ID ? rawProjectID : undefined)
-            const pane = await options.mtty.createPane(targetCwd)
-            if (!pane) {
-              return { status: "rejected", code: "mtty_pane_new_unavailable" }
-            }
+        if (options.mtty?.createPane && (wantsTerminal || kind !== "miao")) {
+          const pane = await options.mtty.createPane(targetCwd)
+          if (pane) {
             const now = Date.now()
             return {
               status: "completed",
@@ -425,12 +418,13 @@ export function methods(engine: Engine, options: Options = {}) {
             }
           }
         }
-        const projectID = rawProjectID || normalizedDir || ""
+        const projectID = targetCwd || (wantsTerminal ? os.homedir() : "")
         if (!projectID || projectID === MttyBridge.PROJECT_ID) {
           throw new ControlAgent.RequestError("invalid_request")
         }
         const id = `ses_${createHash("sha256").update(request.operationID ?? `${Date.now()}`).digest("hex").slice(0, 24)}`
-        const title = text(payload.title)?.trim() || "新会话"
+        const folderLabel = projectID.replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean).at(-1)
+        const title = text(payload.title)?.trim() || folderLabel || "新会话"
         await engine.request("rename", { session_id: id, title })
         const now = Date.now()
         const alreadyCreated = createdSessions.has(id)
