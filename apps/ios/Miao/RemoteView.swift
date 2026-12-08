@@ -1609,6 +1609,9 @@ struct SessionView: View {
             SessionSelectionView(client: client, session: session) {
                 Task { await refreshSelectionSummary() }
             }
+            .presentationDetents([.height(450), .large])
+            .presentationDragIndicator(.visible)
+            .presentationCornerRadius(28)
         }
         .task(id: "\(session.summary.id):\(client.ready)") {
             await refreshSelectionSummary()
@@ -3453,11 +3456,16 @@ private struct SessionSelectionView: View {
     let session: RemoteSession
     var onUpdated: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     @State private var choices: Choices?
+    @State private var selectedProvider = ""
+    @State private var selectedModelID = ""
     @State private var agent = ""
-    @State private var modelIndex = -1
     @State private var variant = ""
-    @State private var suppressVariantReset = false
+    @State private var initialProvider = ""
+    @State private var initialModelID = ""
+    @State private var initialAgent = ""
+    @State private var initialVariant = ""
     @State private var busy = false
     @State private var failure: String?
 
@@ -3467,8 +3475,8 @@ private struct SessionSelectionView: View {
             let label: String?
             let description: String?
         }
-        struct Model: Decodable {
-            struct Variant: Decodable { let id: String }
+        struct Model: Decodable, Equatable {
+            struct Variant: Decodable, Equatable { let id: String }
             let id: String
             let providerID: String
             let name: String
@@ -3494,170 +3502,387 @@ private struct SessionSelectionView: View {
         let current: CurrentInfo?
     }
 
-    private var model: Choices.Model? {
-        guard let choices, choices.models.indices.contains(modelIndex) else { return nil }
-        return choices.models[modelIndex]
+    private var isProviderEditable: Bool {
+        guard let choices else { return false }
+        let runtimeID = choices.runtime?.id ?? (session.summary.projectID == "mtty" ? "terminal" : "miao")
+        return runtimeID == "miao" && availableProviders.count > 1
     }
 
-    private func agentLabel(_ item: Choices.Agent) -> String {
-        if let label = item.label, !label.isEmpty { return label }
+    private var availableProviders: [String] {
+        guard let choices else { return [] }
+        var seen = Set<String>()
+        var result: [String] = []
+        for model in choices.models {
+            let key = model.providerID.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty, seen.insert(key).inserted else { continue }
+            result.append(key)
+        }
+        return result
+    }
+
+    private var fixedProviderName: String {
+        guard let choices else { return "—" }
+        let runtimeID = choices.runtime?.id ?? (session.summary.projectID == "mtty" ? "terminal" : "miao")
+        switch runtimeID {
+        case "agy": return "Antigravity"
+        case "claude": return "Claude Code"
+        case "codex": return "OpenAI Codex"
+        case "gemini": return "Gemini CLI"
+        case "terminal": return "终端 Shell"
+        default:
+            if let first = availableProviders.first, !first.isEmpty { return first }
+            return choices.runtime?.name ?? "miao"
+        }
+    }
+
+    private var filteredModels: [Choices.Model] {
+        guard let choices else { return [] }
+        let runtimeID = choices.runtime?.id ?? (session.summary.projectID == "mtty" ? "terminal" : "miao")
+        guard runtimeID == "miao", !selectedProvider.isEmpty else { return choices.models }
+        let matched = choices.models.filter { $0.providerID == selectedProvider }
+        return matched.isEmpty ? choices.models : matched
+    }
+
+    private var selectedModel: Choices.Model? {
+        guard !selectedModelID.isEmpty else { return nil }
+        return filteredModels.first(where: { $0.id == selectedModelID })
+            ?? choices?.models.first(where: { $0.id == selectedModelID })
+    }
+
+    private var hasPendingChanges: Bool {
+        selectedModelID != initialModelID
+            || variant != initialVariant
+            || agent != initialAgent
+    }
+
+    private func variantDisplayName(_ raw: String) -> String {
+        switch raw.lowercased() {
+        case "": return "默认"
+        case "low": return "低"
+        case "medium": return "中"
+        case "high": return "高"
+        case "xhigh": return "极高"
+        case "max": return "最大"
+        default: return raw
+        }
+    }
+
+    private func compactAgentLabel(_ item: Choices.Agent) -> String {
         switch item.id {
-        case "build": return "build · 执行模式"
-        case "plan": return "plan · 规划模式（只读）"
-        case "auto": return "auto · 自动模式"
-        case "accept-edits": return "accept-edits · 自动接受编辑"
-        case "default": return "default · 默认模式"
-        default: return item.id
+        case "build": return "执行 (build)"
+        case "plan": return "规划 (plan)"
+        case "auto": return "自动 (auto)"
+        case "accept-edits": return "自动编辑"
+        case "default": return "默认"
+        default: return item.label ?? item.id
         }
     }
 
-    private func currentModelDisplay(_ current: Choices.CurrentInfo) -> String? {
-        guard let name = current.modelName ?? current.modelID, !name.isEmpty else { return nil }
-        if let variant = current.variant, !variant.isEmpty {
-            return "\(name) · \(variant)"
-        }
-        return name
+    private var sheetBackground: Color {
+        Color(uiColor: .systemGroupedBackground)
+    }
+
+    private var cardBackground: Color {
+        Color(uiColor: .secondarySystemGroupedBackground)
     }
 
     var body: some View {
-        NavigationStack {
-            Form {
-                if let failure { Text(failure).foregroundStyle(.red) }
-                if let choices {
-                    runtimeSummarySection(choices)
-                    if !choices.agents.isEmpty {
-                        agentSection(choices)
+        VStack(spacing: 16) {
+            Text("配置")
+                .font(.headline.weight(.semibold))
+                .padding(.top, 18)
+
+            if let failure {
+                Text(failure)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 20)
+            }
+
+            if let choices {
+                ScrollView {
+                    VStack(spacing: 14) {
+                        configCard(choices)
+                        resetCard(choices)
                     }
-                    modelSection(choices)
-                } else if failure == nil {
-                    ProgressView("正在识别当前运行环境与模型…")
+                    .padding(.horizontal, 18)
+                    .padding(.bottom, 4)
                 }
+                .scrollBounceBehavior(.basedOnSize)
+            } else if failure == nil {
+                VStack(spacing: 10) {
+                    ProgressView()
+                    Text("正在识别当前环境与模型…")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                Spacer(minLength: 12)
             }
-            .disabled(busy)
-            .navigationTitle("会话设置")
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() }.disabled(busy) } }
+
+            doneButton
+                .padding(.horizontal, 18)
+                .padding(.bottom, 16)
         }
-        .onChange(of: modelIndex) { _, _ in
-            if suppressVariantReset {
-                suppressVariantReset = false
-                return
-            }
-            variant = ""
-        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(sheetBackground.ignoresSafeArea())
+        .disabled(busy)
         .task {
             await loadChoices()
         }
     }
 
-    @ViewBuilder
-    private func runtimeSummarySection(_ choices: Choices) -> some View {
-        Section {
-            if let runtime = choices.runtime {
-                LabeledContent("当前环境") {
-                    Text(runtime.name)
-                        .fontWeight(.medium)
-                }
+    private func configCard(_ choices: Choices) -> some View {
+        VStack(spacing: 0) {
+            providerRow
+            Divider().opacity(0.45).padding(.leading, 16)
+            modelRow(choices)
+            if let model = selectedModel, !model.variants.isEmpty {
+                Divider().opacity(0.45).padding(.leading, 16)
+                effortRow(model)
             }
-            if let current = choices.current, let modelText = currentModelDisplay(current) {
-                LabeledContent("当前模型") {
-                    Text(modelText)
-                        .foregroundStyle(.primary)
-                }
+            if !choices.agents.isEmpty {
+                Divider().opacity(0.45).padding(.leading, 16)
+                agentRow(choices)
             }
-            if let currentAgent = choices.current?.agent, !currentAgent.isEmpty {
-                LabeledContent(choices.runtime?.modeLabel ?? "当前模式") {
-                    Text(currentAgent)
-                        .foregroundStyle(.secondary)
-                }
-            }
-        } footer: {
-            Text("保存后从下一次模型调用起生效。")
         }
+        .background(cardBackground, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.75)
+        )
     }
 
-    private func agentSection(_ choices: Choices) -> some View {
-        let title = choices.runtime?.modeLabel ?? "Agent"
-        let footer = choices.runtime?.modeDescription
-            ?? "build（执行模式，默认）：可读写文件、执行命令并提交改动。\nplan（规划模式，只读）：仅分析代码并制定方案，不会修改文件或执行命令。"
-        return Section {
-            Picker(title, selection: $agent) {
-                Text("请选择").tag("")
-                ForEach(choices.agents, id: \.id) { item in
-                    Text(agentLabel(item)).tag(item.id)
-                }
-            }
-            .pickerStyle(.navigationLink)
-            .accessibilityIdentifier("agentChoice")
-            .accessibilityValue(agent)
-            Button("保存 \(title)") {
-                let value = agent
-                busy = true
-                failure = nil
-                Task {
-                    let applied = await session.command(.sessionSwitchAgent, kind: .sessionSwitchAgent, payload: .object(["agent": .string(value)]))
-                    busy = false
-                    if applied {
-                        onUpdated?()
-                        dismiss()
-                    } else {
-                        failure = session.error
+    private var providerRow: some View {
+        HStack(spacing: 12) {
+            Text("运营商")
+                .font(.body)
+                .foregroundStyle(.primary)
+            Spacer(minLength: 8)
+            if isProviderEditable {
+                Menu {
+                    ForEach(availableProviders, id: \.self) { provider in
+                        Button {
+                            selectedProvider = provider
+                            if let first = filteredModels.first {
+                                selectedModelID = first.id
+                                if !first.variants.contains(where: { $0.id == variant }) {
+                                    variant = ""
+                                }
+                            }
+                        } label: {
+                            if provider == selectedProvider {
+                                Label(provider, systemImage: "checkmark")
+                            } else {
+                                Text(provider)
+                            }
+                        }
                     }
+                } label: {
+                    menuValueLabel(selectedProvider.isEmpty ? "请选择" : selectedProvider)
+                }
+                .accessibilityIdentifier("providerChoice")
+            } else {
+                HStack(spacing: 5) {
+                    Image(systemName: "lock.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                    Text(fixedProviderName)
+                        .font(.body)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
             }
-            .disabled(agent.isEmpty || busy || !client.ready)
-        } header: {
-            Text(title)
-        } footer: {
-            Text(footer)
         }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 15)
     }
 
-    private func modelSection(_ choices: Choices) -> some View {
-        Section("模型") {
-            if choices.models.isEmpty {
-                Text(choices.runtime?.id == "terminal"
-                     ? "当前终端窗口未检测到运行中的 AI CLI，请先在终端启动 agy / claude / codex / miao 后再选择模型。"
-                     : "当前环境暂未返回可切换的模型列表。")
-                    .font(.footnote)
+    private func modelRow(_ choices: Choices) -> some View {
+        HStack(spacing: 12) {
+            Text("模型")
+                .font(.body)
+                .foregroundStyle(.primary)
+            Spacer(minLength: 8)
+            if filteredModels.isEmpty {
+                Text(choices.runtime?.id == "terminal" ? "未运行 AI CLI" : "暂无可选模型")
+                    .font(.subheadline)
                     .foregroundStyle(.secondary)
             } else {
-                Picker("模型", selection: $modelIndex) {
-                    Text("请选择").tag(-1)
-                    ForEach(choices.models.indices, id: \.self) { index in
-                        let item = choices.models[index]
-                        Text(item.providerID.isEmpty ? item.name : "\(item.providerID) / \(item.name)").tag(index)
+                Menu {
+                    ForEach(filteredModels, id: \.id) { item in
+                        Button {
+                            selectedModelID = item.id
+                            if !item.variants.contains(where: { $0.id == variant }) {
+                                variant = ""
+                            }
+                        } label: {
+                            let label = isProviderEditable || item.providerID.isEmpty
+                                ? item.name
+                                : "\(item.providerID) · \(item.name)"
+                            if item.id == selectedModelID {
+                                Label(label, systemImage: "checkmark")
+                            } else {
+                                Text(label)
+                            }
+                        }
                     }
+                } label: {
+                    menuValueLabel(selectedModel?.name ?? "请选择")
                 }
-                .pickerStyle(.navigationLink)
                 .accessibilityIdentifier("modelChoice")
-                .accessibilityValue(model.map { $0.providerID.isEmpty ? $0.name : "\($0.providerID) / \($0.name)" } ?? "请选择")
-                if let model, !model.variants.isEmpty {
-                    Picker(choices.runtime?.id == "miao" ? "变体" : "推理强度", selection: $variant) {
-                        Text("默认").tag("")
-                        ForEach(model.variants, id: \.id) { Text($0.id).tag($0.id) }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 15)
+    }
+
+    private func effortRow(_ model: Choices.Model) -> some View {
+        HStack(spacing: 12) {
+            Text("强度")
+                .font(.body)
+                .foregroundStyle(.primary)
+            Spacer(minLength: 8)
+            Menu {
+                Button { variant = "" } label: {
+                    if variant.isEmpty {
+                        Label("默认", systemImage: "checkmark")
+                    } else {
+                        Text("默认")
                     }
-                    .pickerStyle(.navigationLink)
-                    .accessibilityIdentifier("variantChoice")
-                    .accessibilityValue(variant.isEmpty ? "默认" : variant)
                 }
-                Button("保存模型") {
-                    guard let model else { return }
-                    let fields: [String: JSONValue] = ["id": .string(model.id), "providerID": .string(model.providerID)]
-                        .merging(variant.isEmpty ? [:] : ["variant": .string(variant)]) { _, new in new }
-                    busy = true
-                    failure = nil
-                    Task {
-                        let applied = await session.command(.sessionSwitchModel, kind: .sessionSwitchModel, payload: .object(["model": .object(fields)]))
-                        busy = false
-                        if applied {
-                            onUpdated?()
-                            dismiss()
+                ForEach(model.variants, id: \.id) { item in
+                    Button { variant = item.id } label: {
+                        if item.id == variant {
+                            Label(variantDisplayName(item.id), systemImage: "checkmark")
                         } else {
-                            failure = session.error
+                            Text(variantDisplayName(item.id))
                         }
                     }
                 }
-                .disabled(model == nil || busy || !client.ready)
+            } label: {
+                menuValueLabel(variantDisplayName(variant))
+            }
+            .accessibilityIdentifier("variantChoice")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 15)
+    }
+
+    private func agentRow(_ choices: Choices) -> some View {
+        let title = choices.runtime?.modeLabel ?? "模式"
+        let currentItem = choices.agents.first(where: { $0.id == agent })
+        return HStack(spacing: 12) {
+            Text(title)
+                .font(.body)
+                .foregroundStyle(.primary)
+            Spacer(minLength: 8)
+            Menu {
+                ForEach(choices.agents, id: \.id) { item in
+                    Button { agent = item.id } label: {
+                        if item.id == agent {
+                            Label(compactAgentLabel(item), systemImage: "checkmark")
+                        } else {
+                            Text(compactAgentLabel(item))
+                        }
+                    }
+                }
+            } label: {
+                menuValueLabel(currentItem.map(compactAgentLabel) ?? "请选择")
+            }
+            .accessibilityIdentifier("agentChoice")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 15)
+    }
+
+    private func resetCard(_ choices: Choices) -> some View {
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            selectedProvider = initialProvider
+            selectedModelID = initialModelID
+            variant = initialVariant
+            agent = initialAgent.isEmpty ? (choices.agents.first?.id ?? "") : initialAgent
+        } label: {
+            Text("重置为默认设置")
+                .font(.body)
+                .foregroundStyle(Color.blue)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 14)
+                .background(cardBackground, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.75)
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var doneButton: some View {
+        let bg: Color = colorScheme == .dark ? .white : .primary
+        let fg: Color = colorScheme == .dark ? .black : Color(uiColor: .systemBackground)
+        return Button {
+            saveAndDismiss()
+        } label: {
+            Group {
+                if busy {
+                    ProgressView()
+                        .tint(fg)
+                } else {
+                    Text("完成")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(fg)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 52)
+            .background(bg, in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(busy)
+    }
+
+    private func menuValueLabel(_ text: String) -> some View {
+        HStack(spacing: 5) {
+            Text(text)
+                .font(.body)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Image(systemName: "chevron.up.chevron.down")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func saveAndDismiss() {
+        guard hasPendingChanges, client.ready else {
+            dismiss()
+            return
+        }
+        let modelChanged = selectedModelID != initialModelID || variant != initialVariant
+        let agentChanged = agent != initialAgent && !agent.isEmpty
+        busy = true
+        failure = nil
+        Task {
+            var ok = true
+            if modelChanged, let model = selectedModel {
+                let fields: [String: JSONValue] = ["id": .string(model.id), "providerID": .string(model.providerID)]
+                    .merging(variant.isEmpty ? [:] : ["variant": .string(variant)]) { _, new in new }
+                ok = await session.command(.sessionSwitchModel, kind: .sessionSwitchModel, payload: .object(["model": .object(fields)]))
+            }
+            if ok && agentChanged {
+                ok = await session.command(.sessionSwitchAgent, kind: .sessionSwitchAgent, payload: .object(["agent": .string(agent)]))
+            }
+            busy = false
+            if ok {
+                onUpdated?()
+                dismiss()
+            } else {
+                failure = session.error ?? "保存配置失败，请稍后重试。"
             }
         }
     }
@@ -3673,24 +3898,31 @@ private struct SessionSelectionView: View {
             if let currentAgent = decoded.current?.agent,
                decoded.agents.contains(where: { $0.id == currentAgent }) {
                 agent = currentAgent
+            } else if let firstAgent = decoded.agents.first?.id {
+                agent = firstAgent
             }
-            if let currentModelID = decoded.current?.modelID,
-               let idx = decoded.models.firstIndex(where: { $0.id.caseInsensitiveCompare(currentModelID) == .orderedSame }) {
-                suppressVariantReset = true
-                modelIndex = idx
+            var matchedModel: Choices.Model?
+            if let currentModelID = decoded.current?.modelID {
+                matchedModel = decoded.models.first(where: { $0.id.caseInsensitiveCompare(currentModelID) == .orderedSame })
+            }
+            if matchedModel == nil, let currentModelName = decoded.current?.modelName {
+                matchedModel = decoded.models.first(where: { $0.name.caseInsensitiveCompare(currentModelName) == .orderedSame })
+            }
+            if matchedModel == nil {
+                matchedModel = decoded.models.first
+            }
+            if let matchedModel {
+                selectedProvider = matchedModel.providerID
+                selectedModelID = matchedModel.id
                 if let currentVariant = decoded.current?.variant,
-                   decoded.models[idx].variants.contains(where: { $0.id.caseInsensitiveCompare(currentVariant) == .orderedSame }) {
+                   matchedModel.variants.contains(where: { $0.id.caseInsensitiveCompare(currentVariant) == .orderedSame }) {
                     variant = currentVariant.lowercased()
                 }
-            } else if let currentModelName = decoded.current?.modelName,
-                      let idx = decoded.models.firstIndex(where: { $0.name.caseInsensitiveCompare(currentModelName) == .orderedSame }) {
-                suppressVariantReset = true
-                modelIndex = idx
-                if let currentVariant = decoded.current?.variant,
-                   decoded.models[idx].variants.contains(where: { $0.id.caseInsensitiveCompare(currentVariant) == .orderedSame }) {
-                    variant = currentVariant.lowercased()
-                }
             }
+            initialProvider = selectedProvider
+            initialModelID = selectedModelID
+            initialVariant = variant
+            initialAgent = agent
         } catch is CancellationError {} catch { failure = userMessage(error) }
     }
 }
