@@ -30,6 +30,7 @@ struct LocalView: View {
     @State private var speech = SpeechInput()
     @State private var appearance = false
     @State private var settingsPresented = false
+    @State private var guidePresented = false
     @State private var renamingCurrent = false
     @State private var renameDraft = ""
     @State private var creatingGroupForCurrent = false
@@ -107,6 +108,9 @@ struct LocalView: View {
             }
             .sheet(isPresented: $settingsPresented) {
                 MiaoSettingsView(showsArchived: false)
+            }
+            .sheet(isPresented: $guidePresented) {
+                UserGuideView()
             }
             .sheet(isPresented: Binding(get: { creatingRemoteForHost != nil }, set: { if !$0 { creatingRemoteForHost = nil } })) {
                 if let hostID = creatingRemoteForHost, let client = remote.clients[hostID] {
@@ -222,6 +226,7 @@ struct LocalView: View {
                         onSettings: { settingsPresented = true },
                         onProviders: { configuring = true },
                         onAppearance: { appearance = true },
+                        onGuide: { guidePresented = true },
                         onCreateRemoteSession: { hostID in creatingRemoteForHost = hostID },
                         onSyncRemote: { Task { await syncRemoteConnections() } }
                     )
@@ -432,6 +437,14 @@ struct LocalView: View {
             Button("配置服务商") { configuring = true }
                 .buttonStyle(.borderedProminent)
                 .accessibilityIdentifier("localConfigure")
+            Button {
+                guidePresented = true
+            } label: {
+                Label("新手使用手册（安装与连电脑）", systemImage: "book.closed")
+                    .font(.subheadline.weight(.medium))
+            }
+            .buttonStyle(.bordered)
+            .accessibilityIdentifier("localUserGuide")
             Spacer()
         }
         .padding()
@@ -1053,6 +1066,7 @@ private struct SessionDrawer: View {
     var onSettings: () -> Void
     var onProviders: () -> Void
     var onAppearance: () -> Void
+    var onGuide: () -> Void
     var onCreateRemoteSession: (UUID) -> Void
     var onSyncRemote: () -> Void
     @State private var renaming: LocalSession?
@@ -1278,6 +1292,10 @@ private struct SessionDrawer: View {
                 drawerRow("设置", "gearshape") {
                     close()
                     onSettings()
+                }
+                drawerRow("使用手册", "book.closed") {
+                    close()
+                    onGuide()
                 }
             }
             .padding(.horizontal, 8)
@@ -1525,6 +1543,16 @@ private struct SessionDrawer: View {
                     Text("在电脑端 mtty 右上角打开远程控制")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+                    Button {
+                        close()
+                        onGuide()
+                    } label: {
+                        Text("查看新手连接手册 →")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(Color.blue)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.top, 2)
                 }
                 Spacer(minLength: 4)
                 Button { onSyncRemote() } label: {
@@ -1888,5 +1916,239 @@ private struct ProviderEditor: View {
                 }
             }
         }
+    }
+}
+
+private struct GuideCopyCommandRow: View {
+    let label: String
+    let command: String
+    @State private var copied = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(label)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    UIPasteboard.general.string = command
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    copied = true
+                    Task {
+                        try? await Task.sleep(for: .seconds(1.5))
+                        copied = false
+                    }
+                } label: {
+                    Label(copied ? "已复制" : "复制", systemImage: copied ? "checkmark" : "doc.on.doc")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(copied ? Color.green : Color.blue)
+                }
+                .buttonStyle(.plain)
+            }
+            Text(command)
+                .font(.caption.monospaced())
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+        .padding(.vertical, 2)
+    }
+}
+
+struct UserGuideView: View {
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                overviewSection
+                installMttySection
+                installMiaoSection
+                connectRemoteSection
+                mobileTipsSection
+                troubleshootingSection
+                onlineDocsSection
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle("新手使用手册")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private var overviewSection: some View {
+        Section("30 秒搞懂三者关系") {
+            guideItem(
+                icon: "terminal",
+                color: .blue,
+                title: "mtty（电脑端终端工作台）",
+                detail: "装在 Windows / macOS / Linux 电脑上的原生终端窗口，自带编辑器、侧栏和手机远程控制入口。"
+            )
+            guideItem(
+                icon: "sparkles",
+                color: .purple,
+                title: "miao（电脑端 AI 助手）",
+                detail: "在 mtty 里输入 miao 即可启动，能帮你在电脑上读写文件、写代码、跑命令。电脑上已有的 agy / Claude Code / Codex 也同样支持手机远控。"
+            )
+            guideItem(
+                icon: "iphone",
+                color: .green,
+                title: "手机端 App（随身遥控器）",
+                detail: "不连电脑也能直接配 API Key 聊天；打开底部「远程控制」后，随时随地用手机操作电脑上的终端与 AI。"
+            )
+        }
+    }
+
+    private var installMttySection: some View {
+        Section {
+            guideStep(num: "1", title: "下载电脑安装包", detail: "在电脑浏览器打开 GitHub Releases（最新版），按系统下载对应文件：")
+            guideBullet("Windows：下载 .msi 安装包双击安装；若弹出蓝屏 SmartScreen 提示，点「更多信息」→「仍要运行」。")
+            guideBullet("macOS：M 芯片选 arm64.zip，Intel 选 x86_64.zip；解压后把 mtty.app 拖进「应用程序」。")
+            guideBullet("Linux：Ubuntu/Debian 装 .deb，其余发行版下载 .AppImage 赋予执行权限后打开。")
+            if let url = URL(string: "https://github.com/mttydev/mtty/releases/latest") {
+                Link(destination: url) {
+                    Label("打开 mtty 下载页（GitHub Releases）", systemImage: "arrow.down.circle")
+                        .font(.subheadline.weight(.medium))
+                }
+            }
+        } header: {
+            Text("第一步：在电脑安装 mtty")
+        }
+    }
+
+    private var installMiaoSection: some View {
+        Section {
+            guideStep(num: "1", title: "在 mtty 窗口粘贴一行命令安装", detail: "复制下面对应系统的命令，粘贴进 mtty 终端回车即可：")
+            GuideCopyCommandRow(label: "macOS / Linux", command: "curl -fsSL https://mtty.dev/miao/install | bash")
+            GuideCopyCommandRow(label: "Windows (PowerShell)", command: "irm https://mtty.dev/miao/install.ps1 | iex")
+            guideStep(num: "2", title: "配置第一个模型并启动", detail: "新开一个 mtty 标签页，输入 miao 回车；进去后输入 /accounts 登录账号或粘贴 API Key 就能开始对话。")
+            GuideCopyCommandRow(label: "日常更新命令", command: "miao upgrade")
+        } header: {
+            Text("第二步：在电脑安装 miao")
+        }
+    }
+
+    private var connectRemoteSection: some View {
+        Section {
+            guideStep(num: "1", title: "手机端登录 GitHub", detail: "打开本 App 左侧边栏 → 底部打开「远程控制」开关 → 用你的 GitHub 账号登录。")
+            guideStep(num: "2", title: "电脑端登录同一个 GitHub 账号", detail: "在电脑打开 mtty，点击窗口右上角的「远程控制」图标，用同一个 GitHub 账号登录并保持开启。")
+            guideStep(num: "3", title: "自动发现，点开即用", detail: "无需输 IP 或配内网穿透。几秒后手机侧栏就会出现你的电脑名（绿点表示在线），点开窗口就能实时同步对话。")
+        } header: {
+            Text("第三步：3 步连上手机远程控制")
+        }
+    }
+
+    private var mobileTipsSection: some View {
+        Section("第四步：手机端高频功能") {
+            guideItem(
+                icon: "folder.badge.plus",
+                color: .blue,
+                title: "新建电脑终端与选文件夹",
+                detail: "点侧栏电脑名右侧的「+」，像 Apple「文件」一样浏览盘符和子文件夹（含 .local 等隐藏目录），点右上角「确定」即在该目录打开新 mtty 终端。"
+            )
+            guideItem(
+                icon: "cpu",
+                color: .indigo,
+                title: "识别与切换 Agent / 模型",
+                detail: "点输入框右侧模型按钮或右上角「… → Agent / 模型」，自动识别当前是 miao 还是 Antigravity / Claude Code / Codex，直接切换对应模型与推理强度。"
+            )
+            guideItem(
+                icon: "chart.bar.fill",
+                color: .teal,
+                title: "输入 /usage 查额度用量",
+                detail: "在对话中发送 /usage（也支持 /quota、/status、/context），弹出原生进度条卡片显示剩余额度与重置时间。"
+            )
+            guideItem(
+                icon: "photo.on.rectangle.angled",
+                color: .orange,
+                title: "上传照片、视频与 2GB 大文件",
+                detail: "点输入框左下角「+」，可发相册照片/视频或最大 2GB 文件，自动传到电脑并把路径发给 AI。"
+            )
+            guideItem(
+                icon: "paperplane.circle.fill",
+                color: .blue,
+                title: "立即发送与随时停止",
+                detail: "AI 运行中，点顶部右上角蓝色纸飞机可立即插队发送（等同 Alt+M）；点输入框右下角蓝色停止键可随时终止。"
+            )
+        }
+    }
+
+    private var troubleshootingSection: some View {
+        Section("常见问题排查") {
+            guideBullet("看不到电脑或显示离线：确认两端登录同一 GitHub 账号且电脑 mtty 未关闭；长按侧栏底部「远程控制」可手动刷新列表。")
+            guideBullet("新建窗口看不到全部盘符：请在电脑端更新 mtty 与 miao（运行 miao upgrade）并重启远程服务。")
+            guideBullet("提示找不到 miao 命令：安装完成后请新开一个终端标签页让环境变量 PATH 生效。")
+        }
+    }
+
+    private var onlineDocsSection: some View {
+        Section {
+            if let url = URL(string: "https://mtty.dev/zh/docs/getting-started/") {
+                Link(destination: url) {
+                    Label("在浏览器打开官网完整手册 (mtty.dev)", systemImage: "safari")
+                        .font(.subheadline.weight(.semibold))
+                }
+            }
+        }
+    }
+
+    private func guideItem(icon: String, color: Color, title: String, detail: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: icon)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 30, height: 30)
+                .background(color, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .padding(.top, 2)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                Text(detail)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.vertical, 3)
+    }
+
+    private func guideStep(num: String, title: String, detail: String) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Text(num)
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.white)
+                .frame(width: 22, height: 22)
+                .background(Color.blue, in: Circle())
+                .padding(.top, 1)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                Text(detail)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func guideBullet(_ text: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Text("•")
+                .font(.footnote.weight(.bold))
+                .foregroundStyle(.secondary)
+            Text(text)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.vertical, 1)
     }
 }
