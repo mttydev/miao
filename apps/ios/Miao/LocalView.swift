@@ -1,3 +1,4 @@
+import Combine
 import MiaoCore
 import PhotosUI
 import SwiftUI
@@ -193,9 +194,13 @@ struct LocalView: View {
                 }
             }
             .onAppear {
+                agent.reloadProtectedDataIfNeeded()
                 if let pending = agent.pendingQuestion, dismissedLocalQuestionID != pending.id {
                     activeLocalQuestion = pending
                 }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+                agent.reloadProtectedDataIfNeeded()
             }
         .sheet(isPresented: $appearance) {
                 NavigationStack {
@@ -228,6 +233,7 @@ struct LocalView: View {
                         Task { await detachRemote() }
                     }
                     .onChange(of: phase) { _, value in
+                        if value == .active { agent.reloadProtectedDataIfNeeded() }
                         if value == .background { speech.stop() }
                         Task { await updateRemotePhase(value) }
                     }

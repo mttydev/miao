@@ -107,6 +107,18 @@ final class LocalAgent {
     let workspace: URL
     private var task: Task<Void, Never>?
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+    /// Set when an existing on-disk file could not be read during startup (for
+    /// example, iOS prewarming the app while the device is locked under the old
+    /// `.completeFileProtection` class). While blocked, writes are suppressed so
+    /// an unreadable file is never overwritten with an empty default.
+    private var configLoadBlocked = false
+    private var groupsLoadBlocked = false
+    private var historyLoadBlocked = false
+
+    private static let writeOptions: Data.WritingOptions = [
+        .atomic,
+        .completeFileProtectionUntilFirstUserAuthentication,
+    ]
 
     init() {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -122,11 +134,19 @@ final class LocalAgent {
 
     private struct Stored: Codable { var providers: [LocalProvider]; var selected: UUID?; var mcp: String? }
 
+    private enum LoadResult<T> {
+        case loaded(T)
+        case missing
+        case unreadable
+        case corrupt
+    }
+
     private var configURL: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("LocalAgent/config.json")
     }
     private var historyURL: URL { configURL.deletingLastPathComponent().appendingPathComponent("sessions.json") }
+    private var backupHistoryURL: URL { configURL.deletingLastPathComponent().appendingPathComponent("sessions.backup.json") }
     private var groupsURL: URL { configURL.deletingLastPathComponent().appendingPathComponent("groups.json") }
     private var legacyHistoryURL: URL { configURL.deletingLastPathComponent().appendingPathComponent("history.json") }
 
@@ -172,18 +192,50 @@ final class LocalAgent {
         store()
     }
 
+    private func migrateFileProtection(at url: URL) {
+        try? FileManager.default.setAttributes(
+            [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+            ofItemAtPath: url.path
+        )
+    }
+
+    private func readProtectedJSON<T: Decodable>(_ type: T.Type, from url: URL) -> LoadResult<T> {
+        guard FileManager.default.fileExists(atPath: url.path) else { return .missing }
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch {
+            return .unreadable
+        }
+        guard !data.isEmpty else { return .corrupt }
+        guard let decoded = try? JSONDecoder().decode(T.self, from: data) else {
+            return .corrupt
+        }
+        migrateFileProtection(at: url)
+        return .loaded(decoded)
+    }
+
+    private func quarantineCorruptFile(at url: URL) {
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        let stamp = Int(Date().timeIntervalSince1970)
+        let copyURL = url.deletingLastPathComponent()
+            .appendingPathComponent("\(url.deletingPathExtension().lastPathComponent).corrupt-\(stamp).json")
+        try? FileManager.default.copyItem(at: url, to: copyURL)
+    }
+
     private func store() {
+        guard !configLoadBlocked else { return }
         guard let data = try? JSONEncoder().encode(Stored(providers: providers, selected: selectedID, mcp: mcpURL)) else { return }
         try? FileManager.default.createDirectory(at: configURL.deletingLastPathComponent(),
                                                  withIntermediateDirectories: true)
-        try? data.write(to: configURL, options: [.atomic, .completeFileProtection])
+        try? data.write(to: configURL, options: Self.writeOptions)
     }
 
     /// One-shot import so a desktop can hand the phone its providers without the
     /// credentials ever entering the repository: launch with
     /// `MIAO_LOCAL_PROVIDERS=<base64 JSON array>`, then the variable is ignored.
     private func importFromEnvironment() {
-        guard providers.isEmpty,
+        guard !configLoadBlocked, providers.isEmpty,
               let raw = ProcessInfo.processInfo.environment["MIAO_LOCAL_PROVIDERS"],
               let data = Data(base64Encoded: raw),
               let imported = try? JSONDecoder().decode([LocalProvider].self, from: data),
@@ -195,45 +247,116 @@ final class LocalAgent {
         print("miao-local-import:\(imported.count)")
     }
 
+    /// Retries loading any file that was blocked during locked-screen startup or
+    /// iOS app prewarming once protected data becomes available.
+    func reloadProtectedDataIfNeeded() {
+        guard configLoadBlocked || groupsLoadBlocked || historyLoadBlocked else { return }
+        let pendingNonEmpty = sessions.filter { !$0.messages.isEmpty || !$0.title.isEmpty }
+        load()
+        if !historyLoadBlocked, !pendingNonEmpty.isEmpty {
+            let existingIDs = Set(sessions.map(\.id))
+            let missing = pendingNonEmpty.filter { !existingIDs.contains($0.id) }
+            if !missing.isEmpty {
+                sessions.insert(contentsOf: missing, at: 0)
+                currentID = missing.first?.id ?? currentID
+                persist()
+            }
+        }
+    }
+
     private func load() {
-        if let data = try? Data(contentsOf: configURL),
-           let value = try? JSONDecoder().decode(Stored.self, from: data) {
+        switch readProtectedJSON(Stored.self, from: configURL) {
+        case .loaded(let value):
             providers = value.providers
             selectedID = value.selected ?? value.providers.first?.id
             mcpURL = value.mcp
+            configLoadBlocked = false
+        case .unreadable:
+            configLoadBlocked = true
+        case .missing, .corrupt:
+            configLoadBlocked = false
         }
-        if let data = try? Data(contentsOf: groupsURL),
-           let value = try? JSONDecoder().decode([LocalSessionGroup].self, from: data) {
+
+        switch readProtectedJSON([LocalSessionGroup].self, from: groupsURL) {
+        case .loaded(let value):
             groups = value
+            groupsLoadBlocked = false
+        case .unreadable:
+            groupsLoadBlocked = true
+        case .missing, .corrupt:
+            groupsLoadBlocked = false
         }
-        if let data = try? Data(contentsOf: historyURL),
-           let value = try? JSONDecoder().decode([LocalSession].self, from: data) {
+
+        switch readProtectedJSON([LocalSession].self, from: historyURL) {
+        case .loaded(let value):
             sessions = value
-        } else if let data = try? Data(contentsOf: legacyHistoryURL),
-                  let value = try? JSONDecoder().decode([LocalMessage].self, from: data), !value.isEmpty {
-            let title = String(value.first(where: { $0.role == .user })?.text.prefix(30) ?? "")
-            sessions = [LocalSession(title: title, messages: value)]
-            try? FileManager.default.removeItem(at: legacyHistoryURL)
-            persist()
+            historyLoadBlocked = false
+        case .unreadable:
+            // Existing sessions.json is locked (e.g. background prewarm). Keep
+            // writes disabled until protected data becomes available.
+            historyLoadBlocked = true
+        case .corrupt:
+            quarantineCorruptFile(at: historyURL)
+            if case .loaded(let recovered) = readProtectedJSON([LocalSession].self, from: backupHistoryURL),
+               !recovered.isEmpty {
+                sessions = recovered
+                historyLoadBlocked = false
+                persist()
+            } else {
+                historyLoadBlocked = false
+            }
+        case .missing:
+            historyLoadBlocked = false
+            if case .loaded(let recovered) = readProtectedJSON([LocalSession].self, from: backupHistoryURL),
+               !recovered.isEmpty {
+                sessions = recovered
+                persist()
+            } else if case .loaded(let legacy) = readProtectedJSON([LocalMessage].self, from: legacyHistoryURL),
+                      !legacy.isEmpty {
+                let title = String(legacy.first(where: { $0.role == .user })?.text.prefix(30) ?? "")
+                sessions = [LocalSession(title: title, messages: legacy)]
+                try? FileManager.default.removeItem(at: legacyHistoryURL)
+                persist()
+            }
         }
-        let validGroups = Set(groups.map(\.id))
-        for index in sessions.indices where sessions[index].groupID != nil && !validGroups.contains(sessions[index].groupID!) {
-            sessions[index].groupID = nil
+
+        if !groupsLoadBlocked {
+            let validGroups = Set(groups.map(\.id))
+            for index in sessions.indices where sessions[index].groupID != nil && !validGroups.contains(sessions[index].groupID!) {
+                sessions[index].groupID = nil
+            }
         }
-        currentID = sessions.first?.id
-        if sessions.isEmpty { newSession() }
+
+        // Never overwrite sessions.json during startup: keep an in-memory empty
+        // draft session until the user explicitly sends a message or edits it.
+        if sessions.isEmpty {
+            let draftSession = LocalSession()
+            sessions = [draftSession]
+            currentID = draftSession.id
+        } else if currentID == nil || !sessions.contains(where: { $0.id == currentID }) {
+            currentID = sessions.first?.id
+        }
     }
 
     private func persist() {
+        guard !historyLoadBlocked else { return }
         guard let data = try? JSONEncoder().encode(sessions) else { return }
-        try? data.write(to: historyURL, options: [.atomic, .completeFileProtection])
+        let directory = historyURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        if let existing = try? Data(contentsOf: historyURL), !existing.isEmpty, existing != data,
+           let decoded = try? JSONDecoder().decode([LocalSession].self, from: existing),
+           decoded.contains(where: { !$0.messages.isEmpty }) {
+            try? existing.write(to: backupHistoryURL, options: Self.writeOptions)
+        }
+        try? data.write(to: historyURL, options: Self.writeOptions)
     }
 
     private func persistGroups() {
+        guard !groupsLoadBlocked else { return }
         guard let data = try? JSONEncoder().encode(groups) else { return }
         try? FileManager.default.createDirectory(at: groupsURL.deletingLastPathComponent(),
                                                  withIntermediateDirectories: true)
-        try? data.write(to: groupsURL, options: [.atomic, .completeFileProtection])
+        try? data.write(to: groupsURL, options: Self.writeOptions)
     }
 
     func newSession(in groupID: UUID? = nil) {
@@ -798,7 +921,7 @@ final class LocalAgent {
         let url = try resolve(path)
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
                                                 withIntermediateDirectories: true)
-        try Data(content.utf8).write(to: url, options: [.atomic, .completeFileProtection])
+        try Data(content.utf8).write(to: url, options: Self.writeOptions)
         return "已写入 \(url.lastPathComponent)（\(content.utf8.count) 字节）"
     }
 
