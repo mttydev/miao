@@ -120,6 +120,10 @@ xcrun altool --upload-app -f build/export/Miao.ipa -t ios \
 - App 级 `appInfos`（分类等）对 Admin 也可能返回 403，只能网页设置；遇到 422 优先看"测试信息"页，UI 会点名缺失项。
 - 这些字段都能用 App Store Connect API 设置：`betaAppLocalizations`（描述、反馈邮箱、网址）、`betaBuildLocalizations`（What to Test）、`betaAppReviewDetails`（联系人）、`betaLicenseAgreements`、`betaGroups`/`betaTesters`，最后 `betaAppReviewSubmissions` 提交审核。
 
-## CI
+## CI 与 TestFlight 自动化
 
-`.github/workflows/ios-core.yml` 目前只做无签名构建与模拟器测试。要接入真机/TestFlight，需要向仓库添加签名 secret（证书 `.p12`、描述文件、App Store Connect API key），再在归档步骤注入 `CODE_SIGN_IDENTITY` 与 `PROVISIONING_PROFILE_SPECIFIER`；这些材料按本仓库约定不写进源码。
+`.github/workflows/ios-core.yml` 会运行原生 core 测试、iOS 平台源码检查、无签名的通用 App 构建、iPhone/iPad UI 冒烟测试，以及 crypto、transport、pairing、account 集成测试；它不做真机签名。
+
+`.github/workflows/ios-testflight.yml` 在 `main` 的 `apps/ios/**` 发生变化时发布 TestFlight 构建，也可以手动触发。它运行在 `macos-26`，要求 iOS 26 SDK，并通过 App Store Connect API key 使用云端托管签名。必需的仓库 secret 是 `APPLE_API_KEY_ID`、`APPLE_API_ISSUER`、`APPLE_API_KEY_P8` 与 `APPLE_TEAM_ID`；可选的 `APPLE_IOS_DIST_P12` 与 `APPLE_IOS_DIST_PASSWORD` 可以改为安装自备的分发证书。若该 `.p12` 无法读取，仍然必须提供 `APPLE_TEAM_ID`。
+
+TestFlight 构建属于分发构建，因此工作流默认把 `MIAO_PUSH_ENVIRONMENT` 设为 `production`；如果签名描述文件使用其他 APNs 权限，手动触发时选择 `sandbox` 或 `disabled`。真机安装与真实 APNs 送达仍需人工验收。签名材料和 API key 不写进源码。
