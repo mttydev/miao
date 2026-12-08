@@ -85,6 +85,8 @@ final class LocalAgent {
     var error: String?
     /// A tool the owner has not yet allowed. The run waits here.
     private(set) var approval: LocalApproval?
+    /// An interactive question raised by the local model via `ask_question`.
+    private(set) var pendingQuestion: QuestionPromptRequest?
     /// Tools run without asking by default — interruptions lose the task's
     /// momentum. Turn the toggle off to gate writes and network calls behind
     /// per-call approvals; they stay inside the sandbox either way.
@@ -92,6 +94,7 @@ final class LocalAgent {
         didSet { UserDefaults.standard.set(autoAllowTools, forKey: "localAutoAllowTools") }
     }
     private var decision: CheckedContinuation<Bool, Never>?
+    private var questionContinuation: CheckedContinuation<String, Never>?
 
     /// The provider the next turn uses. Kept as a value so a partially filled
     /// row in the editor never becomes the active one by accident.
@@ -355,6 +358,9 @@ final class LocalAgent {
         decision?.resume(returning: false)
         decision = nil
         approval = nil
+        questionContinuation?.resume(returning: "用户取消了当前任务。")
+        questionContinuation = nil
+        pendingQuestion = nil
         task?.cancel()
         busy = false
     }
@@ -367,11 +373,33 @@ final class LocalAgent {
         decision = nil
     }
 
+    /// Submit or skip an interactive `ask_question` prompt raised by the local model.
+    func resolveQuestion(answers: [[String]], rejected: Bool) {
+        let request = pendingQuestion
+        pendingQuestion = nil
+        let formatted: String
+        if rejected {
+            formatted = "用户跳过了该提问。"
+        } else if let request {
+            let lines = request.questions.enumerated().map { index, item -> String in
+                let picked = (index < answers.count ? answers[index] : [])
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                let answerText = picked.isEmpty ? "（未选择）" : picked.joined(separator: "、")
+                return "Q\(index + 1): \(item.question)\nA\(index + 1): \(answerText)"
+            }
+            formatted = lines.joined(separator: "\n\n")
+        } else {
+            formatted = "用户已回复提问。"
+        }
+        questionContinuation?.resume(returning: formatted)
+        questionContinuation = nil
+    }
+
     private func allowed(_ call: ToolCall) async -> Bool {
         if autoAllowTools { return true }
-        // Reading the workspace needs no gate; writing it, reaching the network,
-        // and anything an MCP server exposes do.
-        if call.name == "list_files" || call.name == "read_file" { return true }
+        // Reading the workspace or asking the user a structured question needs no approval gate.
+        if call.name == "list_files" || call.name == "read_file" || call.name == "ask_question" { return true }
         approval = LocalApproval(tool: call.name, detail: call.arguments)
         return await withCheckedContinuation { continuation in
             decision = continuation
@@ -539,9 +567,10 @@ final class LocalAgent {
             "content": """
             You are miao running inside the user's phone. Current local time: \(now). \
             You can search the internet with web_search for news and real-time information, fetch a \
-            specific webpage with fetch_url, and read, list and write files in your workspace. \
-            Paths are relative to the workspace. Be concise. When you change a file, say which file \
-            you changed.
+            specific webpage with fetch_url, read, list and write files in your workspace, and call \
+            ask_question when you want the user to pick among options or clarify requirements via an \
+            interactive popup card. Paths are relative to the workspace. Be concise. When you change \
+            a file, say which file you changed.
             """,
         ]]
         for message in messages {
@@ -573,6 +602,37 @@ final class LocalAgent {
         tool("list_files", "List files under a workspace directory", ["path": "string"]),
         tool("read_file", "Read a UTF-8 text file from the workspace", ["path": "string"]),
         tool("write_file", "Write a UTF-8 text file in the workspace", ["path": "string", "content": "string"]),
+        [
+            "type": "function",
+            "function": [
+                "name": "ask_question",
+                "description": "Ask the user one or more structured questions with selectable options in a native popup card when clarifying preferences or choices.",
+                "parameters": [
+                    "type": "object",
+                    "properties": [
+                        "questions": [
+                            "type": "array",
+                            "items": [
+                                "type": "object",
+                                "properties": [
+                                    "question": ["type": "string", "description": "The question to display"],
+                                    "header": ["type": "string", "description": "Optional short tag"],
+                                    "options": [
+                                        "type": "array",
+                                        "items": ["type": "string"],
+                                        "description": "Selectable answer choices",
+                                    ],
+                                    "multiSelect": ["type": "boolean", "description": "Allow selecting multiple options"],
+                                    "custom": ["type": "boolean", "description": "Allow custom free-text input (default true)"],
+                                ],
+                                "required": ["question", "options"],
+                            ],
+                        ],
+                    ],
+                    "required": ["questions"],
+                ],
+            ],
+        ],
     ]
 
     /// Built-in tools plus whatever the configured MCP server advertises.
@@ -623,6 +683,8 @@ final class LocalAgent {
             summary = "调用 web_search：\(query)"
         } else if call.name == "fetch_url", let url = arguments["url"] as? String, !url.isEmpty {
             summary = "调用 fetch_url：\(url)"
+        } else if call.name == "ask_question" {
+            summary = "等待你回答提问"
         } else {
             summary = "调用 \(call.name)"
         }
@@ -646,6 +708,7 @@ final class LocalAgent {
                 case "write_file": result = try write(arguments["path"] as? String ?? "",
                                                       arguments["content"] as? String ?? "")
                 case "fetch_url": result = try await fetch(arguments["url"] as? String ?? "")
+                case "ask_question": result = await askUserQuestion(arguments)
                 default: result = "未知工具：\(call.name)"
                 }
             }
@@ -654,6 +717,60 @@ final class LocalAgent {
         }
         messages.append(LocalMessage(role: .tool, text: result, toolName: call.name))
         persist()
+    }
+
+    private func askUserQuestion(_ arguments: [String: Any]) async -> String {
+        var rawItems: [[String: Any]] = []
+        if let list = arguments["questions"] as? [[String: Any]] {
+            rawItems = list
+        } else if let encoded = arguments["questions"] as? String,
+                  let data = encoded.data(using: .utf8),
+                  let decoded = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+            rawItems = decoded
+        } else if arguments["question"] is String {
+            rawItems = [arguments]
+        }
+
+        let items: [QuestionPromptItem] = rawItems.enumerated().compactMap { index, entry in
+            let question = (entry["question"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !question.isEmpty else { return nil }
+            let header = (entry["header"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let multiSelect = (entry["multiSelect"] as? Bool) ?? (entry["is_multi_select"] as? Bool) ?? false
+            let custom = (entry["custom"] as? Bool) ?? true
+            var options: [QuestionPromptOption] = []
+            if let stringOpts = entry["options"] as? [String] {
+                options = stringOpts.compactMap { raw in
+                    let label = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return label.isEmpty ? nil : QuestionPromptOption(label: label)
+                }
+            } else if let objOpts = entry["options"] as? [[String: Any]] {
+                options = objOpts.compactMap { opt in
+                    let label = (opt["label"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !label.isEmpty else { return nil }
+                    let desc = (opt["description"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return QuestionPromptOption(label: label, description: desc?.isEmpty == true ? nil : desc)
+                }
+            }
+            return QuestionPromptItem(
+                id: "local_q_\(index)_\(question.hashValue)",
+                question: question,
+                header: header?.isEmpty == true ? nil : header,
+                options: options,
+                multiSelect: multiSelect,
+                custom: custom
+            )
+        }
+
+        guard !items.isEmpty else {
+            return "提问参数缺少有效的问题内容。"
+        }
+
+        questionContinuation?.resume(returning: "提问已被新的提问替换。")
+        questionContinuation = nil
+        pendingQuestion = QuestionPromptRequest(id: UUID().uuidString, questions: items)
+        return await withCheckedContinuation { continuation in
+            questionContinuation = continuation
+        }
     }
 
     private func resolve(_ path: String) throws -> URL {

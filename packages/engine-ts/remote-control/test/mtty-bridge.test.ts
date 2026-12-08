@@ -168,4 +168,58 @@ describe("MttyBridge modal dismissal", () => {
     const payloads = sentDataPayloads(await readCalls())
     expect(payloads).not.toContain("\x1b")
   })
+
+  test("parseAgyTranscript tracks pending ask_question and clears it when answered or skipped", () => {
+    const askLine = JSON.stringify({
+      step_index: 42,
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      created_at: "2026-12-08T15:00:00.000Z",
+      tool_calls: [
+        {
+          name: "ask_question",
+          args: {
+            questions: JSON.stringify([
+              {
+                question: "测试弹窗是否可见？",
+                is_multi_select: false,
+                options: ["看到了弹窗", "没看到弹窗"],
+              },
+            ]),
+          },
+        },
+      ],
+    })
+    const pending = MttyBridge.parseAgyTranscript(askLine)
+    expect(pending.pendingQuestion).toEqual({
+      id: "agy_q_42",
+      step: 42,
+      questions: [
+        {
+          question: "测试弹窗是否可见？",
+          multiSelect: false,
+          custom: true,
+          options: [{ label: "看到了弹窗" }, { label: "没看到弹窗" }],
+        },
+      ],
+    })
+
+    const answeredLine = JSON.stringify({
+      step_index: 43,
+      type: "GENERIC",
+      status: "DONE",
+      content: "Q1: 测试弹窗是否可见？\nA1: 看到了弹窗",
+    })
+    const afterAnswer = MttyBridge.parseAgyTranscript([askLine, answeredLine].join("\n"))
+    expect(afterAnswer.pendingQuestion).toBeUndefined()
+
+    const skippedLine = JSON.stringify({
+      step_index: 43,
+      type: "GENERIC",
+      status: "DONE",
+      content: "Q1: 测试弹窗是否可见？\nA1: User Skipped",
+    })
+    const afterSkip = MttyBridge.parseAgyTranscript([askLine, skippedLine].join("\n"))
+    expect(afterSkip.pendingQuestion).toBeUndefined()
+  })
 })

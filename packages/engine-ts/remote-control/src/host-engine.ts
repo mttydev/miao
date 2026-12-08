@@ -69,6 +69,7 @@ type MttyPaneState = {
   activityStep?: number
   liveStep?: number
   endedLiveSteps: number[]
+  pendingQuestionID?: string
   interruptedStep?: number
   interruptedAt?: number
   updatedAt: number
@@ -854,8 +855,14 @@ export function methods(engine: Engine, options: Options = {}) {
               }
               const endedKey = endedLiveSteps.join(",")
               const prevEndedKey = prev ? prev.endedLiveSteps.join(",") : ""
-              const stateKey = `${events.length}:${endedKey}`
-              const changed = !prev || prev.activity !== activityText || prev.text !== stateKey || prevEndedKey !== endedKey
+              const pendingQuestionID = snapshot.pendingQuestion?.id
+              const stateKey = `${events.length}:${endedKey}:${pendingQuestionID ?? ""}`
+              const changed =
+                !prev ||
+                prev.activity !== activityText ||
+                prev.text !== stateKey ||
+                prevEndedKey !== endedKey ||
+                prev.pendingQuestionID !== pendingQuestionID
               const next: MttyPaneState = changed
                 ? {
                     revision: (prev?.revision ?? 0) + 1,
@@ -864,6 +871,7 @@ export function methods(engine: Engine, options: Options = {}) {
                     activityStep: activeStep,
                     liveStep: activeStep,
                     endedLiveSteps,
+                    pendingQuestionID,
                     interruptedStep: activeStep !== undefined ? undefined : prev?.interruptedStep,
                     interruptedAt: activeStep !== undefined ? undefined : prev?.interruptedAt,
                     updatedAt: Date.now(),
@@ -1069,20 +1077,26 @@ export function methods(engine: Engine, options: Options = {}) {
         if (options.mtty && MttyBridge.isSessionID(request.sessionID)) {
           const paneID = MttyBridge.paneIDFromSession(request.sessionID)
           const active = Boolean(mttyState.get(paneID)?.activity)
+          const questions = options.mtty.listQuestions
+            ? await options.mtty.listQuestions(paneID).catch(() => [])
+            : []
           return {
             execution: active ? { type: "running", executionID: request.sessionID } : { type: "idle" },
             permissions: [],
-            questions: [],
+            questions,
             inputs: { data: [] },
           }
         }
         const snapshot =
           record(await engine.request("snapshot", { session_id: request.sessionID, metadata_only: true })) ?? {}
         const active = text(snapshot.active_run)
+        const questions = Array.isArray(snapshot.questions)
+          ? snapshot.questions.filter(isRow).map(normalizePendingQuestion)
+          : []
         return {
           execution: active ? { type: "running", executionID: active } : { type: "idle" },
           permissions: Array.isArray(snapshot.approvals) ? snapshot.approvals : [],
-          questions: Array.isArray(snapshot.questions) ? snapshot.questions : [],
+          questions,
           inputs: {
             data: Array.isArray(snapshot.pending)
               ? snapshot.pending.filter(isRow).map((input) => ({
@@ -1092,6 +1106,63 @@ export function methods(engine: Engine, options: Options = {}) {
               : [],
           },
         }
+      }),
+    "question.reply": (request: ControlAgent.Request, _context: ControlAgent.Context) =>
+      guard(true, async () => {
+        const payload = record(request.payload) ?? {}
+        const requestID = text(payload.requestID)?.trim()
+        if (!requestID) throw new ControlAgent.RequestError("invalid_request")
+        const reject = payload.reject === true
+        const rawAnswers = Array.isArray(payload.answers)
+          ? payload.answers.map((entry) =>
+              Array.isArray(entry)
+                ? entry.filter((item): item is string => typeof item === "string")
+                : [],
+            )
+          : undefined
+        if (!reject && !rawAnswers) throw new ControlAgent.RequestError("invalid_request")
+        if (options.mtty && MttyBridge.isSessionID(request.sessionID)) {
+          if (!options.mtty.replyQuestion) {
+            throw new ControlAgent.RequestError("invalid_request")
+          }
+          const paneID = MttyBridge.paneIDFromSession(request.sessionID)
+          await options.mtty.replyQuestion(paneID, {
+            requestID,
+            ...(rawAnswers ? { answers: rawAnswers } : {}),
+            ...(reject ? { reject: true } : {}),
+          })
+          const prev = mttyState.get(paneID)
+          if (prev) {
+            mttyState.set(paneID, {
+              ...prev,
+              revision: prev.revision + 1,
+              pendingQuestionID: undefined,
+              updatedAt: Date.now(),
+            })
+          }
+          return { status: "completed" }
+        }
+        const snapshot =
+          record(await engine.request("snapshot", { session_id: request.sessionID, metadata_only: true })) ?? {}
+        const pendingQuestions = Array.isArray(snapshot.questions) ? snapshot.questions.filter(isRow) : []
+        const matched = pendingQuestions.find(
+          (item) => text(item.question_id) === requestID || text(item.id) === requestID,
+        )
+        if (!matched) throw new ControlAgent.RequestError("not_found")
+        const questionID = text(matched.question_id) ?? text(matched.id) ?? requestID
+        const inputHash = text(matched.input_hash) ?? ""
+        if (reject) {
+          await engine.request("reject_question", {
+            session_id: request.sessionID,
+            rejection: { question_id: questionID, input_hash: inputHash },
+          })
+        } else {
+          await engine.request("answer_question", {
+            session_id: request.sessionID,
+            answer: { question_id: questionID, input_hash: inputHash, answers: rawAnswers ?? [] },
+          })
+        }
+        return { status: "completed" }
       }),
     "session.rename": (request: ControlAgent.Request, _context: ControlAgent.Context) =>
       guard(true, async () => {
@@ -1517,6 +1588,17 @@ function parseModelCatalog(value: unknown) {
     out.push({ id, providerID, name, variants, protocol, model, routeID })
   }
   return out
+}
+
+function normalizePendingQuestion(row: Row): Row {
+  const id = text(row.id) ?? text(row.question_id)
+  const nested = record(row.input)
+  const nestedQuestions = Array.isArray(nested?.questions) ? nested.questions : undefined
+  return {
+    ...row,
+    ...(row.id === undefined && id ? { id } : {}),
+    ...(row.questions === undefined && nestedQuestions ? { questions: nestedQuestions } : {}),
+  }
 }
 
 function isRow(value: unknown): value is Row {

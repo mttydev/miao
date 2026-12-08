@@ -56,12 +56,32 @@ export type TranscriptTurn = {
   readonly timestamp: number
 }
 
+export type PendingQuestionOption = {
+  readonly label: string
+  readonly description?: string
+}
+
+export type PendingQuestionItem = {
+  readonly question: string
+  readonly header?: string
+  readonly multiSelect: boolean
+  readonly custom: boolean
+  readonly options: readonly PendingQuestionOption[]
+}
+
+export type PendingQuestionRequest = {
+  readonly id: string
+  readonly step: number
+  readonly questions: readonly PendingQuestionItem[]
+}
+
 export type TranscriptSnapshot = {
   readonly id: string
   readonly title?: string
   readonly turns: readonly TranscriptTurn[]
   readonly activity?: string
   readonly activityStep?: number
+  readonly pendingQuestion?: PendingQuestionRequest
 }
 
 export type CommandOutput = {
@@ -94,6 +114,11 @@ export type Client = {
   readonly createPane?: (cwd?: string) => Promise<Pane | undefined>
   readonly listDirectories?: () => Promise<DirectoryEntry[]>
   readonly listSnippets?: () => Promise<SnippetEntry[]>
+  readonly listQuestions?: (paneID: string) => Promise<PendingQuestionRequest[]>
+  readonly replyQuestion?: (
+    paneID: string,
+    input: { requestID: string; answers?: readonly (readonly string[])[]; reject?: boolean },
+  ) => Promise<void>
   readonly interrupt: (paneID: string) => Promise<void>
   readonly openSession?: (sessionID: string, cwd: string) => Promise<void>
 }
@@ -258,32 +283,74 @@ function unquoteArg(value: unknown): string {
   return trimmed
 }
 
-function formatAgyQuestion(tool: Record<string, unknown>): string | undefined {
+function parseAgyQuestionRequest(tool: Record<string, unknown>, step: number): PendingQuestionRequest | undefined {
   const args = typeof tool.args === "object" && tool.args !== null ? (tool.args as Record<string, unknown>) : {}
-  const rawQuestions = unquoteArg(args.questions)
-  if (!rawQuestions) return undefined
   let list: unknown
-  try {
-    list = JSON.parse(rawQuestions)
-  } catch {
-    return undefined
+  if (Array.isArray(args.questions)) {
+    list = args.questions
+  } else {
+    const rawQuestions = unquoteArg(args.questions)
+    if (!rawQuestions) return undefined
+    try {
+      list = JSON.parse(rawQuestions)
+    } catch {
+      return undefined
+    }
   }
   if (!Array.isArray(list) || list.length === 0) return undefined
-  const blocks: string[] = []
-  list.forEach((item, index) => {
-    if (typeof item !== "object" || item === null) return
+  const items: PendingQuestionItem[] = []
+  for (const item of list) {
+    if (typeof item !== "object" || item === null) continue
     const entry = item as Record<string, unknown>
     const q = typeof entry.question === "string" ? entry.question.trim() : ""
-    if (!q) return
-    const options = Array.isArray(entry.options)
-      ? entry.options.filter((opt): opt is string => typeof opt === "string" && opt.trim().length > 0)
-      : []
-    const header = list.length > 1 ? `**提问 ${index + 1}**：${q}` : `**提问**：${q}`
-    if (options.length === 0) {
+    if (!q) continue
+    const header = typeof entry.header === "string" && entry.header.trim() ? entry.header.trim() : undefined
+    const multiSelect = Boolean(entry.is_multi_select ?? entry.multiSelect)
+    const custom = entry.custom !== false
+    const options: PendingQuestionOption[] = []
+    if (Array.isArray(entry.options)) {
+      for (const rawOpt of entry.options) {
+        if (typeof rawOpt === "string") {
+          const label = rawOpt.trim()
+          if (label) options.push({ label })
+        } else if (typeof rawOpt === "object" && rawOpt !== null) {
+          const optRow = rawOpt as Record<string, unknown>
+          const label = typeof optRow.label === "string" ? optRow.label.trim() : ""
+          const description =
+            typeof optRow.description === "string" && optRow.description.trim()
+              ? optRow.description.trim()
+              : undefined
+          if (label) options.push(description ? { label, description } : { label })
+        }
+      }
+    }
+    items.push({
+      question: q,
+      ...(header ? { header } : {}),
+      multiSelect,
+      custom,
+      options,
+    })
+  }
+  if (items.length === 0) return undefined
+  return {
+    id: `agy_q_${step}`,
+    step,
+    questions: items,
+  }
+}
+
+function formatAgyQuestion(tool: Record<string, unknown>): string | undefined {
+  const parsed = parseAgyQuestionRequest(tool, 0)
+  if (!parsed) return undefined
+  const blocks: string[] = []
+  parsed.questions.forEach((entry, index) => {
+    const header = parsed.questions.length > 1 ? `**提问 ${index + 1}**：${entry.question}` : `**提问**：${entry.question}`
+    if (entry.options.length === 0) {
       blocks.push(header)
       return
     }
-    blocks.push([header, ...options.map((opt) => `- ${opt.trim()}`)].join("\n"))
+    blocks.push([header, ...entry.options.map((opt) => `- ${opt.label}`)].join("\n"))
   })
   return blocks.length > 0 ? blocks.join("\n\n") : undefined
 }
@@ -345,10 +412,12 @@ export function parseAgyTranscript(jsonl: string): {
   turns: TranscriptTurn[]
   activity?: string
   activityStep?: number
+  pendingQuestion?: PendingQuestionRequest
 } {
   const turns: TranscriptTurn[] = []
   let activity: string | undefined
   let activityStep: number | undefined
+  let pendingQuestion: PendingQuestionRequest | undefined
 
   for (const line of jsonl.split("\n")) {
     const trimmed = line.trim()
@@ -359,7 +428,8 @@ export function parseAgyTranscript(jsonl: string): {
       !trimmed.includes('"RUNNING"') &&
       !trimmed.includes('"CANCELED"') &&
       !trimmed.includes('"CANCELLED"') &&
-      !trimmed.includes("A1:")
+      !trimmed.includes("A1:") &&
+      !trimmed.includes("User Skipped")
     ) {
       continue
     }
@@ -383,6 +453,7 @@ export function parseAgyTranscript(jsonl: string): {
     if (status === "CANCELED" || status === "CANCELLED") {
       activity = undefined
       activityStep = undefined
+      pendingQuestion = undefined
       continue
     }
 
@@ -392,6 +463,7 @@ export function parseAgyTranscript(jsonl: string): {
       turns.push({ step, role: "user", text: cleaned, timestamp })
       activity = "正在思考分析…"
       activityStep = step
+      pendingQuestion = undefined
       continue
     }
 
@@ -399,6 +471,7 @@ export function parseAgyTranscript(jsonl: string): {
       if (status === "ERROR") {
         activity = undefined
         activityStep = undefined
+        pendingQuestion = undefined
         continue
       }
       const reply = content.trim()
@@ -406,6 +479,7 @@ export function parseAgyTranscript(jsonl: string): {
         turns.push({ step, role: "assistant", text: reply, timestamp })
         activity = undefined
         activityStep = undefined
+        pendingQuestion = undefined
         continue
       }
       const tools = Array.isArray(entry.tool_calls)
@@ -413,7 +487,11 @@ export function parseAgyTranscript(jsonl: string): {
         : []
       const questionTool = tools.find((tool) => tool.name === "ask_question")
       if (questionTool) {
+        const parsedQuestion = parseAgyQuestionRequest(questionTool, step)
         const formatted = formatAgyQuestion(questionTool)
+        if (parsedQuestion) {
+          pendingQuestion = parsedQuestion
+        }
         if (formatted) {
           turns.push({ step, role: "assistant", text: formatted, timestamp })
           activity = undefined
@@ -422,6 +500,7 @@ export function parseAgyTranscript(jsonl: string): {
         }
       }
       if (tools.length > 0) {
+        pendingQuestion = undefined
         activity = describeAgyTool(tools[tools.length - 1]!)
         activityStep = activityStep ?? step
       } else if (typeof entry.thinking === "string" && entry.thinking.trim()) {
@@ -438,6 +517,9 @@ export function parseAgyTranscript(jsonl: string): {
         continue
       }
       const answer = extractAgyQuestionAnswer(content)
+      if (answer || content.includes("User Skipped")) {
+        pendingQuestion = undefined
+      }
       if (answer) {
         turns.push({ step, role: "user", text: answer, timestamp })
         activity = "正在思考分析…"
@@ -450,6 +532,7 @@ export function parseAgyTranscript(jsonl: string): {
   return {
     turns: sliced,
     ...(activity ? { activity, activityStep } : {}),
+    ...(pendingQuestion ? { pendingQuestion } : {}),
   }
 }
 
@@ -524,6 +607,7 @@ export function make(options: { cli?: string; scrollbackDir?: string; agyRoot?: 
       ...(!screenIdle && chosen.parsed.activity
         ? { activity: chosen.parsed.activity, activityStep: chosen.parsed.activityStep }
         : {}),
+      ...(chosen.parsed.pendingQuestion ? { pendingQuestion: chosen.parsed.pendingQuestion } : {}),
     }
   }
 
@@ -729,6 +813,108 @@ export function make(options: { cli?: string; scrollbackDir?: string; agyRoot?: 
       return results
     },
     listSnippets: loadMttySnippets,
+    listQuestions: async (paneID: string): Promise<PendingQuestionRequest[]> => {
+      const cached = paneCache?.panes.find((entry) => entry.paneID === paneID)
+      const pane = cached ?? (await listPanes().catch(() => [])).find((entry) => entry.paneID === paneID)
+      if (!pane) return []
+      const snapshot = await resolveTranscript(pane).catch(() => undefined)
+      return snapshot?.pendingQuestion ? [snapshot.pendingQuestion] : []
+    },
+    replyQuestion: async (
+      paneID: string,
+      input: { requestID: string; answers?: readonly (readonly string[])[]; reject?: boolean },
+    ): Promise<void> => {
+      if (!cli) throw new Error("mtty-cli unavailable")
+      const sendKey = async (data: string, delayMs = 70) => {
+        const res = await runCli(cli, ["pane", "send", "--pane", paneID, "--data", data], 2500)
+        if (res === undefined) throw new Error("mtty-cli pane send failed")
+        if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs))
+      }
+      if (input.reject) {
+        await sendKey("\x1b", 120)
+        transcriptCache.clear()
+        return
+      }
+      const cached = paneCache?.panes.find((entry) => entry.paneID === paneID)
+      const pane = cached ?? (await listPanes().catch(() => [])).find((entry) => entry.paneID === paneID)
+      const snapshot = pane ? await resolveTranscript(pane).catch(() => undefined) : undefined
+      const pending = snapshot?.pendingQuestion
+      const answers = input.answers ?? []
+      if (!pending || pending.questions.length === 0) {
+        const fallbackText = answers
+          .flat()
+          .map((item) => item.trim())
+          .filter(Boolean)
+          .join(", ")
+        if (fallbackText) {
+          await sendKey(fallbackText, 70)
+          await sendKey("\r", 120)
+        }
+        transcriptCache.clear()
+        return
+      }
+      for (let qIdx = 0; qIdx < pending.questions.length; qIdx += 1) {
+        const item = pending.questions[qIdx]!
+        const chosen = (answers[qIdx] ?? []).map((v) => v.trim()).filter(Boolean)
+        const findOptionIndex = (label: string): number => {
+          const exact = item.options.findIndex((opt) => opt.label === label)
+          if (exact >= 0) return exact
+          const lower = label.toLowerCase()
+          return item.options.findIndex((opt) => opt.label.toLowerCase() === lower)
+        }
+        if (item.multiSelect) {
+          const optionIndices: number[] = []
+          const customTexts: string[] = []
+          for (const val of chosen) {
+            const idx = findOptionIndex(val)
+            if (idx >= 0) optionIndices.push(idx)
+            else customTexts.push(val)
+          }
+          optionIndices.sort((a, b) => a - b)
+          let cursor = 0
+          for (const targetIdx of optionIndices) {
+            while (cursor < targetIdx) {
+              await sendKey("\x1b[B", 50)
+              cursor += 1
+            }
+            await sendKey(" ", 60)
+          }
+          if (customTexts.length > 0 && item.custom) {
+            const otherIdx = item.options.length
+            while (cursor < otherIdx) {
+              await sendKey("\x1b[B", 50)
+              cursor += 1
+            }
+            await sendKey(customTexts.join("; "), 70)
+          }
+          await sendKey("\r", 150)
+        } else {
+          const first = chosen[0] ?? ""
+          const matchedIdx = first ? findOptionIndex(first) : 0
+          if (matchedIdx >= 0) {
+            for (let step = 0; step < matchedIdx; step += 1) {
+              await sendKey("\x1b[B", 50)
+            }
+            await sendKey("\r", 150)
+          } else if (first && item.custom) {
+            for (let step = 0; step < item.options.length; step += 1) {
+              await sendKey("\x1b[B", 50)
+            }
+            await sendKey(first, 80)
+            await sendKey("\r", 150)
+          } else {
+            await sendKey("\r", 150)
+          }
+        }
+      }
+      if (pending.questions.length > 1) {
+        const afterPlain = stripAnsi(await readRawScreen(paneID))
+        if (/\bsubmit\b|\bconfirm\b|提交/i.test(afterPlain)) {
+          await sendKey("\r", 120)
+        }
+      }
+      transcriptCache.clear()
+    },
     runCommand: async (paneID: string, command: string): Promise<CommandOutput> => {
       if (!cli) throw new Error("mtty-cli unavailable")
       const normalized = normalizeCommandName(command)

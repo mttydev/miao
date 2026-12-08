@@ -1122,4 +1122,112 @@ describe("ControlHostEngine writes", () => {
     expect(switchedModels).toEqual([{ paneID: "pane1", modelID: "gemini-4-neon", variant: "low" }])
     expect(switchedAgents).toEqual([{ paneID: "pane1", agent: "plan" }])
   })
+
+  test("exposes pending questions and handles question.reply for mtty and native miao sessions", async () => {
+    const mttyReplies: Array<{ paneID: string; requestID: string; answers?: readonly (readonly string[])[]; reject?: boolean }> = []
+    const engineCalls: Array<{ method: string; params: unknown }> = []
+    const nativeHash = "a".repeat(64)
+    const methods = ControlHostEngine.methods(
+      {
+        request: async (method, params) => {
+          engineCalls.push({ method, params })
+          if (method === "snapshot") {
+            return {
+              active_run: "run-1",
+              questions: [
+                {
+                  question_id: "q-native-1",
+                  input_hash: nativeHash,
+                  input: {
+                    questions: [
+                      {
+                        question: "选择部署目标",
+                        multiSelect: false,
+                        custom: true,
+                        options: [{ label: "生产环境" }, { label: "测试环境" }],
+                      },
+                    ],
+                  },
+                },
+              ],
+            }
+          }
+          return {}
+        },
+        command: async () => [],
+        admit: async () => ({}),
+      },
+      {
+        mtty: {
+          listPanes: async () => [{ sessionID: "mtty:pane1", paneID: "pane1", title: "[终端] agy" }],
+          readScreen: async () => ({ text: "", truncated: false }),
+          sendPrompt: async () => {},
+          interrupt: async () => {},
+          listQuestions: async () => [
+            {
+              id: "agy_q_10",
+              step: 10,
+              questions: [
+                {
+                  question: "是否继续？",
+                  multiSelect: false,
+                  custom: true,
+                  options: [{ label: "继续" }, { label: "取消" }],
+                },
+              ],
+            },
+          ],
+          replyQuestion: async (paneID, input) => {
+            mttyReplies.push({ paneID, ...input })
+          },
+        },
+      },
+    )
+
+    const mttyPending = (await methods["session.pending"](
+      request({}, { method: "session.pending", sessionID: "mtty:pane1" }),
+      context,
+    )) as { questions: Array<{ id: string }> }
+    expect(mttyPending.questions.map((q) => q.id)).toEqual(["agy_q_10"])
+
+    await methods["question.reply"]!(
+      request(
+        { requestID: "agy_q_10", answers: [["继续"]] },
+        { method: "question.reply", sessionID: "mtty:pane1", operationID: "11111111-1111-4111-8111-111111111114" },
+      ),
+      context,
+    )
+    expect(mttyReplies).toEqual([{ paneID: "pane1", requestID: "agy_q_10", answers: [["继续"]] }])
+
+    const nativePending = (await methods["session.pending"](
+      request({}, { method: "session.pending", sessionID: "ses-native" }),
+      context,
+    )) as unknown as { questions: Array<{ id: string; questions: Array<{ question: string }> }> }
+    expect(nativePending.questions[0]?.id).toBe("q-native-1")
+    expect(nativePending.questions[0]?.questions[0]?.question).toBe("选择部署目标")
+
+    await methods["question.reply"]!(
+      request(
+        { requestID: "q-native-1", answers: [["生产环境"]] },
+        { method: "question.reply", sessionID: "ses-native", operationID: "11111111-1111-4111-8111-111111111115" },
+      ),
+      context,
+    )
+    expect(engineCalls.find((c) => c.method === "answer_question")?.params).toEqual({
+      session_id: "ses-native",
+      answer: { question_id: "q-native-1", input_hash: nativeHash, answers: [["生产环境"]] },
+    })
+
+    await methods["question.reply"]!(
+      request(
+        { requestID: "q-native-1", reject: true },
+        { method: "question.reply", sessionID: "ses-native", operationID: "11111111-1111-4111-8111-111111111116" },
+      ),
+      context,
+    )
+    expect(engineCalls.find((c) => c.method === "reject_question")?.params).toEqual({
+      session_id: "ses-native",
+      rejection: { question_id: "q-native-1", input_hash: nativeHash },
+    })
+  })
 })
