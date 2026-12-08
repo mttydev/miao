@@ -1410,6 +1410,10 @@ struct SessionView: View {
     @State private var jumpTarget: String?
     @State private var commandInspection: CommandInspectionState?
     @State private var selectionSummary: SessionSelectionSummary?
+    @State private var activeQuestionSheet: QuestionPromptRequest?
+    @State private var dismissedQuestionIDs = Set<String>()
+    @State private var questionSubmitting = false
+    @State private var questionError: String?
     private let bottomID = "session-bottom"
     /// Queueing is only meaningful while a turn is running.
     private var running: Bool { session.pending["execution"]?["type"]?.string == "running" }
@@ -1417,9 +1421,20 @@ struct SessionView: View {
         guard running else { return nil }
         return session.pending["execution"]?["executionID"]?.string
     }
+    private var pendingQuestions: [QuestionPromptRequest] {
+        (session.pending["questions"]?.array ?? []).compactMap(QuestionPromptRequest.from)
+    }
+    private var activePendingQuestion: QuestionPromptRequest? {
+        pendingQuestions.first
+    }
+    private var remoteQuestionSourceLabel: String {
+        let hostLabel = client.record.host.label.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !hostLabel.isEmpty { return "来自电脑 · \(hostLabel)" }
+        return "来自电脑"
+    }
     private var waitingCount: Int {
         (session.pending["permissions"]?.array?.count ?? 0)
-            + (session.pending["questions"]?.array?.count ?? 0)
+            + pendingQuestions.count
     }
     @State private var notice: String?
     @FocusState private var composing: Bool
@@ -1452,7 +1467,14 @@ struct SessionView: View {
                             reconcile: { Task { await session.reconcile(item) } },
                             dismiss: { session.dismissOutbox(item.id) })
                     }
-                    PendingView(client: client, session: session).id("pending-requests")
+                    PendingView(
+                        client: client,
+                        session: session,
+                        onOpenQuestion: { request in
+                            questionError = nil
+                            activeQuestionSheet = request
+                        }
+                    ).id("pending-requests")
                     // A real anchor at the end scrolls past the last bubble, which
                     // anchoring to a message cannot do while it grows.
                     Color.clear.frame(height: 1).id(bottomID)
@@ -1592,9 +1614,38 @@ struct SessionView: View {
             }
             .presentationDetents([.medium])
         }
-        .onAppear { session.appear() }
+        .onAppear {
+            session.appear()
+            syncPendingQuestionPopup()
+        }
         .onDisappear { speech.stop(); session.disappear() }
         .onChange(of: phase) { _, value in if value == .background { speech.stop(); composing = false } }
+        .onChange(of: activePendingQuestion?.id) { _, _ in
+            syncPendingQuestionPopup()
+        }
+        .sheet(item: $activeQuestionSheet, onDismiss: {
+            if let current = activePendingQuestion {
+                dismissedQuestionIDs.insert(current.id)
+            }
+        }) { request in
+            QuestionPromptSheet(
+                request: request,
+                sourceLabel: remoteQuestionSourceLabel,
+                sourceIcon: "desktopcomputer",
+                busy: questionSubmitting,
+                error: questionError,
+                canReply: client.record.grant.permissions.contains(.questionReply) && client.ready,
+                onSubmit: { answers in
+                    submitRemoteQuestion(request, answers: answers, reject: false)
+                },
+                onSkip: {
+                    submitRemoteQuestion(request, answers: [], reject: true)
+                }
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+            .presentationCornerRadius(28)
+        }
         .sheet(isPresented: $diffPresented) {
             NavigationStack {
                 ScrollView { if let diff = session.diff { DiffView(diff: diff) } }
@@ -1645,6 +1696,11 @@ struct SessionView: View {
             bannerRow(icon: "exclamationmark.triangle.fill", text: error, tint: .red, action: "重试") {
                 Task { await session.refresh() }
             }
+        } else if let pending = activePendingQuestion {
+            bannerRow(icon: "questionmark.circle.fill", text: pending.questions.first?.question ?? "电脑有待回答的提问", tint: .blue, action: "弹出回答") {
+                questionError = nil
+                activeQuestionSheet = pending
+            }
         } else if waitingCount > 0 {
             bannerRow(icon: "hand.raised.fill", text: "\(waitingCount) 项等待你处理", tint: .orange, action: "查看") {
                 followsLatest = false
@@ -1668,6 +1724,81 @@ struct SessionView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(.bar)
         .overlay(tint.opacity(0.12))
+    }
+
+    private func syncPendingQuestionPopup() {
+        guard let pending = activePendingQuestion else {
+            activeQuestionSheet = nil
+            questionSubmitting = false
+            questionError = nil
+            return
+        }
+        if !dismissedQuestionIDs.contains(pending.id), activeQuestionSheet?.id != pending.id {
+            questionError = nil
+            activeQuestionSheet = pending
+        }
+    }
+
+    private func submitRemoteQuestion(_ request: QuestionPromptRequest, answers: [[String]], reject: Bool) {
+        guard !questionSubmitting else { return }
+        questionSubmitting = true
+        questionError = nil
+        let payload: JSONValue
+        if reject {
+            payload = .object([
+                "requestID": .string(request.id),
+                "reject": .bool(true),
+            ])
+        } else {
+            payload = .object([
+                "requestID": .string(request.id),
+                "answers": .array(answers.map { .array($0.map(JSONValue.string)) }),
+            ])
+        }
+        Task {
+            let ok = await session.command(.questionReply, kind: .questionReply, payload: payload)
+            questionSubmitting = false
+            if ok {
+                dismissedQuestionIDs.insert(request.id)
+                activeQuestionSheet = nil
+                await session.refresh()
+            } else {
+                questionError = session.error ?? "提交回答失败，请稍后重试。"
+            }
+        }
+    }
+
+    private func remotePendingQuestionBar(_ request: QuestionPromptRequest) -> some View {
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            questionError = nil
+            activeQuestionSheet = request
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "questionmark.circle.fill")
+                    .font(.subheadline)
+                    .foregroundStyle(Color.blue)
+                Text(request.questions.first?.question ?? "电脑有待回答的提问")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text("弹出回答")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color.blue, in: Capsule())
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(Color.blue.opacity(0.10), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(Color.blue.opacity(0.22), lineWidth: 0.75)
+            )
+        }
+        .buttonStyle(.plain)
     }
 
     private func pin(_ proxy: ScrollViewProxy) {
@@ -1728,6 +1859,9 @@ struct SessionView: View {
             }
             if !session.queuedPrompts.isEmpty {
                 QueuedPromptsView(prompts: session.queuedPrompts)
+            }
+            if let pending = activePendingQuestion {
+                remotePendingQuestionBar(pending)
             }
             if client.record.grant.permissions.contains(.prompt) {
                 if !attachments.isEmpty || loadingMedia {
@@ -3349,6 +3483,7 @@ private struct MessageSearchView: View {
 private struct PendingView: View {
     @Bindable var client: HostClient
     @Bindable var session: RemoteSession
+    var onOpenQuestion: ((QuestionPromptRequest) -> Void)? = nil
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             if let executionID = session.pending["execution"]?["executionID"]?.string,
@@ -3372,8 +3507,10 @@ private struct PendingView: View {
                     }.padding().background(.thinMaterial, in: RoundedRectangle(cornerRadius: 12))
                 }
             }
-            ForEach(Array((session.pending["questions"]?.array ?? []).enumerated()), id: \.offset) { _, request in
-                if let id = request["id"]?.string { QuestionView(client: client, session: session, request: request).id(id) }
+            ForEach((session.pending["questions"]?.array ?? []).compactMap(QuestionPromptRequest.from)) { request in
+                QuestionCardPreview(request: request) {
+                    onOpenQuestion?(request)
+                }
             }
             if let data = session.pending["inputs"]?["data"]?.array, !data.isEmpty {
                 DisclosureGroup("待处理输入（\(data.count)）") {
@@ -3388,54 +3525,85 @@ private struct PendingView: View {
 }
 
 @MainActor
-private struct QuestionView: View {
-    @Bindable var client: HostClient
-    @Bindable var session: RemoteSession
-    let request: JSONValue
-    @State private var selected: [Int: Set<String>] = [:]
-    @State private var custom: [Int: String] = [:]
+private struct QuestionCardPreview: View {
+    let request: QuestionPromptRequest
+    let onOpen: () -> Void
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            ForEach(Array((request["questions"]?.array ?? []).enumerated()), id: \.offset) { index, question in
-                Text(question["question"]?.string ?? "问题").font(.headline)
-                ForEach(Array((question["options"]?.array ?? []).enumerated()), id: \.offset) { _, option in
-                    if let label = option["label"]?.string {
-                        Button {
-                            var values = selected[index] ?? []
-                            if values.contains(label) { values.remove(label) }
-                            else if question["multiSelect"]?.bool == true { values.insert(label) }
-                            else { values = [label] }
-                            selected[index] = values
-                        } label: {
-                            HStack(alignment: .top) { Image(systemName: selected[index]?.contains(label) == true ? "checkmark.circle.fill" : "circle")
-                                VStack(alignment: .leading) { Text(label); if let description = option["description"]?.string { Text(description).font(.caption).foregroundStyle(.secondary) } }
-                            }
-                        }.buttonStyle(.plain)
-                    }
-                }
-                if question["custom"]?.bool != false {
-                    TextField("自定义回答", text: Binding(get: { custom[index] ?? "" }, set: { custom[index] = $0 }))
+            HStack(spacing: 8) {
+                Image(systemName: "questionmark.circle.fill")
+                    .font(.headline)
+                    .foregroundStyle(Color.blue)
+                Text("待回答的提问")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                if request.questions.count > 1 {
+                    Text("共 \(request.questions.count) 题")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
-            if client.record.grant.permissions.contains(.questionReply), let id = request["id"]?.string {
-                HStack {
-                    Button("提交回答") {
-                        let answers = (request["questions"]?.array ?? []).enumerated().map { index, question -> JSONValue in
-                            let labels = (question["options"]?.array ?? []).compactMap { $0["label"]?.string }.filter { selected[index]?.contains($0) == true }
-                            let text = (custom[index] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                            let values = text.isEmpty ? labels : question["multiSelect"]?.bool == true ? labels + [text] : [text]
-                            return .array(values.map(JSONValue.string))
-                        }
-                        Task { _ = await session.command(.questionReply, kind: .questionReply, payload: .object(["requestID": .string(id), "answers": .array(answers)])) }
-                    }.disabled(!answered)
-                    Button("跳过", role: .cancel) { Task { _ = await session.command(.questionReply, kind: .questionReply, payload: .object(["requestID": .string(id), "reject": .bool(true)])) } }
-                }.buttonStyle(.bordered).disabled(!client.ready || client.sending(session.summary.id))
+            if let first = request.questions.first {
+                Text(first.question)
+                    .font(.subheadline)
+                    .foregroundStyle(.primary)
+                    .lineLimit(3)
             }
-        }.padding().background(.thinMaterial, in: RoundedRectangle(cornerRadius: 12))
+            Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                onOpen()
+            } label: {
+                Text("弹出回答")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 42)
+                    .background(Color.blue, in: Capsule())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(14)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(Color.blue.opacity(0.22), lineWidth: 0.75)
+        )
     }
-    private var answered: Bool {
-        let questions = request["questions"]?.array ?? []
-        return !questions.isEmpty && questions.indices.allSatisfy { !(selected[$0] ?? []).isEmpty || !(custom[$0] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+}
+
+extension QuestionPromptRequest {
+    static func from(_ value: JSONValue) -> QuestionPromptRequest? {
+        let id = (value["id"]?.string ?? value["question_id"]?.string ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty else { return nil }
+        let rawQuestions = value["questions"]?.array ?? value["input"]?["questions"]?.array ?? []
+        let items: [QuestionPromptItem] = rawQuestions.enumerated().compactMap { index, entry in
+            let question = (entry["question"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !question.isEmpty else { return nil }
+            let header = entry["header"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let multiSelect = entry["multiSelect"]?.bool ?? entry["is_multi_select"]?.bool ?? false
+            let custom = entry["custom"]?.bool != false
+            let options: [QuestionPromptOption] = (entry["options"]?.array ?? []).compactMap { opt in
+                if let str = opt.string?.trimmingCharacters(in: .whitespacesAndNewlines), !str.isEmpty {
+                    return QuestionPromptOption(label: str)
+                }
+                let label = (opt["label"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !label.isEmpty else { return nil }
+                let desc = opt["description"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines)
+                return QuestionPromptOption(label: label, description: desc?.isEmpty == true ? nil : desc)
+            }
+            return QuestionPromptItem(
+                id: "\(id)_\(index)",
+                question: question,
+                header: header?.isEmpty == true ? nil : header,
+                options: options,
+                multiSelect: multiSelect,
+                custom: custom
+            )
+        }
+        guard !items.isEmpty else { return nil }
+        return QuestionPromptRequest(id: id, questions: items)
     }
 }
 

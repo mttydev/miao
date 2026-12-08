@@ -38,6 +38,8 @@ struct LocalView: View {
     @State private var viewing: String?
     @State private var selectingMessageText: String?
     @State private var inlineSelectingID: UUID? = nil
+    @State private var activeLocalQuestion: QuestionPromptRequest?
+    @State private var dismissedLocalQuestionID: String?
     @State private var copiedMessageID: UUID?
     @State private var liveAssistantIDs = Set<UUID>()
     @State private var liveUserIDs = Set<UUID>()
@@ -150,13 +152,52 @@ struct LocalView: View {
                 .onTapGesture { viewing = nil }
             }
             .sheet(isPresented: Binding(
-            get: { selectingMessageText != nil },
-            set: { if !$0 { selectingMessageText = nil } }
-        )) {
-            if let text = selectingMessageText {
-                SelectableTextSheet(text: text)
+                get: { selectingMessageText != nil },
+                set: { if !$0 { selectingMessageText = nil } }
+            )) {
+                if let text = selectingMessageText {
+                    SelectableTextSheet(text: text)
+                }
             }
-        }
+            .sheet(item: $activeLocalQuestion, onDismiss: {
+                if let pending = agent.pendingQuestion {
+                    dismissedLocalQuestionID = pending.id
+                }
+            }) { request in
+                QuestionPromptSheet(
+                    request: request,
+                    sourceLabel: "来自本机 miao",
+                    sourceIcon: "iphone",
+                    onSubmit: { answers in
+                        agent.resolveQuestion(answers: answers, rejected: false)
+                        dismissedLocalQuestionID = nil
+                        activeLocalQuestion = nil
+                    },
+                    onSkip: {
+                        agent.resolveQuestion(answers: [], rejected: true)
+                        dismissedLocalQuestionID = nil
+                        activeLocalQuestion = nil
+                    }
+                )
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+                .presentationCornerRadius(28)
+            }
+            .onChange(of: agent.pendingQuestion?.id) { _, _ in
+                if let pending = agent.pendingQuestion {
+                    if dismissedLocalQuestionID != pending.id {
+                        activeLocalQuestion = pending
+                    }
+                } else {
+                    activeLocalQuestion = nil
+                    dismissedLocalQuestionID = nil
+                }
+            }
+            .onAppear {
+                if let pending = agent.pendingQuestion, dismissedLocalQuestionID != pending.id {
+                    activeLocalQuestion = pending
+                }
+            }
         .sheet(isPresented: $appearance) {
                 NavigationStack {
                     Form {
@@ -286,6 +327,9 @@ struct LocalView: View {
                 transcript
             }
             if let approval = agent.approval { approvalCard(approval) }
+            if let pending = agent.pendingQuestion {
+                pendingQuestionBar(pending)
+            }
             composer
         }
         .navigationTitle(agent.currentTitle)
@@ -931,6 +975,40 @@ struct LocalView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(.thinMaterial)
         .accessibilityIdentifier("localApproval")
+    }
+
+    private func pendingQuestionBar(_ request: QuestionPromptRequest) -> some View {
+        Button {
+            tap()
+            activeLocalQuestion = request
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "questionmark.circle.fill")
+                    .font(.subheadline)
+                    .foregroundStyle(Color.blue)
+                Text(request.questions.first?.question ?? "miao 有待回答的提问")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text("打开提问")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color.blue, in: Capsule())
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(Color.blue.opacity(0.10), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(Color.blue.opacity(0.22), lineWidth: 0.75)
+            )
+            .padding(.horizontal, 12)
+            .padding(.top, 4)
+        }
+        .buttonStyle(.plain)
     }
 
     private func tap() {
