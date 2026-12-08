@@ -37,6 +37,7 @@ struct LocalView: View {
     @State private var newGroupDraft = ""
     @State private var viewing: String?
     @State private var selectingMessageText: String?
+    @State private var inlineSelectingID: UUID? = nil
     @State private var copiedMessageID: UUID?
     @State private var liveAssistantIDs = Set<UUID>()
     @State private var liveUserIDs = Set<UUID>()
@@ -604,26 +605,51 @@ struct LocalView: View {
                         }
                     }
                     if !message.text.isEmpty {
-                        Text(message.text)
-                            .padding(.leading, 12)
-                            .padding(.trailing, 18)
-                            .padding(.vertical, 10)
-                            .foregroundStyle(.white)
-                            .background(Color.blue, in: ChatBubbleShape(isFromCurrentUser: true))
-                            .contextMenu {
-                                Button { UIPasteboard.general.string = message.text } label: {
-                                    Label("复制", systemImage: "doc.on.doc")
-                                }
-                                Button { selectingMessageText = message.text } label: {
-                                    Label("选择文本", systemImage: "text.cursor")
-                                }
-                                Button {
-                                    if let text = agent.rewind(before: message.id) {
-                                        draft = text
-                                        focused = true
+                        Group {
+                            if inlineSelectingID == message.id {
+                                InlineSelectableTextView(
+                                    text: message.text,
+                                    textColor: .white,
+                                    tintColor: .white
+                                )
+                            } else {
+                                Text(message.text)
+                                    .foregroundStyle(.white)
+                                    .contentShape(Rectangle())
+                                    .onTapGesture(count: 2) {
+                                        inlineSelectingID = message.id
                                     }
-                                } label: { Label("编辑后重发", systemImage: "pencil") }
                             }
+                        }
+                        .padding(.leading, 12)
+                        .padding(.trailing, 18)
+                        .padding(.vertical, 10)
+                        .background(Color.blue, in: ChatBubbleShape(isFromCurrentUser: true))
+                        .contextMenu {
+                            Button { UIPasteboard.general.string = message.text } label: {
+                                Label("复制", systemImage: "doc.on.doc")
+                            }
+                            Button { selectingMessageText = message.text } label: {
+                                Label("选择文本", systemImage: "text.cursor")
+                            }
+                            Button {
+                                if let text = agent.rewind(before: message.id) {
+                                    draft = text
+                                    focused = true
+                                }
+                            } label: { Label("编辑后重发", systemImage: "pencil") }
+                        }
+                        if inlineSelectingID == message.id {
+                            Button {
+                                inlineSelectingID = nil
+                            } label: {
+                                Label("完成选择", systemImage: "checkmark.circle.fill")
+                            }
+                            .font(.caption)
+                            .foregroundStyle(.blue)
+                            .buttonStyle(.plain)
+                            .padding(.trailing, 10)
+                        }
                     }
                 }
             }
@@ -634,21 +660,37 @@ struct LocalView: View {
         case .assistant:
             VStack(alignment: .leading, spacing: 6) {
                 HStack(alignment: .top, spacing: 0) {
-                    StreamingMarkdown(
-                        revealKey: "local:\(message.id.uuidString)",
-                        text: message.text,
-                        animate: liveAssistantIDs.contains(message.id),
-                        onTick: onRevealTick,
-                        onComplete: {
-                            if !agent.busy {
-                                liveAssistantIDs.remove(message.id)
+                    Group {
+                        if inlineSelectingID == message.id {
+                            InlineSelectableTextView(text: message.text)
+                        } else {
+                            StreamingMarkdown(
+                                revealKey: "local:\(message.id.uuidString)",
+                                text: message.text,
+                                animate: liveAssistantIDs.contains(message.id),
+                                onTick: onRevealTick,
+                                onComplete: {
+                                    if !agent.busy {
+                                        liveAssistantIDs.remove(message.id)
+                                    }
+                                }
+                            )
+                            .contentShape(Rectangle())
+                            .onTapGesture(count: 2) {
+                                if !message.text.isEmpty && !liveAssistantIDs.contains(message.id) {
+                                    inlineSelectingID = message.id
+                                }
                             }
                         }
+                    }
+                    .padding(.leading, 18)
+                    .padding(.trailing, 12)
+                    .padding(.vertical, 12)
+                    .background(Color.secondary.opacity(0.10), in: ChatBubbleShape(isFromCurrentUser: false))
+                    .overlay(
+                        ChatBubbleShape(isFromCurrentUser: false)
+                            .stroke(inlineSelectingID == message.id ? Color.blue.opacity(0.4) : Color.clear, lineWidth: 1)
                     )
-                        .padding(.leading, 18)
-                        .padding(.trailing, 12)
-                        .padding(.vertical, 12)
-                        .background(Color.secondary.opacity(0.10), in: ChatBubbleShape(isFromCurrentUser: false))
                     Spacer(minLength: 40)
                 }
                 if !message.text.isEmpty && !liveAssistantIDs.contains(message.id) {
@@ -666,10 +708,19 @@ struct LocalView: View {
                                 systemImage: copiedMessageID == message.id ? "checkmark" : "doc.on.doc"
                             )
                         }
-                        Button {
-                            selectingMessageText = message.text
-                        } label: {
-                            Label("选择文本", systemImage: "text.cursor")
+                        if inlineSelectingID == message.id {
+                            Button {
+                                inlineSelectingID = nil
+                            } label: {
+                                Label("完成选择", systemImage: "checkmark.circle.fill")
+                                    .foregroundStyle(.blue)
+                            }
+                        } else {
+                            Button {
+                                selectingMessageText = message.text
+                            } label: {
+                                Label("选择文本", systemImage: "text.cursor")
+                            }
                         }
                     }
                     .font(.caption)
@@ -1291,17 +1342,15 @@ private struct LocalConfigView: View {
     }
 
     private var doneButton: some View {
-        let bg: Color = colorScheme == .dark ? .white : .primary
-        let fg: Color = colorScheme == .dark ? .black : Color(uiColor: .systemBackground)
-        return Button {
+        Button {
             dismiss()
         } label: {
             Text("完成")
                 .font(.body.weight(.semibold))
-                .foregroundStyle(fg)
+                .foregroundStyle(.white)
                 .frame(maxWidth: .infinity)
                 .frame(height: 52)
-                .background(bg, in: Capsule())
+                .background(Color.blue, in: Capsule())
         }
         .buttonStyle(.plain)
     }

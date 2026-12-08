@@ -2488,6 +2488,7 @@ private struct MessageView: View, Equatable {
     var onRevealComplete: (() -> Void)? = nil
     @State private var copied = false
     @State private var selectingText = false
+    @State private var inlineSelecting = false
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.sessionID == rhs.sessionID && lhs.message == rhs.message && lhs.animateStreaming == rhs.animateStreaming
@@ -2496,14 +2497,33 @@ private struct MessageView: View, Equatable {
     var body: some View {
         Group {
             if message["type"]?.string == "user" {
-                HStack(alignment: .bottom) {
-                    Spacer(minLength: 56)
-                    userContent
-                        .padding(.leading, 12)
-                        .padding(.trailing, 18)
-                        .padding(.vertical, 12)
-                        .foregroundStyle(.white)
-                        .background(Color.blue, in: ChatBubbleShape(isFromCurrentUser: true))
+                VStack(alignment: .trailing, spacing: 6) {
+                    HStack(alignment: .bottom) {
+                        Spacer(minLength: 56)
+                        userContent
+                            .padding(.leading, 12)
+                            .padding(.trailing, 18)
+                            .padding(.vertical, 12)
+                            .foregroundStyle(.white)
+                            .background(Color.blue, in: ChatBubbleShape(isFromCurrentUser: true))
+                            .contentShape(Rectangle())
+                            .onTapGesture(count: 2) {
+                                if !inlineSelecting && !userText.isEmpty {
+                                    inlineSelecting = true
+                                }
+                            }
+                    }
+                    if inlineSelecting {
+                        Button {
+                            inlineSelecting = false
+                        } label: {
+                            Label("完成选择", systemImage: "checkmark.circle.fill")
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.blue)
+                        .buttonStyle(.plain)
+                        .padding(.trailing, 10)
+                    }
                 }
             } else if isLiveOnly {
                 if let label = liveActivity {
@@ -2525,11 +2545,27 @@ private struct MessageView: View, Equatable {
             } else {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(alignment: .top, spacing: 0) {
-                        content
-                            .padding(.leading, 18)
-                            .padding(.trailing, 12)
-                            .padding(.vertical, 12)
-                            .background(Color.secondary.opacity(0.10), in: ChatBubbleShape(isFromCurrentUser: false))
+                        Group {
+                            if inlineSelecting {
+                                InlineSelectableTextView(text: plainText)
+                            } else {
+                                content
+                                    .contentShape(Rectangle())
+                                    .onTapGesture(count: 2) {
+                                        if !isRunning && !plainText.isEmpty {
+                                            inlineSelecting = true
+                                        }
+                                    }
+                            }
+                        }
+                        .padding(.leading, 18)
+                        .padding(.trailing, 12)
+                        .padding(.vertical, 12)
+                        .background(Color.secondary.opacity(0.10), in: ChatBubbleShape(isFromCurrentUser: false))
+                        .overlay(
+                            ChatBubbleShape(isFromCurrentUser: false)
+                                .stroke(inlineSelecting ? Color.blue.opacity(0.4) : Color.clear, lineWidth: 1)
+                        )
                         Spacer(minLength: 40)
                     }
                     if !isRunning && !plainText.isEmpty {
@@ -2544,10 +2580,19 @@ private struct MessageView: View, Equatable {
                             } label: {
                                 Label(copied ? "已复制" : "复制", systemImage: copied ? "checkmark" : "doc.on.doc")
                             }
-                            Button {
-                                selectingText = true
-                            } label: {
-                                Label("选择文本", systemImage: "text.cursor")
+                            if inlineSelecting {
+                                Button {
+                                    inlineSelecting = false
+                                } label: {
+                                    Label("完成选择", systemImage: "checkmark.circle.fill")
+                                        .foregroundStyle(.blue)
+                                }
+                            } else {
+                                Button {
+                                    selectingText = true
+                                } label: {
+                                    Label("选择文本", systemImage: "text.cursor")
+                                }
                             }
                         }
                         .font(.caption)
@@ -2690,9 +2735,17 @@ private struct MessageView: View, Equatable {
                 AttachmentStrip(attachments: attachments)
             }
             if !userText.isEmpty {
-                Text(userText)
-                    .foregroundStyle(.white)
-                    .textSelection(.enabled)
+                if inlineSelecting {
+                    InlineSelectableTextView(
+                        text: userText,
+                        textColor: .white,
+                        tintColor: .white
+                    )
+                } else {
+                    Text(userText)
+                        .foregroundStyle(.white)
+                        .textSelection(.enabled)
+                }
             }
         }
     }
@@ -3822,24 +3875,22 @@ private struct SessionSelectionView: View {
     }
 
     private var doneButton: some View {
-        let bg: Color = colorScheme == .dark ? .white : .primary
-        let fg: Color = colorScheme == .dark ? .black : Color(uiColor: .systemBackground)
-        return Button {
+        Button {
             saveAndDismiss()
         } label: {
             Group {
                 if busy {
                     ProgressView()
-                        .tint(fg)
+                        .tint(.white)
                 } else {
                     Text("完成")
                         .font(.body.weight(.semibold))
-                        .foregroundStyle(fg)
+                        .foregroundStyle(.white)
                 }
             }
             .frame(maxWidth: .infinity)
             .frame(height: 52)
-            .background(bg, in: Capsule())
+            .background(Color.blue, in: Capsule())
         }
         .buttonStyle(.plain)
         .disabled(busy)
