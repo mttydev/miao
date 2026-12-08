@@ -1055,4 +1055,69 @@ describe("ControlHostEngine writes", () => {
     )
     expect(urls).toEqual(["http://192.168.11.101:34733/upload/up_test_1234"])
   })
+
+  test("delegates selection.list, session.switchModel and session.switchAgent to mtty terminal bridge", async () => {
+    const switchedModels: Array<{ paneID: string; modelID: string; variant?: string }> = []
+    const switchedAgents: Array<{ paneID: string; agent: string }> = []
+    const methods = ControlHostEngine.methods(
+      {
+        request: async () => ({}),
+        command: async () => [],
+        admit: async () => ({}),
+      },
+      {
+        mtty: {
+          listPanes: async () => [{ sessionID: "mtty:pane1", paneID: "pane1", title: "[终端] shell 1" }],
+          readScreen: async () => ({ text: "", truncated: false }),
+          sendPrompt: async () => {},
+          interrupt: async () => {},
+          getSelection: async () => ({
+            agents: [{ id: "auto", label: "auto · 自动模式" }],
+            models: [
+              {
+                id: "gemini-4-neon",
+                providerID: "Gemini",
+                name: "Gemini 4 Neon",
+                variants: [{ id: "low" }, { id: "high" }],
+              },
+            ],
+            runtime: { id: "agy", name: "Antigravity (agy)", kind: "terminal", modeLabel: "执行模式" },
+            current: { agent: "auto", modelID: "gemini-4-neon", modelName: "Gemini 4 Neon", variant: "high" },
+          }),
+          switchModel: async (paneID, modelID, variant) => {
+            switchedModels.push({ paneID, modelID, variant })
+          },
+          switchAgent: async (paneID, agent) => {
+            switchedAgents.push({ paneID, agent })
+          },
+        },
+      },
+    )
+
+    const listed = (await methods["selection.list"]!(
+      request({}, { method: "selection.list", sessionID: "mtty:pane1" }),
+      context,
+    )) as {
+      runtime?: { id: string; name: string }
+      current?: { modelID?: string; variant?: string }
+      models: Array<{ id: string }>
+    }
+    expect(listed.runtime).toMatchObject({ id: "agy", name: "Antigravity (agy)" })
+    expect(listed.current).toMatchObject({ modelID: "gemini-4-neon", variant: "high" })
+    expect(listed.models.map((m) => m.id)).toEqual(["gemini-4-neon"])
+
+    await methods["session.switchModel"]!(
+      request(
+        { model: { id: "gemini-4-neon", providerID: "Gemini", variant: "low" } },
+        { method: "session.switchModel", sessionID: "mtty:pane1" },
+      ),
+      context,
+    )
+    await methods["session.switchAgent"]!(
+      request({ agent: "plan" }, { method: "session.switchAgent", sessionID: "mtty:pane1" }),
+      context,
+    )
+    expect(switchedModels).toEqual([{ paneID: "pane1", modelID: "gemini-4-neon", variant: "low" }])
+    expect(switchedAgents).toEqual([{ paneID: "pane1", agent: "plan" }])
+  })
 })

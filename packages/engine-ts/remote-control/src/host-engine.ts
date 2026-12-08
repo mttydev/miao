@@ -575,9 +575,41 @@ export function methods(engine: Engine, options: Options = {}) {
     "selection.list": (request: ControlAgent.Request, _context: ControlAgent.Context) =>
       guard(false, async () => {
         if (options.mtty && MttyBridge.isSessionID(request.sessionID)) {
-          return { agents: [], models: [] }
+          if (options.mtty.getSelection) {
+            return await options.mtty.getSelection(MttyBridge.paneIDFromSession(request.sessionID))
+          }
+          return {
+            agents: [],
+            models: [],
+            runtime: { id: "terminal", name: "终端 Shell", kind: "terminal" },
+          }
         }
-        const entries = parseModelCatalog(await engine.command("model_catalog").catch(() => []))
+        const [entries, snapshot] = await Promise.all([
+          engine.command("model_catalog").catch(() => []).then(parseModelCatalog),
+          request.sessionID
+            ? engine.request("snapshot", { session_id: request.sessionID, metadata_only: true }).catch(() => undefined)
+            : Promise.resolve(undefined),
+        ])
+        const snap = record(snapshot)
+        const activeMode = text(snap?.mode)?.trim()
+        const binding = record(snap?.model_binding) ?? record(snap?.model)
+        const activeModelRaw =
+          text(binding?.route_id)?.trim() ??
+          text(binding?.model)?.trim() ??
+          text(snap?.model)?.trim()
+        const activeVariant = text(binding?.variant)?.trim()
+        const matched = activeModelRaw
+          ? entries.find((entry) => entry.id === activeModelRaw || entry.model === activeModelRaw || entry.routeID === activeModelRaw)
+          : undefined
+        const current =
+          activeMode || matched || activeModelRaw
+            ? {
+                ...(activeMode ? { agent: activeMode } : {}),
+                ...(matched ? { modelID: matched.id, modelName: matched.name, providerID: matched.providerID } : {}),
+                ...(!matched && activeModelRaw ? { modelName: activeModelRaw } : {}),
+                ...(activeVariant ? { variant: activeVariant } : {}),
+              }
+            : undefined
         return {
           agents: [{ id: "build" }, { id: "plan" }],
           models: entries.slice(0, 4096).map(({ id, providerID, name, variants }) => ({
@@ -586,6 +618,15 @@ export function methods(engine: Engine, options: Options = {}) {
             name,
             variants,
           })),
+          runtime: {
+            id: "miao",
+            name: "miao",
+            kind: "miao",
+            modeLabel: "Agent",
+            modeDescription:
+              "build（执行模式，默认）：可读写文件、执行命令并提交改动。\nplan（规划模式，只读）：仅分析代码并制定方案，不会修改文件或执行命令。",
+          },
+          ...(current ? { current } : {}),
         }
       }),
     "operation.get": (request: ControlAgent.Request, _context: ControlAgent.Context) =>
@@ -1074,12 +1115,22 @@ export function methods(engine: Engine, options: Options = {}) {
       }),
     "session.switchAgent": (request: ControlAgent.Request, _context: ControlAgent.Context) =>
       guard(true, async () => {
-        if (options.mtty && MttyBridge.isSessionID(request.sessionID)) {
-          throw new ControlAgent.RequestError("invalid_request")
-        }
         const payload = record(request.payload) ?? {}
         const agent = text(payload.agent)?.trim()
         if (!agent) throw new ControlAgent.RequestError("invalid_request")
+        if (options.mtty && MttyBridge.isSessionID(request.sessionID)) {
+          if (!options.mtty.switchAgent) {
+            throw new ControlAgent.RequestError("invalid_request")
+          }
+          try {
+            await options.mtty.switchAgent(MttyBridge.paneIDFromSession(request.sessionID), agent)
+            return { status: "completed" }
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : ""
+            if (msg === "terminal_busy") throw new ControlAgent.RequestError("conflict")
+            throw new ControlAgent.RequestError("invalid_request")
+          }
+        }
         if (agent === "build" || agent === "plan") {
           await engine.request("mode", { session_id: request.sessionID, mode: agent })
         } else {
@@ -1089,15 +1140,25 @@ export function methods(engine: Engine, options: Options = {}) {
       }),
     "session.switchModel": (request: ControlAgent.Request, _context: ControlAgent.Context) =>
       guard(true, async () => {
-        if (options.mtty && MttyBridge.isSessionID(request.sessionID)) {
-          throw new ControlAgent.RequestError("invalid_request")
-        }
         const payload = record(request.payload) ?? {}
         const modelPayload = record(payload.model)
         const id = text(modelPayload?.id)?.trim()
         const providerID = text(modelPayload?.providerID)?.trim()
         const variant = text(modelPayload?.variant)?.trim()
         if (!id) throw new ControlAgent.RequestError("invalid_request")
+        if (options.mtty && MttyBridge.isSessionID(request.sessionID)) {
+          if (!options.mtty.switchModel) {
+            throw new ControlAgent.RequestError("invalid_request")
+          }
+          try {
+            await options.mtty.switchModel(MttyBridge.paneIDFromSession(request.sessionID), id, variant)
+            return { status: "completed" }
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : ""
+            if (msg === "terminal_busy") throw new ControlAgent.RequestError("conflict")
+            throw new ControlAgent.RequestError("invalid_request")
+          }
+        }
         const entries = parseModelCatalog(await engine.command("model_catalog"))
         const matched =
           entries.find((entry) => entry.id === id && (!providerID || entry.providerID === providerID)) ??

@@ -5,6 +5,18 @@ import { open, readdir, readFile, stat } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import {
+  type AgyModelCatalogEntry,
+  buildTerminalSelection,
+  detectTerminalRuntime,
+  fallbackAgyCatalog,
+  parseAgyModelsOutput,
+  parseTerminalStatusLine,
+  readAgySettingsDefaults,
+  readCodexConfigDefaults,
+  resolveAgySwitchCommand,
+  type SessionSelectionPayload,
+} from "./terminal-selection"
+import {
   detectAgentFromPane,
   extractCommandOverlay,
   hasModalDismissHint,
@@ -76,6 +88,9 @@ export type Client = {
   readonly sendPrompt: (paneID: string, text: string) => Promise<void>
   readonly sendImmediate?: (paneID: string, text: string) => Promise<void>
   readonly runCommand?: (paneID: string, command: string) => Promise<CommandOutput>
+  readonly getSelection?: (paneID: string) => Promise<SessionSelectionPayload>
+  readonly switchModel?: (paneID: string, modelID: string, variant?: string) => Promise<void>
+  readonly switchAgent?: (paneID: string, agent: string) => Promise<void>
   readonly createPane?: (cwd?: string) => Promise<Pane | undefined>
   readonly listDirectories?: () => Promise<DirectoryEntry[]>
   readonly listSnippets?: () => Promise<SnippetEntry[]>
@@ -443,6 +458,7 @@ export function make(options: { cli?: string; scrollbackDir?: string; agyRoot?: 
   const scrollback = options.scrollbackDir ?? defaultScrollbackDir()
   const agyRoot = options.agyRoot ?? defaultAgyRoot()
   let paneCache: { at: number; panes: Pane[] } | undefined
+  let agyCatalogCache: { at: number; entries: readonly AgyModelCatalogEntry[] } | undefined
   const transcriptCache = new Map<
     string,
     { size: number; mtimeMs: number; parsed: ReturnType<typeof parseAgyTranscript> }
@@ -814,6 +830,131 @@ export function make(options: { cli?: string; scrollbackDir?: string; agyRoot?: 
         agent,
       }
     },
+    getSelection: async (paneID: string): Promise<SessionSelectionPayload> => {
+      const panes = await listPanes().catch(() => paneCache?.panes ?? [])
+      const pane = panes.find((entry) => entry.paneID === paneID)
+      const rawScreen = await readRawScreen(paneID)
+      const plainScreen = stripAnsi(rawScreen)
+      const rawTitle = pane?.rawTitle ?? pane?.title ?? ""
+      const hasAgyTranscript = pane ? Boolean(await resolveTranscript(pane).catch(() => undefined)) : false
+      const runtime = detectTerminalRuntime({ title: rawTitle, plainScreen, hasAgyTranscript })
+      const status = parseTerminalStatusLine(plainScreen)
+      if (runtime.id === "agy") {
+        const now = Date.now()
+        let catalog = agyCatalogCache && now - agyCatalogCache.at < 60_000 ? agyCatalogCache.entries : undefined
+        if (!catalog) {
+          const agyBin = resolveAgyCli()
+          const rawModels = agyBin ? await runCli(agyBin, ["models"], 4500) : undefined
+          const parsed = rawModels ? parseAgyModelsOutput(rawModels) : []
+          catalog = parsed.length > 0 ? parsed : fallbackAgyCatalog()
+          agyCatalogCache = { at: now, entries: catalog }
+        }
+        const defaults = await readAgySettingsDefaults(agyRoot)
+        return buildTerminalSelection({
+          runtime,
+          status,
+          agyCatalog: catalog,
+          settingsModel: defaults.model,
+          settingsMode: defaults.mode,
+        })
+      }
+      if (runtime.id === "codex") {
+        const defaults = await readCodexConfigDefaults()
+        return buildTerminalSelection({
+          runtime,
+          status: {
+            ...status,
+            ...(status.variant ? {} : defaults.variant ? { variant: defaults.variant } : {}),
+          },
+          settingsModel: defaults.model,
+        })
+      }
+      return buildTerminalSelection({ runtime, status })
+    },
+    switchModel: async (paneID: string, modelID: string, variant?: string): Promise<void> => {
+      if (!cli) throw new Error("mtty-cli unavailable")
+      const panes = await listPanes().catch(() => paneCache?.panes ?? [])
+      const pane = panes.find((entry) => entry.paneID === paneID)
+      const rawScreen = await readRawScreen(paneID)
+      const plainScreen = stripAnsi(rawScreen)
+      const tailLines = plainScreen
+        .split("\n")
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .slice(-12)
+      if (tailLines.length > 0 && !isTerminalIdle(plainScreen) && tailLines.some((line) => TUI_RUNNING_MARKER.test(line))) {
+        throw new Error("terminal_busy")
+      }
+      const rawTitle = pane?.rawTitle ?? pane?.title ?? ""
+      const hasAgyTranscript = pane ? Boolean(await resolveTranscript(pane).catch(() => undefined)) : false
+      const runtime = detectTerminalRuntime({ title: rawTitle, plainScreen, hasAgyTranscript })
+      if (runtime.id === "terminal") {
+        throw new Error("unsupported_runtime")
+      }
+      let command: string | undefined
+      if (runtime.id === "agy") {
+        const catalog = agyCatalogCache?.entries ?? fallbackAgyCatalog()
+        command = resolveAgySwitchCommand(catalog, modelID, variant)?.command
+      } else {
+        const cleaned = modelID.replace(/[\r\n\x00-\x1f]/g, "").trim()
+        if (cleaned) command = `/model ${cleaned}`
+      }
+      if (!command) throw new Error("invalid_model")
+      const sent = await runCli(cli, ["pane", "send", "--pane", paneID, "--data", command], 3000)
+      if (sent === undefined) throw new Error("mtty-cli pane send failed")
+      await new Promise((resolve) => setTimeout(resolve, 90))
+      const submitted = await runCli(cli, ["pane", "send", "--pane", paneID, "--data", "\r"], 3000)
+      if (submitted === undefined) throw new Error("mtty-cli pane submit failed")
+      await new Promise((resolve) => setTimeout(resolve, 320))
+      const afterPlain = stripAnsi(await readRawScreen(paneID))
+      const afterBottom = afterPlain
+        .split("\n")
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .slice(-8)
+      if (afterBottom.some((line) => line.toLowerCase().endsWith(command.toLowerCase()))) {
+        await runCli(cli, ["pane", "send", "--pane", paneID, "--data", "\r"], 3000).catch(() => {})
+        await new Promise((resolve) => setTimeout(resolve, 260))
+      }
+      const settledPlain = stripAnsi(await readRawScreen(paneID))
+      if (hasModalDismissHint(settledPlain)) {
+        await runCli(cli, ["pane", "send", "--pane", paneID, "--data", "\x1b"], 2000).catch(() => {})
+      }
+    },
+    switchAgent: async (paneID: string, agent: string): Promise<void> => {
+      if (!cli) throw new Error("mtty-cli unavailable")
+      const targetMode = agent.trim().toLowerCase()
+      if (!["default", "auto", "accept-edits", "plan"].includes(targetMode)) {
+        throw new Error("invalid_agent")
+      }
+      const panes = await listPanes().catch(() => paneCache?.panes ?? [])
+      const pane = panes.find((entry) => entry.paneID === paneID)
+      const rawScreen = await readRawScreen(paneID)
+      const plainScreen = stripAnsi(rawScreen)
+      const tailLines = plainScreen
+        .split("\n")
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .slice(-12)
+      if (tailLines.length > 0 && !isTerminalIdle(plainScreen) && tailLines.some((line) => TUI_RUNNING_MARKER.test(line))) {
+        throw new Error("terminal_busy")
+      }
+      const rawTitle = pane?.rawTitle ?? pane?.title ?? ""
+      const hasAgyTranscript = pane ? Boolean(await resolveTranscript(pane).catch(() => undefined)) : false
+      const runtime = detectTerminalRuntime({ title: rawTitle, plainScreen, hasAgyTranscript })
+      if (runtime.id !== "agy") {
+        throw new Error("unsupported_runtime")
+      }
+      const readMode = (screen: string) => parseTerminalStatusLine(screen).mode ?? "default"
+      if (readMode(plainScreen) === targetMode) return
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        const sent = await runCli(cli, ["pane", "send", "--pane", paneID, "--data", "\x1b[Z"], 2500)
+        if (sent === undefined) throw new Error("mtty-cli pane send failed")
+        await new Promise((resolve) => setTimeout(resolve, 240))
+        const updatedPlain = stripAnsi(await readRawScreen(paneID))
+        if (readMode(updatedPlain) === targetMode) return
+      }
+    },
     interrupt: async (paneID: string) => {
       if (!cli) throw new Error("mtty-cli unavailable")
       const rawScreen = await readRawScreen(paneID)
@@ -918,6 +1059,22 @@ function defaultAgyRoot(): string | undefined {
   if (explicit && existsSync(explicit)) return explicit
   const candidate = path.join(os.homedir(), ".gemini", "antigravity-cli")
   return existsSync(candidate) ? candidate : undefined
+}
+
+function resolveAgyCli(): string | undefined {
+  const fromPath = Bun.which("agy")
+  if (fromPath) return fromPath
+  const candidates =
+    process.platform === "win32"
+      ? [
+          path.join(os.homedir(), ".local", "bin", "agy.exe"),
+          path.join(os.homedir(), ".gemini", "antigravity-cli", "bin", "agy.exe"),
+        ]
+      : [
+          path.join(os.homedir(), ".local", "bin", "agy"),
+          path.join(os.homedir(), ".gemini", "antigravity-cli", "bin", "agy"),
+        ]
+  return candidates.find((candidate) => existsSync(candidate))
 }
 
 function resolveCli(): string | undefined {
