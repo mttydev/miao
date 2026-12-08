@@ -162,7 +162,9 @@ struct RemoteView: View {
             if !invitation.isEmpty, model.accountSignedIn { pairing = true }
         }) { HubAccountView(model: model) }
         .sheet(isPresented: $pairing, onDismiss: { invitation = "" }) { PairingView(model: model, initialURI: $invitation) }
-        .sheet(isPresented: $settingsPresented) { MiaoSettingsView() }
+        .fullScreenCover(isPresented: $settingsPresented) {
+            MiaoSettingsView(showsArchived: true, remote: model)
+        }
         .sheet(isPresented: $creating) {
             if let hostID, let client = model.clients[hostID] {
                 CreateSessionView(client: client) { created in
@@ -3737,54 +3739,389 @@ private struct QueuedPromptsView: View {
     }
 }
 
-/// The drawer's settings: the interface language, the appearance, and whether
-/// archived sessions stay hidden. The choices live at the root, so both tabs
-/// follow the same language and scheme.
+/// Dedicated full-screen Settings interface consolidating account/remote control,
+/// display & appearance, chat behavior, storage maintenance, and the user guide.
+@MainActor
 struct MiaoSettingsView: View {
-    /// The archived-session filter is a remote idea; the local drawer omits it.
     var showsArchived = true
+    var agent: LocalAgent? = nil
+    var remote: AppModel? = nil
+    var onOpenProviders: (() -> Void)? = nil
+    var onOpenGuide: (() -> Void)? = nil
+    var onSyncRemote: (() -> Void)? = nil
+
     @Environment(\.dismiss) private var dismiss
     @AppStorage("miao.language") private var language = ""
     @AppStorage("miao.appearance") private var appearance = ""
     @AppStorage("miao.showArchived") private var showArchived = false
+    @AppStorage("localAccent") private var accent = 0
+    @AppStorage("miao.fontScale") private var fontScale = 0
+    @AppStorage("miao.keepAwake") private var keepAwake = false
+    @AppStorage("miao.hapticsEnabled") private var hapticsEnabled = true
+    @AppStorage("miao.remoteEnabled") private var remoteEnabled = false
+    @AppStorage("miao.sidebar.collapsedGroups") private var collapsedGroupsRaw = ""
+    @AppStorage("miao.sidebar.collapsedHosts") private var collapsedHostsRaw = ""
+    @AppStorage("miao.sidebar.collapsedClosedHosts") private var collapsedClosedHostsRaw = ""
+
+    @State private var confirmSignOut = false
+    @State private var guideSheetPresented = false
+    @State private var cacheNotice: String?
+    @State private var expandNotice = false
+
+    private var appVersionText: String {
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
+        return build.isEmpty ? "v\(short)" : "v\(short) (\(build))"
+    }
 
     var body: some View {
         NavigationStack {
-            Form {
-                Section {
-                    Picker("语言", selection: $language) {
-                        Text("跟随系统").tag("")
-                        Text("简体中文").tag("zh-Hans")
-                        Text("English").tag("en")
-                    }
-                    .pickerStyle(.segmented)
-                } footer: {
-                    Text("只改变这台手机上的界面，不改动电脑上的会话。")
+            List {
+                if let remote {
+                    remoteSection(remote)
                 }
-                Section {
-                    Picker("外观", selection: $appearance) {
-                        Text("跟随系统").tag("")
-                        Text("浅色").tag("light")
-                        Text("深色").tag("dark")
-                    }
-                    .pickerStyle(.segmented)
-                }
-                if showsArchived {
-                    Section {
-                        Toggle("显示已归档", isOn: $showArchived)
-                            .accessibilityIdentifier("showArchived")
-                    }
-                }
+                appearanceSection
+                interactionSection
+                storageSection
+                helpAndAboutSection
             }
+            .listStyle(.insetGrouped)
             .navigationTitle("设置")
-            .navigationBarTitleDisplayMode(.inline)
+            .navigationBarTitleDisplayMode(.large)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { dismiss() }
+                        .fontWeight(.semibold)
+                }
+            }
+            .sheet(isPresented: $guideSheetPresented) {
+                UserGuideView()
+            }
+            .alert("退出 GitHub 账号？", isPresented: $confirmSignOut) {
+                Button("退出登录", role: .destructive) {
+                    remoteEnabled = false
+                    if let remote {
+                        Task { await remote.signOut() }
+                    }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("退出后将断开所有远程电脑连接，之后可以随时重新登录。")
+            }
+        }
+    }
+
+    private func remoteSection(_ remote: AppModel) -> some View {
+        let onlineCount = remote.clients.values.filter { $0.ready }.count
+        let toggleBinding = Binding<Bool>(
+            get: { remoteEnabled && remote.accountSignedIn },
+            set: { enabled in
+                if enabled {
+                    remoteEnabled = true
+                    if !remote.accountSignedIn {
+                        Task {
+                            await remote.signInWithOAuth(provider: "github")
+                            if !remote.accountSignedIn { remoteEnabled = false }
+                        }
+                    } else {
+                        onSyncRemote?()
+                    }
+                } else {
+                    remoteEnabled = false
+                }
+            }
+        )
+        return Section {
+            Toggle(isOn: toggleBinding) {
+                settingsRowLabel("远程控制", icon: "desktopcomputer", color: .blue)
+            }
+            .disabled(remote.accountBusy)
+
+            LabeledContent {
+                if remote.accountBusy {
+                    ProgressView().controlSize(.small)
+                } else if remote.accountSignedIn {
+                    Text("已通过 GitHub 登录")
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("未登录")
+                        .foregroundStyle(.secondary)
+                }
+            } label: {
+                settingsRowLabel("登录状态", icon: "person.crop.circle", color: .indigo)
+            }
+
+            if remote.accountSignedIn {
+                LabeledContent {
+                    Text("\(onlineCount) / \(remote.hosts.count) 台在线")
+                        .foregroundStyle(onlineCount > 0 ? Color.green : Color.secondary)
+                } label: {
+                    settingsRowLabel("已连接电脑", icon: "network", color: .green)
+                }
+
+                LabeledContent {
+                    Text(remote.accountURL.isEmpty ? "https://hub.mtty.dev" : remote.accountURL)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                } label: {
+                    settingsRowLabel("中继地址", icon: "server.rack", color: .gray)
+                }
+
+                if let onSyncRemote {
+                    Button {
+                        onSyncRemote()
+                    } label: {
+                        settingsRowLabel("刷新电脑列表", icon: "arrow.clockwise", color: .teal)
+                    }
+                }
+
+                Button(role: .destructive) {
+                    confirmSignOut = true
+                } label: {
+                    Label("退出 GitHub 账号", systemImage: "rectangle.portrait.and.arrow.right")
+                }
+            } else {
+                Button {
+                    remoteEnabled = true
+                    Task {
+                        await remote.signInWithOAuth(provider: "github")
+                        if !remote.accountSignedIn { remoteEnabled = false }
+                    }
+                } label: {
+                    settingsRowLabel("使用 GitHub 登录", icon: "person.badge.key", color: .blue)
+                }
+                .disabled(remote.accountBusy)
+            }
+        } header: {
+            Text("远程控制与账号")
+        } footer: {
+            Text("与电脑端 mtty 登录同一 GitHub 账号即可自动发现电脑，消息全程端到端加密。")
+        }
+    }
+
+    private var appearanceSection: some View {
+        Section {
+            VStack(alignment: .leading, spacing: 8) {
+                settingsRowLabel("界面语言", icon: "globe", color: .blue)
+                Picker("语言", selection: $language) {
+                    Text("跟随系统").tag("")
+                    Text("简体中文").tag("zh-Hans")
+                    Text("English").tag("en")
+                }
+                .pickerStyle(.segmented)
+            }
+            .padding(.vertical, 2)
+
+            VStack(alignment: .leading, spacing: 8) {
+                settingsRowLabel("外观模式", icon: "circle.lefthalf.filled", color: .purple)
+                Picker("外观", selection: $appearance) {
+                    Text("跟随系统").tag("")
+                    Text("浅色").tag("light")
+                    Text("深色").tag("dark")
+                }
+                .pickerStyle(.segmented)
+            }
+            .padding(.vertical, 2)
+
+            VStack(alignment: .leading, spacing: 8) {
+                settingsRowLabel("主题色", icon: "paintbrush.fill", color: .pink)
+                Picker("主题色", selection: $accent) {
+                    Text("默认").tag(0)
+                    Text("绿").tag(1)
+                    Text("橙").tag(2)
+                    Text("紫").tag(3)
+                }
+                .pickerStyle(.segmented)
+            }
+            .padding(.vertical, 2)
+
+            VStack(alignment: .leading, spacing: 8) {
+                settingsRowLabel("字体大小", icon: "textformat.size", color: .orange)
+                Picker("字体大小", selection: $fontScale) {
+                    Text("小").tag(-1)
+                    Text("标准").tag(0)
+                    Text("大").tag(1)
+                    Text("特大").tag(2)
+                }
+                .pickerStyle(.segmented)
+            }
+            .padding(.vertical, 2)
+        } header: {
+            Text("显示与外观")
+        } footer: {
+            Text("仅影响这台手机上的界面显示，不改动电脑端配置与模型输出。")
+        }
+    }
+
+    private var interactionSection: some View {
+        Section {
+            Toggle(isOn: $keepAwake) {
+                settingsRowLabel("对话时防止自动锁屏", icon: "sun.max.fill", color: .yellow)
+            }
+
+            Toggle(isOn: $hapticsEnabled) {
+                settingsRowLabel("操作触感反馈", icon: "hand.tap.fill", color: .cyan)
+            }
+
+            if showsArchived {
+                Toggle(isOn: $showArchived) {
+                    settingsRowLabel("显示已归档会话", icon: "archivebox.fill", color: .brown)
+                }
+                .accessibilityIdentifier("showArchived")
+            }
+
+            if let agent {
+                Toggle(isOn: Binding(
+                    get: { agent.autoAllowTools },
+                    set: { agent.autoAllowTools = $0 }
+                )) {
+                    settingsRowLabel("自动允许本机工具", icon: "wrench.and.screwdriver.fill", color: .mint)
+                }
+                .accessibilityIdentifier("localAutoAllow")
+            }
+
+            if let onOpenProviders {
+                Button {
+                    onOpenProviders()
+                } label: {
+                    HStack {
+                        settingsRowLabel("本机模型与服务商", icon: "key.horizontal.fill", color: .blue)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .foregroundStyle(.primary)
+            }
+        } header: {
+            Text("对话与交互")
+        } footer: {
+            Text("开启「防止自动锁屏」后，盯着电脑执行长任务时手机屏幕不会自动熄灭。")
+        }
+    }
+
+    private var storageSection: some View {
+        Section {
+            Button {
+                collapsedGroupsRaw = ""
+                collapsedHostsRaw = ""
+                collapsedClosedHostsRaw = ""
+                expandNotice = true
+            } label: {
+                HStack {
+                    settingsRowLabel("展开全部侧栏分组", icon: "rectangle.expand.vertical", color: .indigo)
+                    Spacer()
+                    if expandNotice {
+                        Text("已重置")
+                            .font(.caption)
+                            .foregroundStyle(.green)
+                    }
+                }
+            }
+            .foregroundStyle(.primary)
+
+            Button {
+                cacheNotice = clearTemporaryUploadCache()
+            } label: {
+                HStack {
+                    settingsRowLabel("清理临时上传缓存", icon: "trash.fill", color: .red)
+                    Spacer()
+                    if let cacheNotice {
+                        Text(cacheNotice)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .foregroundStyle(.primary)
+        } header: {
+            Text("整理与缓存")
+        }
+    }
+
+    private var helpAndAboutSection: some View {
+        Section {
+            Button {
+                if let onOpenGuide {
+                    onOpenGuide()
+                } else {
+                    guideSheetPresented = true
+                }
+            } label: {
+                HStack {
+                    settingsRowLabel("新手使用手册", icon: "book.closed.fill", color: .blue)
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .foregroundStyle(.primary)
+
+            if let url = URL(string: "https://mtty.dev/zh/docs/getting-started/") {
+                Link(destination: url) {
+                    HStack {
+                        settingsRowLabel("在线官网文档", icon: "safari.fill", color: .teal)
+                        Spacer()
+                        Text("mtty.dev")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .foregroundStyle(.primary)
+            }
+
+            LabeledContent {
+                Text(appVersionText)
+                    .font(.footnote.monospaced())
+                    .foregroundStyle(.secondary)
+            } label: {
+                settingsRowLabel("应用版本", icon: "info.circle.fill", color: .gray)
+            }
+        } header: {
+            Text("帮助与关于")
+        }
+    }
+
+    private func settingsRowLabel(_ title: String, icon: String, color: Color) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: icon)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 26, height: 26)
+                .background(color, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            Text(title)
+        }
+    }
+
+    private func clearTemporaryUploadCache() -> String {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory
+        let urls = (try? fm.contentsOfDirectory(at: tmp, includingPropertiesForKeys: [.fileSizeKey], options: [])) ?? []
+        var removedCount = 0
+        var freedBytes: Int64 = 0
+        for url in urls {
+            let name = url.lastPathComponent
+            if name.hasPrefix("miao-") || name.hasPrefix("upload-") || name.hasSuffix(".tmp") || name.hasSuffix(".mov") || name.hasSuffix(".mp4") {
+                if let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize {
+                    freedBytes += Int64(size)
+                }
+                if (try? fm.removeItem(at: url)) != nil {
+                    removedCount += 1
                 }
             }
         }
-        .presentationDetents([.medium])
+        if removedCount == 0 {
+            return "已是干净状态"
+        }
+        let mb = Double(freedBytes) / (1024 * 1024)
+        if mb >= 0.1 {
+            return String(format: "已清理 %.1f MB", mb)
+        }
+        return "已清理 \(removedCount) 项"
     }
 }
 
