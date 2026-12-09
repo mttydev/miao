@@ -80,8 +80,12 @@ struct LocalView: View {
                                 showsSidebarToggle: true,
                                 onSidebar: { sidebarVisible ? close() : open() },
                                 onNewSession: {
-                                    activeRemote = nil
-                                    agent.newSession()
+                                    if pair.0.ready && pair.0.record.grant.permissions.contains(.sessionCreate) {
+                                        creatingRemoteForHost = selected.hostID
+                                    } else {
+                                        activeRemote = nil
+                                        agent.newSession()
+                                    }
                                     tap()
                                 },
                                 onClosed: {

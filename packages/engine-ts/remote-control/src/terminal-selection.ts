@@ -329,29 +329,101 @@ export function parseTerminalStatusLine(plainScreen: string): {
   return {}
 }
 
+export type TerminalRuntimeID = "agy" | "claude" | "codex" | "gemini" | "miao" | "terminal"
+
+const SHELL_PROMPT_LINE_RE =
+  /^(?:(?:\([^)]+\)\s*)?[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+:[^\n]*[$#%]\s*$|\[[^\]]+@[^\]]+\][^\n]*[$#%]\s*$|(?:PS\s+)?[A-Za-z]:\\[^>]*>\s*$)/
+
+const MIAO_TUI_FOOTER_RE =
+  /ctrl\+x\s+[bmf]|隐藏侧栏|模式\s+auto-approve|!\s*auto-approve|给\s*miao\s*的消息|24H\s*·\s*工作区|工作区\s*·/i
+
+function isAtBareShellPrompt(plainScreen: string): boolean {
+  const lines = plainScreen
+    .replace(ANSI_RE, "")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+  if (lines.length === 0) return true
+  const lastLine = lines[lines.length - 1] ?? ""
+  return SHELL_PROMPT_LINE_RE.test(lastLine)
+}
+
+function runtimeForID(id: TerminalRuntimeID): { id: TerminalRuntimeID; name: string } {
+  switch (id) {
+    case "agy":
+      return { id: "agy", name: "Antigravity (agy)" }
+    case "codex":
+      return { id: "codex", name: "Codex" }
+    case "claude":
+      return { id: "claude", name: "Claude Code" }
+    case "gemini":
+      return { id: "gemini", name: "Gemini CLI" }
+    case "miao":
+      return { id: "miao", name: "miao" }
+    default:
+      return { id: "terminal", name: "终端 Shell" }
+  }
+}
+
 export function detectTerminalRuntime(input: {
   title: string
   plainScreen: string
   hasAgyTranscript?: boolean
-}): { id: "agy" | "claude" | "codex" | "gemini" | "terminal"; name: string } {
-  if (input.hasAgyTranscript) {
-    return { id: "agy", name: "Antigravity (agy)" }
+  activeAgent?: string
+}): { id: TerminalRuntimeID; name: string } {
+  const cleaned = input.plainScreen.replace(ANSI_RE, "")
+  if (isAtBareShellPrompt(cleaned)) {
+    return runtimeForID("terminal")
   }
-  const tail = input.plainScreen.slice(-4000)
+  const nonEmptyLines = cleaned
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+  const bottomChunk = nonEmptyLines.slice(-6).join("\n")
+  if (AGY_MODEL_NAME_RE.test(bottomChunk) || /antigravity|\bagy\b/i.test(bottomChunk)) {
+    return runtimeForID("agy")
+  }
+  if (MIAO_TUI_FOOTER_RE.test(bottomChunk)) {
+    return runtimeForID("miao")
+  }
+  if (/\bcodex\b|openai codex|gpt-5\.\d+-codex/i.test(bottomChunk)) {
+    return runtimeForID("codex")
+  }
+  if (/claude code|bypass permissions|\bclaude\b/i.test(bottomChunk)) {
+    return runtimeForID("claude")
+  }
+  if (/gemini cli|\bgemini\b/i.test(bottomChunk)) {
+    return runtimeForID("gemini")
+  }
+  if (input.hasAgyTranscript) {
+    return runtimeForID("agy")
+  }
+  const recentLines = nonEmptyLines.slice(-15)
+  for (let i = recentLines.length - 1; i >= 0; i -= 1) {
+    const launch = recentLines[i]!.match(/(?:[$#%>]\s*|^)(agy|codex|claude|gemini|miao)(?:\s|$)/i)
+    if (launch?.[1]) {
+      return runtimeForID(launch[1].toLowerCase() as TerminalRuntimeID)
+    }
+  }
+  const reported = input.activeAgent?.trim().toLowerCase()
+  if (reported === "agy" || reported === "codex" || reported === "claude" || reported === "gemini" || reported === "miao") {
+    return runtimeForID(reported)
+  }
+  const tail = cleaned.slice(-4000)
   const combined = `${input.title}\n${tail}`
   if (/\bagy\b|antigravity/i.test(combined) || AGY_MODEL_NAME_RE.test(tail)) {
-    return { id: "agy", name: "Antigravity (agy)" }
+    return runtimeForID("agy")
   }
   if (/\bcodex\b|openai codex/i.test(combined)) {
-    return { id: "codex", name: "Codex" }
+    return runtimeForID("codex")
   }
   if (/\bclaude\b/i.test(combined)) {
-    return { id: "claude", name: "Claude Code" }
+    return runtimeForID("claude")
   }
   if (/\bgemini\b/i.test(combined)) {
-    return { id: "gemini", name: "Gemini CLI" }
+    return runtimeForID("gemini")
   }
-  return { id: "terminal", name: "终端 Shell" }
+  return runtimeForID("terminal")
 }
 
 function matchModelEntry(
@@ -395,7 +467,7 @@ export function resolveAgySwitchCommand(
 }
 
 export function buildTerminalSelection(input: {
-  runtime: { id: "agy" | "claude" | "codex" | "gemini" | "terminal"; name: string }
+  runtime: { id: TerminalRuntimeID; name: string }
   status: { mode?: string; modelName?: string; variant?: string }
   agyCatalog?: readonly AgyModelCatalogEntry[]
   settingsModel?: string
@@ -472,6 +544,27 @@ export function buildTerminalSelection(input: {
       runtime: {
         id: runtime.id,
         name: runtime.name,
+        kind: "terminal",
+      },
+      ...(current ? { current } : {}),
+    }
+  }
+
+  if (runtime.id === "miao") {
+    const current: SelectionCurrentInfo | undefined =
+      status.modelName || status.mode
+        ? {
+            ...(status.mode ? { agent: status.mode } : {}),
+            ...(status.modelName ? { modelName: status.modelName } : {}),
+            ...(status.variant ? { variant: status.variant } : {}),
+          }
+        : undefined
+    return {
+      agents: [{ id: "build" }, { id: "plan" }],
+      models: [],
+      runtime: {
+        id: "miao",
+        name: "miao",
         kind: "terminal",
       },
       ...(current ? { current } : {}),

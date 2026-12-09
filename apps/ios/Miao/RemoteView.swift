@@ -1764,6 +1764,12 @@ struct SessionView: View {
         .task(id: "\(session.summary.id):\(client.ready)") {
             await refreshSelectionSummary()
         }
+        .task(id: "\(session.summary.id):\(session.revision)") {
+            guard session.summary.projectID == "mtty", client.ready else { return }
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled else { return }
+            await refreshSelectionSummary()
+        }
         .sheet(isPresented: $renamePresented) {
             RenameSessionView(initialTitle: title) { value in
                 Task { _ = await session.command(.sessionRename, kind: .sessionRename, payload: .object(["title": .string(value)])) }
@@ -1784,26 +1790,98 @@ struct SessionView: View {
         }
     }
 
-    /// A banner that survives scrolling. Connection loss, a failed command and
-    /// a waiting approval all otherwise live at the bottom of a long transcript.
+    private var effectiveSelectionSummary: SessionSelectionSummary {
+        if let selectionSummary { return selectionSummary }
+        if session.summary.projectID == "mtty" {
+            return SessionSelectionSummary(
+                runtimeID: "terminal",
+                runtimeName: "终端 Shell",
+                runtimeKind: "terminal",
+                currentAgent: nil,
+                currentModelName: nil,
+                currentVariant: nil
+            )
+        }
+        return SessionSelectionSummary(
+            runtimeID: "miao",
+            runtimeName: "miao",
+            runtimeKind: "miao",
+            currentAgent: nil,
+            currentModelName: nil,
+            currentVariant: nil
+        )
+    }
+
+    /// A banner that survives scrolling. Shows the current runtime environment
+    /// (mtty terminal / agy / codex / claude / gemini / miao) plus any urgent
+    /// connection, error, question or approval notice.
     @ViewBuilder private func sessionBanner(_ proxy: ScrollViewProxy) -> some View {
-        if !client.ready {
-            bannerRow(icon: "wifi.slash", text: client.connectionDescription, tint: .orange)
-        } else if let error = session.error ?? client.error {
-            bannerRow(icon: "exclamationmark.triangle.fill", text: error, tint: .red, action: "重试") {
-                Task { await session.refresh() }
-            }
-        } else if let pending = activePendingQuestion {
-            bannerRow(icon: "questionmark.circle.fill", text: pending.questions.first?.question ?? "电脑有待回答的提问", tint: .blue, action: "弹出回答") {
-                questionError = nil
-                activeQuestionSheet = pending
-            }
-        } else if waitingCount > 0 {
-            bannerRow(icon: "hand.raised.fill", text: "\(waitingCount) 项等待你处理", tint: .orange, action: "查看") {
-                followsLatest = false
-                jump(proxy, to: "pending-requests")
+        VStack(spacing: 0) {
+            runtimeStatusBar
+            if !client.ready {
+                bannerRow(icon: "wifi.slash", text: client.connectionDescription, tint: .orange)
+            } else if let error = session.error ?? client.error {
+                bannerRow(icon: "exclamationmark.triangle.fill", text: error, tint: .red, action: "重试") {
+                    Task { await session.refresh() }
+                }
+            } else if let pending = activePendingQuestion {
+                bannerRow(icon: "questionmark.circle.fill", text: pending.questions.first?.question ?? "电脑有待回答的提问", tint: .blue, action: "弹出回答") {
+                    questionError = nil
+                    activeQuestionSheet = pending
+                }
+            } else if waitingCount > 0 {
+                bannerRow(icon: "hand.raised.fill", text: "\(waitingCount) 项等待你处理", tint: .orange, action: "查看") {
+                    followsLatest = false
+                    jump(proxy, to: "pending-requests")
+                }
             }
         }
+    }
+
+    private var runtimeStatusBar: some View {
+        let info = effectiveSelectionSummary
+        let canSelect = client.ready && client.record.grant.permissions.contains(.sessionSelection) && info.runtimeID != "terminal"
+        return HStack(spacing: 6) {
+            Image(systemName: info.statusIcon)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(info.statusTint)
+            Text(info.statusTitle)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+            if let hint = info.statusHint {
+                Text("·")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text(hint)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            Spacer(minLength: 4)
+            if canSelect {
+                Button {
+                    selectionPresented = true
+                } label: {
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("切换模型")
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.bar)
+        .overlay(info.statusTint.opacity(0.08))
+        .overlay(alignment: .bottom) {
+            Divider().opacity(0.45)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("runtimeStatusBanner")
     }
 
     private func bannerRow(icon: String, text: String, tint: Color,
@@ -2081,7 +2159,7 @@ struct SessionView: View {
     private var composerInputCard: some View {
         VStack(spacing: 10) {
             TextField(
-                selectionSummary?.composerPlaceholder ?? "给 miao 的消息",
+                effectiveSelectionSummary.composerPlaceholder,
                 text: Binding(get: { session.draft }, set: { session.edit($0) }),
                 axis: .vertical
             )
@@ -2155,9 +2233,10 @@ struct SessionView: View {
     }
 
     private var composerModelPill: some View {
-        let label = selectionSummary?.modelPillLabel ?? "模型"
-        let icon = selectionSummary?.modelPillIcon ?? "cpu"
-        let hasActiveModel = selectionSummary?.currentModelName?.isEmpty == false
+        let info = effectiveSelectionSummary
+        let label = info.modelPillLabel
+        let icon = info.modelPillIcon
+        let hasActiveModel = info.currentModelName?.isEmpty == false
         return Button { selectionPresented = true } label: {
             HStack(spacing: 4) {
                 Image(systemName: icon)
@@ -2452,6 +2531,12 @@ struct SessionView: View {
             attachments = []
             Task {
                 await session.send(queue: queued, attachments: sendingAttachments)
+                if session.summary.projectID == "mtty" {
+                    try? await Task.sleep(for: .milliseconds(900))
+                    await refreshSelectionSummary()
+                    try? await Task.sleep(for: .milliseconds(1600))
+                    await refreshSelectionSummary()
+                }
                 if queued {
                     try? await Task.sleep(for: .seconds(3))
                     if notice?.hasPrefix("已排队") == true { notice = nil }
@@ -3759,12 +3844,55 @@ private struct SessionSelectionSummary: Equatable, Sendable {
 
     var composerPlaceholder: String {
         switch runtimeID {
-        case "agy": return "给 Antigravity 的消息"
-        case "claude": return "给 Claude Code 的消息"
-        case "codex": return "给 Codex 的消息"
-        case "gemini": return "给 Gemini 的消息"
-        case "terminal": return "输入终端命令"
-        default: return "给 miao 的消息"
+        case "agy": return "当前在 agy 中，输入消息…"
+        case "claude": return "当前在 claude 中，输入消息…"
+        case "codex": return "当前在 codex 中，输入消息…"
+        case "gemini": return "当前在 gemini 中，输入消息…"
+        case "terminal": return "当前在 mtty 终端内，输入命令或 agy / codex / miao 启动 AI"
+        default: return "当前在 miao 中，输入消息…"
+        }
+    }
+
+    var statusTitle: String {
+        switch runtimeID {
+        case "terminal": return "当前在 mtty 终端内"
+        case "agy": return "当前在 agy 中"
+        case "codex": return "当前在 codex 中"
+        case "claude": return "当前在 claude 中"
+        case "gemini": return "当前在 gemini 中"
+        default: return "当前在 miao 中"
+        }
+    }
+
+    var statusHint: String? {
+        if runtimeID == "terminal" {
+            return "输入 agy / codex / claude / miao 启动 AI"
+        }
+        if let model = currentModelName, !model.isEmpty {
+            if let variant = currentVariant, !variant.isEmpty {
+                return "\(model) · \(variant)"
+            }
+            return model
+        }
+        return nil
+    }
+
+    var statusIcon: String {
+        switch runtimeID {
+        case "terminal": return "terminal.fill"
+        case "miao": return "bubble.left.and.text.bubble.right.fill"
+        default: return "sparkles"
+        }
+    }
+
+    var statusTint: Color {
+        switch runtimeID {
+        case "terminal": return .green
+        case "agy": return .blue
+        case "codex": return .purple
+        case "claude": return .orange
+        case "gemini": return .cyan
+        default: return .accentColor
         }
     }
 
