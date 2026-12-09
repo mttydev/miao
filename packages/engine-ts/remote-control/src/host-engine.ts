@@ -430,7 +430,7 @@ export function methods(engine: Engine, options: Options = {}) {
         const alreadyCreated = createdSessions.has(id)
         createdSessions.set(id, { projectID, createdAt: now })
         options.onSessionCreated?.(id, projectID)
-        if (!alreadyCreated) {
+        if (!alreadyCreated && !wantsTerminal) {
           void options.mtty?.openSession?.(id, projectID).catch(() => {})
         }
         return {
@@ -674,7 +674,7 @@ export function methods(engine: Engine, options: Options = {}) {
         const openMiaoSessionIDs = new Set<string>()
         const matchedPaneIDs = new Set<string>()
         for (const pane of mttyPanes) {
-          const matchedID = matchMiaoSessionID(pane, rows)
+          const matchedID = matchMiaoSessionID(pane, rows, createdSessions)
           if (matchedID) {
             openMiaoSessionIDs.add(matchedID)
             matchedPaneIDs.add(pane.paneID)
@@ -1487,8 +1487,15 @@ function lanUploadURLs(port: number, uploadID: string): string[] {
   return selectLanUploadURLs(os.networkInterfaces(), port, uploadID)
 }
 
-function matchMiaoSessionID(pane: MttyBridge.Pane, rows: readonly Row[]): string | undefined {
-  if (pane.miaoSessionID && rows.some((row) => String(row.session_id) === pane.miaoSessionID)) {
+function matchMiaoSessionID(
+  pane: MttyBridge.Pane,
+  rows: readonly Row[],
+  createdSessions?: ReadonlyMap<string, { projectID: string; createdAt: number }>,
+): string | undefined {
+  if (
+    pane.miaoSessionID &&
+    (rows.some((row) => String(row.session_id) === pane.miaoSessionID) || createdSessions?.has(pane.miaoSessionID))
+  ) {
     return pane.miaoSessionID
   }
   const raw = (pane.rawTitle ?? "").trim()
