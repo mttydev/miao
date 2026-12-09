@@ -123,6 +123,12 @@ export type Client = {
   readonly openSession?: (sessionID: string, cwd: string) => Promise<void>
 }
 
+export function extractMiaoSessionIDFromScreen(raw: string): string | undefined {
+  const plain = stripAnsi(raw)
+  const matches = [...plain.matchAll(/\bmiao\s+(?:--session|-s)\s+(ses_[A-Za-z0-9_-]+)/g)]
+  return matches.at(-1)?.[1]
+}
+
 export function isSessionID(sessionID: string | undefined): sessionID is string {
   return typeof sessionID === "string" && sessionID.startsWith(PREFIX) && sessionID.length > PREFIX.length
 }
@@ -657,6 +663,12 @@ export function make(options: { cli?: string; scrollbackDir?: string; agyRoot?: 
       })
     const matched = await Promise.all(
       panes.map(async (pane) => {
+        if (pane.miaoSessionID) return pane
+        const rawScreen = await readRawScreen(pane.paneID).catch(() => "")
+        const screenMiaoID = rawScreen ? extractMiaoSessionIDFromScreen(rawScreen) : undefined
+        if (screenMiaoID) {
+          return { ...pane, miaoSessionID: screenMiaoID }
+        }
         if (!agyRoot) return pane
         const snapshot = await resolveTranscript(pane)
         if (!snapshot?.title) return pane

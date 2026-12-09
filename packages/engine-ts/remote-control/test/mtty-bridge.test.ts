@@ -222,4 +222,12 @@ describe("MttyBridge modal dismissal", () => {
     const afterSkip = MttyBridge.parseAgyTranscript([askLine, skippedLine].join("\n"))
     expect(afterSkip.pendingQuestion).toBeUndefined()
   })
+
+  test("extractMiaoSessionIDFromScreen detects miao --session commands in terminal scrollback", () => {
+    const raw =
+      "miao --session ses_1a2dbb711d36b93b085d933a\r\n" +
+      "(base) \x1b[0;1;32mdingzg@host\x1b[0m:\x1b[0;1;34m~/.local/bin\x1b[0m$ miao --session ses_1a2dbb711d36b93b085d933a\r\n"
+    expect(MttyBridge.extractMiaoSessionIDFromScreen(raw)).toBe("ses_1a2dbb711d36b93b085d933a")
+    expect(MttyBridge.extractMiaoSessionIDFromScreen("ls -la\n")).toBeUndefined()
+  })
 })

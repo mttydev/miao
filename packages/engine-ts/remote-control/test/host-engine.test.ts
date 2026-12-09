@@ -1243,9 +1243,10 @@ describe("ControlHostEngine writes", () => {
     })
   })
 
-  test("falls back to creating a native miao session when mtty pane.new is unavailable", async () => {
+  test("falls back to creating a native miao session when mtty pane.new is unavailable without spawning a duplicate tab", async () => {
     const renamed: Array<{ session_id: string; title: string }> = []
     const created: Array<{ id: string; projectID: string }> = []
+    const opened: Array<{ id: string; cwd: string }> = []
     const methods = ControlHostEngine.methods(
       {
         request: async (method, params) => {
@@ -1262,6 +1263,9 @@ describe("ControlHostEngine writes", () => {
           sendPrompt: async () => {},
           interrupt: async () => {},
           createPane: async () => undefined,
+          openSession: async (id, cwd) => {
+            opened.push({ id, cwd })
+          },
         },
         onSessionCreated: (id, projectID) => created.push({ id, projectID }),
       },
@@ -1280,5 +1284,6 @@ describe("ControlHostEngine writes", () => {
     expect(res.data.active).toBe(true)
     expect(renamed).toEqual([{ session_id: res.data.id, title: ".local" }])
     expect(created).toEqual([{ id: res.data.id, projectID: "/home/dingzg/.local" }])
+    expect(opened).toEqual([])
   })
 })
