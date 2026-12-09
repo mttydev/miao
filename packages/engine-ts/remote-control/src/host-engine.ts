@@ -283,6 +283,7 @@ export function methods(engine: Engine, options: Options = {}) {
         sessionCommands: true,
         immediateSend: true,
         terminalCreate: Boolean(options.mtty?.createPane),
+        terminalClose: Boolean(options.mtty?.closePane),
         fsBrowse: true,
       }
     },
@@ -1195,7 +1196,41 @@ export function methods(engine: Engine, options: Options = {}) {
       }),
     "session.remove": (request: ControlAgent.Request, _context: ControlAgent.Context) =>
       guard(true, async () => {
+        if (!request.sessionID) throw new ControlAgent.RequestError("invalid_request")
+        const payload = record(request.payload) ?? {}
+        const closeOnly = payload.closeOnly === true
+        if (options.mtty && MttyBridge.isSessionID(request.sessionID)) {
+          if (!options.mtty.closePane) {
+            throw new ControlAgent.RequestError("invalid_request")
+          }
+          const paneID = MttyBridge.paneIDFromSession(request.sessionID)
+          await options.mtty.closePane(paneID)
+          mttyState.delete(paneID)
+          return { status: "completed" }
+        }
+        if (options.mtty?.closePane) {
+          const [rows, panes] = await Promise.all([
+            engine.command("session_catalog").then(catalog).catch(() => []),
+            options.mtty.listPanes().catch(() => []),
+          ])
+          const matchedPanes = panes.filter(
+            (pane) => matchMiaoSessionID(pane, rows, createdSessions) === request.sessionID,
+          )
+          for (const pane of matchedPanes) {
+            if (closeOnly) {
+              await options.mtty.closePane(pane.paneID)
+            } else {
+              await options.mtty.closePane(pane.paneID).catch(() => {})
+            }
+            mttyState.delete(pane.paneID)
+          }
+        }
+        if (closeOnly) {
+          createdSessions.delete(request.sessionID)
+          return { status: "completed" }
+        }
         await engine.request("remove", { session_id: request.sessionID })
+        createdSessions.delete(request.sessionID)
         return { status: "completed" }
       }),
     "session.switchAgent": (request: ControlAgent.Request, _context: ControlAgent.Context) =>

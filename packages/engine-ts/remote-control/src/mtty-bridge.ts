@@ -112,6 +112,7 @@ export type Client = {
   readonly switchModel?: (paneID: string, modelID: string, variant?: string) => Promise<void>
   readonly switchAgent?: (paneID: string, agent: string) => Promise<void>
   readonly createPane?: (cwd?: string) => Promise<Pane | undefined>
+  readonly closePane?: (paneID: string) => Promise<void>
   readonly listDirectories?: () => Promise<DirectoryEntry[]>
   readonly listSnippets?: () => Promise<SnippetEntry[]>
   readonly listQuestions?: (paneID: string) => Promise<PendingQuestionRequest[]>
@@ -1220,6 +1221,15 @@ export function make(options: { cli?: string; scrollbackDir?: string; agyRoot?: 
       await runCli(cli, stateArgs, 2000)
       await runCli(cli, ["agent", "resume", "--session", sessionID], 2000)
       paneCache = undefined
+    },
+    closePane: async (paneID: string) => {
+      if (!cli) throw new Error("mtty-cli unavailable")
+      const trimmed = paneID.trim()
+      if (!trimmed) throw new Error("invalid pane id")
+      const output = await runCli(cli, ["pane", "close", "--pane", trimmed], 3000)
+      if (output === undefined) throw new Error("mtty-cli pane close failed")
+      paneCache = undefined
+      transcriptCache.clear()
     },
   }
 }

@@ -321,6 +321,7 @@ export function connect(options: Options) {
             "session.create",
             "session.rename",
             "session.selection",
+            "session.delete",
           ],
           ...scope,
           createdAt: now,

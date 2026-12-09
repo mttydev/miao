@@ -17,7 +17,7 @@ export type Permission = RemoteAccess.Permission
 
 const ScopeID = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{1,128}$/))
 const AccountPolicy = Schema.Struct({
-  permissions: Schema.Array(Permission).check(Schema.isMinLength(1), Schema.isMaxLength(8)),
+  permissions: Schema.Array(Permission).check(Schema.isMinLength(1), Schema.isMaxLength(16)),
   projectIDs: Schema.Array(ScopeID).check(Schema.isMaxLength(1024)),
   sessionIDs: Schema.Array(ScopeID).check(Schema.isMaxLength(1024)),
   expiresAt: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0), Schema.isLessThanOrEqualTo(Number.MAX_SAFE_INTEGER)),

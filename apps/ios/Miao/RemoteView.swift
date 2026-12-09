@@ -87,7 +87,7 @@ struct RemoteView: View {
         .sheet(item: $notificationSession) { destination in
             if let client = model.clients[destination.hostID] {
                 NavigationStack {
-                    SessionView(client: client, session: client.session(destination.summary))
+                    SessionView(client: client, session: client.session(destination.summary), onClosed: { notificationSession = nil })
                         .toolbar { ToolbarItem(placement: .confirmationAction) { Button("关闭") { notificationSession = nil } } }
                 }
             }
@@ -286,7 +286,7 @@ struct RemoteView: View {
 
     @ViewBuilder private func sessionContent(_ client: HostClient) -> some View {
         if let session = activeSession(client) {
-            SessionView(client: client, session: session)
+            SessionView(client: client, session: session, onClosed: { sessionID = nil })
             .id(session.summary.id)
         } else {
             ContentUnavailableView {
@@ -401,22 +401,33 @@ struct RemoteView: View {
             await client.refreshLists(search: search)
         }
         .confirmationDialog(
-            deleteTarget.map { "永久删除「\($0.title)」？" } ?? "永久删除会话？",
+            deleteTarget.map { target in
+                target.projectID == "mtty"
+                    ? "关闭电脑端终端页面「\(target.title)」？"
+                    : "永久删除「\(target.title)」？"
+            } ?? "永久删除会话？",
             isPresented: Binding(get: { deleteTarget != nil }, set: { if !$0 { deleteTarget = nil } }),
             titleVisibility: .visible
         ) {
-            Button("永久删除", role: .destructive) {
+            Button(deleteTarget?.projectID == "mtty" ? "关闭页面" : "永久删除", role: .destructive) {
                 guard let session = deleteTarget else { return }
                 deleteTarget = nil
                 Task {
-                    _ = await client.session(session).command(.sessionRemove, kind: .sessionRemove, payload: .object([:]))
+                    let ok = await client.session(session).command(.sessionRemove, kind: .sessionRemove, payload: .object([:]))
+                    if ok, sessionID == session.id {
+                        sessionID = nil
+                    }
                     await client.refreshLists()
                     await client.loadInbox()
                 }
             }
             Button("取消", role: .cancel) { deleteTarget = nil }
         } message: {
-            Text("会话记录会从电脑上删除，无法撤销。")
+            if deleteTarget?.projectID == "mtty" {
+                Text("将关闭电脑 mtty 中对应的终端标签页，页面内正在运行的进程也会停止。")
+            } else {
+                Text("会话记录会从电脑上删除，无法撤销。")
+            }
         }
     }
 
@@ -581,7 +592,10 @@ struct RemoteView: View {
                 }
                 if client.record.grant.permissions.contains(.sessionDelete) {
                     Button(role: .destructive) { deleteTarget = session } label: {
-                        Label("永久删除", systemImage: "trash")
+                        Label(
+                            isTerminal ? "关闭电脑端终端页面" : "永久删除",
+                            systemImage: isTerminal ? "xmark.square" : "trash"
+                        )
                     }
                 }
             }
@@ -598,7 +612,7 @@ struct RemoteView: View {
             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                 if client.record.grant.permissions.contains(.sessionDelete) {
                     Button(role: .destructive) { deleteTarget = session } label: {
-                        Label("删除", systemImage: "trash")
+                        Label(isTerminal ? "关闭" : "删除", systemImage: isTerminal ? "xmark.square" : "trash")
                     }
                 }
                 if client.record.grant.permissions.contains(.sessionRename) {
@@ -1407,6 +1421,7 @@ struct SessionView: View {
     var showsSidebarToggle = false
     var onSidebar: (() -> Void)?
     var onNewSession: (() -> Void)? = nil
+    var onClosed: (() -> Void)? = nil
     @State private var speech = SpeechInput()
     @State private var pickedPhotos: [PhotosPickerItem] = []
     @State private var photosPresented = false
@@ -1418,6 +1433,7 @@ struct SessionView: View {
     @State private var selectionPresented = false
     @State private var menuPresented = false
     @State private var selectedAction: String?
+    @State private var closeConfirmMode: String?
     @State private var title = ""
     @State private var queue = false
     @State private var followsLatest = true
@@ -1596,6 +1612,9 @@ struct SessionView: View {
             if action == "usage" { runInspectionCommand("/usage") }
             if action == "search" { searchPresented = true }
             if action == "diff" { Task { await session.loadDiff(); diffPresented = session.diff != nil } }
+            if action == "closeTerminal" || action == "closeOnly" || action == "deleteSession" {
+                closeConfirmMode = action
+            }
         }) {
             NavigationStack {
                 Form {
@@ -1625,11 +1644,71 @@ struct SessionView: View {
                         if let text = lastAssistantText { UIPasteboard.general.string = text }
                     }
                     .disabled(lastAssistantText == nil)
+                    if client.record.grant.permissions.contains(.sessionDelete) {
+                        Section {
+                            if session.summary.projectID == "mtty" {
+                                Button(role: .destructive) {
+                                    selectedAction = "closeTerminal"
+                                    menuPresented = false
+                                } label: {
+                                    Label("关闭电脑端终端页面", systemImage: "xmark.square")
+                                }
+                            } else {
+                                if session.summary.active {
+                                    Button {
+                                        selectedAction = "closeOnly"
+                                        menuPresented = false
+                                    } label: {
+                                        Label("关闭电脑端页面", systemImage: "xmark.square")
+                                    }
+                                }
+                                Button(role: .destructive) {
+                                    selectedAction = "deleteSession"
+                                    menuPresented = false
+                                } label: {
+                                    Label("永久删除会话", systemImage: "trash")
+                                }
+                            }
+                        }
+                    }
                 }
                 .navigationTitle("会话操作")
                 .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { menuPresented = false } } }
             }
             .presentationDetents([.medium])
+        }
+        .alert(
+            closeConfirmMode == "closeTerminal"
+                ? "关闭电脑端终端页面？"
+                : (closeConfirmMode == "closeOnly" ? "关闭电脑端页面？" : "永久删除会话？"),
+            isPresented: Binding(get: { closeConfirmMode != nil }, set: { if !$0 { closeConfirmMode = nil } })
+        ) {
+            if let mode = closeConfirmMode {
+                Button(mode == "deleteSession" ? "永久删除" : "关闭页面", role: .destructive) {
+                    closeConfirmMode = nil
+                    Task {
+                        let closeOnly = mode == "closeOnly"
+                        let payload: JSONValue = closeOnly ? .object(["closeOnly": .bool(true)]) : .object([:])
+                        let ok = await session.command(.sessionRemove, kind: .sessionRemove, payload: payload)
+                        if ok {
+                            await client.refreshLists()
+                            if !closeOnly {
+                                onClosed?()
+                            }
+                        }
+                    }
+                }
+            }
+            Button("取消", role: .cancel) { closeConfirmMode = nil }
+        } message: {
+            let name = session.timeline.title.isEmpty ? session.summary.title : session.timeline.title
+            if closeConfirmMode == "closeTerminal" {
+                Text("将关闭电脑 mtty 中的「\(name)」终端标签页，页面内正在运行的进程也会停止。")
+            } else if closeConfirmMode == "closeOnly" {
+                Text("将关闭电脑 mtty 中打开的「\(name)」标签页，会话历史仍会保留在「已关闭」中。")
+            } else {
+                Text("将从电脑永久删除会话「\(name)」并关闭对应页面，此操作无法撤销。")
+            }
         }
         .onAppear {
             session.appear()
