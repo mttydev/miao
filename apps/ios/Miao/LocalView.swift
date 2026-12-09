@@ -83,6 +83,9 @@ struct LocalView: View {
                                     activeRemote = nil
                                     agent.newSession()
                                     tap()
+                                },
+                                onClosed: {
+                                    activeRemote = nil
                                 }
                             )
                             .id("\(selected.hostID.uuidString):\(selected.sessionID)")
@@ -1596,6 +1599,14 @@ struct ChatBubbleShape: Shape {
     }
 }
 
+private struct RemoteCloseTarget: Identifiable {
+    let hostID: UUID
+    let summary: SessionSummary
+    let closeOnly: Bool
+    var id: String { "\(hostID.uuidString):\(summary.id):\(closeOnly)" }
+    var isTerminal: Bool { summary.projectID == "mtty" }
+}
+
 private struct SessionDrawer: View {
     @Bindable var agent: LocalAgent
     @Bindable var remote: AppModel
@@ -1615,6 +1626,8 @@ private struct SessionDrawer: View {
     @State private var pendingMoveSessionID: UUID?
     @State private var renamingGroup: LocalSessionGroup?
     @State private var groupNameDraft = ""
+    @State private var closingRemoteTarget: RemoteCloseTarget?
+    @State private var closingRemoteError: String?
     @AppStorage("miao.sidebar.collapsedGroups") private var collapsedGroupsRaw = ""
     @AppStorage("miao.sidebar.collapsedHosts") private var collapsedHostsRaw = ""
     @AppStorage("miao.sidebar.collapsedClosedHosts") private var collapsedClosedHostsRaw = ""
@@ -2010,6 +2023,53 @@ private struct SessionDrawer: View {
             }
             Button("取消", role: .cancel) { renamingGroup = nil }
         }
+        .alert(
+            closingRemoteTarget.map { target in
+                if target.isTerminal { return "关闭电脑端终端页面？" }
+                return target.closeOnly ? "关闭电脑端页面？" : "永久删除会话？"
+            } ?? "关闭电脑端页面？",
+            isPresented: Binding(get: { closingRemoteTarget != nil }, set: { if !$0 { closingRemoteTarget = nil } })
+        ) {
+            if let target = closingRemoteTarget {
+                Button(target.isTerminal || target.closeOnly ? "关闭页面" : "永久删除", role: .destructive) {
+                    closingRemoteTarget = nil
+                    Task {
+                        guard let client = remote.clients[target.hostID] else { return }
+                        let payload: JSONValue = target.closeOnly ? .object(["closeOnly": .bool(true)]) : .object([:])
+                        let remoteSession = client.session(target.summary)
+                        let ok = await remoteSession.command(.sessionRemove, kind: .sessionRemove, payload: payload)
+                        if ok {
+                            if !target.closeOnly,
+                               activeRemote == RemoteSelection(hostID: target.hostID, sessionID: target.summary.id) {
+                                activeRemote = nil
+                            }
+                            await client.refreshLists()
+                        } else {
+                            closingRemoteError = remoteSession.error ?? "关闭电脑端页面失败，请稍后重试。"
+                        }
+                    }
+                }
+            }
+            Button("取消", role: .cancel) { closingRemoteTarget = nil }
+        } message: {
+            if let target = closingRemoteTarget {
+                let name = target.summary.title.isEmpty ? "新会话" : target.summary.title
+                if target.isTerminal {
+                    Text("将关闭电脑 mtty 中的「\(name)」终端标签页，页面内正在运行的进程也会停止。")
+                } else if target.closeOnly {
+                    Text("将关闭电脑 mtty 中打开的「\(name)」标签页，会话历史仍会保留在「已关闭」中。")
+                } else {
+                    Text("将从电脑永久删除会话「\(name)」并关闭对应页面，此操作无法撤销。")
+                }
+            }
+        }
+        .alert("操作失败", isPresented: Binding(get: { closingRemoteError != nil }, set: { if !$0 { closingRemoteError = nil } })) {
+            Button("知道了", role: .cancel) { closingRemoteError = nil }
+        } message: {
+            if let message = closingRemoteError {
+                Text(message)
+            }
+        }
     }
 
     @ViewBuilder
@@ -2193,33 +2253,77 @@ private struct SessionDrawer: View {
     private func remoteSessionRow(hostID: UUID, summary: SessionSummary, open: Bool = false) -> some View {
         let isSelected = activeRemote == RemoteSelection(hostID: hostID, sessionID: summary.id)
         let isTerminal = summary.projectID == "mtty"
-        return Button {
-            activeRemote = RemoteSelection(hostID: hostID, sessionID: summary.id)
-            close()
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: isTerminal ? "terminal" : "bubble.left.and.text.bubble.right")
-                    .font(.caption)
-                    .foregroundStyle(isSelected ? Color.blue : (open ? Color.green : .secondary))
-                Text(summary.title.isEmpty ? "新会话" : summary.title)
-                    .lineLimit(1)
-                Spacer(minLength: 8)
-                if isSelected {
-                    Image(systemName: "checkmark")
-                        .foregroundStyle(Color.blue)
+        let client = remote.clients[hostID]
+        let canDelete = client?.ready == true && client?.record.grant.permissions.contains(.sessionDelete) == true
+        let displayTitle = summary.title.isEmpty ? "新会话" : summary.title
+        return HStack(spacing: 4) {
+            Button {
+                activeRemote = RemoteSelection(hostID: hostID, sessionID: summary.id)
+                close()
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: isTerminal ? "terminal" : "bubble.left.and.text.bubble.right")
+                        .font(.caption)
+                        .foregroundStyle(isSelected ? Color.blue : (open ? Color.green : .secondary))
+                    Text(displayTitle)
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    if isSelected {
+                        Image(systemName: "checkmark")
+                            .foregroundStyle(Color.blue)
+                    }
+                }
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if canDelete && isTerminal {
+                Button {
+                    closingRemoteTarget = RemoteCloseTarget(hostID: hostID, summary: summary, closeOnly: false)
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 26, height: 26)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭电脑端终端页面「\(displayTitle)」")
+            }
+        }
+        .padding(.leading, 28)
+        .padding(.trailing, canDelete && isTerminal ? 6 : 12)
+        .background(
+            isSelected ? Color.primary.opacity(0.08) : .clear,
+            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .contextMenu {
+            if canDelete {
+                if isTerminal {
+                    Button(role: .destructive) {
+                        closingRemoteTarget = RemoteCloseTarget(hostID: hostID, summary: summary, closeOnly: false)
+                    } label: {
+                        Label("关闭电脑端终端页面", systemImage: "xmark.square")
+                    }
+                } else {
+                    if open {
+                        Button {
+                            closingRemoteTarget = RemoteCloseTarget(hostID: hostID, summary: summary, closeOnly: true)
+                        } label: {
+                            Label("关闭电脑端页面", systemImage: "xmark.square")
+                        }
+                    }
+                    Button(role: .destructive) {
+                        closingRemoteTarget = RemoteCloseTarget(hostID: hostID, summary: summary, closeOnly: false)
+                    } label: {
+                        Label("永久删除会话", systemImage: "trash")
+                    }
                 }
             }
-            .padding(.leading, 28)
-            .padding(.trailing, 12)
-            .padding(.vertical, 10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                isSelected ? Color.primary.opacity(0.08) : .clear,
-                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
-        .buttonStyle(.plain)
     }
 
     private func groupHeader(_ group: LocalSessionGroup, count: Int, isExpanded: Bool) -> some View {

@@ -172,6 +172,7 @@ describe("account session access without pairing", () => {
     const approval = JSON.parse(new TextDecoder().decode(await accepted.channel.open(await transport.receive())))
     expect(approval.status).toBe("approved")
     expect(approval.grant.permissions).toContain("session.create")
+    expect(approval.grant.permissions).toContain("session.delete")
     expect(grants.active(device.publicKey)).toHaveLength(0)
     const request = async (sessionID: string) => {
       transport.ws.send(

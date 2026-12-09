@@ -230,4 +230,13 @@ describe("MttyBridge modal dismissal", () => {
     expect(MttyBridge.extractMiaoSessionIDFromScreen(raw)).toBe("ses_1a2dbb711d36b93b085d933a")
     expect(MttyBridge.extractMiaoSessionIDFromScreen("ls -la\n")).toBeUndefined()
   })
+
+  test("closePane invokes mtty-cli pane close with the target pane ID", async () => {
+    const { dir, cliPath, readCalls } = await createFakeCli()
+    const bridge = MttyBridge.make({ cli: cliPath, scrollbackDir: path.join(dir, "scrollback") })
+    await bridge.closePane?.("pane2")
+
+    const calls = await readCalls()
+    expect(calls).toContainEqual(["pane", "close", "--pane", "pane2"])
+  })
 })

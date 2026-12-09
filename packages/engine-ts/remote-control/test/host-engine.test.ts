@@ -1286,4 +1286,70 @@ describe("ControlHostEngine writes", () => {
     expect(created).toEqual([{ id: res.data.id, projectID: "/home/dingzg/.local" }])
     expect(opened).toEqual([])
   })
+
+  test("session.remove closes mtty panes and supports closeOnly for miao sessions hosted in mtty", async () => {
+    const closedPanes: string[] = []
+    const removedSessions: string[] = []
+    const methods = ControlHostEngine.methods(
+      {
+        request: async (method, params) => {
+          if (method === "remove") removedSessions.push(String((params as { session_id: string }).session_id))
+          return {}
+        },
+        command: async (method) => {
+          if (method === "session_catalog") {
+            return [{ session_id: "ses_hosted", title: "Hosted Miao", location: "/repo", updated_at_ms: 1000 }]
+          }
+          return []
+        },
+        admit: async () => ({}),
+      },
+      {
+        mtty: {
+          listPanes: async () => [
+            { sessionID: "mtty:pane1", paneID: "pane1", title: "[终端] agy" },
+            { sessionID: "mtty:pane2", paneID: "pane2", title: "[终端] Hosted Miao", rawTitle: "Hosted Miao", miaoSessionID: "ses_hosted" },
+          ],
+          readScreen: async () => ({ text: "", truncated: false }),
+          sendPrompt: async () => {},
+          interrupt: async () => {},
+          closePane: async (paneID) => {
+            closedPanes.push(paneID)
+          },
+        },
+      },
+    )
+
+    const caps = (await methods.capabilities!(request({}, { method: "capabilities" }), context)) as {
+      terminalClose?: boolean
+    }
+    expect(caps.terminalClose).toBe(true)
+
+    const closeTerminal = await methods["session.remove"]!(
+      request({}, { method: "session.remove", sessionID: "mtty:pane1", operationID: "44444444-4444-4444-8444-444444444441" }),
+      context,
+    )
+    expect(closeTerminal).toEqual({ status: "completed" })
+    expect(closedPanes).toEqual(["pane1"])
+    expect(removedSessions).toEqual([])
+
+    const closeOnlyMiao = await methods["session.remove"]!(
+      request(
+        { closeOnly: true },
+        { method: "session.remove", sessionID: "ses_hosted", operationID: "44444444-4444-4444-8444-444444444442" },
+      ),
+      context,
+    )
+    expect(closeOnlyMiao).toEqual({ status: "completed" })
+    expect(closedPanes).toEqual(["pane1", "pane2"])
+    expect(removedSessions).toEqual([])
+
+    const deleteMiao = await methods["session.remove"]!(
+      request({}, { method: "session.remove", sessionID: "ses_hosted", operationID: "44444444-4444-4444-8444-444444444443" }),
+      context,
+    )
+    expect(deleteMiao).toEqual({ status: "completed" })
+    expect(closedPanes).toEqual(["pane1", "pane2", "pane2"])
+    expect(removedSessions).toEqual(["ses_hosted"])
+  })
 })
