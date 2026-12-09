@@ -204,15 +204,21 @@ jobs:
             end
             internal = groups.uniq { |g| g.id }.select { |g| g.is_internal_group }
             raise "No internal beta group found" if internal.empty?
-            build = Spaceship::ConnectAPI::Build.all(app_id: app.id, limit: 20).find { |b| b.version == ENV["BUILD_NUMBER"] }
+            build = Spaceship::ConnectAPI::Build.all(app_id: app.id, limit: 50).find { |b| b.version == ENV["BUILD_NUMBER"] }
             raise "Build #{ENV['BUILD_NUMBER']} not registered yet" unless build
+            state = build.processing_state.to_s
+            puts "Found build #{build.version} (id=#{build.id}, processing_state=#{state})"
+            if state == "FAILED" || state == "INVALID"
+              raise "Build #{build.version} failed App Store Connect processing (#{state})"
+            end
+            raise "Build #{build.version} still processing (#{state})" unless state.empty? || state == "VALID"
             build.add_beta_groups(beta_groups: internal)
             puts "Distributed build #{build.version} to #{internal.map(&:name).join(',')}"
           end
           RB
-          for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+          for attempt in $(seq 1 45); do
             cd "$RUNNER_TEMP" && KEY_PATH="$KEY_PATH" FASTLANE_SKIP_UPDATE_CHECK=1 fastlane distribute && exit 0
-            echo "Attempt $attempt: build not registered yet; retrying in 45s"
+            echo "Attempt $attempt/45: build not ready yet; retrying in 45s"
             sleep 45
           done
           echo "::error::Build never became registered in time to distribute"
