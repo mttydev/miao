@@ -759,19 +759,44 @@ export function make(options: { cli?: string; scrollbackDir?: string; agyRoot?: 
       const before = await listPanes()
       const beforeIDs = new Set(before.map((entry) => entry.paneID))
       const normalizedCwd = normalizeDirPath(cwd)
+      const waitForFreshPane = async (): Promise<Pane | undefined> => {
+        const deadline = Date.now() + 2500
+        while (Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 120))
+          paneCache = undefined
+          const current = await listPanes()
+          const fresh = current.find((entry) => !beforeIDs.has(entry.paneID))
+          if (fresh) return fresh
+        }
+        return undefined
+      }
       const args = ["pane", "new"]
       if (normalizedCwd) args.push("--cwd", normalizedCwd)
       const created = await runCli(cli, args, 3000)
-      if (created === undefined) return undefined
-      const deadline = Date.now() + 2500
-      while (Date.now() < deadline) {
-        await new Promise((resolve) => setTimeout(resolve, 120))
-        paneCache = undefined
-        const current = await listPanes()
-        const fresh = current.find((entry) => !beforeIDs.has(entry.paneID))
+      if (created !== undefined) {
+        const fresh = await waitForFreshPane()
         if (fresh) return fresh
       }
-      return undefined
+      // Fallback for older mtty binaries that do not yet expose `pane.new`:
+      // open a fresh terminal tab via `agent.resume` using an uninstalled agent,
+      // then clear the transient error so the pane starts at a clean shell prompt.
+      const fallbackAgent = ["opencode", "claude", "codex"].find((bin) => !Bun.which(bin)) ?? "opencode"
+      const tmpID = `mtty_newtab_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
+      const stateArgs = ["state", fallbackAgent, "--pane", tmpID, "--state", "idle", "--session", tmpID]
+      if (normalizedCwd) stateArgs.push("--cwd", normalizedCwd)
+      const recorded = await runCli(cli, stateArgs, 2000)
+      if (recorded === undefined) return undefined
+      const resumed = await runCli(cli, ["agent", "resume", "--session", tmpID], 2000)
+      if (resumed === undefined) return undefined
+      const fresh = await waitForFreshPane()
+      if (!fresh) return undefined
+      await new Promise((resolve) => setTimeout(resolve, 450))
+      await runCli(cli, ["pane", "send", "--pane", fresh.paneID, "--data", "\x03"], 2000).catch(() => {})
+      await new Promise((resolve) => setTimeout(resolve, 80))
+      const clearCmd = process.platform === "win32" ? "cls\r" : "clear\r"
+      await runCli(cli, ["pane", "send", "--pane", fresh.paneID, "--data", clearCmd], 2000).catch(() => {})
+      paneCache = undefined
+      return fresh
     },
     listDirectories: async (): Promise<DirectoryEntry[]> => {
       const results: DirectoryEntry[] = []
@@ -1077,13 +1102,31 @@ export function make(options: { cli?: string; scrollbackDir?: string; agyRoot?: 
       }
     },
     getSelection: async (paneID: string): Promise<SessionSelectionPayload> => {
-      const panes = await listPanes().catch(() => paneCache?.panes ?? [])
+      const [panes, rawScreen, rawStates] = await Promise.all([
+        listPanes().catch(() => paneCache?.panes ?? []),
+        readRawScreen(paneID),
+        cli ? runCli(cli, ["state", "list"], 1500) : Promise.resolve(undefined),
+      ])
       const pane = panes.find((entry) => entry.paneID === paneID)
-      const rawScreen = await readRawScreen(paneID)
       const plainScreen = stripAnsi(rawScreen)
       const rawTitle = pane?.rawTitle ?? pane?.title ?? ""
       const hasAgyTranscript = pane ? Boolean(await resolveTranscript(pane).catch(() => undefined)) : false
-      const runtime = detectTerminalRuntime({ title: rawTitle, plainScreen, hasAgyTranscript })
+      let activeAgent: string | undefined
+      if (rawStates) {
+        const parsed = parseJson(rawStates)
+        const states = Array.isArray(parsed?.states) ? parsed.states : []
+        const matched = states.find(
+          (entry): entry is Record<string, unknown> =>
+            typeof entry === "object" &&
+            entry !== null &&
+            (entry as Record<string, unknown>).pane_id === paneID &&
+            typeof (entry as Record<string, unknown>).agent === "string",
+        )
+        if (matched && typeof matched.agent === "string") {
+          activeAgent = matched.agent
+        }
+      }
+      const runtime = detectTerminalRuntime({ title: rawTitle, plainScreen, hasAgyTranscript, activeAgent })
       const status = parseTerminalStatusLine(plainScreen)
       if (runtime.id === "agy") {
         const now = Date.now()

@@ -101,4 +101,44 @@ describe("terminal-selection", () => {
     expect(selection.models).toEqual([])
     expect(selection.agents).toEqual([])
   })
+
+  test("returns terminal when at a bare shell prompt even in a miao directory or after exiting an AI CLI", () => {
+    const screen = [
+      "Antigravity session ended.",
+      "(base) dingzg@xx03:~/workspace/github/miao$ ",
+    ].join("\n")
+    expect(
+      detectTerminalRuntime({
+        title: "dingzg@xx03: ~/workspace/github/miao",
+        plainScreen: screen,
+        hasAgyTranscript: true,
+        activeAgent: "miao",
+      }),
+    ).toEqual({ id: "terminal", name: "终端 Shell" })
+  })
+
+  test("detects codex, claude, and miao runtimes inside mtty terminal panes", () => {
+    expect(
+      detectTerminalRuntime({
+        title: "shell 2",
+        plainScreen: "dingzg@xx03:~/repo$ codex\nOpenAI Codex v0.1\ngpt-5.4-codex · medium",
+      }),
+    ).toEqual({ id: "codex", name: "Codex" })
+
+    expect(
+      detectTerminalRuntime({
+        title: "shell 2",
+        plainScreen: "Claude Code v1.0\nbypass permissions on",
+      }),
+    ).toEqual({ id: "claude", name: "Claude Code" })
+
+    const miaoRuntime = detectTerminalRuntime({
+      title: "shell 2",
+      plainScreen: "Ready   ! auto-approve   ctrl+x b 隐藏侧栏",
+      activeAgent: "miao",
+    })
+    expect(miaoRuntime).toEqual({ id: "miao", name: "miao" })
+    const miaoSelection = buildTerminalSelection({ runtime: miaoRuntime, status: {} })
+    expect(miaoSelection.runtime).toEqual({ id: "miao", name: "miao", kind: "terminal" })
+  })
 })

@@ -239,4 +239,55 @@ describe("MttyBridge modal dismissal", () => {
     const calls = await readCalls()
     expect(calls).toContainEqual(["pane", "close", "--pane", "pane2"])
   })
+
+  test("createPane falls back to legacy agent resume when pane new is unsupported", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "mtty-bridge-legacy-create-"))
+    tempDirs.push(dir)
+    const logFile = path.join(dir, "calls.jsonl")
+    const flagFile = path.join(dir, "created.flag")
+    const cliPath = path.join(dir, "fake-legacy-mtty-cli")
+    const script = `#!/usr/bin/env bash
+set -euo pipefail
+python3 - "$@" <<'PY'
+import json, os, sys
+args = sys.argv[1:]
+with open(${JSON.stringify(logFile)}, "a", encoding="utf-8") as f:
+    f.write(json.dumps(args) + "\\n")
+if len(args) >= 2 and args[0] == "pane" and args[1] == "new":
+    sys.exit(1)
+elif len(args) >= 2 and args[0] == "agent" and args[1] == "resume":
+    open(${JSON.stringify(flagFile)}, "w").write("1")
+    print(json.dumps({"ok": True}))
+elif len(args) >= 2 and args[0] == "pane" and args[1] == "list":
+    panes = [{"id": "pane1", "kind": "terminal", "title": "shell 1"}]
+    if os.path.exists(${JSON.stringify(flagFile)}):
+        panes.append({"id": "pane2", "kind": "terminal", "title": "shell 2"})
+    print(json.dumps({"panes": panes}))
+else:
+    print(json.dumps({"ok": True}))
+PY
+`
+    await writeFile(cliPath, script, "utf8")
+    await chmod(cliPath, 0o755)
+
+    const bridge = MttyBridge.make({ cli: cliPath, scrollbackDir: path.join(dir, "scrollback") })
+    const pane = await bridge.createPane?.("/home/dingzg/.local/bin")
+    expect(pane).toEqual({
+      sessionID: "mtty:pane2",
+      paneID: "pane2",
+      title: "[终端] shell 2",
+      rawTitle: "shell 2",
+    })
+
+    const raw = await readFile(logFile, "utf8")
+    const calls = raw
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as string[])
+    expect(calls.some((c) => c[0] === "pane" && c[1] === "new")).toBe(true)
+    expect(calls.some((c) => c[0] === "state" && c.includes("--cwd") && c.includes("/home/dingzg/.local/bin"))).toBe(true)
+    expect(calls.some((c) => c[0] === "agent" && c[1] === "resume")).toBe(true)
+    expect(calls.some((c) => c[0] === "pane" && c[1] === "send" && c.includes("pane2") && c.includes("\x03"))).toBe(true)
+    expect(calls.some((c) => c[0] === "pane" && c[1] === "send" && c.includes("pane2") && c.includes("clear\r"))).toBe(true)
+  })
 })

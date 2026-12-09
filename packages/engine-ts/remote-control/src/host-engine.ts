@@ -407,11 +407,20 @@ export function methods(engine: Engine, options: Options = {}) {
           const pane = await options.mtty.createPane(targetCwd)
           if (pane) {
             const now = Date.now()
+            const folderLabel = targetCwd
+              ?.replace(/[\\/]+$/, "")
+              .split(/[\\/]/)
+              .filter(Boolean)
+              .at(-1)
+            const displayTitle =
+              folderLabel && /^\[终端\]\s*(?:shell\b|pane\d+)/i.test(pane.title)
+                ? `[终端] ${folderLabel}`
+                : pane.title
             return {
               status: "completed",
               data: {
                 id: pane.sessionID,
-                title: pane.title,
+                title: displayTitle,
                 projectID: MttyBridge.PROJECT_ID,
                 active: true,
                 time: { created: now, updated: now },
@@ -980,7 +989,8 @@ export function methods(engine: Engine, options: Options = {}) {
           const messageID = `mtty_screen_${paneID}`
           const readLive = async () => {
             const screen = await options.mtty!.readScreen(paneID)
-            const displayText = screen.text || "(等待输出…)"
+            const displayText =
+              screen.text || "已进入 mtty 终端，可直接输入终端命令，或输入 agy / codex / claude / miao 启动对应 AI。"
             const prev = mttyState.get(paneID)
             const inInterruptCooldown =
               prev?.interruptedAt !== undefined && Date.now() - prev.interruptedAt < MTTY_INTERRUPT_COOLDOWN_MS
