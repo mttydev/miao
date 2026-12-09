@@ -690,7 +690,8 @@ struct RemoteView: View {
     private var emptySidebar: some View {
         List {
             Section {
-                HStack {
+                HStack(spacing: 6) {
+                    MiaoCatMarkView(size: 26)
                     Text("miao").font(.headline)
                     Spacer()
                     Button { settingsPresented = true } label: {

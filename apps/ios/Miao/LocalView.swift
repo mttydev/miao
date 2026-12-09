@@ -1763,8 +1763,11 @@ private struct SessionDrawer: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .center, spacing: 8) {
-                Text("miao")
-                    .font(.system(size: 30, weight: .bold))
+                HStack(alignment: .center, spacing: 8) {
+                    MiaoCatMarkView(size: 38)
+                    Text("miao")
+                        .font(.system(size: 30, weight: .bold))
+                }
                 Spacer()
                 Button {
                     pendingMoveSessionID = nil

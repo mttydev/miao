@@ -515,3 +515,245 @@ struct QuestionPromptSheet: View {
         }
     }
 }
+
+// MARK: - Animated miao Cat Mark (faithful port of mtty.dev MiaoMark)
+
+/// Layered animated portrait of miao's cat mark matching `mtty.dev`:
+/// glancing pupils, twitching ears, and a periodic breeze lifting the top hat
+/// with a surprised "O" expression before settling back into a smile.
+@MainActor
+struct MiaoCatMarkView: View {
+    var size: CGFloat = 38
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private enum Ease { case linear, easeInOut, easeOut }
+
+    private static let cycleSeconds: Double = 11.0
+
+    var body: some View {
+        TimelineView(.animation(paused: reduceMotion)) { context in
+            let elapsed = context.date.timeIntervalSinceReferenceDate
+            let phase: Double = reduceMotion
+                ? 0.78
+                : (elapsed.truncatingRemainder(dividingBy: Self.cycleSeconds) + Self.cycleSeconds)
+                    .truncatingRemainder(dividingBy: Self.cycleSeconds) / Self.cycleSeconds
+            markContent(phase: phase)
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+
+    private func markContent(phase p: Double) -> some View {
+        let earLDeg = Self.sample(p, keyframes: Self.earLKeyframes, ease: .easeInOut)
+        let earRDeg = Self.sample(p, keyframes: Self.earRKeyframes, ease: .easeInOut)
+        let hatDX = Self.sample(p, keyframes: Self.hatDXKeyframes, ease: .easeInOut)
+        let hatDY = Self.sample(p, keyframes: Self.hatDYKeyframes, ease: .easeInOut)
+        let hatDeg = Self.sample(p, keyframes: Self.hatDegKeyframes, ease: .easeInOut)
+        let smileOpacity = Self.sample(p, keyframes: Self.smileOpacityKeyframes, ease: .linear)
+
+        return ZStack {
+            Image("CatEarL")
+                .resizable()
+                .scaledToFit()
+                .rotationEffect(.degrees(earLDeg), anchor: UnitPoint(x: 0.2835, y: 0.477))
+
+            Image("CatEarR")
+                .resizable()
+                .scaledToFit()
+                .rotationEffect(.degrees(earRDeg), anchor: UnitPoint(x: 0.7446, y: 0.4729))
+
+            Image("CatHead")
+                .resizable()
+                .scaledToFit()
+
+            Image("CatSmile")
+                .resizable()
+                .scaledToFit()
+                .opacity(smileOpacity)
+
+            fxCanvas(phase: p)
+
+            Image("CatHat")
+                .resizable()
+                .scaledToFit()
+                .rotationEffect(.degrees(hatDeg), anchor: UnitPoint(x: 0.51, y: 0.31))
+                .offset(x: CGFloat(hatDX) * size, y: CGFloat(hatDY) * size)
+        }
+        .frame(width: size, height: size)
+    }
+
+    private func fxCanvas(phase p: Double) -> some View {
+        let inkColor = colorScheme == .dark
+            ? Color(red: 0.953, green: 0.953, blue: 0.937)
+            : Color(red: 0.075, green: 0.075, blue: 0.090)
+        let pupilDX = Self.sample(p, keyframes: Self.pupilDXKeyframes, ease: .easeInOut)
+        let pupilDY = Self.sample(p, keyframes: Self.pupilDYKeyframes, ease: .easeInOut)
+        let pupilScale = Self.sample(p, keyframes: Self.pupilScaleKeyframes, ease: .easeInOut)
+        let mouthOpacity = Self.sample(p, keyframes: Self.mouthOpacityKeyframes, ease: .easeOut)
+        let mouthScale = Self.sample(p, keyframes: Self.mouthScaleKeyframes, ease: .easeOut)
+        let ticksOpacity = Self.sample(p, keyframes: Self.ticksOpacityKeyframes, ease: .easeOut)
+        let ticksDX = Self.sample(p, keyframes: Self.ticksDXKeyframes, ease: .easeOut)
+        let ticksDY = Self.sample(p, keyframes: Self.ticksDYKeyframes, ease: .easeOut)
+        let ticksScale = Self.sample(p, keyframes: Self.ticksScaleKeyframes, ease: .easeOut)
+
+        return Canvas { ctx, canvasSize in
+            let s = Double(min(canvasSize.width, canvasSize.height)) / 512.0
+
+            // Left pupil clipped to rotated eye socket.
+            var leftCtx = ctx
+            leftCtx.clip(to: Self.rotatedEllipse(cx: 226, cy: 292.5, rx: 20.5, ry: 26.8, degrees: -11, scale: s))
+            let lrx = 11.5 * pupilScale * s
+            let lry = 14.5 * pupilScale * s
+            let lcx = (226 + pupilDX) * s
+            let lcy = (292.5 + pupilDY) * s
+            leftCtx.fill(
+                Path(ellipseIn: CGRect(x: lcx - lrx, y: lcy - lry, width: lrx * 2, height: lry * 2)),
+                with: .color(inkColor)
+            )
+
+            // Right pupil clipped to rotated eye socket.
+            var rightCtx = ctx
+            rightCtx.clip(to: Self.rotatedEllipse(cx: 300.5, cy: 279, rx: 20.8, ry: 33.8, degrees: 8.5, scale: s))
+            let rrx = 12.0 * pupilScale * s
+            let rry = 15.5 * pupilScale * s
+            let rcx = (300.5 + pupilDX) * s
+            let rcy = (279 + pupilDY) * s
+            rightCtx.fill(
+                Path(ellipseIn: CGRect(x: rcx - rrx, y: rcy - rry, width: rrx * 2, height: rry * 2)),
+                with: .color(inkColor)
+            )
+
+            // Surprised "O" mouth.
+            if mouthOpacity > 0.01 {
+                let mrx = 18.0 * mouthScale * s
+                let mry = 20.0 * mouthScale * s
+                let mcx = 264.0 * s
+                let mcy = 390.0 * s
+                ctx.stroke(
+                    Path(ellipseIn: CGRect(x: mcx - mrx, y: mcy - mry, width: mrx * 2, height: mry * 2)),
+                    with: .color(inkColor.opacity(mouthOpacity)),
+                    style: StrokeStyle(lineWidth: CGFloat(10.5 * s))
+                )
+            }
+
+            // Surprise motion ticks above left ear.
+            if ticksOpacity > 0.01 {
+                let anchorX = 192.0
+                let anchorY = 142.0
+                func pt(_ x: Double, _ y: Double) -> CGPoint {
+                    let sx = anchorX + (x - anchorX) * ticksScale + ticksDX
+                    let sy = anchorY + (y - anchorY) * ticksScale + ticksDY
+                    return CGPoint(x: sx * s, y: sy * s)
+                }
+                var ticks = Path()
+                ticks.move(to: pt(154, 120))
+                ticks.addLine(to: pt(174, 142))
+                ticks.move(to: pt(184, 104))
+                ticks.addLine(to: pt(192, 132))
+                ctx.stroke(
+                    ticks,
+                    with: .color(inkColor.opacity(ticksOpacity)),
+                    style: StrokeStyle(lineWidth: CGFloat(9.0 * s), lineCap: .round)
+                )
+            }
+        }
+        .allowsHitTesting(false)
+    }
+
+    private static func rotatedEllipse(
+        cx: Double,
+        cy: Double,
+        rx: Double,
+        ry: Double,
+        degrees: Double,
+        scale s: Double
+    ) -> Path {
+        let base = Path(ellipseIn: CGRect(x: -rx * s, y: -ry * s, width: rx * 2 * s, height: ry * 2 * s))
+        let radians = CGFloat(degrees * .pi / 180.0)
+        var transform = CGAffineTransform(translationX: CGFloat(cx * s), y: CGFloat(cy * s))
+        transform = transform.rotated(by: radians)
+        return base.applying(transform)
+    }
+
+    private static func sample(_ p: Double, keyframes: [(Double, Double)], ease: Ease) -> Double {
+        guard let first = keyframes.first else { return 0 }
+        if p <= first.0 { return first.1 }
+        for index in 0..<(keyframes.count - 1) {
+            let a = keyframes[index]
+            let b = keyframes[index + 1]
+            if p <= b.0 {
+                let span = b.0 - a.0
+                guard span > 0 else { return b.1 }
+                let raw = max(0, min(1, (p - a.0) / span))
+                let t: Double
+                switch ease {
+                case .linear: t = raw
+                case .easeInOut: t = raw * raw * (3 - 2 * raw)
+                case .easeOut: t = 1 - (1 - raw) * (1 - raw)
+                }
+                return a.1 + (b.1 - a.1) * t
+            }
+        }
+        return keyframes.last?.1 ?? first.1
+    }
+
+    // Exact 11s keyframe tracks ported from mtty.dev/src/components/site/MiaoMark.astro.
+    private static let earLKeyframes: [(Double, Double)] = [
+        (0.00, 0), (0.10, 0), (0.12, -10.5), (0.14, 2.5), (0.16, -6.5),
+        (0.185, 0), (0.41, 0), (0.44, -10), (0.49, -6.5), (0.54, -9.5),
+        (0.63, -4.5), (0.68, 3), (0.715, 0), (1.00, 0),
+    ]
+    private static let earRKeyframes: [(Double, Double)] = [
+        (0.00, 0), (0.24, 0), (0.26, 10.5), (0.28, -2.5), (0.30, 6.5),
+        (0.325, 0), (0.41, 0), (0.44, 10.5), (0.50, 7), (0.55, 10),
+        (0.63, 5), (0.68, -3), (0.715, 0), (1.00, 0),
+    ]
+    private static let hatDXKeyframes: [(Double, Double)] = [
+        (0.00, 0), (0.40, 0), (0.43, 0.035), (0.48, 0.09), (0.525, 0.115),
+        (0.57, 0.075), (0.625, -0.02), (0.67, 0), (0.705, 0), (1.00, 0),
+    ]
+    private static let hatDYKeyframes: [(Double, Double)] = [
+        (0.00, 0), (0.40, 0), (0.43, -0.075), (0.48, -0.175), (0.525, -0.20),
+        (0.57, -0.17), (0.625, -0.05), (0.67, 0.014), (0.705, 0), (1.00, 0),
+    ]
+    private static let hatDegKeyframes: [(Double, Double)] = [
+        (0.00, 0), (0.40, 0), (0.43, 9), (0.48, 18), (0.525, 12),
+        (0.57, 20), (0.625, -6), (0.67, 1.8), (0.705, 0), (1.00, 0),
+    ]
+    private static let smileOpacityKeyframes: [(Double, Double)] = [
+        (0.00, 1), (0.415, 1), (0.43, 0), (0.635, 0), (0.655, 1), (1.00, 1),
+    ]
+    private static let pupilDXKeyframes: [(Double, Double)] = [
+        (0.00, -10), (0.11, -10), (0.19, 10), (0.31, 10), (0.36, 0), (0.40, 0),
+        (0.44, 6), (0.51, 8), (0.57, 5), (0.63, 1), (0.68, 0), (0.82, 0),
+        (0.90, -10), (1.00, -10),
+    ]
+    private static let pupilDYKeyframes: [(Double, Double)] = [
+        (0.00, 0), (0.40, 0), (0.44, -11), (0.51, -13), (0.57, -12),
+        (0.63, -6), (0.68, 0), (1.00, 0),
+    ]
+    private static let pupilScaleKeyframes: [(Double, Double)] = [
+        (0.00, 1), (0.40, 1), (0.44, 0.8), (0.51, 0.78), (0.57, 0.8),
+        (0.63, 0.92), (0.68, 1), (1.00, 1),
+    ]
+    private static let mouthOpacityKeyframes: [(Double, Double)] = [
+        (0.00, 0), (0.415, 0), (0.44, 1), (0.63, 1), (0.655, 0), (1.00, 0),
+    ]
+    private static let mouthScaleKeyframes: [(Double, Double)] = [
+        (0.00, 0.45), (0.415, 0.45), (0.44, 1.08), (0.47, 0.98), (0.60, 0.98),
+        (0.63, 0.92), (0.655, 0.45), (1.00, 0.45),
+    ]
+    private static let ticksOpacityKeyframes: [(Double, Double)] = [
+        (0.00, 0), (0.42, 0), (0.445, 1), (0.54, 1), (0.585, 0), (1.00, 0),
+    ]
+    private static let ticksDXKeyframes: [(Double, Double)] = [
+        (0.00, 6), (0.42, 6), (0.445, 0), (0.54, -1), (0.585, -4), (1.00, -4),
+    ]
+    private static let ticksDYKeyframes: [(Double, Double)] = [
+        (0.00, 8), (0.42, 8), (0.445, 0), (0.54, -1), (0.585, -5), (1.00, -5),
+    ]
+    private static let ticksScaleKeyframes: [(Double, Double)] = [
+        (0.00, 0.55), (0.42, 0.55), (0.445, 1.04), (0.54, 1.0), (0.585, 0.92), (1.00, 0.92),
+    ]
+}
