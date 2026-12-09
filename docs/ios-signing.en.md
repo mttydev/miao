@@ -118,6 +118,10 @@ Notes:
 - The app-level `appInfos` (category and so on) may return 403 even for Admin and can only be set in the web UI; on a 422, check the Test Information page first — the UI names the missing field.
 - Every one of these fields can be set through the App Store Connect API: `betaAppLocalizations` (description, feedback email, URLs), `betaBuildLocalizations` (What to Test), `betaAppReviewDetails` (contact), `betaLicenseAgreements`, `betaGroups`/`betaTesters`, and finally `betaAppReviewSubmissions` to submit.
 
-## CI
+## CI and TestFlight automation
 
-`.github/workflows/ios-core.yml` currently only does unsigned builds and simulator tests. Wiring up a device/TestFlight build needs signing secrets in the repository (certificate `.p12`, profile, App Store Connect API key), then injecting `CODE_SIGN_IDENTITY` and `PROVISIONING_PROFILE_SPECIFIER` in the archive step; per this repository's convention these materials never go into source.
+`.github/workflows/ios-core.yml` runs native core tests, the iOS platform source check, an unsigned universal app build, iPhone/iPad UI smoke tests, and crypto, transport, pairing and account integration on a macOS runner. It does not sign a device build.
+
+`.github/workflows/ios-testflight.yml` publishes a TestFlight build from `main` when `apps/ios/**` changes, and can also be dispatched manually. It runs on `macos-26`, requires an iOS 26 SDK, and uses cloud-managed signing through an App Store Connect API key. Required repository secrets are `APPLE_API_KEY_ID`, `APPLE_API_ISSUER`, `APPLE_API_KEY_P8` and `APPLE_TEAM_ID`; an optional `APPLE_IOS_DIST_P12` with `APPLE_IOS_DIST_PASSWORD` installs a supplied distribution certificate instead. `APPLE_TEAM_ID` is still required when that `.p12` cannot be read.
+
+A TestFlight build is a distribution build, so the workflow defaults `MIAO_PUSH_ENVIRONMENT` to `production`; dispatch with `sandbox` or `disabled` when the signing profile uses another APNs entitlement. Physical device installation and real APNs delivery still require a manual acceptance check. Signing material and API keys never go into source.

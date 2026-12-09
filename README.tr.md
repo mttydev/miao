@@ -127,7 +127,7 @@ Bunu bir proje için `.miao/miao.jsonc` veya genel olarak `~/.config/miao/miao.j
 
 ## Uzaktan Kontrol
 
-Kendinden barındırmalı bir aktarıcı yapılandırmak ve Uygulama/Web cihazlarını eşleştirmek veya iptal etmek için TUI içinde `/remote-control` kullanın. Eski WeChat/QQ bağlayıcıları ve yerel IM oturum Yönlendiricisi kaldırılmıştır. Bkz. [Çalışma zamanı davranışı](docs/runtime.md) ve [aktarıcı kurulumu](packages/engine-ts/remote-control/README.md).
+Bilgisayarda Remote Control'ü açın — güncel giriş noktası mtty'nin sağ üst köşesindeki kontroldür — ve telefonla aynı GitHub hesabıyla oturum açın. Telefon daha sonra mhub üzerinden çevrimiçi bilgisayarları bulur; eski istemciler ve bağımsız olarak onaylanan cihazlar için eşleştirme davetleri korunur. Eski WeChat/QQ bağlayıcıları ve yerel IM oturum Yönlendiricisi kaldırılmıştır. Bkz. [Uzaktan Kontrol](docs/remote-control.en.md), [Çalışma zamanı davranışı](docs/runtime.md) ve [aktarıcı kurulumu](packages/engine-ts/remote-control/README.md).
 
 ## İnceleyebileceğiniz performans çalışması
 

@@ -2,6 +2,31 @@
 
 The iPhone/iPad app lives here, independently of the TypeScript workspace packages. `MiaoCore` is a Swift package targeting iOS 17 and newer; its platform crypto and protocol code can also be tested on macOS.
 
+## Current client surface
+
+One sidebar holds the phone's own local agent and every remote computer. The
+local agent talks to a provider configured on the phone and runs its tools in
+the app sandbox; Remote Control signs in with the same GitHub account as mtty,
+discovers online computers through mhub, and needs no relay URL or QR scan for
+same-account access.
+
+The chat surface streams Markdown replies into bubbles, offers one-tap copy and
+the native selectable-text sheet, alphabetized `/` command completion (built-ins
+plus host commands), agent/model selection with build and plan modes, and a
+queue toggle while a turn is running. Sessions are grouped into open and closed
+lists, support server-side search, pin, archive, rename and optional permanent
+deletion, and each computer and local session can be started fresh from the
+sidebar.
+
+The composer accepts photos and videos (four per picker, eight attachments per
+message) as well as arbitrary files up to 2 GB each. Images are downscaled to
+JPEG, videos keep a thumbnail, and uploads use a direct LAN transfer when the
+phone can reach the computer's endpoint, otherwise the encrypted WebSocket;
+they keep running briefly when the app backgrounds. Voice input uses the
+on-device recognizer when available. Notification registration adds generic
+push alerts, while the Pending inbox refreshes with the foreground poll and
+when the sidebar opens.
+
 The secure channel uses CryptoKit and the [shared wire contract](../../packages/engine-ts/remote-control/SECURITY-PROTOCOL.md). P-256 public keys use CryptoKit's **x963Representation** for the 65-byte point expected by WebCrypto. Signatures use the 64-byte raw representation. Handshake and channel sequence state is actor-isolated. An authenticated device still needs an Agent-issued, current Grant before session access.
 
 `InteropProbe` is a test-only executable, never a production Agent. It trusts supplied test keys solely to exercise a real signed handshake and two-way encrypted messages with the TypeScript implementation.
@@ -34,7 +59,7 @@ If approval is lost or saving fails, pairing reports an uncertain outcome and cl
 
 `Miao.xcodeproj` contains the SwiftUI iPhone/iPad application. Its local package dependency is `MiaoCore`; no TypeScript runtime is embedded. The host registry saves the public pairing trust anchor before claiming an invitation and atomically saves the approved host and device grant. Invitations and private signing keys are never written to that registry. Removing a computer clears its local cache; revocation remains an explicit owner action on the computer.
 
-The default Hub is `https://hub.mtty.dev`: the account sheet's origin field may stay empty and login proceeds against it, while typing another HTTPS origin selects that Hub instead. A build can replace the default with the `MIAO_HUB_ORIGIN` build setting (exposed as `MiaoHubOrigin` in `Info.plist`); a custom Hub still requires an account on that Hub plus pairing or approved enrollment.
+The app signs in with GitHub against `https://hub.mtty.dev` by default; the same GitHub account used by mtty connects online computers through mhub without a relay URL or QR scan. The account sheet's advanced options may keep the origin field empty (default) or name another HTTPS origin, and email/password sign-in remains available there. A build can replace the default with the `MIAO_HUB_ORIGIN` build setting (exposed as `MiaoHubOrigin` in `Info.plist`); a custom Hub still requires an account on that Hub plus published Sessions and, for independently approved devices, pairing or enrollment.
 
 The app lists authorized projects and sessions, creates sessions in authorized directories, replays durable conversation events, sends steer or queue inputs, renames sessions, displays file changes, handles one-time permission and question replies, and interrupts the specifically observed execution. A **Providers and models** screen, shown only when the grant carries `provider.configure`, lists provider connection sources and models, sends an API key once over the encrypted channel, disconnects a stored credential, and selects the computer's default model. Provider writes carry an operation ID but stay out of the ledger precisely so a key is never hashed or stored locally, and every outcome is reconciled by re-reading `provider.list`. A **Pending** section in the sidebar answers "what needs me" across every Session in scope from one aggregate query (`pending.list`), showing the approval command or question and opening that Session on tap; it refreshes with the foreground poll and when the sidebar opens. Sessions report `time.archived` and `time.pinned` from the wire, so the phone follows the computer's own ordering: the list hides archived Sessions behind a **show archived** toggle, searches the catalogue server-side through `session.list`'s `search`, and a long-press menu toggles pin and archive from the Session's actual state and offers permanent deletion only when the grant carries `session.delete`. Mutating commands retain immutable operation IDs and parameters in the protected ledger. Foreground reconnection queries uncertain results; it does not resend commands. Each host shares its connection across foreground iPad windows, while drafts and timelines retain their full host/Runtime/session address.
 
@@ -53,7 +78,7 @@ UI smoke tests run with `sh apps/ios/scripts/test-app.sh iphone` or `ipad` on th
 
 `bun apps/ios/scripts/check-app.ts` starts an isolated real Runtime and Hub, creates a session through the authenticated local API, and runs the actual simulator app through pairing, session read/rename, draft background recovery, process restart and queued message admission. The harness verifies the resulting title and exactly one queued admission against the Runtime's durable history; a skipped UI test cannot pass that check. Set `MIAO_UI_TEST_FAMILY=ipad` for the iPad run. Test identities and cache partitions are unique per run, cleartext loopback access exists only in opted-in Debug simulator builds, and the fixture uses an unavailable model so admission testing never requires provider execution.
 
-CI runs native core tests, the iOS platform source check, an unsigned universal app build, iPhone/iPad UI smoke tests, crypto interoperability, native transport and pairing integration on a macOS runner. Physical camera, speech and device installation checks require a real device. APNs registration/delivery and the complete cross-channel integration are still separate work; the current app does not claim those capabilities.
+CI runs native core tests, the iOS platform source check, an unsigned universal app build, iPhone/iPad UI smoke tests, crypto interoperability, native transport and pairing integration on a macOS runner. The `ios-testflight` workflow signs and uploads a TestFlight build on `apps/ios/**` changes or manual dispatch, with cloud-managed signing. Physical camera, speech, device installation and real APNs delivery checks require a real entitled device; notification registration, routing and the pending inbox are implemented in the app.
 
 `bun apps/ios/scripts/check-account.ts` runs the native iOS account probe against
 a real authenticated Hub and encrypted Agent. It also exercises device push
@@ -67,7 +92,7 @@ separate acceptance checks.
 
 ## Hub accounts
 
-Open **登录中继** and enter the computer's configured HTTPS Hub address and account. The account screen lists registered computers and their online status. Session access requires either an independently approved computer invitation or signed account device enrollment. Directory discovery cannot replace device approval or a pinned computer key. A pending invitation resumes after account login.
+Open **Remote Control** in the sidebar and sign in with GitHub. The same GitHub account used by mtty discovers online computers through mhub; the relay address stays empty and no QR scan is needed for same-account access. The account screen lists registered computers and their online status. Directory discovery still cannot replace a published-Session gate or, in the legacy path, device approval or a pinned computer key. A pending invitation resumes after account login. Advanced options accept another HTTPS Hub origin and email/password sign-in.
 
 The signed login is stored in the device-only Keychain; the password is cleared from the form when submitted or dismissed. WebSocket credentials remain short-lived and confined to the signed-in origin. Logging out closes transports and clears the displayed session view while host tasks continue. A failed remote revocation is shown explicitly with a retry action.
 
