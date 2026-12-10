@@ -685,8 +685,15 @@ function renderSnapshotRows(rows: unknown): string[] {
     if (!Array.isArray(row)) continue
     let text = ""
     for (const seg of row) {
-      if (typeof seg === "object" && seg !== null && typeof (seg as Record<string, unknown>).text === "string") {
-        text += String((seg as Record<string, unknown>).text)
+      if (typeof seg !== "object" || seg === null) continue
+      const entry = seg as Record<string, unknown>
+      const cell =
+        typeof entry.cell === "object" && entry.cell !== null ? (entry.cell as Record<string, unknown>) : undefined
+      if (typeof cell?.flags === "string" && cell.flags.includes("WIDE_CHAR_SPACER")) {
+        continue
+      }
+      if (typeof entry.text === "string") {
+        text += entry.text
       }
     }
     lines.push(text.replace(/\s+$/, ""))

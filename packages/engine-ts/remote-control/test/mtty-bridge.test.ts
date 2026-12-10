@@ -445,5 +445,32 @@ PY
       isAlt: false,
       text: "dingzg@host:~$ badcmd\nbash: badcmd: command not found\ndingzg@host:~$",
     })
+
+    // Skip WIDE_CHAR_SPACER cells so CJK text is not split by extra spaces and still matches agy transcripts.
+    const cjkSnapshot = MttyBridge.extractHostSnapshotScreen({
+      state: {
+        history: [],
+        main: {
+          rows: [
+            [
+              { text: "同", cell: { flags: "WIDE_CHAR" } },
+              { text: " ", cell: { flags: "WIDE_CHAR_SPACER" } },
+              { text: "步", cell: { flags: "WIDE_CHAR" } },
+              { text: " ", cell: { flags: "WIDE_CHAR_SPACER" } },
+              { text: "汇", cell: { flags: "WIDE_CHAR" } },
+              { text: " ", cell: { flags: "WIDE_CHAR_SPACER" } },
+              { text: "报", cell: { flags: "WIDE_CHAR" } },
+              { text: " ", cell: { flags: "WIDE_CHAR_SPACER" } },
+              { text: "mtty", cell: { flags: "" } },
+            ],
+          ],
+        },
+        alt: null,
+      },
+    })
+    expect(cjkSnapshot).toEqual({
+      isAlt: false,
+      text: "同步汇报mtty",
+    })
   })
 })
