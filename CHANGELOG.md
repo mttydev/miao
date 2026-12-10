@@ -16,6 +16,37 @@ at `docs/releases/vX.Y.Z.md` and `docs/releases/vX.Y.Z.zh.md`; both are required
 
 ## [Unreleased]
 
+## [0.5.36] - 2026-12-10
+
+### Added
+- **remote-control**: surface terminal trust-folder prompts for agy, claude, codex, and gemini in mobile popup (#3605) (`5235b8d45`)
+- **remote-control,ios**: default new remote sessions to mtty terminal with live AI runtime hint (#3602) (`e1cc90a18`)
+- **remote-control,ios**: allow closing desktop mtty terminal tabs from mobile (#3601) (`c88c8fa66`)
+- **ios**: add animated miao cat mark beside sidebar wordmark (#3599) (`6a865fbf6`)
+- **ios,remote-control**: use multi-select checkboxes with selectable custom answer and submit feedback (#3595) (`70dd8eb06`)
+- **ios,remote-control**: add unified interactive question popup for remote and local sessions (#3594) (`e2f715619`)
+- **ios**: style config Done button in blue and enable double-tap inline text selection (#3593) (`820b7ccec`)
+- **ios**: redesign local model config sheet to match card-based config UI (#3591) (`b46270d8a`)
+- **ios**: dedicated full-screen Settings page with expanded controls (#3590) (`e8c40e0b5`)
+- **remote,ios**: show hidden folders with accurate subfolder counts and add in-app user guide (#3589) (`38145b513`)
+- **remote,ios**: detect active terminal AI CLI and support switching its models (#3588) (`1e1003cda`)
+- **remote,ios**: open new mtty terminal tabs with folder picker, immediate send button, and blue stop button (#3580) (`a55695d5a`)
+- **remote,ios**: support /usage and inspection slash commands with native usage popup (#3579) (`07776acc7`)
+
+### Fixed
+- **remote-control**: deduplicate miao --session panes and avoid spawning duplicate tab on fallback create (#3600) (`e7f8d39f2`)
+- **ios,remote-control**: reset folder picker scroll on navigation and fall back to miao session when mtty pane.new is unavailable (#3598) (`30ec93878`)
+- **ios**: prevent locked-screen prewarming from overwriting local session history (#3596) (`d9b88e58d`)
+- **remote**: query agy usage via non-interactive CLI so /usage never interrupts running turns (#3592) (`2d83c26b8`)
+- **ios**: use bounded foreground LAN upload for photos and add background stall fallback (#3587) (`b676fcd4b`)
+- **remote**: auto-dismiss stuck TUI modals before prompt send and filter virtual LAN bridges (#3586) (`63d121d61`)
+- **remote**: isolate agy Models & Quota overlay and parse grouped bar percentages (#3585) (`0106f8fc8`)
+- **ios**: match OutboxPrompt memberwise initializer order in retry (#3584) (`a84a4e0d7`)
+- **remote,ios**: allow fs.list/session.command without operationID and guard legacy hosts (#3581) (`f05f73e7b`)
+- **ios**: prevent CheckpointStore limit, lock, and retry conflicts from blocking sends (#3583) (`a565fe288`)
+- **ios**: persist sidebar group and computer collapse state across drawer toggles (#3578) (`fa66f9512`)
+- **ios**: persist streaming reveal progress so scrolled messages never re-type (#3577) (`b598693b9`)
+
 ## [0.5.35] - 2026-12-07
 
 ### Added
