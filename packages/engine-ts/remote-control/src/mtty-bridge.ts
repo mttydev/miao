@@ -678,6 +678,52 @@ export function parseAgyTranscript(jsonl: string): {
   }
 }
 
+function renderSnapshotRows(rows: unknown): string[] {
+  if (!Array.isArray(rows)) return []
+  const lines: string[] = []
+  for (const row of rows) {
+    if (!Array.isArray(row)) continue
+    let text = ""
+    for (const seg of row) {
+      if (typeof seg === "object" && seg !== null && typeof (seg as Record<string, unknown>).text === "string") {
+        text += String((seg as Record<string, unknown>).text)
+      }
+    }
+    lines.push(text.replace(/\s+$/, ""))
+  }
+  while (lines.length > 0 && lines[lines.length - 1]!.trim().length === 0) {
+    lines.pop()
+  }
+  return lines
+}
+
+export function extractHostSnapshotScreen(
+  parsed: Record<string, unknown>,
+): { readonly text: string; readonly isAlt: boolean } | undefined {
+  const state =
+    typeof parsed.state === "object" && parsed.state !== null
+      ? (parsed.state as Record<string, unknown>)
+      : undefined
+  if (!state) return undefined
+  const alt =
+    typeof state.alt === "object" && state.alt !== null ? (state.alt as Record<string, unknown>) : undefined
+  if (alt && Array.isArray(alt.rows)) {
+    const altLines = renderSnapshotRows(alt.rows)
+    if (altLines.some((line) => line.trim().length > 0)) {
+      return { text: altLines.join("\n"), isAlt: true }
+    }
+  }
+  const historyRows = Array.isArray(state.history) ? state.history.slice(-140) : []
+  const main =
+    typeof state.main === "object" && state.main !== null ? (state.main as Record<string, unknown>) : undefined
+  const mainRows = main && Array.isArray(main.rows) ? main.rows : []
+  const lines = renderSnapshotRows([...historyRows, ...mainRows])
+  if (lines.some((line) => line.trim().length > 0)) {
+    return { text: lines.join("\n"), isAlt: false }
+  }
+  return undefined
+}
+
 export function make(options: { cli?: string; scrollbackDir?: string; agyRoot?: string; agyCli?: string } = {}): Client {
   const cli = options.cli ?? resolveCli()
   const scrollback = options.scrollbackDir ?? defaultScrollbackDir()
@@ -687,6 +733,10 @@ export function make(options: { cli?: string; scrollbackDir?: string; agyRoot?: 
   const transcriptCache = new Map<
     string,
     { size: number; mtimeMs: number; parsed: ReturnType<typeof parseAgyTranscript> }
+  >()
+  const hostSnapshotCache = new Map<
+    string,
+    { size: number; mtimeMs: number; snapshot: { readonly text: string; readonly isAlt: boolean } | undefined }
   >()
 
   const readCachedTranscript = async (candidate: { file: string; size: number; mtimeMs: number }) => {
@@ -701,13 +751,48 @@ export function make(options: { cli?: string; scrollbackDir?: string; agyRoot?: 
     return parsed
   }
 
+  const readHostSnapshot = async (
+    paneID: string,
+  ): Promise<{ readonly text: string; readonly isAlt: boolean; readonly mtimeMs: number } | undefined> => {
+    if (!scrollback) return undefined
+    const file = path.join(scrollback, `${paneID}.host.json`)
+    const info = await stat(file).catch(() => undefined)
+    if (!info || !info.isFile() || info.size === 0 || info.size > 32 * 1024 * 1024) return undefined
+    const cached = hostSnapshotCache.get(file)
+    if (cached && cached.size === info.size && cached.mtimeMs === info.mtimeMs) {
+      return cached.snapshot ? { ...cached.snapshot, mtimeMs: info.mtimeMs } : undefined
+    }
+    const raw = await readFile(file, "utf8").catch(() => "")
+    const parsed = raw ? parseJson(raw) : undefined
+    const snapshot = parsed ? extractHostSnapshotScreen(parsed) : undefined
+    hostSnapshotCache.set(file, { size: info.size, mtimeMs: info.mtimeMs, snapshot })
+    return snapshot ? { ...snapshot, mtimeMs: info.mtimeMs } : undefined
+  }
+
   const readRawScreen = async (paneID: string): Promise<string> => {
-    if (cli) {
-      const live = await runCli(cli, ["pane", "screen", "--pane", paneID], 1500)
-      const parsed = live ? parseJson(live) : undefined
-      if (parsed && typeof parsed.text === "string" && parsed.text.length > 0) {
-        return parsed.text
+    const [liveOut, hostSnap] = await Promise.all([
+      cli ? runCli(cli, ["pane", "screen", "--pane", paneID], 1500) : Promise.resolve(undefined),
+      readHostSnapshot(paneID),
+    ])
+    const parsed = liveOut ? parseJson(liveOut) : undefined
+    const liveText = parsed && typeof parsed.text === "string" ? parsed.text : ""
+    if (liveText.length > 0) {
+      if (hostSnap?.isAlt) {
+        const probeLines = hostSnap.text
+          .split("\n")
+          .map((line) => line.trim())
+          .filter((line) => line.length >= 6)
+          .slice(0, 3)
+        const livePlain = stripAnsi(liveText)
+        const liveHasAlt = probeLines.length > 0 && probeLines.some((line) => livePlain.includes(line))
+        if (!liveHasAlt) {
+          return hostSnap.text
+        }
       }
+      return liveText
+    }
+    if (hostSnap?.text) {
+      return hostSnap.text
     }
     if (!scrollback) return ""
     return readFile(path.join(scrollback, `${paneID}.ansi`), "utf8").catch(() => "")
