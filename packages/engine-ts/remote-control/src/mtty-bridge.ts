@@ -1,5 +1,6 @@
 export * as MttyBridge from "./mtty-bridge"
 
+import { createHash } from "node:crypto"
 import { existsSync } from "node:fs"
 import { open, readdir, readFile, stat } from "node:fs/promises"
 import os from "node:os"
@@ -75,6 +76,11 @@ export type PendingQuestionRequest = {
   readonly questions: readonly PendingQuestionItem[]
 }
 
+export type TerminalScreenQuestion = {
+  readonly request: PendingQuestionRequest
+  readonly selectedIndex: number
+}
+
 export type TranscriptSnapshot = {
   readonly id: string
   readonly title?: string
@@ -122,6 +128,135 @@ export type Client = {
   ) => Promise<void>
   readonly interrupt: (paneID: string) => Promise<void>
   readonly openSession?: (sessionID: string, cwd: string) => Promise<void>
+}
+
+const TERMINAL_SHELL_PROMPT_RE =
+  /^(?:(?:\([^)]+\)\s*)?[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+:[^\n]*[$#%]\s*$|\[[^\]]+@[^\]]+\][^\n]*[$#%]\s*$|(?:PS\s+)?[A-Za-z]:\\[^>]*>\s*$)/
+
+const TRUST_PROMPT_HEADING_RE =
+  /(?:do you trust (?:the )?(?:files|contents|this)|trust this (?:folder|directory|project|workspace)\??|is this a project you created or one you trust|allow codex to work in this folder|是否信任此?(?:文件夹|目录|项目|工作区))/i
+
+const TRUST_DIALOG_FOOTER_RE =
+  /^(?:enter to (?:confirm|select|submit)|press enter|esc to (?:cancel|exit|quit)|↑\/↓|use arrow|use ↑|ctrl\+c|tab to)/i
+
+const TRUST_OPTION_AFFIRMATIVE_RE = /\b(?:yes|trust|proceed|continue|allow)\b|信任|允许|继续/i
+const TRUST_OPTION_NEGATIVE_RE = /\b(?:no|don'?t|exit|quit|cancel|deny|parent|require approval)\b|不信任|退出|取消|拒绝/i
+const TRUST_PLAIN_CHOICE_START_RE =
+  /^(?:yes\b|no\b|don'?t\b|trust\b|exit\b|quit\b|cancel\b|deny\b|allow\b|continue\b|proceed\b|require approval\b|信任|不信任|允许|拒绝|退出|继续)/i
+
+export function detectTerminalScreenQuestion(rawScreen: string, paneID: string): TerminalScreenQuestion | undefined {
+  const plain = stripAnsi(rawScreen)
+  const viewport = plain
+    .split("\n")
+    .map((line) => line.replace(/^[│┃║|\s]+/, "").replace(/[│┃║|\s]+$/, "").trim())
+    .filter((line) => line.length > 0 && !HORIZONTAL_RULE.test(line))
+    .slice(-35)
+  if (viewport.length < 3) return undefined
+  if (TERMINAL_SHELL_PROMPT_RE.test(viewport[viewport.length - 1]!)) return undefined
+
+  let headingIdx = -1
+  for (let i = viewport.length - 1; i >= 0; i -= 1) {
+    const line = viewport[i]!
+    if (/^(?:[❯>▸›●○•*]\s*)?(?:\d+[.)]\s+)?(?:yes\b|no\b|don'?t\b|trust folder\b|trust parent\b)/i.test(line)) {
+      continue
+    }
+    if (/^[❯>▸›●○•*]\s+/.test(line) || /^\d+[.)]\s+/.test(line)) {
+      continue
+    }
+    if (TRUST_PROMPT_HEADING_RE.test(line)) {
+      headingIdx = i
+      break
+    }
+  }
+  if (headingIdx < 0) return undefined
+  const heading = viewport[headingIdx]!
+
+  // Extract a nearby workspace directory path if displayed above or below the heading.
+  let folderPath: string | undefined
+  for (let i = Math.max(0, headingIdx - 3); i <= Math.min(viewport.length - 1, headingIdx + 3); i += 1) {
+    if (i === headingIdx) continue
+    const candidate = viewport[i]!
+    const directPath = candidate.match(/^((?:~\/|\/|[A-Za-z]:\\)[^\s]{1,260})$/)
+    if (directPath?.[1]) {
+      folderPath = directPath[1]
+      break
+    }
+    const embeddedPath = candidate.match(/(?:in|folder|directory|path|目录)[:\s]+((?:~\/|\/|[A-Za-z]:\\)[^\s]{1,260})/i)
+    if (embeddedPath?.[1]) {
+      folderPath = embeddedPath[1].replace(/[.,;:!?)]+$/, "")
+      break
+    }
+  }
+
+  const options: PendingQuestionOption[] = []
+  let selectedIndex = 0
+  let sawSelectedMarker = false
+
+  for (let i = headingIdx + 1; i < viewport.length; i += 1) {
+    const line = viewport[i]!
+    if (TRUST_DIALOG_FOOTER_RE.test(line)) {
+      if (options.length > 0) break
+      continue
+    }
+    const cursorMatch = line.match(/^([❯>▸›●])\s*(?:(\d+)[.)]\s*)?(.+)$/)
+    if (cursorMatch?.[3]) {
+      const label = cursorMatch[3].trim()
+      if (label.length >= 2 && label.length <= 140) {
+        if (!sawSelectedMarker) {
+          selectedIndex = options.length
+          sawSelectedMarker = true
+        }
+        options.push({ label })
+      }
+      if (options.length >= 4) break
+      continue
+    }
+    const numberedMatch = line.match(/^(?:[○•*]\s*)?(\d+)[.)]\s+(.+)$/)
+    if (numberedMatch?.[2]) {
+      const label = numberedMatch[2].trim()
+      if (label.length >= 2 && label.length <= 140) {
+        options.push({ label })
+      }
+      if (options.length >= 4) break
+      continue
+    }
+    if (
+      line.length >= 2 &&
+      line.length <= 110 &&
+      TRUST_PLAIN_CHOICE_START_RE.test(line) &&
+      (options.length > 0 || TRUST_OPTION_AFFIRMATIVE_RE.test(line))
+    ) {
+      options.push({ label: line })
+      if (options.length >= 4) break
+    }
+  }
+
+  if (options.length < 2) return undefined
+  const hasAffirmative = options.some((opt) => TRUST_OPTION_AFFIRMATIVE_RE.test(opt.label))
+  const hasNegative = options.some((opt) => TRUST_OPTION_NEGATIVE_RE.test(opt.label))
+  if (!hasAffirmative || !hasNegative) return undefined
+
+  const digest = createHash("sha256")
+    .update(JSON.stringify([paneID, heading, folderPath ?? "", options.map((opt) => opt.label)]))
+    .digest("hex")
+    .slice(0, 10)
+
+  return {
+    selectedIndex,
+    request: {
+      id: `term_trust_${digest}`,
+      step: 0,
+      questions: [
+        {
+          header: "工作区信任确认",
+          question: folderPath ? `是否信任此文件夹？\n${folderPath}` : heading,
+          multiSelect: false,
+          custom: false,
+          options,
+        },
+      ],
+    },
+  }
 }
 
 export function extractMiaoSessionIDFromScreen(raw: string): string | undefined {
@@ -855,6 +990,9 @@ export function make(options: { cli?: string; scrollbackDir?: string; agyRoot?: 
       const cached = paneCache?.panes.find((entry) => entry.paneID === paneID)
       const pane = cached ?? (await listPanes().catch(() => [])).find((entry) => entry.paneID === paneID)
       if (!pane) return []
+      const rawScreen = await readRawScreen(paneID).catch(() => "")
+      const screenQuestion = rawScreen ? detectTerminalScreenQuestion(rawScreen, paneID) : undefined
+      if (screenQuestion) return [screenQuestion.request]
       const snapshot = await resolveTranscript(pane).catch(() => undefined)
       return snapshot?.pendingQuestion ? [snapshot.pendingQuestion] : []
     },
@@ -870,6 +1008,39 @@ export function make(options: { cli?: string; scrollbackDir?: string; agyRoot?: 
       }
       if (input.reject) {
         await sendKey("\x1b", 120)
+        paneCache = undefined
+        transcriptCache.clear()
+        return
+      }
+      const rawScreen = await readRawScreen(paneID).catch(() => "")
+      const screenQuestion = rawScreen ? detectTerminalScreenQuestion(rawScreen, paneID) : undefined
+      if (
+        screenQuestion &&
+        (input.requestID === screenQuestion.request.id || input.requestID.startsWith("term_trust_"))
+      ) {
+        const item = screenQuestion.request.questions[0]!
+        const chosen = (input.answers?.[0] ?? []).map((v) => v.trim()).filter(Boolean)
+        let targetIdx = screenQuestion.selectedIndex
+        if (chosen[0]) {
+          const exact = item.options.findIndex((opt) => opt.label === chosen[0])
+          const matched =
+            exact >= 0
+              ? exact
+              : item.options.findIndex((opt) => opt.label.toLowerCase() === chosen[0]!.toLowerCase())
+          if (matched >= 0) targetIdx = matched
+        }
+        const delta = targetIdx - screenQuestion.selectedIndex
+        if (delta > 0) {
+          for (let step = 0; step < delta; step += 1) {
+            await sendKey("\x1b[B", 60)
+          }
+        } else if (delta < 0) {
+          for (let step = 0; step < -delta; step += 1) {
+            await sendKey("\x1b[A", 60)
+          }
+        }
+        await sendKey("\r", 150)
+        paneCache = undefined
         transcriptCache.clear()
         return
       }

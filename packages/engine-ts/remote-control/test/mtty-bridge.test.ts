@@ -290,4 +290,104 @@ PY
     expect(calls.some((c) => c[0] === "pane" && c[1] === "send" && c.includes("pane2") && c.includes("\x03"))).toBe(true)
     expect(calls.some((c) => c[0] === "pane" && c[1] === "send" && c.includes("pane2") && c.includes("clear\r"))).toBe(true)
   })
+
+  test("detectTerminalScreenQuestion recognizes agy, claude, codex, and gemini trust folder prompts", () => {
+    const agyScreen = [
+      "╭─────────────────────────────────────────────╮",
+      "│  Trust this folder?                         │",
+      "│                                             │",
+      "│  /home/dingzg/workspace/new-project         │",
+      "│                                             │",
+      "│  > Yes, I trust this folder                 │",
+      "│    No, exit                                 │",
+      "│  Enter to confirm · Esc to cancel           │",
+      "╰─────────────────────────────────────────────╯",
+    ].join("\n")
+    const agyDetected = MttyBridge.detectTerminalScreenQuestion(agyScreen, "pane1")
+    expect(agyDetected?.selectedIndex).toBe(0)
+    expect(agyDetected?.request.id.startsWith("term_trust_")).toBe(true)
+    expect(agyDetected?.request.questions[0]).toEqual({
+      header: "工作区信任确认",
+      question: "是否信任此文件夹？\n/home/dingzg/workspace/new-project",
+      multiSelect: false,
+      custom: false,
+      options: [{ label: "Yes, I trust this folder" }, { label: "No, exit" }],
+    })
+
+    const claudeScreen = [
+      "Do you trust the files in this folder?",
+      "",
+      "C:\\Users\\ding\\demo",
+      "",
+      "❯ 1. Yes, proceed",
+      "  2. No, exit",
+    ].join("\n")
+    const claudeDetected = MttyBridge.detectTerminalScreenQuestion(claudeScreen, "pane2")
+    expect(claudeDetected?.selectedIndex).toBe(0)
+    expect(claudeDetected?.request.questions[0]?.question).toBe("是否信任此文件夹？\nC:\\Users\\ding\\demo")
+    expect(claudeDetected?.request.questions[0]?.options.map((o) => o.label)).toEqual(["Yes, proceed", "No, exit"])
+
+    const codexScreen = [
+      "You are in /home/dingzg/app",
+      "Do you trust the contents of this directory?",
+      "  1. Yes, allow Codex to work in this folder without asking for approval",
+      "❯ 2. Require approval of edits and commands",
+    ].join("\n")
+    const codexDetected = MttyBridge.detectTerminalScreenQuestion(codexScreen, "pane3")
+    expect(codexDetected?.selectedIndex).toBe(1)
+    expect(codexDetected?.request.questions[0]?.options.map((o) => o.label)).toEqual([
+      "Yes, allow Codex to work in this folder without asking for approval",
+      "Require approval of edits and commands",
+    ])
+
+    const geminiScreen = [
+      "Do you trust this folder?",
+      "❯ 1. Trust folder",
+      "  2. Trust parent folder",
+      "  3. Don't trust",
+    ].join("\n")
+    const geminiDetected = MttyBridge.detectTerminalScreenQuestion(geminiScreen, "pane4")
+    expect(geminiDetected?.request.questions[0]?.options.map((o) => o.label)).toEqual([
+      "Trust folder",
+      "Trust parent folder",
+      "Don't trust",
+    ])
+
+    // Must not trigger when sitting back at a bare shell prompt.
+    const exitedScreen = [
+      "Trust this folder?",
+      "1. Yes, I trust this folder",
+      "2. No, exit",
+      "(base) dingzg@xx03:~/workspace$ ",
+    ].join("\n")
+    expect(MttyBridge.detectTerminalScreenQuestion(exitedScreen, "pane1")).toBeUndefined()
+  })
+
+  test("listQuestions and replyQuestion surface terminal trust dialogs and send arrow/Enter keys", async () => {
+    const trustScreen = [
+      "Trust this folder?",
+      "/home/dingzg/project",
+      "> Yes, I trust this folder",
+      "  No, exit",
+    ].join("\n")
+    const { dir, cliPath, readCalls } = await createFakeCli({ screenText: trustScreen })
+    const bridge = MttyBridge.make({ cli: cliPath, scrollbackDir: path.join(dir, "scrollback") })
+
+    const questions = await bridge.listQuestions?.("pane1")
+    expect(questions?.length).toBe(1)
+    const req = questions![0]!
+    expect(req.id.startsWith("term_trust_")).toBe(true)
+
+    await bridge.replyQuestion?.("pane1", {
+      requestID: req.id,
+      answers: [["Yes, I trust this folder"]],
+    })
+    expect(sentDataPayloads(await readCalls())).toEqual(["\r"])
+
+    await bridge.replyQuestion?.("pane1", {
+      requestID: req.id,
+      answers: [["No, exit"]],
+    })
+    expect(sentDataPayloads(await readCalls())).toEqual(["\r", "\x1b[B", "\r"])
+  })
 })
