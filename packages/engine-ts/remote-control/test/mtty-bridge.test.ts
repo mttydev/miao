@@ -390,4 +390,60 @@ PY
     })
     expect(sentDataPayloads(await readCalls())).toEqual(["\r", "\x1b[B", "\r"])
   })
+
+  test("readScreen and listQuestions read alt and main screen buffers from pane.host.json when pane screen hides alt screen", async () => {
+    const { dir, cliPath } = await createFakeCli({ screenText: "dingzg@host:~$ agy\n" })
+    const scrollbackDir = path.join(dir, "scrollback")
+    await Bun.write(
+      path.join(scrollbackDir, "pane1.host.json"),
+      JSON.stringify({
+        state: {
+          history: [],
+          main: { rows: [[{ text: "dingzg@host:~$ agy" }]] },
+          alt: {
+            rows: [
+              [{ text: "Accessing workspace:" }],
+              [{ text: "/home/dingzg" }],
+              [{ text: "Do you trust the contents of this project?" }],
+              [{ text: "Antigravity CLI requires permission to read, edit, and execute files here." }],
+              [{ text: "> Yes, I trust this folder" }],
+              [{ text: "  No, exit" }],
+              [{ text: "  ↑/↓ Navigate · enter Confirm" }],
+            ],
+          },
+        },
+      }),
+    )
+
+    const bridge = MttyBridge.make({ cli: cliPath, scrollbackDir })
+    const screen = await bridge.readScreen("pane1")
+    expect(screen.text).toContain("Do you trust the contents of this project?")
+    expect(screen.text).toContain("Yes, I trust this folder")
+
+    const questions = await bridge.listQuestions?.("pane1")
+    expect(questions?.length).toBe(1)
+    expect(questions?.[0]?.questions[0]?.question).toBe("是否信任此文件夹？\n/home/dingzg")
+    expect(questions?.[0]?.questions[0]?.options.map((o) => o.label)).toEqual([
+      "Yes, I trust this folder",
+      "No, exit",
+    ])
+
+    // When alt is null, main screen errors (e.g. command not found) are returned directly.
+    const mainOnly = MttyBridge.extractHostSnapshotScreen({
+      state: {
+        history: [[{ text: "dingzg@host:~$ badcmd" }]],
+        main: {
+          rows: [
+            [{ text: "bash: badcmd: command not found" }],
+            [{ text: "dingzg@host:~$" }],
+          ],
+        },
+        alt: null,
+      },
+    })
+    expect(mainOnly).toEqual({
+      isAlt: false,
+      text: "dingzg@host:~$ badcmd\nbash: badcmd: command not found\ndingzg@host:~$",
+    })
+  })
 })
