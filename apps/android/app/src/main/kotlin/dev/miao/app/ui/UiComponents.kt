@@ -78,12 +78,14 @@ fun copyToClipboard(context: Context, label: String, text: String) {
 fun BlueDoneButton(
     label: String = "完成",
     enabled: Boolean = true,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
     Button(
         onClick = onClick,
         enabled = enabled,
-        shape = RoundedCornerShape(50),
+        modifier = modifier,
+        shape = RoundedCornerShape(14.dp),
         colors = ButtonDefaults.buttonColors(
             containerColor = MiaoBlue,
             contentColor = Color.White,

@@ -58,6 +58,8 @@ class RemoteSession(
     var outbox by mutableStateOf<List<OutboxPrompt>>(emptyList())
     var selection by mutableStateOf<SessionSelection?>(null)
     var inspection by mutableStateOf<CommandInspectionState?>(null)
+    var awaitingReply by mutableStateOf(false)
+    var awaitingBaselineCount by mutableStateOf(0)
 
     private val revealedIDs = mutableSetOf<String>()
     private var viewers = 0
@@ -216,6 +218,10 @@ class RemoteSession(
     }
 
     suspend fun send(queue: Boolean, immediate: Boolean = false, attachments: List<ComposerAttachment> = emptyList()) {
+        if (!queue) {
+            awaitingBaselineCount = visibleMessages.size
+            awaitingReply = true
+        }
         val text = draft
         if (text.trim().isEmpty() && attachments.isEmpty()) return
         val item = OutboxPrompt(
@@ -458,6 +464,17 @@ class RemoteSession(
 
     suspend fun reply(method: RemoteMethod, kind: OperationKind, payload: JsonValue): Boolean = command(method, kind, payload)
 
+    fun clearQueued() {
+        queuedPrompts = emptyList()
+    }
+
+    suspend fun replyPermission(permissionID: String, decision: String): Boolean =
+        reply(
+            RemoteMethod.PermissionReply,
+            OperationKind.PermissionReply,
+            JsonValue.obj("permissionID" to JsonValue.of(permissionID), "reply" to JsonValue.of(decision)),
+        )
+
     suspend fun replyQuestion(requestID: String, answers: List<List<String>>, rejected: Boolean): Boolean {
         val payload = if (rejected) {
             JsonValue.obj("requestID" to JsonValue.of(requestID), "reply" to JsonValue.of("reject"))
@@ -478,21 +495,28 @@ class RemoteSession(
     suspend fun rename(title: String): Boolean =
         command(RemoteMethod.SessionRename, OperationKind.SessionRename, JsonValue.obj("title" to JsonValue.of(title)))
 
-    suspend fun pin(pinned: Boolean): Boolean =
-        command(RemoteMethod.SessionPin, OperationKind.SessionPin, JsonValue.obj("pinned" to JsonValue.of(pinned)))
 
     suspend fun archive(archived: Boolean): Boolean =
         command(RemoteMethod.SessionArchive, OperationKind.SessionArchive, JsonValue.obj("archived" to JsonValue.of(archived)))
 
-    suspend fun switchModel(providerID: String, modelID: String): Boolean {
+    suspend fun switchModel(providerID: String, modelID: String, variant: String? = null): Boolean {
+        val modelFields = buildList<Pair<String, JsonValue>> {
+            add("id" to JsonValue.of(modelID))
+            add("modelID" to JsonValue.of(modelID))
+            add("providerID" to JsonValue.of(providerID))
+            if (!variant.isNullOrBlank()) add("variant" to JsonValue.of(variant))
+        }
         val ok = command(
             RemoteMethod.SessionSwitchModel,
             OperationKind.SessionSwitchModel,
-            JsonValue.obj("model" to JsonValue.obj("providerID" to JsonValue.of(providerID), "modelID" to JsonValue.of(modelID))),
+            JsonValue.obj("model" to JsonValue.obj(*modelFields.toTypedArray())),
         )
         if (ok) refreshSelection()
         return ok
     }
+
+    suspend fun pin(pinned: Boolean): Boolean =
+        command(RemoteMethod.SessionPin, OperationKind.SessionPin, JsonValue.obj("pinned" to JsonValue.of(pinned)))
 
     suspend fun switchAgent(agent: String): Boolean {
         val ok = command(
