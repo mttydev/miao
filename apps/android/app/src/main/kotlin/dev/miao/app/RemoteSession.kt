@@ -67,9 +67,7 @@ class RemoteSession(
     private var draftTail: Job? = null
 
     val visibleMessages: List<Map<String, JsonValue>>
-        get() = live?.let { projection ->
-            if (projection.isEmpty) timeline.messages else projection.messages(timeline.messages)
-        } ?: timeline.messages
+        get() = live?.displaying(timeline.messages) ?: timeline.messages
 
     fun isRevealComplete(messageID: String): Boolean = revealedIDs.contains(messageID)
     fun markRevealComplete(messageID: String) { revealedIDs.add(messageID) }

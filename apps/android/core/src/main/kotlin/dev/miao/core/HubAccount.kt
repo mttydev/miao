@@ -131,7 +131,7 @@ class HubAccount(
         val body = CanonicalJson.encodeBytes(
             JsonValue.obj("code" to JsonValue.of(code), "client" to JsonValue.of("android")),
         )
-        val response = send("/api/auth/exchange", body = body)
+        val response = send("/api/auth/exchange", body = body, retryTransportOnly = true)
         val token = response.json()["token"]?.string ?: throw HubAccountException(HubAccountException.Kind.MALFORMED)
         if (mutex.withLock { generation } != expected) throw HubAccountException(HubAccountException.Kind.SUPERSEDED)
         if (!validCredential(token)) throw HubAccountException(HubAccountException.Kind.MALFORMED)
@@ -167,10 +167,18 @@ class HubAccount(
         return token
     }
 
+    suspend fun cachedOrFreshHosts(maxAgeMs: Long = 15_000L): List<HubDirectoryHost> {
+        val now = System.currentTimeMillis()
+        mutex.withLock { cachedHosts }?.let { (items, fetchedAt) ->
+            if (now - fetchedAt in 0..maxAgeMs) return items
+        }
+        return hosts()
+    }
+
     suspend fun hosts(): List<HubDirectoryHost> {
         val expected = mutex.withLock { generation }
         val token = bearer()
-        val response = send("/api/hub/hosts", credential = token)
+        val response = send("/api/hub/hosts", credential = token, retryable = true)
         if (mutex.withLock { generation } != expected) throw HubAccountException(HubAccountException.Kind.SUPERSEDED)
         val data = response.json()["data"]?.array ?: throw HubAccountException(HubAccountException.Kind.MALFORMED)
         val hosts = data.map { HubDirectoryHost.fromJson(it) }

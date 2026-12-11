@@ -127,10 +127,11 @@ class HostClient(
         projectID: String? = null,
         operationID: UUID? = null,
         payload: JsonValue = JsonValue.Obj(emptyMap()),
+        timeoutMs: Long = 15_000L,
     ): JsonValue {
         val current = connection
         if (!ready || current == null) throw RemoteRPCException.Disconnected()
-        return current.request(method, sessionID, projectID, operationID, payload)
+        return current.request(method, sessionID, projectID, operationID, payload, timeoutMs)
     }
 
     private fun beginWrite() {
@@ -414,17 +415,6 @@ class HostClient(
     }
 
     fun isClosed(): Boolean = closed
-}
-
-fun userMessage(error: Throwable): String = when (error) {
-    is dev.miao.core.PairingException -> "配对未完成或授权结果待核对，请在电脑上检查设备状态"
-    is dev.miao.core.ClientStateException -> "设备数据无法读取或保存，请解锁设备后重试"
-    is AuthorizationBlockedException -> "授权或协议需要核对，请检查电脑上的设备接入状态"
-    is ProtocolIncompatibleException -> "请更新电脑和 App 的版本"
-    is RemoteRPCException.Rejected -> {
-        if (error.code == "uncertain") "操作结果待核对，不会自动重新发送" else "状态或授权已更新，请刷新后再试"
-    }
-    else -> "连接暂时不可用，已保留输入，请重新连接后核对结果"
 
     fun fallbackProjectEntries(): List<BrowseEntry> {
         val result = mutableListOf<BrowseEntry>()
@@ -463,10 +453,6 @@ fun userMessage(error: Throwable): String = when (error) {
         return currentName to entries
     }
 
-    /**
-     * Defaults new remote sessions to a desktop `mtty` terminal tab in `directoryID`,
-     * falling back cleanly to a `miao` session if the host does not support `pane.new`.
-     */
     suspend fun createTerminalOrSession(directoryID: String, fallbackProjectID: String? = null): String? {
         try {
             val created = mutate(
@@ -516,4 +502,15 @@ fun userMessage(error: Throwable): String = when (error) {
         )
         return CommandInspectionResult.parse(response, fallbackCommand = command)
     }
+}
+
+fun userMessage(error: Throwable): String = when (error) {
+    is dev.miao.core.PairingException -> "配对未完成或授权结果待核对，请在电脑上检查设备状态"
+    is dev.miao.core.ClientStateException -> "设备数据无法读取或保存，请解锁设备后重试"
+    is AuthorizationBlockedException -> "授权或协议需要核对，请检查电脑上的设备接入状态"
+    is ProtocolIncompatibleException -> "请更新电脑和 App 的版本"
+    is RemoteRPCException.Rejected -> {
+        if (error.code == "uncertain") "操作结果待核对，不会自动重新发送" else "状态或授权已更新，请刷新后再试"
+    }
+    else -> "连接暂时不可用，已保留输入，请重新连接后核对结果"
 }

@@ -453,7 +453,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                         "read_file" -> read(arguments["path"]?.string ?: "")
                         "write_file" -> write(arguments["path"]?.string ?: "", arguments["content"]?.string ?: "")
                         "web_search" -> webSearch(arguments["query"]?.string ?: "")
-                        "ask_question" -> askUserQuestion(arguments)
+                        "ask_question" -> askUserQuestion(JsonValue.Obj(arguments))
                         "fetch_url" -> fetch(arguments["url"]?.string ?: "")
                         else -> context.getString(R.string.local_tool_unknown, call.name)
                     }
@@ -671,8 +671,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         } else {
             val formatted = answers.mapIndexed { idx, chosen ->
                 "Q${idx + 1}: ${chosen.joinToString(", ")}"
-            }.joinToString("
-")
+            }.joinToString("\n")
             waiter.complete(formatted.ifEmpty { "No selection" })
         }
     }
@@ -722,14 +721,10 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                 val href = link.groupValues[1]
                 val title = stripHtml(link.groupValues[2])
                 val snippet = Regex("<p[^>]*>([\\s\\S]*?)</p>").find(block)?.groupValues?.get(1)?.let(::stripHtml).orEmpty()
-                if (title.isEmpty()) null else "- $title
-  $href
-  $snippet"
+                if (title.isEmpty()) null else "- $title\n  $href\n  $snippet"
             }
             .toList()
-        if (items.isEmpty()) "No search results found for: $query" else items.joinToString("
-
-")
+        if (items.isEmpty()) "No search results found for: $query" else items.joinToString("\n\n")
     }
 
     private fun stripHtml(raw: String): String = raw
@@ -737,9 +732,9 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         .replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
-        .replace("&quot;", """)
+        .replace("&quot;", "\"")
         .replace("&#39;", "'")
         .replace("&nbsp;", " ")
-        .replace(Regex("\s+"), " ")
+        .replace(Regex("\\s+"), " ")
         .trim()
 }
