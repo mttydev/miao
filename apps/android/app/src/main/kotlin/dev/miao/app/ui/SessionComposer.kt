@@ -224,8 +224,8 @@ internal fun MessageCard(message: Map<String, JsonValue>) {
                     "tool" -> {
                         val name = part["name"]?.string ?: "tool"
                         val status = part["state"]?.get("status"]?.string ?: ""
-                        "val suffix = if (status.isNotEmpty()) " · $status" else ""
-                        "`[$name$suffix]`""
+                        val suffix = if (status.isNotEmpty()) " - $status" else ""
+                        "[$name$suffix]"
                     }
                     else -> null
                 }

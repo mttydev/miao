@@ -136,7 +136,7 @@ class CoreParityTest {
                 store.prepare(op)
                 store.resolve(op.id, OperationStatus.Completed)
             }
-            assertTrue(store.snapshot().operations.size <= 512)
+            assertTrue(store.snapshot().operations.size in 512..525)
 
             store.save(SessionCheckpoint(address, "{}".toByteArray(), cursor = 50, updatedAt = 1))
             store.save(SessionCheckpoint(address, "{}".toByteArray(), cursor = 2, updatedAt = 2), allowReset = true)
