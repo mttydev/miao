@@ -151,4 +151,29 @@ describe("terminal-selection", () => {
     expect(selection.current?.agent).toBe("skip-permissions")
     expect(selection.agents[0]?.id).toBe("skip-permissions")
   })
+
+  test("preserves agy runtime when screen is empty or in alt screen with matched transcript", () => {
+    const onEmpty = detectTerminalRuntime({
+      title: "[终端] shell 5",
+      plainScreen: "",
+      hasAgyTranscript: true,
+    })
+    expect(onEmpty.id).toBe("agy")
+
+    const onAltWithShellTail = detectTerminalRuntime({
+      title: "[终端] shell 5",
+      plainScreen: "PS C:\\Users\\demo> ",
+      hasAgyTranscript: true,
+      isAltScreen: true,
+    })
+    expect(onAltWithShellTail.id).toBe("agy")
+
+    const backAtRealShell = detectTerminalRuntime({
+      title: "[终端] shell 5",
+      plainScreen: "Goodbye!\nuser@host:~$ ",
+      hasAgyTranscript: true,
+      isAltScreen: false,
+    })
+    expect(backAtRealShell.id).toBe("terminal")
+  })
 })
