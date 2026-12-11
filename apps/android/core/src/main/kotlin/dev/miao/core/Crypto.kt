@@ -201,18 +201,20 @@ object Crypto {
         if (der[index].toInt() and 0x80 != 0) throw MalformedMaterialException()
         index++
         if (der[index++] != 0x02.toByte()) throw MalformedMaterialException()
-        val rLength = der[index++].toInt()
+        val rLength = der[index++].toInt() and 0xFF
         val r = BigInteger(1, der.copyOfRange(index, index + rLength))
         index += rLength
         if (der[index++] != 0x02.toByte()) throw MalformedMaterialException()
-        val sLength = der[index++].toInt()
+        val sLength = der[index++].toInt() and 0xFF
         val s = BigInteger(1, der.copyOfRange(index, index + sLength))
         return r to s
     }
 
-    private fun encodeDer(r: BigInteger, s: BigInteger): ByteArray {
-        val rBytes = r.toByteArray().trimLeading()
-        val sBytes = s.toByteArray().trimLeading()
+    // BigInteger.toByteArray() already emits minimal signed two's-complement DER INTEGER bytes
+    // (including the required leading 0x00 when MSB is 1); Android Conscrypt strictly requires it.
+    internal fun encodeDer(r: BigInteger, s: BigInteger): ByteArray {
+        val rBytes = r.toByteArray()
+        val sBytes = s.toByteArray()
         val body = byteArrayOf(0x02, rBytes.size.toByte()) + rBytes + byteArrayOf(0x02, sBytes.size.toByte()) + sBytes
         return byteArrayOf(0x30, body.size.toByte()) + body
     }

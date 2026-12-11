@@ -401,6 +401,7 @@ class AppModel(private val context: Context) {
                 )
                 admitted.connection.close()
             }.onFailure {
+                android.util.Log.w("MiaoRemote", "autoAdmit failed for ${host.name}: ${it.javaClass.simpleName}: ${it.message}", it)
                 if (epoch != accountEpoch || !accountSignedIn) throw HubAccountException(HubAccountException.Kind.SUPERSEDED)
                 accountError = accountMessage(it)
             }
