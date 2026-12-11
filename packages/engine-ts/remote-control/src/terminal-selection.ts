@@ -375,9 +375,11 @@ export function detectTerminalRuntime(input: {
   plainScreen: string
   hasAgyTranscript?: boolean
   activeAgent?: string
+  isAltScreen?: boolean
 }): { id: TerminalRuntimeID; name: string } {
   const cleaned = input.plainScreen.replace(ANSI_RE, "")
-  if (isAtBareShellPrompt(cleaned)) {
+  const hasScreenText = cleaned.trim().length > 0
+  if (hasScreenText && !input.isAltScreen && isAtBareShellPrompt(cleaned)) {
     return runtimeForID("terminal")
   }
   const nonEmptyLines = cleaned

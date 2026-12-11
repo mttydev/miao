@@ -966,6 +966,9 @@ export function make(
   const agyRoot = options.agyRoot ?? defaultAgyRoot()
   let paneCache: { at: number; panes: Pane[] } | undefined
   let agyCatalogCache: { at: number; entries: readonly AgyModelCatalogEntry[] } | undefined
+  let agyCatalogRefreshInFlight: Promise<readonly AgyModelCatalogEntry[]> | undefined
+  const AGY_CATALOG_TTL_MS = 10 * 60_000
+  const AGY_CATALOG_SOFT_WAIT_MS = 900
   const transcriptCache = new Map<
     string,
     { size: number; mtimeMs: number; parsed: ReturnType<typeof parseAgyTranscript> }
@@ -1605,10 +1608,11 @@ export function make(
       }
     },
     getSelection: async (paneID: string): Promise<SessionSelectionPayload> => {
-      const [panes, rawScreen, rawStates] = await Promise.all([
+      const [panes, rawScreen, rawStates, hostSnap] = await Promise.all([
         listPanes().catch(() => paneCache?.panes ?? []),
         readRawScreen(paneID),
         cli ? runCli(cli, ["state", "list"], 1500) : Promise.resolve(undefined),
+        readHostSnapshot(paneID),
       ])
       const pane = panes.find((entry) => entry.paneID === paneID)
       const plainScreen = stripAnsi(rawScreen)
@@ -1629,17 +1633,42 @@ export function make(
           activeAgent = matched.agent
         }
       }
-      const runtime = detectTerminalRuntime({ title: rawTitle, plainScreen, hasAgyTranscript, activeAgent })
+      const runtime = detectTerminalRuntime({
+        title: rawTitle,
+        plainScreen,
+        hasAgyTranscript,
+        activeAgent,
+        isAltScreen: hostSnap?.isAlt,
+      })
       const status = parseTerminalStatusLine(plainScreen)
       if (runtime.id === "agy") {
         const now = Date.now()
-        let catalog = agyCatalogCache && now - agyCatalogCache.at < 60_000 ? agyCatalogCache.entries : undefined
+        let catalog = agyCatalogCache && now - agyCatalogCache.at < AGY_CATALOG_TTL_MS ? agyCatalogCache.entries : undefined
         if (!catalog) {
-          const agyBin = resolveAgyCli()
-          const rawModels = agyBin ? await runCli(agyBin, ["models"], 4500) : undefined
-          const parsed = rawModels ? parseAgyModelsOutput(rawModels) : []
-          catalog = parsed.length > 0 ? parsed : fallbackAgyCatalog()
-          agyCatalogCache = { at: now, entries: catalog }
+          const agyBin = options.agyCli ?? resolveAgyCli()
+          if (agyBin) {
+            if (!agyCatalogRefreshInFlight) {
+              agyCatalogRefreshInFlight = runCli(agyBin, ["models"], 4500)
+                .then((rawModels) => {
+                  const parsed = rawModels ? parseAgyModelsOutput(rawModels) : []
+                  const resolved = parsed.length > 0 ? parsed : fallbackAgyCatalog()
+                  agyCatalogCache = { at: Date.now(), entries: resolved }
+                  return resolved
+                })
+                .catch(() => fallbackAgyCatalog())
+                .finally(() => {
+                  agyCatalogRefreshInFlight = undefined
+                })
+            }
+            const timed = await Promise.race([
+              agyCatalogRefreshInFlight,
+              new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), AGY_CATALOG_SOFT_WAIT_MS)),
+            ])
+            catalog = timed ?? agyCatalogCache?.entries ?? fallbackAgyCatalog()
+          } else {
+            catalog = fallbackAgyCatalog()
+            agyCatalogCache = { at: now, entries: catalog }
+          }
         }
         const defaults = await readAgySettingsDefaults(agyRoot)
         const skipPermissions = await checkPaneSkipPermissions(pane)

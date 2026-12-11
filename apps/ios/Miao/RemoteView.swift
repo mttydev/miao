@@ -1442,6 +1442,9 @@ struct SessionView: View {
     @State private var jumpTarget: String?
     @State private var commandInspection: CommandInspectionState?
     @State private var selectionSummary: SessionSelectionSummary?
+    @State private var selectionFetchedMessageCount = -1
+    @State private var selectionRefreshTask: Task<Void, Never>?
+    @State private var selectionRefreshPending = false
     @State private var activeQuestionSheet: QuestionPromptRequest?
     @State private var dismissedQuestionIDs = Set<String>()
     @State private var questionSubmitting = false
@@ -1781,11 +1784,22 @@ struct SessionView: View {
         .task(id: "\(session.summary.id):\(client.ready)") {
             await refreshSelectionSummary()
         }
-        .task(id: "\(session.summary.id):\(session.revision)") {
+        .onChange(of: session.revision) { _, _ in
             guard session.summary.projectID == "mtty", client.ready else { return }
-            try? await Task.sleep(for: .milliseconds(400))
-            guard !Task.isCancelled else { return }
-            await refreshSelectionSummary()
+            scheduleSelectionRefresh()
+        }
+        .onChange(of: session.displayed.count) { _, _ in
+            guard session.summary.projectID == "mtty", client.ready else { return }
+            scheduleSelectionRefresh()
+        }
+        .onChange(of: running) { _, isRunning in
+            guard !isRunning, session.summary.projectID == "mtty", client.ready else { return }
+            scheduleSelectionRefresh()
+        }
+        .onDisappear {
+            selectionRefreshTask?.cancel()
+            selectionRefreshTask = nil
+            selectionRefreshPending = false
         }
         .sheet(isPresented: $renamePresented) {
             RenameSessionView(initialTitle: title) { value in
@@ -1807,8 +1821,66 @@ struct SessionView: View {
         }
     }
 
+    private var inferredTranscriptRuntime: SessionSelectionSummary? {
+        guard session.summary.projectID == "mtty" else { return nil }
+        guard let lastAssistant = session.displayed.last(where: { $0["type"]?.string == "assistant" }) else {
+            return nil
+        }
+        let agentID = (lastAssistant["agent"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch agentID {
+        case "agy":
+            return SessionSelectionSummary(
+                runtimeID: "agy",
+                runtimeName: "Antigravity (agy)",
+                runtimeKind: "terminal",
+                currentAgent: nil,
+                currentModelName: nil,
+                currentVariant: nil
+            )
+        case "codex":
+            return SessionSelectionSummary(
+                runtimeID: "codex",
+                runtimeName: "Codex",
+                runtimeKind: "terminal",
+                currentAgent: nil,
+                currentModelName: nil,
+                currentVariant: nil
+            )
+        case "claude":
+            return SessionSelectionSummary(
+                runtimeID: "claude",
+                runtimeName: "Claude Code",
+                runtimeKind: "terminal",
+                currentAgent: nil,
+                currentModelName: nil,
+                currentVariant: nil
+            )
+        case "gemini":
+            return SessionSelectionSummary(
+                runtimeID: "gemini",
+                runtimeName: "Gemini CLI",
+                runtimeKind: "terminal",
+                currentAgent: nil,
+                currentModelName: nil,
+                currentVariant: nil
+            )
+        default:
+            return nil
+        }
+    }
+
     private var effectiveSelectionSummary: SessionSelectionSummary {
-        if let selectionSummary { return selectionSummary }
+        if let selectionSummary {
+            if selectionSummary.runtimeID == "terminal",
+               session.displayed.count > selectionFetchedMessageCount,
+               let inferred = inferredTranscriptRuntime {
+                return inferred
+            }
+            return selectionSummary
+        }
+        if let inferred = inferredTranscriptRuntime {
+            return inferred
+        }
         if session.summary.projectID == "mtty" {
             return SessionSelectionSummary(
                 runtimeID: "terminal",
@@ -2273,6 +2345,25 @@ struct SessionView: View {
         .accessibilityLabel("切换 Agent 或模型")
     }
 
+    private func scheduleSelectionRefresh() {
+        if selectionRefreshTask != nil {
+            selectionRefreshPending = true
+            return
+        }
+        selectionRefreshTask = Task { @MainActor in
+            defer {
+                selectionRefreshTask = nil
+                if selectionRefreshPending {
+                    selectionRefreshPending = false
+                    scheduleSelectionRefresh()
+                }
+            }
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled else { return }
+            await refreshSelectionSummary()
+        }
+    }
+
     private func refreshSelectionSummary() async {
         guard client.ready, client.record.grant.permissions.contains(.sessionSelection) else { return }
         do {
@@ -2291,6 +2382,7 @@ struct SessionView: View {
                 currentModelName: current?["modelName"]?.string ?? current?["modelID"]?.string,
                 currentVariant: current?["variant"]?.string
             )
+            selectionFetchedMessageCount = session.displayed.count
         } catch {}
     }
 
