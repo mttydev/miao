@@ -95,6 +95,28 @@ class CryptoTest {
     }
 
     @Test
+    fun ecdsaDerEncodingKeepsPositiveSignBit() {
+        val highBit = java.math.BigInteger(1, ByteArray(32) { if (it == 0) 0x80.toByte() else 0x11 })
+        val lowBit = java.math.BigInteger(1, ByteArray(32) { if (it == 0) 0x7f.toByte() else 0x22 })
+        val der = Crypto.encodeDer(highBit, lowBit)
+        assertEquals(0x30.toByte(), der[0])
+        assertEquals(0x02.toByte(), der[2])
+        assertEquals(33.toByte(), der[3])
+        assertEquals(0x00.toByte(), der[4])
+        assertEquals(0x80.toByte(), der[5])
+        assertEquals(0x02.toByte(), der[37])
+        assertEquals(32.toByte(), der[38])
+        assertEquals(0x7f.toByte(), der[39])
+
+        val key = P256SigningKey.generate()
+        repeat(32) { i ->
+            val payload = "handshake-$i".toByteArray()
+            val sig = key.sign(payload)
+            assertTrue(Crypto.verify(key.publicKey, sig, payload))
+        }
+    }
+
+    @Test
     fun ecdhAgreesBothDirections() {
         val left = P256AgreementKey.generate()
         val right = P256AgreementKey.generate()
