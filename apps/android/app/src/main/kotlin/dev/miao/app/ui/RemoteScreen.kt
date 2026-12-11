@@ -210,7 +210,10 @@ fun MiaoRoot(model: AppModel) {
                                     } else {
                                         model.startOAuthSignIn("", "github") { authUrl ->
                                             runCatching {
-                                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(authUrl)))
+                                                val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse(authUrl))
+                                                    .addFlags(Intent.FLAG_ACTIVITY_NO_HISTORY)
+                                                    .putExtra(android.provider.Browser.EXTRA_APPLICATION_ID, context.packageName)
+                                                context.startActivity(browserIntent)
                                             }.onFailure {
                                                 ThemePrefs.setRemoteEnabled(context, false)
                                                 showAccount = true

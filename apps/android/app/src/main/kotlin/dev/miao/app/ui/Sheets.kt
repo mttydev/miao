@@ -159,7 +159,10 @@ fun AccountDialog(model: AppModel, onDismiss: () -> Unit) {
                             onClick = {
                                 model.startOAuthSignIn(origin, "github") { url ->
                                     runCatching {
-                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                                        val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                                            .addFlags(Intent.FLAG_ACTIVITY_NO_HISTORY)
+                                            .putExtra(android.provider.Browser.EXTRA_APPLICATION_ID, context.packageName)
+                                        context.startActivity(browserIntent)
                                     }.onFailure {
                                         model.accountError = "无法打开浏览器完成 GitHub 登录"
                                     }
@@ -266,7 +269,7 @@ fun AccountDialog(model: AppModel, onDismiss: () -> Unit) {
                                 Icon(Icons.Rounded.CloudDone, contentDescription = null, tint = MiaoGreen, modifier = Modifier.size(22.dp))
                             }
                             Column(Modifier.weight(1f)) {
-                                Text("已登录远程控制账号", fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold, color = palette.primaryText)
+                                Text("已登录远程控制账号 · 自动续期免重登", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = palette.primaryText)
                                 Text(
                                     model.accountURL.ifBlank { model.defaultAccountURL },
                                     fontSize = 12.sp,
