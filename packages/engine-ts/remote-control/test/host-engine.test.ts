@@ -1418,4 +1418,81 @@ describe("ControlHostEngine writes", () => {
     )) as { live?: { parts: Array<{ text: string }> } }
     expect(eventsAfterReply.live).toBeUndefined()
   })
+
+  test("session.events supports tail-first loading and reverse before pagination on turn boundaries", async () => {
+    const turns: MttyBridge.TranscriptTurn[] = []
+    for (let i = 1; i <= 12; i += 1) {
+      turns.push({ step: i * 2 - 1, role: "user", text: `user-${i}`, timestamp: 1000 + i * 2 })
+      turns.push({ step: i * 2, role: "assistant", text: `reply-${i}`, timestamp: 1000 + i * 2 + 1 })
+    }
+    const methods = ControlHostEngine.methods(
+      {
+        request: async () => ({}),
+        command: async () => [],
+        admit: async () => ({}),
+      },
+      {
+        mtty: {
+          listPanes: async () => [{ sessionID: "mtty:pane1", paneID: "pane1", title: "[终端] agy" }],
+          readScreen: async () => ({ text: "", truncated: false }),
+          readTranscript: async () => ({
+            id: "conv-tail",
+            title: "Long Chat",
+            turns,
+          }),
+          sendPrompt: async () => {},
+          interrupt: async () => {},
+        },
+      },
+    )
+
+    // Limit 15 events: header (1) + ~2-3 latest turns (each user=1 event, assistant=4 events).
+    const tailPage = (await methods["session.events"]!(
+      request({ after: 0, limit: 15, tail: true }, { method: "session.events", sessionID: "mtty:pane1" }),
+      context,
+    )) as {
+      data: Array<{ type: string; durable: { seq: number }; data: Record<string, unknown> }>
+      cursor: number
+      hasMore: boolean
+      hasEarlier?: boolean
+      oldestSeq?: number
+    }
+    expect(tailPage.hasMore).toBe(false)
+    expect(tailPage.hasEarlier).toBe(true)
+    expect(tailPage.oldestSeq).toBeDefined()
+    expect(tailPage.data[0]?.type).toBe("session.next.info.updated")
+    // Latest assistant turn (reply-12) must be present in the very first tail response.
+    const tailTexts = tailPage.data.map((ev) => ev.data.text).filter(Boolean)
+    expect(tailTexts).toContain("reply-12")
+    expect(tailTexts).not.toContain("reply-1")
+
+    // Walk backwards from newest to oldest via `before: oldestSeq` until reaching turn 1.
+    const seenReplies = [...tailTexts]
+    let cursorBefore = tailPage.oldestSeq
+    let hasEarlier = tailPage.hasEarlier
+    let guardSteps = 0
+    while (hasEarlier && cursorBefore && guardSteps < 20) {
+      guardSteps += 1
+      const earlier = (await methods["session.events"]!(
+        request({ before: cursorBefore, limit: 15 }, { method: "session.events", sessionID: "mtty:pane1" }),
+        context,
+      )) as {
+        data: Array<{ type: string; durable: { seq: number }; data: Record<string, unknown> }>
+        hasMore: boolean
+        hasEarlier?: boolean
+        oldestSeq?: number
+      }
+      expect(earlier.hasMore).toBe(false)
+      expect(earlier.data.length).toBeGreaterThan(0)
+      expect(earlier.data.every((ev) => ev.durable.seq < cursorBefore!)).toBe(true)
+      // Must start on a clean turn boundary (never mid-assistant-step).
+      expect(["session.next.prompted", "session.next.step.started"]).toContain(earlier.data[0]!.type)
+      seenReplies.push(...earlier.data.map((ev) => ev.data.text).filter(Boolean))
+      cursorBefore = earlier.oldestSeq
+      hasEarlier = earlier.hasEarlier
+    }
+    expect(hasEarlier).toBe(false)
+    expect(seenReplies).toContain("reply-1")
+    expect(seenReplies.length).toBe(12)
+  })
 })

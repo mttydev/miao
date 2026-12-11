@@ -49,6 +49,29 @@ public struct SessionTimeline: Codable, Sendable, Equatable {
         self = next
     }
 
+    /// Prepends an earlier reverse-paginated slice (`before` query) ahead of
+    /// existing messages while keeping `cursor` pinned to the latest sequence.
+    public mutating func prependEarlier(_ page: JSONValue, sessionID: String) throws {
+        var earlier = SessionTimeline()
+        try earlier.apply(page, sessionID: sessionID)
+        guard !earlier.messages.isEmpty else { return }
+        var fresh: [JSONValue] = []
+        fresh.reserveCapacity(earlier.messages.count)
+        for message in earlier.messages {
+            if let id = message["id"]?.string {
+                if knownIDs.contains(id) { continue }
+                knownIDs.insert(id)
+            }
+            fresh.append(message)
+        }
+        guard !fresh.isEmpty else { return }
+        guard messages.count + fresh.count <= 10_000 else { throw ClientStateError.limitExceeded }
+        messages.insert(contentsOf: fresh, at: 0)
+        if title.isEmpty, !earlier.title.isEmpty {
+            title = earlier.title
+        }
+    }
+
     private mutating func update(type: String, data: [String: JSONValue], metadata: JSONValue?) throws {
         let timestamp = data["timestamp"] ?? .number(0)
         func required(_ key: String) throws -> String {
