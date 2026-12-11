@@ -372,13 +372,15 @@ class HubConnection private constructor(
             val bridge = connect(endpoint, authorization)
             try {
                 val handshake = ClientHandshake(identity, target)
-                val claim = JsonValue.obj(
-                    "version" to JsonValue.of(1),
-                    "type" to JsonValue.of(claimType),
-                    "accountID" to JsonValue.of(accountID),
-                    "hello" to handshake.hello.asJson(),
-                    "roster" to (roster?.toJson() ?: JsonValue.Null),
-                )
+                val claimFields = buildList {
+                    add("version" to JsonValue.of(1))
+                    add("type" to JsonValue.of(claimType))
+                    add("accountID" to JsonValue.of(accountID))
+                    add("hello" to handshake.hello.asJson())
+                    // Host validates accountClaim with onExcessProperty: "error", so omit null roster (matches iOS).
+                    if (roster != null) add("roster" to roster.toJson())
+                }
+                val claim = JsonValue.obj(*claimFields.toTypedArray())
                 bridge.send(BinaryEncoding.encode(CanonicalJson.encodeBytes(claim)))
                 val reply = bridge.receive(8192) ?: throw RemoteRPCException.Malformed()
                 val serverHello = ServerHello.fromJson(
@@ -441,8 +443,10 @@ private class Bridge(val socket: WebSocket) {
         if (!socket.send(text)) throw RemoteRPCException.Disconnected()
     }
 
-    suspend fun receive(maxBytes: Int): String? {
-        val text = inbound.receiveCatching().getOrNull() ?: return null
+    suspend fun receive(maxBytes: Int, timeoutMillis: Long = 15_000): String? {
+        val result = withTimeoutOrNull(timeoutMillis) { inbound.receiveCatching() }
+            ?: throw RemoteRPCException.Timeout()
+        val text = result.getOrNull() ?: return null
         if (text.length > maxBytes) throw RemoteRPCException.Malformed()
         return text
     }
@@ -470,8 +474,18 @@ private suspend fun OkHttpClient.newWebSocketBridge(request: Request): Bridge {
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                holder.get()?.policyViolation = code == 1008
+                holder.get()?.let { current ->
+                    if (code == 1008) current.policyViolation = true
+                    current.inbound.close()
+                }
                 webSocket.close(code, reason)
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                holder.get()?.let { current ->
+                    if (code == 1008) current.policyViolation = true
+                    current.inbound.close()
+                }
             }
 
             override fun onFailure(webSocket: WebSocket, error: Throwable, response: Response?) {

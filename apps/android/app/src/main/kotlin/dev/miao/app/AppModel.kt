@@ -306,6 +306,7 @@ class AppModel(private val context: Context) {
             try {
                 val directoryHosts = current.hosts()
                 if (generation != accountEpoch || !accountSignedIn) return@launch
+                discoveredHosts = directoryHosts
                 registry?.let { registry ->
                     runCatching { registry.rename(directoryHosts, current.origin) }
                     reload()
@@ -359,6 +360,7 @@ class AppModel(private val context: Context) {
     private suspend fun syncAccountHosts(current: HubAccount, generation: Int) {
         val directoryHosts = current.hosts()
         if (generation != accountEpoch || !accountSignedIn) return
+        discoveredHosts = directoryHosts
         val accountID = current.authenticatedAccountID()
         registry?.restoreAccountHosts(current.origin, accountID)
         runCatching { registry?.rename(directoryHosts, current.origin) }
