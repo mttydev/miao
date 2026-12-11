@@ -333,7 +333,7 @@ fun LocalScreen(
                 ) {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("工具审批 · ${approval.tool}", fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = palette.primaryText)
-                        Text(approval.summary, fontSize = 13.sp, color = palette.secondaryText)
+                        Text(approval.detail, fontSize = 13.sp, color = palette.secondaryText)
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             BlueDoneButton("允许", modifier = Modifier.weight(1f)) { agent.resolve(true) }
                             OutlinedButton(onClick = { agent.resolve(false) }, modifier = Modifier.weight(1f)) {
@@ -434,8 +434,8 @@ fun LocalScreen(
 @Composable
 private fun LocalMessageRow(msg: LocalMessage, onOpenSelectSheet: (String) -> Unit) {
     when (msg.role) {
-        "user" -> ChatMessageBubble(isUser = true, text = msg.text)
-        "tool" -> CollapsibleToolCard(title = msg.tool ?: "工具调用", detail = msg.text)
+        LocalMessage.Role.User -> ChatMessageBubble(isUser = true, text = msg.text)
+        LocalMessage.Role.Tool -> CollapsibleToolCard(title = msg.toolName ?: "工具调用", detail = msg.text)
         else -> ChatMessageBubble(
             isUser = false,
             text = msg.text,
@@ -792,7 +792,7 @@ internal fun LocalConfigSheet(agent: LocalAgent, onDismiss: () -> Unit) {
                                     editing = LocalProvider(
                                         name = preset.name,
                                         baseURL = preset.baseURL,
-                                        model = preset.model,
+                                        model = preset.defaultModel,
                                     )
                                 },
                             ) {

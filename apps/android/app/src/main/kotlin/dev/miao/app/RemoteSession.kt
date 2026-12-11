@@ -495,8 +495,6 @@ class RemoteSession(
     suspend fun rename(title: String): Boolean =
         command(RemoteMethod.SessionRename, OperationKind.SessionRename, JsonValue.obj("title" to JsonValue.of(title)))
 
-    suspend fun pin(pinned: Boolean): Boolean =
-        command(RemoteMethod.SessionPin, OperationKind.SessionPin, JsonValue.obj("pinned" to JsonValue.of(pinned)))
 
     suspend fun archive(archived: Boolean): Boolean =
         command(RemoteMethod.SessionArchive, OperationKind.SessionArchive, JsonValue.obj("archived" to JsonValue.of(archived)))

@@ -77,10 +77,6 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.delay
 
-internal fun copyToClipboard(context: Context, text: String, label: String = "miao") {
-    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
-    cm.setPrimaryClip(ClipData.newPlainText(label, text))
-}
 
 @Composable
 fun FloatingChatTopBar(
@@ -265,7 +261,7 @@ fun ChatMessageBubble(
                         modifier = Modifier
                             .clip(RoundedCornerShape(6.dp))
                             .clickable {
-                                copyToClipboard(context, text)
+                                copyToClipboard(context, "miao", text)
                                 copied = true
                             }
                             .padding(horizontal = 4.dp, vertical = 2.dp),
@@ -493,7 +489,7 @@ fun SelectableTextModal(text: String, onDismiss: () -> Unit) {
                             shape = RoundedCornerShape(16.dp),
                             color = palette.subtleFill,
                             modifier = Modifier.clip(RoundedCornerShape(16.dp)).clickable {
-                                copyToClipboard(context, text)
+                                copyToClipboard(context, "miao", text)
                                 copied = true
                             },
                         ) {
@@ -534,24 +530,24 @@ fun SelectableTextModal(text: String, onDismiss: () -> Unit) {
     }
 }
 
-private sealed class MdBlock {
-    data class Heading(val level: Int, val text: String) : MdBlock()
-    data class Code(val lang: String, val code: String) : MdBlock()
-    data class Quote(val text: String) : MdBlock()
-    data class Bullet(val marker: String, val text: String) : MdBlock()
-    data object Divider : MdBlock()
-    data class Paragraph(val text: String) : MdBlock()
+private sealed class RichMdBlock {
+    data class Heading(val level: Int, val text: String) : RichMdBlock()
+    data class Code(val lang: String, val code: String) : RichMdBlock()
+    data class Quote(val text: String) : RichMdBlock()
+    data class Bullet(val marker: String, val text: String) : RichMdBlock()
+    data object Divider : RichMdBlock()
+    data class Paragraph(val text: String) : RichMdBlock()
 }
 
-private fun parseMarkdownBlocks(raw: String): List<MdBlock> {
+private fun parseMarkdownBlocks(raw: String): List<RichMdBlock> {
     val lines = raw.replace("\r\n", "\n").split("\n")
-    val blocks = mutableListOf<MdBlock>()
+    val blocks = mutableListOf<RichMdBlock>()
     val para = mutableListOf<String>()
     var i = 0
 
     fun flushPara() {
         if (para.isNotEmpty()) {
-            blocks.add(MdBlock.Paragraph(para.joinToString("\n")))
+            blocks.add(RichMdBlock.Paragraph(para.joinToString("\n")))
             para.clear()
         }
     }
@@ -569,38 +565,38 @@ private fun parseMarkdownBlocks(raw: String): List<MdBlock> {
                     codeLines.add(lines[i])
                     i += 1
                 }
-                blocks.add(MdBlock.Code(lang, codeLines.joinToString("\n")))
+                blocks.add(RichMdBlock.Code(lang, codeLines.joinToString("\n")))
             }
             trimmed.isEmpty() -> flushPara()
             trimmed == "---" || trimmed == "***" || trimmed == "___" -> {
                 flushPara()
-                blocks.add(MdBlock.Divider)
+                blocks.add(RichMdBlock.Divider)
             }
             trimmed.startsWith("### ") -> {
                 flushPara()
-                blocks.add(MdBlock.Heading(3, trimmed.removePrefix("### ").trim()))
+                blocks.add(RichMdBlock.Heading(3, trimmed.removePrefix("### ").trim()))
             }
             trimmed.startsWith("## ") -> {
                 flushPara()
-                blocks.add(MdBlock.Heading(2, trimmed.removePrefix("## ").trim()))
+                blocks.add(RichMdBlock.Heading(2, trimmed.removePrefix("## ").trim()))
             }
             trimmed.startsWith("# ") -> {
                 flushPara()
-                blocks.add(MdBlock.Heading(1, trimmed.removePrefix("# ").trim()))
+                blocks.add(RichMdBlock.Heading(1, trimmed.removePrefix("# ").trim()))
             }
             trimmed.startsWith("> ") -> {
                 flushPara()
-                blocks.add(MdBlock.Quote(trimmed.removePrefix("> ").trim()))
+                blocks.add(RichMdBlock.Quote(trimmed.removePrefix("> ").trim()))
             }
             trimmed.startsWith("- ") || trimmed.startsWith("* ") || trimmed.startsWith("• ") -> {
                 flushPara()
-                blocks.add(MdBlock.Bullet("•", trimmed.substring(2).trim()))
+                blocks.add(RichMdBlock.Bullet("•", trimmed.substring(2).trim()))
             }
             Regex("^\\d+[.)]\\s+").containsMatchIn(trimmed) -> {
                 flushPara()
                 val m = Regex("^(\\d+[.)])\\s+(.+)$").find(trimmed)
                 if (m != null) {
-                    blocks.add(MdBlock.Bullet(m.groupValues[1], m.groupValues[2]))
+                    blocks.add(RichMdBlock.Bullet(m.groupValues[1], m.groupValues[2]))
                 } else {
                     para.add(line)
                 }
@@ -701,7 +697,7 @@ fun MarkdownContent(text: String, textColor: Color) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         for (block in blocks) {
             when (block) {
-                is MdBlock.Heading -> {
+                is RichMdBlock.Heading -> {
                     val size = when (block.level) {
                         1 -> 18.sp
                         2 -> 16.5.sp
@@ -715,7 +711,7 @@ fun MarkdownContent(text: String, textColor: Color) {
                         lineHeight = (size.value + 6f).sp,
                     )
                 }
-                is MdBlock.Code -> {
+                is RichMdBlock.Code -> {
                     var copied by remember(block.code) { mutableStateOf(false) }
                     LaunchedEffect(copied) {
                         if (copied) {
@@ -749,7 +745,7 @@ fun MarkdownContent(text: String, textColor: Color) {
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(6.dp))
                                         .clickable {
-                                            copyToClipboard(context, block.code, "code")
+                                            copyToClipboard(context, "code", block.code)
                                             copied = true
                                         }
                                         .padding(horizontal = 4.dp, vertical = 2.dp),
@@ -780,7 +776,7 @@ fun MarkdownContent(text: String, textColor: Color) {
                         }
                     }
                 }
-                is MdBlock.Quote -> {
+                is RichMdBlock.Quote -> {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -797,7 +793,7 @@ fun MarkdownContent(text: String, textColor: Color) {
                         )
                     }
                 }
-                is MdBlock.Bullet -> {
+                is RichMdBlock.Bullet -> {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.Top) {
                         Text(
                             text = block.marker,
@@ -815,8 +811,8 @@ fun MarkdownContent(text: String, textColor: Color) {
                         )
                     }
                 }
-                MdBlock.Divider -> HorizontalDivider(color = palette.hairline, modifier = Modifier.padding(vertical = 2.dp))
-                is MdBlock.Paragraph -> {
+                RichMdBlock.Divider -> HorizontalDivider(color = palette.hairline, modifier = Modifier.padding(vertical = 2.dp))
+                is RichMdBlock.Paragraph -> {
                     Text(
                         text = parseInlineMarkdown(block.text, inlineCodeBg, palette.accent),
                         color = textColor,

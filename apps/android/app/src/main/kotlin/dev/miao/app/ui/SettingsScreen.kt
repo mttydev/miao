@@ -132,7 +132,7 @@ fun SettingsScreen(
                         onClick = onOpenPairing,
                     )
                     for (record in model.hosts) {
-                        val client = model.client(record) ?: continue
+                        val client = model.hostClient(record.id) ?: continue
                         SettingsDivider()
                         SettingsNavRow(
                             icon = Icons.Rounded.DesktopWindows,
@@ -448,7 +448,7 @@ private fun GuideCommandBox(command: String) {
                 contentDescription = "复制命令",
                 tint = if (copied) MiaoGreen else Color(0xFFD1D1D6),
                 modifier = Modifier.size(16.dp).clickable {
-                    copyToClipboard(context, command, "command")
+                    copyToClipboard(context, "command", command)
                     copied = true
                 },
             )

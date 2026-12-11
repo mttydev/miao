@@ -89,6 +89,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.miao.app.AppModel
 import dev.miao.app.HostClient
+import dev.miao.app.KeepAlive
 import dev.miao.app.SessionSummary
 import dev.miao.app.local.LocalAgent
 import dev.miao.app.local.LocalSession
@@ -489,7 +490,7 @@ private fun IosAlignedSessionDrawer(
                 }
 
                 for (record in model.hosts) {
-                    val client = model.client(record) ?: continue
+                    val client = model.hostClient(record.id) ?: continue
                     val hostKey = "host:${record.id}"
                     val hostExpanded = !collapsedKeys.contains(hostKey) || trimmedQuery.isNotEmpty()
                     val allSessions = client.lists.values.flatten()
