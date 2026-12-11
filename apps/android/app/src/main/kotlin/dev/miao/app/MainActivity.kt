@@ -73,10 +73,21 @@ class MainActivity : ComponentActivity() {
         val uri = intent?.data ?: return
         val raw = uri.toString()
         when {
-            raw.startsWith("miao://pair") -> model.incomingPairLink = raw
+            raw.startsWith("miao://pair") -> {
+                intent.data = null
+                model.incomingPairLink = raw
+            }
             raw.startsWith("miao://auth") -> {
+                intent.data = null
                 val code = uri.getQueryParameter("code")
-                if (!code.isNullOrBlank()) model.completeOAuthSignIn(code)
+                val error = uri.getQueryParameter("error_description") ?: uri.getQueryParameter("error")
+                when {
+                    !code.isNullOrBlank() -> {
+                        ThemePrefs.setRemoteEnabled(applicationContext, true)
+                        model.completeOAuthSignIn(code)
+                    }
+                    !error.isNullOrBlank() -> model.failOAuthSignIn(error)
+                }
             }
         }
     }

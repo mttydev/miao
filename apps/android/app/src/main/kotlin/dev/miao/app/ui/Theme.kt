@@ -158,7 +158,7 @@ object ThemePrefs {
         private set
     var haptics by mutableStateOf(true)
         private set
-    var remoteEnabled by mutableStateOf(true)
+    var remoteEnabled by mutableStateOf(false)
         private set
 
     fun load(context: Context) {
@@ -168,7 +168,7 @@ object ThemePrefs {
         fontScale = p.getInt(KEY_FONT_SCALE, 0).coerceIn(-1, 2)
         keepAwake = p.getBoolean(KEY_KEEP_AWAKE, false)
         haptics = p.getBoolean(KEY_HAPTICS, true)
-        remoteEnabled = p.getBoolean(KEY_REMOTE_ENABLED, true)
+        remoteEnabled = p.getBoolean(KEY_REMOTE_ENABLED, false)
     }
 
     fun set(context: Context, value: Boolean) {

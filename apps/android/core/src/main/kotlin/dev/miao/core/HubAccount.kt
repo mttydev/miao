@@ -88,6 +88,7 @@ class HubAccount(
         val credential = credentialStorage.load() ?: return false
         if (!validCredential(credential)) throw HubAccountException(HubAccountException.Kind.MALFORMED)
         login = credential
+        restoredAccessDeadline(credential)?.let { access = credential to it }
         generation += 1
         true
     }
@@ -138,7 +139,7 @@ class HubAccount(
         credentialStorage.save(token)
         mutex.withLock {
             login = token
-            access = token to (System.currentTimeMillis() + 600_000)
+            access = token to accessDeadline(token)
         }
     }
 
@@ -158,7 +159,7 @@ class HubAccount(
         }
         if (!validCredential(token) || token.count { it == '.' } != 2) throw HubAccountException(HubAccountException.Kind.MALFORMED)
         mutex.withLock {
-            access = token to (System.currentTimeMillis() + 600_000)
+            access = token to accessDeadline(token)
             if (credential.count { it == '.' } == 2) {
                 login = token
                 credentialStorage.save(token)
@@ -193,6 +194,7 @@ class HubAccount(
                     .getOrElse { throw HubAccountException(HubAccountException.Kind.MALFORMED) }
             }
         }
+        mutex.withLock { cachedHosts = hosts to System.currentTimeMillis() }
         return hosts
     }
 
@@ -507,5 +509,32 @@ class HubAccount(
 
         private fun validCredential(value: String): Boolean =
             value.isNotEmpty() && value.length <= 8192 && value.all { it.code in 33..126 }
+
+        private fun jwtExpiryMs(token: String): Long? {
+            val parts = token.split('.')
+            if (parts.size != 3) return null
+            val payload = runCatching { java.util.Base64.getUrlDecoder().decode(parts[1]) }.getOrNull() ?: return null
+            val expSeconds = runCatching { CanonicalJson.parse(payload)["exp"]?.long }.getOrNull() ?: return null
+            return expSeconds * 1000L
+        }
+
+        private fun accessDeadline(token: String, nowMs: Long = System.currentTimeMillis()): Long {
+            val fallback = nowMs + 600_000L
+            val expMs = jwtExpiryMs(token) ?: return fallback
+            val remaining = expMs - nowMs
+            val margin = (remaining / 10L).coerceIn(300_000L, 24L * 60L * 60L * 1000L)
+            val refreshAt = expMs - margin
+            if (refreshAt <= nowMs + 60_000L) return fallback
+            return minOf(refreshAt, nowMs + 24L * 60L * 60L * 1000L)
+        }
+
+        private fun restoredAccessDeadline(token: String, nowMs: Long = System.currentTimeMillis()): Long? {
+            val expMs = jwtExpiryMs(token) ?: return null
+            val remaining = expMs - nowMs
+            val dayMs = 24L * 60L * 60L * 1000L
+            if (remaining <= dayMs) return null
+            if (remaining > 29L * dayMs) return accessDeadline(token, nowMs)
+            return nowMs + 30_000L
+        }
     }
 }

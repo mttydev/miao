@@ -124,6 +124,12 @@ fun MiaoRoot(model: AppModel) {
         model.incomingPairLink = null
     }
 
+    LaunchedEffect(model.accountSignedIn) {
+        if (model.accountSignedIn) {
+            ThemePrefs.setRemoteEnabled(context, true)
+        }
+    }
+
     BackHandler(enabled = showGuide || showSettings || drawerState.isOpen) {
         when {
             showGuide -> showGuide = false
@@ -200,13 +206,15 @@ fun MiaoRoot(model: AppModel) {
                                 ThemePrefs.setRemoteEnabled(context, enabled)
                                 if (enabled) {
                                     if (model.accountSignedIn) {
-                                        model.refreshDirectory()
                                         model.connectAccountDevices()
                                     } else {
-                                        model.startOAuthSignIn(model.accountURL, "github") { authUrl ->
+                                        model.startOAuthSignIn("", "github") { authUrl ->
                                             runCatching {
                                                 context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(authUrl)))
-                                            }.onFailure { showAccount = true }
+                                            }.onFailure {
+                                                ThemePrefs.setRemoteEnabled(context, false)
+                                                showAccount = true
+                                            }
                                         }
                                     }
                                 } else {
@@ -450,6 +458,39 @@ private fun IosAlignedSessionDrawer(
             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
+            if (ThemePrefs.remoteEnabled && !model.accountSignedIn && model.hosts.isEmpty()) {
+                item("remote-signin-prompt") {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = palette.cardBackground,
+                        border = BorderStroke(0.75.dp, palette.hairline),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 6.dp, vertical = 6.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable(enabled = !model.accountBusy) { onToggleRemote(true) },
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                if (model.accountBusy) "正在跳转 GitHub 登录…" else "使用 GitHub 登录连接电脑",
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.accent,
+                            )
+                            Text(
+                                "手机和电脑登录同一 GitHub 账号，默认通过 mhub 自动发现并连接",
+                                fontSize = 11.5.sp,
+                                lineHeight = 16.sp,
+                                color = palette.secondaryText,
+                            )
+                        }
+                    }
+                }
+            }
+
             if (remoteVisible) {
                 item("remote-header") {
                     Row(
@@ -464,7 +505,6 @@ private fun IosAlignedSessionDrawer(
                                 contentDescription = "刷新电脑列表",
                                 tint = palette.secondaryText,
                                 modifier = Modifier.size(17.dp).clickable {
-                                    model.refreshDirectory()
                                     model.connectAccountDevices()
                                 },
                             )
@@ -481,7 +521,7 @@ private fun IosAlignedSessionDrawer(
                 if (model.hosts.isEmpty()) {
                     item("no-hosts") {
                         Text(
-                            if (model.accountBusy) "正在同步电脑列表…" else "暂无已连接电脑，点击上方扫码或去账号页连接。",
+                            if (model.accountBusy) "正在从 mhub 同步电脑列表…" else "已登录 mhub，暂未发现在线电脑。请在电脑端登录同一 GitHub 账号后点右上角刷新。",
                             fontSize = 12.5.sp,
                             color = palette.secondaryText,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
@@ -689,15 +729,20 @@ private fun IosAlignedSessionDrawer(
                     when {
                         model.accountBusy -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(11.dp), color = palette.accent)
-                            Text("正在连接中继…", fontSize = 11.5.sp, color = palette.secondaryText)
+                            Text("正在连接 GitHub / mhub…", fontSize = 11.5.sp, color = palette.secondaryText)
                         }
                         model.accountError != null -> Text(model.accountError!!, fontSize = 11.5.sp, color = MiaoRed, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         remoteVisible -> Text(
-                            "已连接 ${model.hosts.size} 台电脑 · 点击管理账号",
+                            "已连接 ${model.hosts.size} 台电脑 · mhub",
                             fontSize = 11.5.sp,
                             color = palette.secondaryText,
                         )
-                        else -> Text("开启后可远程控制电脑终端", fontSize = 11.5.sp, color = palette.secondaryText)
+                        ThemePrefs.remoteEnabled -> Text(
+                            "等待 GitHub 登录 · 点击管理账号",
+                            fontSize = 11.5.sp,
+                            color = palette.secondaryText,
+                        )
+                        else -> Text("开启后通过 GitHub 登录默认 mhub 自动连接", fontSize = 11.5.sp, color = palette.secondaryText)
                     }
                 }
                 Switch(
