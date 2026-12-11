@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { MttyBridge } from "../src/mtty-bridge"
@@ -17,7 +17,7 @@ async function createFakeCli(options: { screenText?: string } = {}) {
   const dir = await mkdtemp(path.join(os.tmpdir(), "mtty-bridge-test-"))
   tempDirs.push(dir)
   const logFile = path.join(dir, "calls.jsonl")
-  const cliPath = path.join(dir, "fake-mtty-cli")
+  const cliPath = path.join(dir, "fake-mtty-cli.ts")
   const screenJson = JSON.stringify({ text: options.screenText ?? "" })
   const script = `#!/usr/bin/env bash
 set -euo pipefail
@@ -94,11 +94,7 @@ describe("MttyBridge modal dismissal", () => {
 
   test("sendImmediate dismisses an open modal overlay before sending text and Alt+M to agy", async () => {
     const { dir, cliPath, readCalls } = await createFakeCli({
-      screenText: [
-        "agy --dangerously-skip-permissions",
-        "└ Models & Quota",
-        "  esc Close",
-      ].join("\n"),
+      screenText: ["agy --dangerously-skip-permissions", "└ Models & Quota", "  esc Close"].join("\n"),
     })
 
     const bridge = MttyBridge.make({ cli: cliPath, scrollbackDir: path.join(dir, "scrollback") })
@@ -285,10 +281,16 @@ PY
       .filter(Boolean)
       .map((line) => JSON.parse(line) as string[])
     expect(calls.some((c) => c[0] === "pane" && c[1] === "new")).toBe(true)
-    expect(calls.some((c) => c[0] === "state" && c.includes("--cwd") && c.includes("/home/dingzg/.local/bin"))).toBe(true)
+    expect(calls.some((c) => c[0] === "state" && c.includes("--cwd") && c.includes("/home/dingzg/.local/bin"))).toBe(
+      true,
+    )
     expect(calls.some((c) => c[0] === "agent" && c[1] === "resume")).toBe(true)
-    expect(calls.some((c) => c[0] === "pane" && c[1] === "send" && c.includes("pane2") && c.includes("\x03"))).toBe(true)
-    expect(calls.some((c) => c[0] === "pane" && c[1] === "send" && c.includes("pane2") && c.includes("clear\r"))).toBe(true)
+    expect(calls.some((c) => c[0] === "pane" && c[1] === "send" && c.includes("pane2") && c.includes("\x03"))).toBe(
+      true,
+    )
+    expect(calls.some((c) => c[0] === "pane" && c[1] === "send" && c.includes("pane2") && c.includes("clear\r"))).toBe(
+      true,
+    )
   })
 
   test("detectTerminalScreenQuestion recognizes agy, claude, codex, and gemini trust folder prompts", () => {
@@ -364,12 +366,9 @@ PY
   })
 
   test("listQuestions and replyQuestion surface terminal trust dialogs and send arrow/Enter keys", async () => {
-    const trustScreen = [
-      "Trust this folder?",
-      "/home/dingzg/project",
-      "> Yes, I trust this folder",
-      "  No, exit",
-    ].join("\n")
+    const trustScreen = ["Trust this folder?", "/home/dingzg/project", "> Yes, I trust this folder", "  No, exit"].join(
+      "\n",
+    )
     const { dir, cliPath, readCalls } = await createFakeCli({ screenText: trustScreen })
     const bridge = MttyBridge.make({ cli: cliPath, scrollbackDir: path.join(dir, "scrollback") })
 
@@ -423,20 +422,14 @@ PY
     const questions = await bridge.listQuestions?.("pane1")
     expect(questions?.length).toBe(1)
     expect(questions?.[0]?.questions[0]?.question).toBe("是否信任此文件夹？\n/home/dingzg")
-    expect(questions?.[0]?.questions[0]?.options.map((o) => o.label)).toEqual([
-      "Yes, I trust this folder",
-      "No, exit",
-    ])
+    expect(questions?.[0]?.questions[0]?.options.map((o) => o.label)).toEqual(["Yes, I trust this folder", "No, exit"])
 
     // When alt is null, main screen errors (e.g. command not found) are returned directly.
     const mainOnly = MttyBridge.extractHostSnapshotScreen({
       state: {
         history: [[{ text: "dingzg@host:~$ badcmd" }]],
         main: {
-          rows: [
-            [{ text: "bash: badcmd: command not found" }],
-            [{ text: "dingzg@host:~$" }],
-          ],
+          rows: [[{ text: "bash: badcmd: command not found" }], [{ text: "dingzg@host:~$" }]],
         },
         alt: null,
       },
@@ -472,5 +465,228 @@ PY
       isAlt: false,
       text: "同步汇报mtty",
     })
+  })
+
+  test("detectTerminalScreenQuestion recognizes agy multi-line Bash permission prompts and claude/codex prompts", () => {
+    const agyBashPrompt = [
+      "Command",
+      "──────────────────────────────────────────────────────────────────────────",
+      "",
+      "Requesting permission for:",
+      "   curl -sS -X POST \\",
+      '     "http://$ANTIGRAVITY_LS_ADDRESS/product.v1.ConversationService/ListConversations"',
+      '     -H "Content-Type: application/json"',
+      "",
+      "Run this command?",
+      "> 1. Yes, run command",
+      "  2. Yes, and always allow in this conversation for commands that start",
+      "with 'curl -sS -X POST'",
+      "  3. Yes, and always allow for commands that start with 'curl -sS -X POST'",
+      "(Persist to settings.json)",
+      "  4. No, cancel",
+      "",
+      "  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command",
+      "esc to cancel                                         Gemini 4 Neon · high",
+    ].join("\n")
+
+    const detected = MttyBridge.detectTerminalScreenQuestion(agyBashPrompt, "pane5")
+    expect(detected).toBeDefined()
+    expect(detected?.selectedIndex).toBe(0)
+    expect(detected?.request.id.startsWith("term_perm_")).toBe(true)
+    expect(detected?.request.questions[0]?.header).toBe("命令权限确认")
+    expect(detected?.request.questions[0]?.question).toContain("Run this command?")
+    expect(detected?.request.questions[0]?.question).toContain("curl -sS -X POST")
+    expect(detected?.request.questions[0]?.options.map((o) => o.label)).toEqual([
+      "Yes, run command",
+      "Yes, and always allow in this conversation for commands that start with 'curl -sS -X POST'",
+      "Yes, and always allow for commands that start with 'curl -sS -X POST' (Persist to settings.json)",
+      "No, cancel",
+    ])
+
+    const claudePrompt = [
+      "Bash(git status)",
+      "Do you want to proceed?",
+      "❯ 1. Yes",
+      "  2. Yes, and don't ask again for git commands",
+      "  3. No, and tell Claude what to do differently",
+      "Esc to cancel",
+    ].join("\n")
+
+    const claudeDetected = MttyBridge.detectTerminalScreenQuestion(claudePrompt, "pane2")
+    expect(claudeDetected).toBeDefined()
+    expect(claudeDetected?.request.id.startsWith("term_perm_")).toBe(true)
+    expect(claudeDetected?.request.questions[0]?.options.map((o) => o.label)).toEqual([
+      "Yes",
+      "Yes, and don't ask again for git commands",
+      "No, and tell Claude what to do differently",
+    ])
+  })
+
+  test("listQuestions, replyQuestion, and readTranscript surface and answer terminal Bash permission prompts", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "mtty-perm-reply-"))
+    tempDirs.push(dir)
+    const logPath = path.join(dir, "sent.log")
+    const agyRoot = path.join(dir, "agy")
+    const convDir = path.join(agyRoot, "brain", "conv-perm-1234", ".system_generated", "logs")
+    await mkdir(convDir, { recursive: true })
+    await writeFile(
+      path.join(convDir, "transcript.jsonl"),
+      [
+        JSON.stringify({
+          step_index: 1,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: "2026-12-11T01:38:45Z",
+          content: "<USER_REQUEST>\nCheck whether the previous page is still alive\n</USER_REQUEST>",
+        }),
+      ].join("\n") + "\n",
+    )
+
+    const screenText = [
+      "Check whether the previous page is still alive",
+      "Requesting permission for:",
+      "   tmux list-panes -a",
+      "Run this command?",
+      "> 1. Yes, run command",
+      "  2. Yes, and always allow in this conversation",
+      "  3. No, cancel",
+      "esc to cancel   Gemini 4 Neon · high",
+    ].join("\n")
+
+    const cliPath = path.join(dir, "fake-mtty-cli")
+    await writeFile(
+      cliPath,
+      `#!/usr/bin/env bash
+set -euo pipefail
+python3 - "$@" <<'PY'
+import json, sys
+args = sys.argv[1:]
+if args[:2] == ["pane", "list"]:
+    print(json.dumps({"panes": [{"id": "pane5", "kind": "terminal", "title": "user@host: ~"}]}))
+elif args[:2] == ["agent", "sessions"]:
+    print(json.dumps({"sessions": []}))
+elif args[:2] == ["pane", "screen"]:
+    print(json.dumps({"text": ${JSON.stringify(screenText)}}))
+elif args[:2] == ["pane", "send"]:
+    data = args[args.index("--data") + 1] if "--data" in args else ""
+    with open(${JSON.stringify(logPath)}, "a", encoding="utf-8") as f:
+        f.write(json.dumps(data) + "\\n")
+    print(json.dumps({"ok": True}))
+PY
+`,
+    )
+    await chmod(cliPath, 0o755)
+
+    const bridge = MttyBridge.make({ cli: cliPath, agyRoot })
+    const panes = await bridge.listPanes()
+    expect(panes.length).toBe(1)
+    const snapshot = await bridge.readTranscript?.(panes[0]!)
+    expect(snapshot?.pendingQuestion?.id.startsWith("term_perm_")).toBe(true)
+    expect(snapshot?.activity).toBeUndefined()
+
+    const questions = await bridge.listQuestions?.("pane5")
+    expect(questions?.length).toBe(1)
+    await bridge.replyQuestion?.("pane5", {
+      requestID: questions![0]!.id,
+      answers: [["Yes, and always allow in this conversation"]],
+    })
+    const sent = (await readFile(logPath, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line))
+    expect(sent).toEqual(["\x1b[B", "\r"])
+  })
+
+  test("switchAgent relaunches agy with --dangerously-skip-permissions and switches back to --mode auto", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "mtty-skip-mode-"))
+    tempDirs.push(dir)
+    const logPath = path.join(dir, "sent.log")
+    const statePath = path.join(dir, "screen.txt")
+    const agyRoot = path.join(dir, "agy")
+    const convID = "4fcf4967-e458-4624-8dc6-e7f9018a9d2b"
+    const convDir = path.join(agyRoot, "brain", convID, ".system_generated", "logs")
+    await mkdir(convDir, { recursive: true })
+    await writeFile(
+      path.join(convDir, "transcript.jsonl"),
+      [
+        JSON.stringify({
+          step_index: 1,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: "2026-12-11T01:38:45Z",
+          content: "<USER_REQUEST>\nCheck whether the previous page is still alive\n</USER_REQUEST>",
+        }),
+      ].join("\n") + "\n",
+    )
+
+    await writeFile(
+      statePath,
+      [
+        "Check whether the previous page is still alive",
+        "Requesting permission for:",
+        "   tmux list-panes -a",
+        "Run this command?",
+        "> 1. Yes, run command",
+        "  2. No, cancel",
+        "esc to cancel   Gemini 4 Neon · high",
+      ].join("\n"),
+    )
+
+    const cliPath = path.join(dir, "fake-mtty-cli")
+    await writeFile(
+      cliPath,
+      `#!/usr/bin/env bash
+set -euo pipefail
+python3 - "$@" <<'PY'
+import json, sys
+args = sys.argv[1:]
+state_path = ${JSON.stringify(statePath)}
+log_path = ${JSON.stringify(logPath)}
+if args[:2] == ["pane", "list"]:
+    print(json.dumps({"panes": [{"id": "pane5", "kind": "terminal", "title": "user@host: ~"}]}))
+elif args[:2] == ["agent", "sessions"]:
+    print(json.dumps({"sessions": []}))
+elif args[:2] == ["state", "list"]:
+    print(json.dumps({"states": []}))
+elif args[:2] == ["pane", "screen"]:
+    print(json.dumps({"text": open(state_path, encoding="utf-8").read()}))
+elif args[:2] == ["pane", "send"]:
+    data = args[args.index("--data") + 1] if "--data" in args else ""
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(data) + "\\n")
+    if data == "/exit":
+        open(state_path, "w", encoding="utf-8").write("user@host:~$ ")
+    elif data.startswith("agy "):
+        open(state_path, "w", encoding="utf-8").write("Check whether the previous page is still alive\\n> \\n? for shortcuts   Gemini 4 Neon · high")
+    print(json.dumps({"ok": True}))
+PY
+`,
+    )
+    await chmod(cliPath, 0o755)
+
+    const bridge = MttyBridge.make({
+      cli: cliPath,
+      agyRoot,
+      detectPaneSkipPermissions: async () => false,
+    })
+
+    await bridge.switchAgent?.("pane5", "skip-permissions")
+    const selAfterSkip = await bridge.getSelection?.("pane5")
+    expect(selAfterSkip?.current?.agent).toBe("skip-permissions")
+
+    await bridge.switchAgent?.("pane5", "auto")
+    const selAfterAuto = await bridge.getSelection?.("pane5")
+    expect(selAfterAuto?.current?.agent).not.toBe("skip-permissions")
+
+    const sent = (await readFile(logPath, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line))
+    expect(sent).toContain("\x1b")
+    expect(sent).toContain("/exit")
+    expect(sent).toContain(`agy --dangerously-skip-permissions --resume ${convID}`)
+    expect(sent).toContain(`agy --mode auto --resume ${convID}`)
   })
 })

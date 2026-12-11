@@ -2,7 +2,7 @@ export * as MttyBridge from "./mtty-bridge"
 
 import { createHash } from "node:crypto"
 import { existsSync } from "node:fs"
-import { open, readdir, readFile, stat } from "node:fs/promises"
+import { open, readdir, readFile, readlink, stat } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import {
@@ -10,6 +10,7 @@ import {
   buildTerminalSelection,
   detectTerminalRuntime,
   fallbackAgyCatalog,
+  isAtBareShellPrompt,
   parseAgyModelsOutput,
   parseTerminalStatusLine,
   readAgySettingsDefaults,
@@ -140,7 +141,8 @@ const TRUST_DIALOG_FOOTER_RE =
   /^(?:enter to (?:confirm|select|submit)|press enter|esc to (?:cancel|exit|quit)|↑\/↓|use arrow|use ↑|ctrl\+c|tab to)/i
 
 const TRUST_OPTION_AFFIRMATIVE_RE = /\b(?:yes|trust|proceed|continue|allow)\b|信任|允许|继续/i
-const TRUST_OPTION_NEGATIVE_RE = /\b(?:no|don'?t|exit|quit|cancel|deny|parent|require approval)\b|不信任|退出|取消|拒绝/i
+const TRUST_OPTION_NEGATIVE_RE =
+  /\b(?:no|don'?t|exit|quit|cancel|deny|parent|require approval)\b|不信任|退出|取消|拒绝/i
 const TRUST_PLAIN_CHOICE_START_RE =
   /^(?:yes\b|no\b|don'?t\b|trust\b|exit\b|quit\b|cancel\b|deny\b|allow\b|continue\b|proceed\b|require approval\b|信任|不信任|允许|拒绝|退出|继续)/i
 
@@ -148,7 +150,12 @@ export function detectTerminalScreenQuestion(rawScreen: string, paneID: string):
   const plain = stripAnsi(rawScreen)
   const viewport = plain
     .split("\n")
-    .map((line) => line.replace(/^[│┃║|\s]+/, "").replace(/[│┃║|\s]+$/, "").trim())
+    .map((line) =>
+      line
+        .replace(/^[│┃║|\s]+/, "")
+        .replace(/[│┃║|\s]+$/, "")
+        .trim(),
+    )
     .filter((line) => line.length > 0 && !HORIZONTAL_RULE.test(line))
     .slice(-35)
   if (viewport.length < 3) return undefined
@@ -168,7 +175,7 @@ export function detectTerminalScreenQuestion(rawScreen: string, paneID: string):
       break
     }
   }
-  if (headingIdx < 0) return undefined
+  if (headingIdx < 0) return detectTerminalPermissionQuestion(viewport, paneID)
   const heading = viewport[headingIdx]!
 
   // Extract a nearby workspace directory path if displayed above or below the heading.
@@ -250,6 +257,144 @@ export function detectTerminalScreenQuestion(rawScreen: string, paneID: string):
         {
           header: "工作区信任确认",
           question: folderPath ? `是否信任此文件夹？\n${folderPath}` : heading,
+          multiSelect: false,
+          custom: false,
+          options,
+        },
+      ],
+    },
+  }
+}
+
+const PERMISSION_PROMPT_HEADING_RE =
+  /(?:^(?:run this command|execute this command|allow this (?:command|action|tool|edit|write|operation)|apply this (?:edit|change|patch)|approve this (?:command|action|tool)|do you want to (?:proceed|run|execute|allow|continue|make this edit|create this file|overwrite)|would you like to (?:run|proceed|allow)|confirm (?:command|execution|action))\??$|是否(?:允许|执行)(?:此|该|以下)?(?:命令|操作|工具|修改)\??$)/i
+
+const PERMISSION_DIALOG_FOOTER_RE =
+  /^(?:enter to (?:confirm|select|submit)|press enter|esc to (?:cancel|exit|quit)|↑\/↓|use arrow|use ↑|ctrl\+c|tab to|\?\s*for shortcuts)/i
+
+const PERMISSION_CONTEXT_HEADER_RE =
+  /^(?:requesting permission for:|command|bash|run command|tool confirmation|edit file|write file|请求权限|执行命令)/i
+
+function truncatePermissionLabel(raw: string): string {
+  const collapsed = raw.replace(/\s+/g, " ").trim()
+  if (collapsed.length <= 160) return collapsed
+  return `${collapsed.slice(0, 157)}...`
+}
+
+function detectTerminalPermissionQuestion(
+  viewport: readonly string[],
+  paneID: string,
+): TerminalScreenQuestion | undefined {
+  let headingIdx = -1
+  for (let i = viewport.length - 1; i >= 0; i -= 1) {
+    const line = viewport[i]!
+    if (/^[❯>▸›●○•*]\s+/.test(line) || /^\d+[.)]\s+/.test(line)) continue
+    if (PERMISSION_PROMPT_HEADING_RE.test(line)) {
+      headingIdx = i
+      break
+    }
+  }
+  if (headingIdx < 0) return undefined
+  const heading = viewport[headingIdx]!
+
+  const rawOptions: string[] = []
+  let selectedIndex = 0
+  let sawSelectedMarker = false
+
+  for (let i = headingIdx + 1; i < viewport.length; i += 1) {
+    const line = viewport[i]!
+    if (PERMISSION_DIALOG_FOOTER_RE.test(line)) {
+      if (rawOptions.length > 0) break
+      continue
+    }
+    const cursorMatch = line.match(/^([❯>▸›●])\s*(?:(\d+)[.)]\s*)?(.+)$/)
+    if (cursorMatch?.[3]) {
+      const label = cursorMatch[3].trim()
+      if (label.length >= 2) {
+        if (!sawSelectedMarker) {
+          selectedIndex = rawOptions.length
+          sawSelectedMarker = true
+        }
+        rawOptions.push(label)
+      }
+      if (rawOptions.length >= 6) break
+      continue
+    }
+    const numberedMatch = line.match(/^(?:[○•*]\s*)?(\d+)[.)]\s+(.+)$/)
+    if (numberedMatch?.[2]) {
+      const label = numberedMatch[2].trim()
+      if (label.length >= 2) {
+        rawOptions.push(label)
+      }
+      if (rawOptions.length >= 6) break
+      continue
+    }
+    if (parseTerminalStatusLine(line).modelName) {
+      if (rawOptions.length > 0) break
+      continue
+    }
+    if (rawOptions.length > 0 && !TRUST_PLAIN_CHOICE_START_RE.test(line) && line.length <= 140) {
+      rawOptions[rawOptions.length - 1] = `${rawOptions[rawOptions.length - 1]} ${line}`
+      continue
+    }
+    if (
+      line.length >= 2 &&
+      line.length <= 110 &&
+      TRUST_PLAIN_CHOICE_START_RE.test(line) &&
+      (rawOptions.length > 0 || TRUST_OPTION_AFFIRMATIVE_RE.test(line))
+    ) {
+      rawOptions.push(line)
+      if (rawOptions.length >= 6) break
+    }
+  }
+
+  const options: PendingQuestionOption[] = rawOptions
+    .map((label) => truncatePermissionLabel(label))
+    .filter((label) => label.length >= 2)
+    .map((label) => ({ label }))
+
+  if (options.length < 2) return undefined
+  const hasAffirmative = options.some((opt) => TRUST_OPTION_AFFIRMATIVE_RE.test(opt.label))
+  const hasNegative = options.some((opt) => TRUST_OPTION_NEGATIVE_RE.test(opt.label))
+  if (!hasAffirmative || !hasNegative) return undefined
+
+  // Extract command / action preview displayed above the permission heading.
+  let previewStart = Math.max(0, headingIdx - 12)
+  let foundContextHeader = false
+  for (let i = headingIdx - 1; i >= Math.max(0, headingIdx - 16); i -= 1) {
+    const line = viewport[i]!
+    if (PERMISSION_CONTEXT_HEADER_RE.test(line)) {
+      previewStart = i + 1
+      foundContextHeader = true
+      break
+    }
+    if (/^[○●▸▶✓✗]\s*(?:Thought|Ran|Explored|Edited|Read|Wrote|Running)\b/i.test(line)) {
+      previewStart = i + 1
+      break
+    }
+  }
+  const previewLines = viewport
+    .slice(previewStart, headingIdx)
+    .filter((line) => line.length > 0 && !PERMISSION_CONTEXT_HEADER_RE.test(line) && !TOOL_PROGRESS_LINE.test(line))
+    .slice(-8)
+  const preview = previewLines.join("\n").trim().slice(0, 520)
+
+  const header = /command|bash|命令/i.test(heading) || foundContextHeader ? "命令权限确认" : "工具权限确认"
+  const question = preview ? `${heading}\n${preview}` : heading
+  const digest = createHash("sha256")
+    .update(JSON.stringify([paneID, heading, preview, options.map((opt) => opt.label)]))
+    .digest("hex")
+    .slice(0, 10)
+
+  return {
+    selectedIndex,
+    request: {
+      id: `term_perm_${digest}`,
+      step: 0,
+      questions: [
+        {
+          header,
+          question,
           multiSelect: false,
           custom: false,
           options,
@@ -355,7 +500,12 @@ export function cleanTerminalScreen(raw: string): Screen {
   if (tail > 0 && ACTIVE_PROGRESS_LINE.test(rawLines[tail - 1]!)) {
     const activeLine = rawLines[tail - 1]!.trim()
     activity = formatTerminalActivity(activeLine)
-    while (tail > 0 && (!rawLines[tail - 1]!.trim() || TOOL_PROGRESS_LINE.test(rawLines[tail - 1]!) || ACTIVE_PROGRESS_LINE.test(rawLines[tail - 1]!))) {
+    while (
+      tail > 0 &&
+      (!rawLines[tail - 1]!.trim() ||
+        TOOL_PROGRESS_LINE.test(rawLines[tail - 1]!) ||
+        ACTIVE_PROGRESS_LINE.test(rawLines[tail - 1]!))
+    ) {
       tail -= 1
     }
   }
@@ -459,9 +609,7 @@ function parseAgyQuestionRequest(tool: Record<string, unknown>, step: number): P
           const optRow = rawOpt as Record<string, unknown>
           const label = typeof optRow.label === "string" ? optRow.label.trim() : ""
           const description =
-            typeof optRow.description === "string" && optRow.description.trim()
-              ? optRow.description.trim()
-              : undefined
+            typeof optRow.description === "string" && optRow.description.trim() ? optRow.description.trim() : undefined
           if (label) options.push(description ? { label, description } : { label })
         }
       }
@@ -487,7 +635,8 @@ function formatAgyQuestion(tool: Record<string, unknown>): string | undefined {
   if (!parsed) return undefined
   const blocks: string[] = []
   parsed.questions.forEach((entry, index) => {
-    const header = parsed.questions.length > 1 ? `**提问 ${index + 1}**：${entry.question}` : `**提问**：${entry.question}`
+    const header =
+      parsed.questions.length > 1 ? `**提问 ${index + 1}**：${entry.question}` : `**提问**：${entry.question}`
     if (entry.options.length === 0) {
       blocks.push(header)
       return
@@ -510,7 +659,7 @@ function describeAgyTool(tool: Record<string, unknown>): string {
   const name = typeof tool.name === "string" ? tool.name : ""
   const args = typeof tool.args === "object" && tool.args !== null ? (tool.args as Record<string, unknown>) : {}
   const filePath = unquoteArg(args.Path)
-  const fileName = filePath ? filePath.split(/[\\/]/).filter(Boolean).pop() ?? "" : ""
+  const fileName = filePath ? (filePath.split(/[\\/]/).filter(Boolean).pop() ?? "") : ""
   const summary = unquoteArg(args.toolSummary)
   const query = unquoteArg(args.query)
   if (name === "read_file") return fileName ? `正在查看 ${fileName}…` : "正在查看代码…"
@@ -523,8 +672,10 @@ function describeAgyTool(tool: Record<string, unknown>): string {
 }
 
 const AI_TUI_TITLE = /\bagy\b|antigravity|\bgemini\b|\bclaude\b|\bcodex\b|\bmiao\b/i
-const TUI_RUNNING_MARKER = /\besc to (?:cancel|interrupt)\b|\bctrl\+c to (?:cancel|interrupt)\b|[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]|^\s*Running command\b/i
-const TUI_IDLE_MARKER = /\?\s*for shortcuts\b|Interrupted\s*·|What should Antigravity CLI do instead|Press Ctrl\+C again to exit/i
+const TUI_RUNNING_MARKER =
+  /\besc to (?:cancel|interrupt)\b|\bctrl\+c to (?:cancel|interrupt)\b|[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]|^\s*Running command\b/i
+const TUI_IDLE_MARKER =
+  /\?\s*for shortcuts\b|Interrupted\s*·|What should Antigravity CLI do instead|Press Ctrl\+C again to exit/i
 const SHELL_PROMPT_LINE = /^(?:PS\s+)?[A-Za-z]:\\[^>]*>\s*$|^(?:[\w.-]+@[\w.-]+:)?[~\/][^\s]*[$#%]\s*$/
 
 export function isTerminalIdle(plainScreen: string): boolean {
@@ -708,12 +859,9 @@ export function extractHostSnapshotScreen(
   parsed: Record<string, unknown>,
 ): { readonly text: string; readonly isAlt: boolean } | undefined {
   const state =
-    typeof parsed.state === "object" && parsed.state !== null
-      ? (parsed.state as Record<string, unknown>)
-      : undefined
+    typeof parsed.state === "object" && parsed.state !== null ? (parsed.state as Record<string, unknown>) : undefined
   if (!state) return undefined
-  const alt =
-    typeof state.alt === "object" && state.alt !== null ? (state.alt as Record<string, unknown>) : undefined
+  const alt = typeof state.alt === "object" && state.alt !== null ? (state.alt as Record<string, unknown>) : undefined
   if (alt && Array.isArray(alt.rows)) {
     const altLines = renderSnapshotRows(alt.rows)
     if (altLines.some((line) => line.trim().length > 0)) {
@@ -731,7 +879,46 @@ export function extractHostSnapshotScreen(
   return undefined
 }
 
-export function make(options: { cli?: string; scrollbackDir?: string; agyRoot?: string; agyCli?: string } = {}): Client {
+function extractCwdFromPaneTitle(rawTitle: string | undefined): string | undefined {
+  if (!rawTitle) return undefined
+  const colonIdx = rawTitle.lastIndexOf(":")
+  const candidate = (colonIdx >= 0 ? rawTitle.slice(colonIdx + 1) : rawTitle).replace(/\s*[•*]\s*$/, "").trim()
+  if (!candidate) return undefined
+  if (candidate === "~") return os.homedir()
+  if (candidate.startsWith("~/")) return path.join(os.homedir(), candidate.slice(2))
+  if (candidate.startsWith("/") || /^[A-Za-z]:\\/.test(candidate)) return candidate
+  return undefined
+}
+
+async function detectLinuxAgySkipPermissions(pane: Pane): Promise<boolean> {
+  if (process.platform !== "linux") return false
+  const paneCwd = extractCwdFromPaneTitle(pane.rawTitle ?? pane.title)
+  if (!paneCwd) return false
+  const normalizedTarget = path.resolve(paneCwd)
+  const entries = await readdir("/proc").catch(() => [])
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry)) continue
+    const rawCmdline = await readFile(`/proc/${entry}/cmdline`, "utf8").catch(() => "")
+    if (!rawCmdline || !rawCmdline.includes("agy")) continue
+    const args = rawCmdline.split("\0").filter(Boolean)
+    const bin = path.basename(args[0] ?? "")
+    if (bin !== "agy") continue
+    const cwd = await readlink(`/proc/${entry}/cwd`).catch(() => "")
+    if (!cwd || path.resolve(cwd) !== normalizedTarget) continue
+    if (args.includes("--dangerously-skip-permissions")) return true
+  }
+  return false
+}
+
+export function make(
+  options: {
+    cli?: string
+    scrollbackDir?: string
+    agyRoot?: string
+    agyCli?: string
+    detectPaneSkipPermissions?: (pane: Pane) => Promise<boolean>
+  } = {},
+): Client {
   const cli = options.cli ?? resolveCli()
   const scrollback = options.scrollbackDir ?? defaultScrollbackDir()
   const agyRoot = options.agyRoot ?? defaultAgyRoot()
@@ -745,6 +932,14 @@ export function make(options: { cli?: string; scrollbackDir?: string; agyRoot?: 
     string,
     { size: number; mtimeMs: number; snapshot: { readonly text: string; readonly isAlt: boolean } | undefined }
   >()
+  const paneSkipPermissions = new Map<string, boolean>()
+  const checkPaneSkipPermissions = async (pane: Pane | undefined): Promise<boolean> => {
+    if (!pane) return false
+    const cached = paneSkipPermissions.get(pane.paneID)
+    if (cached !== undefined) return cached
+    const detector = options.detectPaneSkipPermissions ?? detectLinuxAgySkipPermissions
+    return detector(pane).catch(() => false)
+  }
 
   const readCachedTranscript = async (candidate: { file: string; size: number; mtimeMs: number }) => {
     const cached = transcriptCache.get(candidate.file)
@@ -834,14 +1029,16 @@ export function make(options: { cli?: string; scrollbackDir?: string; agyRoot?: 
     const titles = await readAgyTitles(agyRoot)
     const title = titles.get(chosen.id)
     const screenIdle = isTerminalIdle(plainScreen)
+    const screenQuestion = rawScreen ? detectTerminalScreenQuestion(rawScreen, pane.paneID) : undefined
+    const pendingQuestion = screenQuestion?.request ?? chosen.parsed.pendingQuestion
     return {
       id: chosen.id,
       ...(title ? { title } : {}),
       turns: chosen.parsed.turns,
-      ...(!screenIdle && chosen.parsed.activity
+      ...(!screenIdle && !screenQuestion && chosen.parsed.activity
         ? { activity: chosen.parsed.activity, activityStep: chosen.parsed.activityStep }
         : {}),
-      ...(chosen.parsed.pendingQuestion ? { pendingQuestion: chosen.parsed.pendingQuestion } : {}),
+      ...(pendingQuestion ? { pendingQuestion } : {}),
     }
   }
 
@@ -858,8 +1055,7 @@ export function make(options: { cli?: string; scrollbackDir?: string; agyRoot?: 
     const list = parsed && Array.isArray(parsed.panes) ? parsed.panes : []
     const miaoByPane = new Map<string, string>()
     const parsedSessions = sessionsOutput ? parseJson(sessionsOutput) : undefined
-    const agentSessions =
-      parsedSessions && Array.isArray(parsedSessions.sessions) ? parsedSessions.sessions : []
+    const agentSessions = parsedSessions && Array.isArray(parsedSessions.sessions) ? parsedSessions.sessions : []
     for (const entry of agentSessions) {
       if (typeof entry !== "object" || entry === null) continue
       const row = entry as Record<string, unknown>
@@ -1108,7 +1304,9 @@ export function make(options: { cli?: string; scrollbackDir?: string; agyRoot?: 
       const screenQuestion = rawScreen ? detectTerminalScreenQuestion(rawScreen, paneID) : undefined
       if (
         screenQuestion &&
-        (input.requestID === screenQuestion.request.id || input.requestID.startsWith("term_trust_"))
+        (input.requestID === screenQuestion.request.id ||
+          input.requestID.startsWith("term_trust_") ||
+          input.requestID.startsWith("term_perm_"))
       ) {
         const item = screenQuestion.request.questions[0]!
         const chosen = (input.answers?.[0] ?? []).map((v) => v.trim()).filter(Boolean)
@@ -1116,9 +1314,7 @@ export function make(options: { cli?: string; scrollbackDir?: string; agyRoot?: 
         if (chosen[0]) {
           const exact = item.options.findIndex((opt) => opt.label === chosen[0])
           const matched =
-            exact >= 0
-              ? exact
-              : item.options.findIndex((opt) => opt.label.toLowerCase() === chosen[0]!.toLowerCase())
+            exact >= 0 ? exact : item.options.findIndex((opt) => opt.label.toLowerCase() === chosen[0]!.toLowerCase())
           if (matched >= 0) targetIdx = matched
         }
         const delta = targetIdx - screenQuestion.selectedIndex
@@ -1251,9 +1447,7 @@ export function make(options: { cli?: string; scrollbackDir?: string; agyRoot?: 
         hasAgyTranscript: Boolean(transcript),
       })
       const agent =
-        runtime.id === "agy"
-          ? { id: "agy", label: "Antigravity" }
-          : detectAgentFromPane(rawTitle, beforePlain)
+        runtime.id === "agy" ? { id: "agy", label: "Antigravity" } : detectAgentFromPane(rawTitle, beforePlain)
 
       // Query agy quota via its non-interactive `agy usage` CLI subcommand so
       // checking /usage works while a task is actively running and never sends
@@ -1402,9 +1596,10 @@ export function make(options: { cli?: string; scrollbackDir?: string; agyRoot?: 
           agyCatalogCache = { at: now, entries: catalog }
         }
         const defaults = await readAgySettingsDefaults(agyRoot)
+        const skipPermissions = await checkPaneSkipPermissions(pane)
         return buildTerminalSelection({
           runtime,
-          status,
+          status: skipPermissions ? { ...status, mode: "skip-permissions" } : status,
           agyCatalog: catalog,
           settingsModel: defaults.model,
           settingsMode: defaults.mode,
@@ -1434,7 +1629,11 @@ export function make(options: { cli?: string; scrollbackDir?: string; agyRoot?: 
         .map((line) => line.trim())
         .filter(Boolean)
         .slice(-12)
-      if (tailLines.length > 0 && !isTerminalIdle(plainScreen) && tailLines.some((line) => TUI_RUNNING_MARKER.test(line))) {
+      if (
+        tailLines.length > 0 &&
+        !isTerminalIdle(plainScreen) &&
+        tailLines.some((line) => TUI_RUNNING_MARKER.test(line))
+      ) {
         throw new Error("terminal_busy")
       }
       const rawTitle = pane?.rawTitle ?? pane?.title ?? ""
@@ -1476,26 +1675,84 @@ export function make(options: { cli?: string; scrollbackDir?: string; agyRoot?: 
     switchAgent: async (paneID: string, agent: string): Promise<void> => {
       if (!cli) throw new Error("mtty-cli unavailable")
       const targetMode = agent.trim().toLowerCase()
-      if (!["default", "auto", "accept-edits", "plan"].includes(targetMode)) {
+      if (!["skip-permissions", "default", "auto", "accept-edits", "plan"].includes(targetMode)) {
         throw new Error("invalid_agent")
       }
       const panes = await listPanes().catch(() => paneCache?.panes ?? [])
       const pane = panes.find((entry) => entry.paneID === paneID)
       const rawScreen = await readRawScreen(paneID)
       const plainScreen = stripAnsi(rawScreen)
+      const screenQuestion = rawScreen ? detectTerminalScreenQuestion(rawScreen, paneID) : undefined
       const tailLines = plainScreen
         .split("\n")
         .map((line) => line.trim())
         .filter(Boolean)
         .slice(-12)
-      if (tailLines.length > 0 && !isTerminalIdle(plainScreen) && tailLines.some((line) => TUI_RUNNING_MARKER.test(line))) {
+      if (
+        !screenQuestion &&
+        tailLines.length > 0 &&
+        !isTerminalIdle(plainScreen) &&
+        tailLines.some((line) => TUI_RUNNING_MARKER.test(line))
+      ) {
         throw new Error("terminal_busy")
       }
       const rawTitle = pane?.rawTitle ?? pane?.title ?? ""
-      const hasAgyTranscript = pane ? Boolean(await resolveTranscript(pane).catch(() => undefined)) : false
+      const transcript = pane ? await resolveTranscript(pane).catch(() => undefined) : undefined
+      const hasAgyTranscript = Boolean(transcript)
       const runtime = detectTerminalRuntime({ title: rawTitle, plainScreen, hasAgyTranscript })
       if (runtime.id !== "agy") {
         throw new Error("unsupported_runtime")
+      }
+      const currentlySkip = await checkPaneSkipPermissions(pane)
+      if (targetMode === "skip-permissions" && currentlySkip) return
+      if (targetMode === "skip-permissions" || currentlySkip) {
+        const sendPaneData = async (data: string, delayMs = 90) => {
+          const res = await runCli(cli, ["pane", "send", "--pane", paneID, "--data", data], 2500)
+          if (res === undefined) throw new Error("mtty-cli pane send failed")
+          if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs))
+        }
+        const waitForShell = async (timeoutMs: number): Promise<boolean> => {
+          const deadline = Date.now() + timeoutMs
+          while (Date.now() < deadline) {
+            const screen = stripAnsi(await readRawScreen(paneID))
+            if (isAtBareShellPrompt(screen)) return true
+            await new Promise((resolve) => setTimeout(resolve, 180))
+          }
+          return isAtBareShellPrompt(stripAnsi(await readRawScreen(paneID)))
+        }
+        if (screenQuestion || hasModalDismissHint(plainScreen)) {
+          await sendPaneData("\x1b", 140)
+        }
+        await sendPaneData("/exit", 70)
+        await sendPaneData("\r", 220)
+        let atShell = await waitForShell(2200)
+        if (!atShell) {
+          await sendPaneData("\x03", 160)
+          await sendPaneData("\x03", 220)
+          atShell = await waitForShell(2000)
+        }
+        const modeFlag =
+          targetMode === "skip-permissions"
+            ? "--dangerously-skip-permissions"
+            : targetMode === "default"
+              ? ""
+              : `--mode ${targetMode}`
+        const conversationID =
+          transcript?.id && /^[A-Za-z0-9_-]{8,128}$/.test(transcript.id) ? transcript.id : undefined
+        const resumeFlag = conversationID ? `--resume ${conversationID}` : "--continue"
+        const relaunchCmd = ["agy", modeFlag, resumeFlag].filter(Boolean).join(" ")
+        await sendPaneData(relaunchCmd, 80)
+        await sendPaneData("\r", 250)
+        const startDeadline = Date.now() + 5000
+        while (Date.now() < startDeadline) {
+          const screen = stripAnsi(await readRawScreen(paneID))
+          if (screen.trim() && !isAtBareShellPrompt(screen)) break
+          await new Promise((resolve) => setTimeout(resolve, 220))
+        }
+        paneSkipPermissions.set(paneID, targetMode === "skip-permissions")
+        paneCache = undefined
+        transcriptCache.clear()
+        return
       }
       const readMode = (screen: string) => parseTerminalStatusLine(screen).mode ?? "default"
       if (readMode(plainScreen) === targetMode) return
@@ -1582,9 +1839,10 @@ async function readAgyTitles(root: string): Promise<Map<string, string>> {
   const map = new Map<string, string>()
   const raw = await readFile(path.join(root, "cache", "conversation_metadata.json"), "utf8").catch(() => "")
   const parsed = raw ? parseJson(raw) : undefined
-  const conversations = parsed && typeof parsed.conversations === "object" && parsed.conversations !== null
-    ? (parsed.conversations as Record<string, unknown>)
-    : undefined
+  const conversations =
+    parsed && typeof parsed.conversations === "object" && parsed.conversations !== null
+      ? (parsed.conversations as Record<string, unknown>)
+      : undefined
   if (!conversations) return map
   for (const [id, value] of Object.entries(conversations)) {
     if (typeof value !== "object" || value === null) continue
