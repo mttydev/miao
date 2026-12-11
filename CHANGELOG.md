@@ -16,6 +16,14 @@ at `docs/releases/vX.Y.Z.md` and `docs/releases/vX.Y.Z.zh.md`; both are required
 
 ## [Unreleased]
 
+## [0.5.38] - 2026-12-11
+
+### Added
+- **remote-control**: surface terminal tool permission popups and skip-permissions mode (#3613) (`378aa7777`)
+
+### Fixed
+- **remote-control,ios**: preserve background tool activity and show immediate typing dots (#3614) (`6e14f25cc`)
+
 ## [0.5.37] - 2026-12-11
 
 ### Added
