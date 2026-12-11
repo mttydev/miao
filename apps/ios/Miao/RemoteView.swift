@@ -1500,6 +1500,23 @@ struct SessionView: View {
                             reconcile: { Task { await session.reconcile(item) } },
                             dismiss: { session.dismissOutbox(item.id) })
                     }
+                    let hasLiveAssistantBubble = visibleMessages.last.map { MessageView.isRunning($0) } ?? false
+                    let hasActiveOutgoingPrompt = session.outbox.contains { item in
+                        !item.queued && (item.status == .accepted || (item.status == .sending && item.detail == nil))
+                    }
+                    if (hasActiveOutgoingPrompt || running) && !hasLiveAssistantBubble && activePendingQuestion == nil {
+                        HStack(alignment: .top, spacing: 0) {
+                            HStack(alignment: .center, spacing: 8) {
+                                TypingDotsView()
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 13)
+                            .background(Color.secondary.opacity(0.10), in: ChatBubbleShape(isFromCurrentUser: false))
+                            Spacer(minLength: 40)
+                        }
+                        .accessibilityIdentifier("remotePendingTypingDots")
+                        .accessibilityLabel("电脑正在处理")
+                    }
                     PendingView(
                         client: client,
                         session: session,
