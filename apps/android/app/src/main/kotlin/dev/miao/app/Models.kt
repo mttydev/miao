@@ -2,6 +2,7 @@ package dev.miao.app
 
 import dev.miao.core.JsonValue
 import dev.miao.core.ProtocolIncompatibleException
+import java.util.UUID
 
 data class SessionSummary(
     val id: String,
@@ -9,22 +10,118 @@ data class SessionSummary(
     val projectID: String,
     val archived: Boolean,
     val pinned: Boolean,
-    /** `Session.Info.share.url` when the host published the session; absent otherwise. */
+    val active: Boolean = false,
     val share: String? = null,
+    val updatedMs: Long? = null,
+    val createdMs: Long? = null,
 ) {
+    val isTerminal: Boolean get() = projectID == "mtty"
+
     companion object {
-        fun parse(value: JsonValue): SessionSummary = SessionSummary(
-            id = value["id"]?.string ?: throw ProtocolIncompatibleException(),
-            title = value["title"]?.string ?: throw ProtocolIncompatibleException(),
-            projectID = value["projectID"]?.string ?: throw ProtocolIncompatibleException(),
-            archived = value["time"]?.get("archived") != null,
-            pinned = value["time"]?.get("pinned") != null,
-            share = value["share"]?.get("url")?.string,
-        )
+        fun parse(value: JsonValue): SessionSummary {
+            val projectID = value["projectID"]?.string ?: throw ProtocolIncompatibleException()
+            val time = value["time"]
+            return SessionSummary(
+                id = value["id"]?.string ?: throw ProtocolIncompatibleException(),
+                title = value["title"]?.string ?: throw ProtocolIncompatibleException(),
+                projectID = projectID,
+                archived = time?.get("archived") != null,
+                pinned = time?.get("pinned") != null,
+                active = value["active"]?.bool == true || projectID == "mtty",
+                share = value["share"]?.get("url")?.string,
+                updatedMs = time?.get("updated")?.long,
+                createdMs = time?.get("created")?.long,
+            )
+        }
     }
 }
 
-/** One Session that waits on the phone: a tool approval, a question, or both. */
+data class BrowseEntry(
+    val name: String,
+    val path: String,
+    val kind: String = "folder",
+    val childCount: Int? = null,
+)
+
+data class ComposerAttachment(
+    val id: UUID = UUID.randomUUID(),
+    val name: String,
+    val mimeType: String,
+    val bytes: ByteArray,
+    val isVideo: Boolean = false,
+) {
+    val sizeBytes: Long get() = bytes.size.toLong()
+}
+
+enum class OutboxStatus { SENDING, ACCEPTED, FAILED, UNCERTAIN }
+
+data class OutboxPrompt(
+    val id: UUID = UUID.randomUUID(),
+    val text: String,
+    val queued: Boolean = false,
+    val immediate: Boolean = false,
+    val attachments: List<ComposerAttachment> = emptyList(),
+    val uploadedPaths: List<String> = emptyList(),
+    val status: OutboxStatus = OutboxStatus.SENDING,
+    val retryable: Boolean = false,
+    val retryOnReconnect: Boolean = false,
+    val detail: String? = null,
+    val uploadPercent: Int? = null,
+)
+
+data class SlashSuggestion(
+    val command: String,
+    val description: String,
+    val isInspection: Boolean = false,
+)
+
+data class QuestionOption(
+    val label: String,
+    val description: String = "",
+)
+
+data class QuestionItem(
+    val header: String,
+    val question: String,
+    val options: List<QuestionOption>,
+    val multiple: Boolean = false,
+)
+
+data class InteractiveQuestion(
+    val requestID: String,
+    val items: List<QuestionItem>,
+) {
+    companion object {
+        fun parseRemote(value: JsonValue): InteractiveQuestion? {
+            val id = value["id"]?.string ?: return null
+            val rawQuestions = value["questions"]?.array
+            if (rawQuestions != null && rawQuestions.isNotEmpty()) {
+                val parsed = rawQuestions.mapNotNull { q ->
+                    val question = q["question"]?.string ?: q["text"]?.string ?: return@mapNotNull null
+                    val header = q["header"]?.string ?: ""
+                    val multiple = q["multiple"]?.bool == true || q["multiSelect"]?.bool == true
+                    val options = (q["options"]?.array ?: emptyList()).mapNotNull { opt ->
+                        val label = opt["label"]?.string ?: opt.string ?: return@mapNotNull null
+                        QuestionOption(label, opt["description"]?.string ?: "")
+                    }
+                    QuestionItem(header, question, options, multiple)
+                }
+                if (parsed.isNotEmpty()) return InteractiveQuestion(id, parsed)
+            }
+            val text = value["text"]?.string ?: value["question"]?.string ?: return null
+            val options = (value["options"]?.array ?: emptyList()).mapNotNull { opt ->
+                val label = opt["label"]?.string ?: opt.string ?: return@mapNotNull null
+                QuestionOption(label, opt["description"]?.string ?: "")
+            }
+            val multiple = value["multiple"]?.bool == true || value["multiSelect"]?.bool == true
+            return InteractiveQuestion(
+                requestID = id,
+                items = listOf(QuestionItem(value["header"]?.string ?: "", text, options, multiple)),
+            )
+        }
+    }
+}
+
 data class InboxEntry(
     val sessionID: String,
     val title: String,
@@ -48,7 +145,6 @@ data class InboxEntry(
     }
 }
 
-/** One provider as the phone may see it; credential values never travel back. */
 data class ProviderSummary(
     val id: String,
     val name: String,
@@ -74,7 +170,7 @@ data class ProviderSummary(
 }
 
 data class ModelChoice(val providerID: String, val modelID: String, val name: String) {
-    val key: String get() = providerID + "/" + modelID
+    val key: String get() = "$providerID/$modelID"
 
     companion object {
         fun parse(value: JsonValue): ModelChoice = ModelChoice(

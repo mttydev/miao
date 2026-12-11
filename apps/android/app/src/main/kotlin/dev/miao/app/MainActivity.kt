@@ -47,7 +47,14 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleLink(intent: Intent?) {
-        val data = intent?.data?.toString() ?: return
-        if (data.startsWith("miao://pair")) model.incomingPairLink = data
+        val uri = intent?.data ?: return
+        val raw = uri.toString()
+        when {
+            raw.startsWith("miao://pair") -> model.incomingPairLink = raw
+            raw.startsWith("miao://auth") -> {
+                val code = uri.getQueryParameter("code")
+                if (!code.isNullOrBlank()) model.completeOAuthSignIn(code)
+            }
+        }
     }
 }

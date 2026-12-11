@@ -69,7 +69,7 @@ class CheckpointStore(directory: File, val scope: AuthorizationScope) {
         }
     }
 
-    suspend fun save(session: SessionCheckpoint) = mutex.withLock {
+    suspend fun save(session: SessionCheckpoint, allowReset: Boolean = false) = mutex.withLock {
         if (session.address.hostID != scope.hostID || session.cursor < 0) {
             throw ClientStateException(ClientStateException.Reason.SCOPE_MISMATCH)
         }
@@ -78,7 +78,7 @@ class CheckpointStore(directory: File, val scope: AuthorizationScope) {
         val next = if (index < 0) {
             current.copy(sessions = current.sessions + session)
         } else {
-            if (session.cursor < current.sessions[index].cursor) throw ClientStateException(ClientStateException.Reason.STALE_CURSOR)
+            if (!allowReset && session.cursor < current.sessions[index].cursor) throw ClientStateException(ClientStateException.Reason.STALE_CURSOR)
             current.copy(sessions = current.sessions.toMutableList().also { it[index] = session })
         }
         persist(next)
@@ -110,9 +110,47 @@ class CheckpointStore(directory: File, val scope: AuthorizationScope) {
         return saved
     }
 
-    private fun persist(next: ClientCheckpoint) {
+    private fun compact(candidate: ClientCheckpoint): ClientCheckpoint {
+        val terminal = setOf(
+            OperationStatus.Completed,
+            OperationStatus.Rejected,
+            OperationStatus.Expired,
+            OperationStatus.Accepted,
+        )
+        var ops = candidate.operations
+        if (ops.size > 1024) {
+            val active = ops.filterNot { terminal.contains(it.status) }
+            val finished = ops.filter { terminal.contains(it.status) }.sortedBy { it.createdAt }
+            val keepFinished = (512 - active.size).coerceAtLeast(0)
+            ops = active + finished.takeLast(keepFinished)
+        }
+        val sessions = if (candidate.sessions.size > 256) {
+            candidate.sessions.sortedBy { it.updatedAt }.takeLast(128)
+        } else {
+            candidate.sessions
+        }
+        val drafts = if (candidate.drafts.size > 256) candidate.drafts.takeLast(128) else candidate.drafts
+        return candidate.copy(operations = ops, sessions = sessions, drafts = drafts)
+    }
+
+    private fun persist(candidate: ClientCheckpoint) {
+        var next = compact(candidate)
         next.validate()
-        val bytes = CheckpointCodec.encode(next)
+        var bytes = CheckpointCodec.encode(next)
+        if (bytes.size > maximumBytes) {
+            val terminal = setOf(
+                OperationStatus.Completed,
+                OperationStatus.Rejected,
+                OperationStatus.Expired,
+                OperationStatus.Accepted,
+            )
+            next = next.copy(
+                operations = next.operations.filterNot { terminal.contains(it.status) },
+                sessions = if (next.sessions.size > 1) next.sessions.sortedBy { it.updatedAt }.takeLast(1) else next.sessions,
+            )
+            next.validate()
+            bytes = CheckpointCodec.encode(next)
+        }
         if (bytes.size > maximumBytes) throw ClientStateException(ClientStateException.Reason.LIMIT_EXCEEDED)
         val directory = file.parentFile
         if (directory != null && !directory.exists() && !directory.mkdirs()) {

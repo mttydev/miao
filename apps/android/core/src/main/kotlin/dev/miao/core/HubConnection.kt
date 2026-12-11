@@ -32,10 +32,13 @@ class HubConnection private constructor(
     private val disconnect = CompletableDeferred<Throwable>()
 
     val target: RemoteTarget get() = host.target
+    @Volatile
+    var capabilities: HostCapabilities = HostCapabilities.LEGACY
+        private set
 
     /** Revalidate authorization and reconcile the operation ledger before becoming ready. */
     override suspend fun synchronize() {
-        request(RemoteMethod.Capabilities)
+        capabilities = HostCapabilities.parse(request(RemoteMethod.Capabilities))
         reconcile(this)
     }
 
@@ -45,9 +48,10 @@ class HubConnection private constructor(
         projectID: String? = null,
         operationID: UUID? = null,
         payload: JsonValue = JsonValue.Obj(emptyMap()),
+        timeoutMs: Long = 15_000L,
     ): JsonValue {
         if (stopped.get()) throw RemoteRPCException.Disconnected()
-        if (pending.size >= 8) throw RemoteRPCException.Overloaded()
+        if (pending.size >= 16) throw RemoteRPCException.Overloaded()
         val id = UUID.randomUUID().toString().lowercase()
         val request = RemoteRequest(
             requestID = id,
@@ -67,7 +71,7 @@ class HubConnection private constructor(
         pending[id] = waiter
         // Sealing happens in the single sender so channel sequences stay ordered.
         outbound.trySend(bytes)
-        val result = withTimeoutOrNull(15_000) { waiter.await() }
+        val result = withTimeoutOrNull(timeoutMs) { waiter.await() }
         if (result == null) {
             pending.remove(id)
             throw RemoteRPCException.Timeout()

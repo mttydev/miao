@@ -200,4 +200,5 @@
     <string name="local_error_mcp_not_connected">MCP is not connected</string>
     <string name="local_error_unavailable">The local assistant is temporarily unavailable</string>
     <string name="local_error_save_failed">Save failed</string>
+    <string name="diff_empty">No file changes</string>
 </resources>

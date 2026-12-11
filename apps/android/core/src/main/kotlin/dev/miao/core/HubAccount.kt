@@ -6,6 +6,7 @@ import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -78,6 +79,7 @@ class HubAccount(
     private var login: String? = null
     private var pendingLogout: String? = null
     private var access: Pair<String, Long>? = null
+    private var cachedHosts: Pair<List<HubDirectoryHost>, Long>? = null
     private var generation = 0L
     private var verifiedAccount: Pair<Long, String>? = null
 
@@ -116,7 +118,7 @@ class HubAccount(
         val body = CanonicalJson.encodeBytes(
             JsonValue.obj("provider" to JsonValue.of(provider), "callbackURL" to JsonValue.of(callbackURL)),
         )
-        val response = send("/api/auth/sign-in/social", body = body)
+        val response = send("/api/auth/sign-in/social", body = body, retryable = true)
         val url = response.json()["url"]?.string ?: throw HubAccountException(HubAccountException.Kind.MALFORMED)
         if (!url.startsWith("https://")) throw HubAccountException(HubAccountException.Kind.MALFORMED)
         return url
@@ -129,7 +131,7 @@ class HubAccount(
         val body = CanonicalJson.encodeBytes(
             JsonValue.obj("code" to JsonValue.of(code), "client" to JsonValue.of("android")),
         )
-        val response = send("/api/auth/exchange", body = body)
+        val response = send("/api/auth/exchange", body = body, retryTransportOnly = true)
         val token = response.json()["token"]?.string ?: throw HubAccountException(HubAccountException.Kind.MALFORMED)
         if (mutex.withLock { generation } != expected) throw HubAccountException(HubAccountException.Kind.SUPERSEDED)
         if (!validCredential(token)) throw HubAccountException(HubAccountException.Kind.MALFORMED)
@@ -165,10 +167,18 @@ class HubAccount(
         return token
     }
 
+    suspend fun cachedOrFreshHosts(maxAgeMs: Long = 15_000L): List<HubDirectoryHost> {
+        val now = System.currentTimeMillis()
+        mutex.withLock { cachedHosts }?.let { (items, fetchedAt) ->
+            if (now - fetchedAt in 0..maxAgeMs) return items
+        }
+        return hosts()
+    }
+
     suspend fun hosts(): List<HubDirectoryHost> {
         val expected = mutex.withLock { generation }
         val token = bearer()
-        val response = send("/api/hub/hosts", credential = token)
+        val response = send("/api/hub/hosts", credential = token, retryable = true)
         if (mutex.withLock { generation } != expected) throw HubAccountException(HubAccountException.Kind.SUPERSEDED)
         val data = response.json()["data"]?.array ?: throw HubAccountException(HubAccountException.Kind.MALFORMED)
         val hosts = data.map { HubDirectoryHost.fromJson(it) }
@@ -393,6 +403,8 @@ class HubAccount(
         body: ByteArray? = null,
         query: List<Pair<String, String>> = emptyList(),
         method: String? = null,
+        retryable: Boolean = false,
+        retryTransportOnly: Boolean = false,
     ): HttpResponse {
         val url = buildString {
             append(origin)
@@ -413,21 +425,37 @@ class HubAccount(
             header("Accept", "application/json")
             credential?.let { header("Authorization", "Bearer $it") }
         }.build()
-        val response = withContext(Dispatchers.IO) { client.newCall(request).execute() }
-        response.use { value ->
-            val bytes = value.body?.bytes() ?: ByteArray(0)
-            if (bytes.size > 128 * 1024) throw HubAccountException(HubAccountException.Kind.MALFORMED)
-            val headers = buildMap {
-                for (name in listOf("set-auth-token")) value.header(name)?.let { put(name, it) }
-            }
-            if (value.code !in 200..299) {
-                if (value.code == 401 || value.code == 403) {
-                    throw HubAccountException(HubAccountException.Kind.AUTHENTICATION_REQUIRED, value.code)
+        val maxAttempts = if (retryable || retryTransportOnly) 3 else 1
+        var lastError: Throwable? = null
+        for (attempt in 0 until maxAttempts) {
+            try {
+                val response = withContext(Dispatchers.IO) { client.newCall(request).execute() }
+                response.use { value ->
+                    val bytes = value.body?.bytes() ?: ByteArray(0)
+                    if (bytes.size > 128 * 1024) throw HubAccountException(HubAccountException.Kind.MALFORMED)
+                    val headers = buildMap {
+                        for (name in listOf("set-auth-token")) value.header(name)?.let { put(name, it) }
+                    }
+                    if (value.code !in 200..299) {
+                        if (value.code == 401 || value.code == 403) {
+                            throw HubAccountException(HubAccountException.Kind.AUTHENTICATION_REQUIRED, value.code)
+                        }
+                        if (retryable && value.code in 500..599 && attempt + 1 < maxAttempts) {
+                            lastError = HubAccountException(HubAccountException.Kind.REJECTED, value.code)
+                        } else {
+                            throw HubAccountException(HubAccountException.Kind.REJECTED, value.code)
+                        }
+                    } else {
+                        return HttpResponse(value.code, bytes, headers)
+                    }
                 }
-                throw HubAccountException(HubAccountException.Kind.REJECTED, value.code)
+            } catch (error: java.io.IOException) {
+                lastError = error
+                if (attempt + 1 >= maxAttempts) throw error
             }
-            return HttpResponse(value.code, bytes, headers)
+            delay(300L * (attempt + 1))
         }
+        throw lastError ?: HubAccountException(HubAccountException.Kind.REJECTED, 503)
     }
 
     private suspend fun clear() {
@@ -435,6 +463,7 @@ class HubAccount(
             generation += 1
             login = null
             access = null
+            cachedHosts = null
         }
         credentialStorage.remove()
     }
@@ -445,8 +474,8 @@ class HubAccount(
                 .followRedirects(false)
                 .followSslRedirects(false)
                 .connectTimeout(15, TimeUnit.SECONDS)
-                .readTimeout(20, TimeUnit.SECONDS)
-                .writeTimeout(20, TimeUnit.SECONDS)
+                .readTimeout(30, TimeUnit.SECONDS)
+                .writeTimeout(30, TimeUnit.SECONDS)
                 .build()
         }
 

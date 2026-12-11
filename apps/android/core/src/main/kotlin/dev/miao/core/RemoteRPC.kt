@@ -6,6 +6,7 @@ import java.util.UUID
 enum class RemoteMethod(val wire: String) {
     Capabilities("capabilities"),
     ProjectList("project.list"),
+    FsList("fs.list"),
     SessionList("session.list"),
     SessionGet("session.get"),
     SessionHistory("session.history"),
@@ -16,6 +17,8 @@ enum class RemoteMethod(val wire: String) {
     OperationGet("operation.get"),
     SessionCreate("session.create"),
     SessionPrompt("session.prompt"),
+    SessionCommand("session.command"),
+    SessionUpload("session.upload"),
     SessionInterrupt("session.interrupt"),
     SessionRename("session.rename"),
     SessionSwitchAgent("session.switchAgent"),
