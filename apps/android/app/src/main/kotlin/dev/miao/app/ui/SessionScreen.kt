@@ -1,37 +1,58 @@
 package dev.miao.app.ui
 
 import android.Manifest
-import android.content.Intent
+import android.content.Context
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Difference
+import androidx.compose.material.icons.rounded.DriveFileRenameOutline
+import androidx.compose.material.icons.rounded.EditNote
+import androidx.compose.material.icons.rounded.MoreHoriz
+import androidx.compose.material.icons.rounded.PushPin
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -41,7 +62,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
@@ -49,45 +73,62 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.ContextCompat
 import dev.miao.app.ComposerAttachment
 import dev.miao.app.InteractiveQuestion
 import dev.miao.app.R
 import dev.miao.app.RemoteSession
-import dev.miao.app.SlashSuggestion
-import kotlinx.coroutines.Dispatchers
+import dev.miao.core.JsonValue
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SessionScreen(
     remote: RemoteSession,
     onBack: () -> Unit,
+    onNewTerminal: (() -> Unit)? = null,
     onClosed: (() -> Unit)? = null,
 ) {
-    val context = LocalContext.current
+    val palette = LocalMiaoPalette.current
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     val listState = rememberLazyListState()
-    var menu by remember { mutableStateOf(false) }
-    var showRename by remember { mutableStateOf(false) }
-    var showSettings by remember { mutableStateOf(false) }
-    var showDiff by remember { mutableStateOf(false) }
-    var showCloseConfirm by remember { mutableStateOf(false) }
-    var speech by remember { mutableStateOf(false) }
+
+    var speech by rememberSaveable { mutableStateOf(false) }
+    var speechBackupDraft by remember { mutableStateOf("") }
+    var showMenu by remember { mutableStateOf(false) }
+    var showRename by rememberSaveable { mutableStateOf(false) }
+    var showSettings by rememberSaveable { mutableStateOf(false) }
+    var showDiff by rememberSaveable { mutableStateOf(false) }
+    var showSearch by rememberSaveable { mutableStateOf(false) }
+    var showCloseConfirm by rememberSaveable { mutableStateOf(false) }
+    var selectModalText by remember { mutableStateOf<String?>(null) }
     var attachments by remember { mutableStateOf<List<ComposerAttachment>>(emptyList()) }
     var activeQuestion by remember { mutableStateOf<InteractiveQuestion?>(null) }
-
-    val audioPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) speech = true
-    }
+    var dismissedQuestionID by remember { mutableStateOf<String?>(null) }
 
     val mediaPicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.PickMultipleVisualMedia(maxItems = 5),
+        ActivityResultContracts.PickMultipleVisualMedia(4),
     ) { uris ->
         if (uris.isEmpty()) return@rememberLauncherForActivityResult
-        scope.launch {
-            val loaded = withContext(Dispatchers.IO) { uris.mapNotNull { readAttachment(context, it) } }
-            attachments = attachments + loaded
+        val loaded = uris.mapNotNull { readUriAttachment(context, it) }
+        attachments = (attachments + loaded).take(4)
+    }
+
+    val filePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        val loaded = uris.mapNotNull { readUriAttachment(context, it) }
+        attachments = (attachments + loaded).take(4)
+    }
+
+    val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) {
+            speechBackupDraft = remote.draft
+            speech = true
         }
     }
 
@@ -97,165 +138,173 @@ fun SessionScreen(
     }
 
     val messages = remote.visibleMessages
-    LaunchedEffect(messages.size, remote.outbox.size) {
-        val total = messages.size + remote.outbox.size
-        if (total > 0) listState.animateScrollToItem((total - 1).coerceAtLeast(0))
-    }
+    val execution = remote.pending["execution"]?.takeIf { it["type"]?.string == "running" }
+    val running = execution != null
 
-    val slashSuggestions = remember(remote.draft, remote.clientAccess().capabilities.commands) {
-        val trimmed = remote.draft.trimStart()
-        if (!trimmed.startsWith("/") || trimmed.contains(" ") || trimmed.contains("\n")) {
-            emptyList()
-        } else {
-            val needle = trimmed.lowercase()
-            val builtIns = listOf(
-                SlashSuggestion("/agent", "切换智能体模式（build / plan）"),
-                SlashSuggestion("/diff", "查看当前工作区变更"),
-                SlashSuggestion("/model", "切换当前终端或会话模型"),
-                SlashSuggestion("/usage", "查看智能体剩余用量限额", isInspection = true),
-            )
-            val advertised = remote.clientAccess().capabilities.commands.map { cmd ->
-                val normalized = if (cmd.name.startsWith("/")) cmd.name else "/${cmd.name}"
-                SlashSuggestion(normalized, cmd.description, isInspection = normalized == "/usage")
+    // Clear awaitingReply once a new assistant response arrives or execution completes
+    LaunchedEffect(messages.size, running) {
+        if (remote.awaitingReply && (messages.size > remote.awaitingBaselineCount || running)) {
+            val lastRole = messages.lastOrNull()?.get("role")?.string
+            if (lastRole == "assistant" && !running) {
+                remote.awaitingReply = false
             }
-            (builtIns + advertised)
-                .distinctBy { it.command.lowercase() }
-                .sortedBy { it.command.lowercase() }
-                .filter { it.command.lowercase().startsWith(needle) }
+        }
+        if (messages.isNotEmpty()) {
+            listState.animateScrollToItem(messages.lastIndex)
         }
     }
 
-    val runtimeHint = remember(remote.selection, remote.summary.isTerminal) {
-        when (remote.selection?.runtime?.id) {
-            "agy" -> "Antigravity CLI (agy) 运行中"
-            "claude" -> "Claude Code 运行中"
-            "codex" -> "Codex CLI 运行中"
-            "gemini" -> "Gemini CLI 运行中"
-            "terminal" -> "当前在 mtty 终端内，输入命令或 agy / codex / miao 启动 AI"
-            else -> if (remote.summary.isTerminal) "当前在 mtty 终端内" else null
+    // Immediate runtime banner sync when messages update (matching iOS PR #3616)
+    LaunchedEffect(messages.size) {
+        delay(300)
+        remote.refreshSelection()
+    }
+
+    val pendingQuestions = remote.pendingQuestions()
+    LaunchedEffect(pendingQuestions) {
+        val first = pendingQuestions.firstOrNull()
+        if (first != null && first.requestID != dismissedQuestionID && activeQuestion?.requestID != first.requestID) {
+            activeQuestion = first
+        } else if (first == null) {
+            activeQuestion = null
         }
     }
 
     Scaffold(
+        containerColor = palette.canvas,
         topBar = {
-            TopAppBar(
-                navigationIcon = { TextButton(onClick = onBack) { Text("‹ 菜单") } },
-                title = {
-                    Column {
-                        Text(
-                            remote.timeline.title.ifBlank { remote.summary.title },
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        runtimeHint?.let {
-                            Text(it, style = MaterialTheme.typography.labelSmall, color = MiaoBlue, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                    }
-                },
-                actions = {
-                    TextButton(onClick = { remote.runInspection("/usage") }) { Text("用量") }
-                    TextButton(onClick = { showSettings = true }) { Text("模型") }
-                    TextButton(onClick = { menu = true }) { Text("更多") }
-                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                        DropdownMenuItem(text = { Text("查看代码变更 (/diff)") }, onClick = { menu = false; showDiff = true })
-                        DropdownMenuItem(text = { Text("重命名会话") }, onClick = { menu = false; showRename = true })
-                        DropdownMenuItem(
-                            text = { Text(if (remote.summary.pinned) "取消置顶" else "置顶会话") },
-                            onClick = { menu = false; scope.launch { remote.pin(!remote.summary.pinned) } },
-                        )
-                        DropdownMenuItem(
-                            text = { Text(if (remote.summary.archived) "取消归档" else "归档会话") },
-                            onClick = { menu = false; scope.launch { remote.archive(!remote.summary.archived) } },
-                        )
-                        DropdownMenuItem(
-                            text = { Text("导出 Markdown") },
-                            onClick = {
-                                menu = false
-                                val send = Intent(Intent.ACTION_SEND).apply {
-                                    type = "text/plain"
-                                    putExtra(Intent.EXTRA_TEXT, transcriptMarkdown(context, remote.visibleMessages))
-                                }
-                                context.startActivity(Intent.createChooser(send, context.getString(R.string.session_export)))
-                            },
-                        )
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    if (remote.summary.isTerminal) "关闭电脑端终端标签页" else "删除会话",
-                                    color = MaterialTheme.colorScheme.error,
-                                )
-                            },
-                            onClick = { menu = false; showCloseConfirm = true },
-                        )
-                    }
-                },
-            )
-        },
-        bottomBar = {
             Column {
-                QueuedList(remote.queuedPrompts)
-                if (slashSuggestions.isNotEmpty()) {
-                    LazyRow(
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        items(slashSuggestions, key = { it.command }) { item ->
-                            AssistChip(
+                FloatingChatTopBar(
+                    title = remote.summary.title,
+                    onOpenDrawer = onBack,
+                ) {
+                    TopBarPillIcon(
+                        icon = Icons.Rounded.Search,
+                        contentDescription = "搜索消息",
+                        onClick = { showSearch = true },
+                    )
+                    if (onNewTerminal != null) {
+                        TopBarPillIcon(
+                            icon = Icons.Rounded.EditNote,
+                            contentDescription = "新建终端",
+                            onClick = onNewTerminal,
+                        )
+                    }
+                    Box {
+                        TopBarPillIcon(
+                            icon = Icons.Rounded.MoreHoriz,
+                            contentDescription = "更多操作",
+                            onClick = { showMenu = true },
+                        )
+                        DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
+                            DropdownMenuItem(
+                                text = { Text("配置模型与执行模式") },
+                                leadingIcon = { Icon(Icons.Rounded.Tune, contentDescription = null) },
+                                onClick = { showMenu = false; showSettings = true },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("查看配额用量 (/usage)") },
+                                leadingIcon = { Icon(Icons.Rounded.Speed, contentDescription = null) },
+                                onClick = { showMenu = false; remote.runInspection("/usage", "用量与配额") },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("查看代码改动 (Diff)") },
+                                leadingIcon = { Icon(Icons.Rounded.Difference, contentDescription = null) },
+                                onClick = { showMenu = false; showDiff = true },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("重命名会话") },
+                                leadingIcon = { Icon(Icons.Rounded.DriveFileRenameOutline, contentDescription = null) },
+                                onClick = { showMenu = false; showRename = true },
+                            )
+                            DropdownMenuItem(
+                                text = { Text(if (remote.summary.pinned) "取消置顶" else "置顶会话") },
+                                leadingIcon = { Icon(Icons.Rounded.PushPin, contentDescription = null) },
                                 onClick = {
-                                    when {
-                                        item.isInspection -> { remote.edit(""); remote.runInspection(item.command) }
-                                        item.command == "/model" || item.command == "/agent" -> { remote.edit(""); showSettings = true }
-                                        item.command == "/diff" -> { remote.edit(""); showDiff = true }
-                                        else -> remote.edit("${item.command} ")
-                                    }
+                                    showMenu = false
+                                    scope.launch { remote.pin(!remote.summary.pinned) }
                                 },
-                                label = { Text("${item.command} · ${item.description}", maxLines = 1) },
+                            )
+                            HorizontalDivider(color = palette.hairline)
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        if (remote.summary.isTerminal) "关闭电脑端终端页" else "删除会话",
+                                        color = MiaoRed,
+                                    )
+                                },
+                                leadingIcon = { Icon(Icons.Rounded.Delete, contentDescription = null, tint = MiaoRed) },
+                                onClick = { showMenu = false; showCloseConfirm = true },
                             )
                         }
                     }
                 }
-                RemoteComposer(
+
+                // Slim live runtime status bar right underneath top bar (matching iOS runtimeStatusBar!)
+                RuntimeStatusBanner(
                     remote = remote,
-                    attachments = attachments,
-                    speechActive = speech,
-                    onPickMedia = {
-                        mediaPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
-                    },
-                    onRemoveAttachment = { id -> attachments = attachments.filterNot { it.id == id } },
-                    onSpeech = {
-                        if (speech) { speech = false; return@RemoteComposer }
-                        val granted = context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-                        if (granted) speech = true else audioPermission.launch(Manifest.permission.RECORD_AUDIO)
-                    },
-                    onSend = { queue, immediate ->
-                        val trimmed = remote.draft.trim()
-                        if (trimmed == "/usage" && attachments.isEmpty()) {
-                            remote.edit("")
-                            remote.runInspection("/usage")
-                            return@RemoteComposer
-                        }
-                        val toSend = attachments
-                        attachments = emptyList()
-                        scope.launch { remote.send(queue = queue, immediate = immediate, attachments = toSend) }
-                    },
+                    onClick = { showSettings = true },
                 )
             }
+        },
+        bottomBar = {
+            RemoteComposer(
+                remote = remote,
+                attachments = attachments,
+                speechActive = speech,
+                onPickMedia = {
+                    mediaPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+                },
+                onPickFile = { filePicker.launch(arrayOf("*/*")) },
+                onRemoveAttachment = { id -> attachments = attachments.filterNot { it.id == id } },
+                onOpenConfig = { showSettings = true },
+                onSpeech = {
+                    if (speech) {
+                        speech = false
+                    } else if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                        speechBackupDraft = remote.draft
+                        speech = true
+                    } else {
+                        micPermission.launch(Manifest.permission.RECORD_AUDIO)
+                    }
+                },
+                onCancelSpeech = {
+                    speech = false
+                    remote.edit(speechBackupDraft)
+                },
+                onSend = { queue, immediate ->
+                    val toSend = attachments
+                    attachments = emptyList()
+                    scope.launch { remote.send(queue = queue, immediate = immediate, attachments = toSend) }
+                },
+            )
         },
     ) { padding ->
         LazyColumn(
             state = listState,
-            modifier = Modifier.fillMaxSize().padding(padding).padding(horizontal = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.fillMaxSize().padding(padding),
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             remote.error?.let { err ->
                 item("remote-error") {
-                    Surface(shape = RoundedCornerShape(10.dp), color = MaterialTheme.colorScheme.errorContainer) {
-                        Text(err, color = MaterialTheme.colorScheme.onErrorContainer, modifier = Modifier.padding(10.dp), style = MaterialTheme.typography.bodySmall)
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MiaoRed.copy(alpha = 0.12f),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(err, color = MiaoRed, fontSize = 13.sp, modifier = Modifier.padding(12.dp))
                     }
                 }
             }
-            items(messages) { message -> MessageCard(message) }
+
+            items(messages) { message ->
+                RemoteMessageBubble(
+                    message = message,
+                    onOpenSelectSheet = { selectModalText = it },
+                )
+            }
+
             items(remote.outbox, key = { it.id }) { item ->
                 OutboxCard(
                     item = item,
@@ -263,21 +312,52 @@ fun SessionScreen(
                     onDismiss = { remote.dismissOutbox(item.id) },
                 )
             }
-            item("pending") { PendingCard(remote = remote, onOpenQuestion = { activeQuestion = it }) }
-            item("spacer") { Spacer(Modifier.height(12.dp)) }
+
+            if (running || remote.awaitingReply) {
+                item("typing-dots") {
+                    TypingDotsBubble(
+                        label = if (running) null else "正在等待响应…",
+                    )
+                }
+            }
+
+            item("pending") {
+                PendingCard(remote = remote, onOpenQuestion = { activeQuestion = it })
+            }
+
+            item("bottom-spacer") { Spacer(Modifier.height(8.dp)) }
         }
     }
 
     if (speech) SpeechCapture(remote, onDone = { speech = false })
 
+    selectModalText?.let { txt ->
+        SelectableTextModal(text = txt, onDismiss = { selectModalText = null })
+    }
+
+    if (showSearch) {
+        MessageSearchModal(
+            messages = messages,
+            onJump = { index ->
+                showSearch = false
+                scope.launch { listState.animateScrollToItem(index) }
+            },
+            onDismiss = { showSearch = false },
+        )
+    }
+
     activeQuestion?.let { q ->
         InteractiveQuestionDialog(
             question = q,
             onSubmit = { answers ->
-                scope.launch { remote.replyQuestion(q.requestID, answers, rejected = false); activeQuestion = null }
+                dismissedQuestionID = q.requestID
+                activeQuestion = null
+                scope.launch { remote.replyQuestion(q.requestID, answers, rejected = false) }
             },
             onDismiss = {
-                scope.launch { remote.replyQuestion(q.requestID, emptyList(), rejected = true); activeQuestion = null }
+                dismissedQuestionID = q.requestID
+                activeQuestion = null
+                scope.launch { remote.replyQuestion(q.requestID, emptyList(), rejected = true) }
             },
         )
     }
@@ -318,7 +398,7 @@ fun SessionScreen(
             },
             confirmButton = {
                 Button(
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    colors = ButtonDefaults.buttonColors(containerColor = MiaoRed),
                     onClick = {
                         showCloseConfirm = false
                         scope.launch {
@@ -336,17 +416,244 @@ fun SessionScreen(
 
     if (showDiff) {
         LaunchedEffect(Unit) { remote.loadDiff() }
-        AlertDialog(
-            onDismissRequest = { showDiff = false },
-            title = { Text(stringResource(R.string.diff_title)) },
-            text = {
+        Dialog(onDismissRequest = { showDiff = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+            Surface(color = palette.canvas, modifier = Modifier.fillMaxSize()) {
+                Column(Modifier.fillMaxSize().statusBarsPadding()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("代码改动 (Diff)", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = palette.primaryText)
+                        IconButton(onClick = { showDiff = false }) {
+                            Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = palette.secondaryText)
+                        }
+                    }
+                    HorizontalDivider(color = palette.hairline)
+                    Text(
+                        text = remote.diff?.let { renderDiff(context, it) } ?: stringResource(R.string.diff_loading),
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                        lineHeight = 18.sp,
+                        color = palette.primaryText,
+                        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RuntimeStatusBanner(remote: RemoteSession, onClick: () -> Unit) {
+    val palette = LocalMiaoPalette.current
+    val sel = remote.selection
+    val runtimeID = sel?.effectiveRuntimeID ?: if (remote.summary.isTerminal) "terminal" else "miao"
+    val tint = when (runtimeID) {
+        "agy" -> MiaoBlue
+        "claude" -> MiaoOrange
+        "codex" -> MiaoGreen
+        "gemini" -> MiaoPurple
+        "miao" -> MiaoIndigo
+        else -> palette.secondaryText
+    }
+    val title = sel?.statusTitle ?: if (remote.summary.isTerminal) "当前在 mtty 终端内" else "当前在 miao 中"
+    val hint = sel?.statusHint
+    val canOpen = runtimeID != "terminal"
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(tint.copy(alpha = 0.07f))
+                .clickable(enabled = canOpen, onClick = onClick)
+                .padding(horizontal = 14.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(
+                imageVector = if (runtimeID == "terminal") Icons.Rounded.Terminal else Icons.Rounded.AutoAwesome,
+                contentDescription = null,
+                tint = tint,
+                modifier = Modifier.size(14.dp),
+            )
+            Text(
+                text = title,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.primaryText,
+                maxLines = 1,
+            )
+            if (!hint.isNullOrBlank()) {
+                Text("·", fontSize = 12.5.sp, color = palette.secondaryText)
                 Text(
-                    remote.diff?.let { renderDiff(context, it) } ?: stringResource(R.string.diff_loading),
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 11.sp,
+                    text = hint,
+                    fontSize = 12.5.sp,
+                    color = palette.secondaryText,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
                 )
-            },
-            confirmButton = { BlueDoneButton("完成") { showDiff = false } },
-        )
+            } else {
+                Spacer(Modifier.weight(1f))
+            }
+            if (canOpen) {
+                Icon(
+                    imageVector = Icons.Rounded.ChevronRight,
+                    contentDescription = "配置模型",
+                    tint = palette.secondaryText,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
+        HorizontalDivider(color = palette.hairline)
+    }
+}
+
+@Composable
+private fun RemoteMessageBubble(
+    message: Map<String, JsonValue>,
+    onOpenSelectSheet: (String) -> Unit,
+) {
+    val role = message["role"]?.string ?: "assistant"
+    val isUser = role == "user"
+    val parts = message["parts"]?.array ?: emptyList()
+
+    val textParts = mutableListOf<String>()
+    val reasoningParts = mutableListOf<String>()
+    val toolParts = mutableListOf<Triple<String, String, String?>>()
+
+    for (part in parts) {
+        when (part["type"]?.string) {
+            "text" -> part["text"]?.string?.takeIf { it.isNotBlank() }?.let { textParts.add(it) }
+            "reasoning" -> part["text"]?.string?.takeIf { it.isNotBlank() }?.let { reasoningParts.add(it) }
+            "tool", "tool-invocation" -> {
+                val toolName = part["tool"]?.string ?: part["name"]?.string ?: "tool"
+                val status = part["state"]?.get("status")?.string ?: part["status"]?.string
+                val output = part["state"]?.get("output")?.string ?: part["output"]?.string ?: ""
+                toolParts.add(Triple(toolName, output, status))
+            }
+        }
+    }
+
+    val combinedText = textParts.joinToString("\n\n").trim()
+    if (combinedText.isEmpty() && reasoningParts.isEmpty() && toolParts.isEmpty()) return
+
+    val modelLabel = message["model"]?.string?.takeIf { it.isNotBlank() && it != "antigravity" }
+
+    ChatMessageBubble(
+        isUser = isUser,
+        text = combinedText,
+        footerMeta = if (!isUser) modelLabel else null,
+        showActions = !isUser && combinedText.isNotBlank(),
+        onOpenSelectSheet = onOpenSelectSheet,
+        headerContent = if (!isUser && (reasoningParts.isNotEmpty() || toolParts.isNotEmpty())) {
+            {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    for (r in reasoningParts) {
+                        CollapsibleThinkingCard(r)
+                    }
+                    for ((name, detail, status) in toolParts) {
+                        CollapsibleToolCard(title = name, detail = detail, status = status)
+                    }
+                }
+            }
+        } else null,
+    )
+}
+
+@Composable
+private fun MessageSearchModal(
+    messages: List<Map<String, JsonValue>>,
+    onJump: (Int) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val palette = LocalMiaoPalette.current
+    var query by rememberSaveable { mutableStateOf("") }
+
+    val matches = remember(messages, query) {
+        val q = query.trim()
+        if (q.isEmpty()) emptyList()
+        else messages.mapIndexedNotNull { idx, msg ->
+            val text = (msg["parts"]?.array ?: emptyList())
+                .mapNotNull { it["text"]?.string }
+                .joinToString(" ")
+            if (text.contains(q, ignoreCase = true)) {
+                Triple(idx, msg["role"]?.string ?: "assistant", text)
+            } else null
+        }
+    }
+
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(color = palette.canvas, modifier = Modifier.fillMaxSize()) {
+            Column(Modifier.fillMaxSize().statusBarsPadding()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        placeholder = { Text("搜索当前会话消息…") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = onDismiss) { Text("取消", color = palette.accent) }
+                }
+                HorizontalDivider(color = palette.hairline)
+                if (query.isBlank()) {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text("输入关键词搜索本会话内容", color = palette.secondaryText, fontSize = 14.sp)
+                    }
+                } else if (matches.isEmpty()) {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text("未找到匹配的消息", color = palette.secondaryText, fontSize = 14.sp)
+                    }
+                } else {
+                    LazyColumn(
+                        contentPadding = PaddingValues(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        items(matches) { (index, role, text) ->
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = palette.subtleFill,
+                                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).clickable { onJump(index) },
+                            ) {
+                                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(
+                                        if (role == "user") "我" else "助手",
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (role == "user") palette.accent else palette.secondaryText,
+                                    )
+                                    Text(
+                                        text,
+                                        fontSize = 14.sp,
+                                        color = palette.primaryText,
+                                        maxLines = 3,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun renderDiff(context: Context, value: JsonValue): String {
+    val files = value["diff"]?.array ?: value["files"]?.array ?: value.array ?: emptyList()
+    if (files.isEmpty()) return context.getString(R.string.diff_empty)
+    return files.joinToString("\n\n") { file ->
+        val path = file["file"]?.string ?: file["path"]?.string ?: "(unknown)"
+        val additions = file["additions"]?.long ?: 0L
+        val deletions = file["deletions"]?.long ?: 0L
+        val patch = file["patch"]?.string ?: file["after"]?.string?.take(400) ?: ""
+        "=== $path (+$additions / -$deletions) ===\n$patch"
     }
 }

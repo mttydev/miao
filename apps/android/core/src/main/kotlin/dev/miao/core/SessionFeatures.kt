@@ -137,17 +137,36 @@ data class RuntimeInfo(
     val id: String,
     val kind: String,
     val label: String,
-    val canSwitchModel: Boolean,
-    val canSwitchAgent: Boolean,
+    val canSwitchModel: Boolean = true,
+    val canSwitchAgent: Boolean = true,
+    val modeLabel: String? = null,
+    val modeDescription: String? = null,
 )
 
-data class RemoteAgentOption(val name: String, val description: String)
+data class RemoteAgentOption(
+    val name: String,
+    val description: String = "",
+    val label: String? = null,
+) {
+    val id: String get() = name
+    val displayLabel: String
+        get() = when (name.lowercase()) {
+            "skip-permissions" -> "跳过权限 (skip)"
+            "build" -> "执行 (build)"
+            "plan" -> "规划 (plan)"
+            "auto" -> "自动 (auto)"
+            "accept-edits" -> "自动编辑"
+            "default" -> "默认"
+            else -> label?.takeIf { it.isNotBlank() } ?: name
+        }
+}
 
 data class RemoteModelOption(
     val providerID: String,
     val modelID: String,
     val name: String,
     val reasoning: Boolean = false,
+    val variants: List<String> = emptyList(),
 ) {
     val key: String get() = "$providerID/$modelID"
 }
@@ -159,42 +178,105 @@ data class SessionSelection(
     val currentModelID: String?,
     val agents: List<RemoteAgentOption>,
     val models: List<RemoteModelOption>,
+    val currentModelName: String? = null,
+    val currentVariant: String? = null,
 ) {
+    val effectiveRuntimeID: String
+        get() = runtime?.id ?: "miao"
+
+    val statusTitle: String
+        get() = when (effectiveRuntimeID) {
+            "terminal" -> "当前在 mtty 终端内"
+            "agy" -> "当前在 agy 中"
+            "codex" -> "当前在 codex 中"
+            "claude" -> "当前在 claude 中"
+            "gemini" -> "当前在 gemini 中"
+            "miao" -> "当前在 miao 中"
+            else -> "当前在 ${runtime?.label ?: effectiveRuntimeID} 中"
+        }
+
+    val statusHint: String?
+        get() {
+            if (effectiveRuntimeID == "terminal") return "输入 agy / codex / claude / miao 可启动 AI"
+            val modelDisplay = currentModelName?.takeIf { it.isNotBlank() }
+                ?: models.firstOrNull { it.modelID == currentModelID }?.name
+                ?: currentModelID?.takeIf { it.isNotBlank() }
+            val parts = buildList {
+                if (!modelDisplay.isNullOrBlank()) add(modelDisplay)
+                if (!currentVariant.isNullOrBlank()) add(currentVariant)
+            }
+            return parts.takeIf { it.isNotEmpty() }?.joinToString(" · ")
+        }
+
+    val modelPillLabel: String
+        get() {
+            if (effectiveRuntimeID == "terminal") return "终端模式"
+            val modelDisplay = currentModelName?.takeIf { it.isNotBlank() }
+                ?: models.firstOrNull { it.modelID == currentModelID }?.name
+                ?: currentModelID?.takeIf { it.isNotBlank() }
+            if (!modelDisplay.isNullOrBlank()) {
+                return if (!currentVariant.isNullOrBlank()) "$modelDisplay · $currentVariant" else modelDisplay
+            }
+            return "配置模型"
+        }
+
+    val composerPlaceholder: String
+        get() = when (effectiveRuntimeID) {
+            "terminal" -> "当前在 mtty 终端内，输入命令…"
+            "agy" -> "当前在 agy 中，输入消息…"
+            "codex" -> "当前在 codex 中，输入消息…"
+            "claude" -> "当前在 claude 中，输入消息…"
+            "gemini" -> "当前在 gemini 中，输入消息…"
+            "miao" -> "当前在 miao 中，输入消息…"
+            else -> "输入消息…"
+        }
+
     companion object {
         fun parse(value: JsonValue, isTerminalSession: Boolean = false): SessionSelection {
             val runtimeObj = value["runtime"]
             val runtime = runtimeObj?.let { r ->
                 val id = r["id"]?.string ?: if (isTerminalSession) "terminal" else "miao"
                 val kind = r["kind"]?.string ?: if (isTerminalSession) "terminal" else "miao"
-                val label = r["label"]?.string ?: id
+                val label = r["name"]?.string ?: r["label"]?.string ?: id
                 RuntimeInfo(
                     id = id,
                     kind = kind,
                     label = label,
-                    canSwitchModel = r["canSwitchModel"]?.bool ?: true,
-                    canSwitchAgent = r["canSwitchAgent"]?.bool ?: (kind == "miao"),
+                    canSwitchModel = r["canSwitchModel"]?.bool ?: (id != "terminal"),
+                    canSwitchAgent = r["canSwitchAgent"]?.bool ?: (kind == "miao" || id == "agy"),
+                    modeLabel = r["modeLabel"]?.string,
+                    modeDescription = r["modeDescription"]?.string,
                 )
             }
             val currentObj = value["current"]
             val currentAgent = currentObj?.get("agent")?.string ?: value["agent"]?.string
             val currentModelObj = currentObj?.get("model") ?: value["model"]
-            val currentProviderID = currentModelObj?.get("providerID")?.string
-            val currentModelID = currentModelObj?.get("modelID")?.string ?: currentModelObj?.get("id")?.string
+            val currentProviderID = currentObj?.get("providerID")?.string ?: currentModelObj?.get("providerID")?.string
+            val currentModelID = currentObj?.get("modelID")?.string
+                ?: currentModelObj?.get("modelID")?.string
+                ?: currentModelObj?.get("id")?.string
+            val currentModelName = currentObj?.get("modelName")?.string ?: currentModelObj?.get("name")?.string
+            val currentVariant = currentObj?.get("variant")?.string ?: currentModelObj?.get("variant")?.string
 
             val agents = (value["agents"]?.array ?: emptyList()).mapNotNull { item ->
-                val name = item["name"]?.string ?: item.string ?: return@mapNotNull null
+                val id = item["id"]?.string ?: item["name"]?.string ?: item.string ?: return@mapNotNull null
+                val label = item["label"]?.string
                 val desc = item["description"]?.string ?: ""
-                RemoteAgentOption(name = name, description = desc)
+                RemoteAgentOption(name = id, description = desc, label = label)
             }
             val models = (value["models"]?.array ?: emptyList()).mapNotNull { item ->
                 val modelID = item["id"]?.string ?: item["modelID"]?.string ?: return@mapNotNull null
                 val providerID = item["providerID"]?.string ?: runtime?.id ?: ""
                 val name = item["name"]?.string ?: modelID
+                val variants = (item["variants"]?.array ?: emptyList()).mapNotNull { v ->
+                    v["id"]?.string ?: v.string
+                }
                 RemoteModelOption(
                     providerID = providerID,
                     modelID = modelID,
                     name = name,
-                    reasoning = item["reasoning"]?.bool ?: false,
+                    reasoning = item["reasoning"]?.bool ?: variants.isNotEmpty(),
+                    variants = variants,
                 )
             }
             return SessionSelection(
@@ -204,6 +286,8 @@ data class SessionSelection(
                 currentModelID = currentModelID,
                 agents = agents,
                 models = models,
+                currentModelName = currentModelName,
+                currentVariant = currentVariant,
             )
         }
     }

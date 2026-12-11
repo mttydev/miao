@@ -1,36 +1,72 @@
 package dev.miao.app.ui
 
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CreateNewFolder
+import androidx.compose.material.icons.rounded.DesktopWindows
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.MenuBook
+import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.QrCodeScanner
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Icon
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Scaffold
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.rememberDrawerState
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -41,32 +77,36 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.miao.app.AppModel
 import dev.miao.app.HostClient
-import dev.miao.app.KeepAlive
 import dev.miao.app.SessionSummary
 import dev.miao.app.local.LocalAgent
-import dev.miao.core.RemotePermission
+import dev.miao.app.local.LocalSession
+import dev.miao.app.local.LocalSessionGroup
 import kotlinx.coroutines.launch
 
-/**
- * Unified ChatGPT-style root with slide-out navigation drawer (iOS #3490–#3498, #3578, #3590, #3599):
- * animated MiaoCatMark beside wordmark, Settings button in drawer header, persisted collapse states
- * for local groups and connected computers, remote folder picker for new mtty terminals, and full-screen Settings.
- */
 @Composable
 fun MiaoRoot(model: AppModel) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val palette = LocalMiaoPalette.current
     val agent = remember { LocalAgent(context, scope) }
     val drawerState = rememberDrawerState(DrawerValue.Closed)
 
     var showSettings by rememberSaveable { mutableStateOf(false) }
+    var showGuide by rememberSaveable { mutableStateOf(false) }
+    var showAppearance by rememberSaveable { mutableStateOf(false) }
+    var showLocalConfig by rememberSaveable { mutableStateOf(false) }
     var showAccount by rememberSaveable { mutableStateOf(false) }
     var showPairing by rememberSaveable { mutableStateOf(false) }
     var showKeepAlive by rememberSaveable { mutableStateOf(true) }
@@ -83,96 +123,132 @@ fun MiaoRoot(model: AppModel) {
         model.incomingPairLink = null
     }
 
-    if (showSettings) {
-        SettingsScreen(
+    BackHandler(enabled = showGuide || showSettings || drawerState.isOpen) {
+        when {
+            showGuide -> showGuide = false
+            showSettings -> showSettings = false
+            drawerState.isOpen -> scope.launch { drawerState.close() }
+        }
+    }
+
+    when {
+        showGuide -> UserGuideScreen(onClose = { showGuide = false })
+        showSettings -> SettingsScreen(
             model = model,
             agent = agent,
             onOpenAccount = { showAccount = true },
             onOpenPairing = { showPairing = true },
             onOpenProviders = { providersHost = it },
+            onOpenGuide = { showGuide = true },
             onClose = { showSettings = false },
         )
-    } else {
-        ModalNavigationDrawer(
-            drawerState = drawerState,
-            drawerContent = {
-                ModalDrawerSheet(modifier = Modifier.width(316.dp).fillMaxHeight()) {
-                    SidebarContent(
-                        model = model,
-                        agent = agent,
-                        activeSessionID = openSession?.second?.id,
-                        onSelectLocal = { id ->
-                            openSession = null
-                            agent.selectSession(id)
-                            scope.launch { drawerState.close() }
-                        },
-                        onNewLocal = {
-                            openSession = null
-                            agent.newSession()
-                            scope.launch { drawerState.close() }
-                        },
-                        onSelectRemote = { client, summary ->
-                            openSession = client to summary
-                            scope.launch { drawerState.close() }
-                        },
-                        onNewRemoteTerminal = { client ->
-                            folderPickerHost = client
-                            scope.launch { drawerState.close() }
-                        },
-                        onRequestCloseRemote = { client, summary ->
-                            closeTarget = client to summary
-                        },
-                        onOpenSettings = {
-                            scope.launch { drawerState.close() }
-                            showSettings = true
-                        },
-                        onOpenAccount = {
-                            scope.launch { drawerState.close() }
-                            showAccount = true
-                        },
-                        onOpenPairing = {
-                            scope.launch { drawerState.close() }
-                            showPairing = true
-                        },
-                    )
-                }
-            },
-        ) {
-            Column(Modifier.fillMaxSize()) {
-                val bannerActivity = context as? androidx.activity.ComponentActivity
-                if (showKeepAlive && bannerActivity != null && KeepAlive.shouldRemind(context)) {
-                    KeepAliveBanner(bannerActivity, onDismiss = { showKeepAlive = false })
-                }
-                Box(Modifier.weight(1f)) {
-                    val active = openSession
-                    if (active != null) {
-                        val remote = remember(active.first, active.second.id) { active.first.session(active.second) }
-                        SessionScreen(
-                            remote = remote,
-                            onBack = { scope.launch { drawerState.open() } },
-                            onClosed = { openSession = null },
-                        )
-                    } else if (model.hosts.isNotEmpty() && agent.messages.isEmpty() && !agent.ready) {
-                        RemoteHomeScreen(
+        else -> {
+            ModalNavigationDrawer(
+                drawerState = drawerState,
+                drawerContent = {
+                    ModalDrawerSheet(
+                        drawerContainerColor = palette.drawerBackground,
+                        modifier = Modifier.width(322.dp).fillMaxHeight(),
+                    ) {
+                        IosAlignedSessionDrawer(
                             model = model,
-                            onOpenDrawer = { scope.launch { drawerState.open() } },
-                            onOpenSettings = { showSettings = true },
-                            onOpenSession = { client, summary -> openSession = client to summary },
-                            onNewTerminal = { client -> folderPickerHost = client },
-                            onCloseSession = { client, summary -> closeTarget = client to summary },
-                            onOpenAccount = { showAccount = true },
-                            onPair = { showPairing = true },
-                        )
-                    } else {
-                        LocalScreen(
                             agent = agent,
-                            onOpenDrawer = { scope.launch { drawerState.open() } },
-                            onOpenSettings = { showSettings = true },
+                            activeSessionID = openSession?.second?.id,
+                            onSelectLocal = { id ->
+                                openSession = null
+                                agent.selectSession(id)
+                                scope.launch { drawerState.close() }
+                            },
+                            onSelectRemote = { client, summary ->
+                                openSession = client to summary
+                                scope.launch { drawerState.close() }
+                            },
+                            onNewRemoteTerminal = { client ->
+                                folderPickerHost = client
+                                scope.launch { drawerState.close() }
+                            },
+                            onRequestCloseRemote = { client, summary ->
+                                closeTarget = client to summary
+                            },
+                            onOpenProviders = {
+                                openSession = null
+                                scope.launch { drawerState.close() }
+                                showLocalConfig = true
+                            },
+                            onOpenAppearance = {
+                                scope.launch { drawerState.close() }
+                                showAppearance = true
+                            },
+                            onOpenSettings = {
+                                scope.launch { drawerState.close() }
+                                showSettings = true
+                            },
+                            onOpenGuide = {
+                                scope.launch { drawerState.close() }
+                                showGuide = true
+                            },
+                            onOpenAccount = {
+                                scope.launch { drawerState.close() }
+                                showAccount = true
+                            },
+                            onOpenPairing = {
+                                scope.launch { drawerState.close() }
+                                showPairing = true
+                            },
+                            onToggleRemote = { enabled ->
+                                ThemePrefs.setRemoteEnabled(context, enabled)
+                                if (enabled) {
+                                    if (model.accountSignedIn) {
+                                        model.refreshDirectory()
+                                        model.connectAccountDevices()
+                                    } else {
+                                        model.startOAuthSignIn(model.accountURL, "github") { authUrl ->
+                                            runCatching {
+                                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(authUrl)))
+                                            }.onFailure { showAccount = true }
+                                        }
+                                    }
+                                } else {
+                                    openSession = null
+                                }
+                            },
                         )
+                    }
+                },
+            ) {
+                Column(Modifier.fillMaxSize().background(palette.canvas)) {
+                    val bannerActivity = context as? ComponentActivity
+                    if (showKeepAlive && bannerActivity != null && KeepAlive.shouldRemind(context)) {
+                        KeepAliveBanner(bannerActivity, onDismiss = { showKeepAlive = false })
+                    }
+                    Box(Modifier.weight(1f)) {
+                        val active = openSession
+                        if (active != null) {
+                            val remote = remember(active.first, active.second.id) { active.first.session(active.second) }
+                            SessionScreen(
+                                remote = remote,
+                                onBack = { scope.launch { drawerState.open() } },
+                                onNewTerminal = { folderPickerHost = active.first },
+                                onClosed = { openSession = null },
+                            )
+                        } else {
+                            LocalScreen(
+                                agent = agent,
+                                onOpenDrawer = { scope.launch { drawerState.open() } },
+                                onOpenSettings = { showSettings = true },
+                                onOpenAppearance = { showAppearance = true },
+                                onOpenConfigExternal = showLocalConfig,
+                                onConfigClosed = { showLocalConfig = false },
+                            )
+                        }
                     }
                 }
             }
         }
+    }
+
+    if (showAppearance) {
+        AppearanceBottomSheet(onDismiss = { showAppearance = false })
     }
 
     if (showAccount) AccountDialog(model, onDismiss = { showAccount = false })
@@ -209,7 +285,7 @@ fun MiaoRoot(model: AppModel) {
             },
             confirmButton = {
                 Button(
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    colors = ButtonDefaults.buttonColors(containerColor = MiaoRed),
                     onClick = {
                         closeTarget = null
                         scope.launch {
@@ -225,179 +301,578 @@ fun MiaoRoot(model: AppModel) {
 }
 
 @Composable
-private fun SidebarContent(
+private fun IosAlignedSessionDrawer(
     model: AppModel,
     agent: LocalAgent,
     activeSessionID: String?,
     onSelectLocal: (String) -> Unit,
-    onNewLocal: () -> Unit,
     onSelectRemote: (HostClient, SessionSummary) -> Unit,
     onNewRemoteTerminal: (HostClient) -> Unit,
     onRequestCloseRemote: (HostClient, SessionSummary) -> Unit,
+    onOpenProviders: () -> Unit,
+    onOpenAppearance: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenGuide: () -> Unit,
     onOpenAccount: () -> Unit,
     onOpenPairing: () -> Unit,
+    onToggleRemote: (Boolean) -> Unit,
 ) {
-    Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 14.dp)) {
-        // Drawer header with animated MiaoCatMark + wordmark + Settings button (#3493, #3599)
+    val palette = LocalMiaoPalette.current
+    val context = LocalContext.current
+    val prefs = remember { context.getSharedPreferences("miao_sidebar", Context.MODE_PRIVATE) }
+
+    var searching by rememberSaveable { mutableStateOf(false) }
+    var query by rememberSaveable { mutableStateOf("") }
+    var creatingGroup by rememberSaveable { mutableStateOf(false) }
+    var newGroupName by rememberSaveable { mutableStateOf("") }
+    var collapsedKeys by remember {
+        mutableStateOf(prefs.getStringSet("collapsed", emptySet())?.toSet().orEmpty())
+    }
+
+    fun toggleCollapse(key: String) {
+        val next = if (collapsedKeys.contains(key)) collapsedKeys - key else collapsedKeys + key
+        collapsedKeys = next
+        prefs.edit().putStringSet("collapsed", next).apply()
+    }
+
+    val trimmedQuery = query.trim()
+    val filteredLocal = remember(agent.sessions, trimmedQuery) {
+        if (trimmedQuery.isEmpty()) agent.sessions
+        else agent.sessions.filter { s ->
+            s.title.contains(trimmedQuery, ignoreCase = true) ||
+                s.messages.any { it.text.contains(trimmedQuery, ignoreCase = true) }
+        }
+    }
+    val remoteVisible = ThemePrefs.remoteEnabled && (model.accountSignedIn || model.hosts.isNotEmpty())
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .statusBarsPadding()
+            .navigationBarsPadding(),
+    ) {
+        // iOS-identical Drawer Header: CatMark(38dp) + 30sp bold miao + circular [New Group] & [Search]
         Row(
-            Modifier.fillMaxWidth().padding(bottom = 10.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp)
+                .padding(top = 12.dp, bottom = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                MiaoCatMark(size = 30.dp)
-                Text("miao", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                MiaoCatMark(size = 38.dp)
+                Text(
+                    text = "miao",
+                    fontSize = 29.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.primaryText,
+                )
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                TextButton(onClick = onNewLocal) { Text("+ 新对话", fontSize = 12.sp) }
-                TextButton(onClick = onOpenSettings) { Text("设置", fontSize = 12.sp) }
-            }
-        }
-        HorizontalDivider()
-        Spacer(Modifier.height(8.dp))
-
-        LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            // Connected Computers section
-            item("computers-header") {
-                Row(
-                    Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
+            Spacer(Modifier.weight(1f))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(CircleShape)
+                        .background(palette.subtleFill)
+                        .clickable { newGroupName = ""; creatingGroup = true },
                 ) {
-                    Text("远程电脑", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Row {
-                        TextButton(onClick = onOpenAccount) { Text(if (model.accountSignedIn) "刷新" else "登录", fontSize = 11.sp) }
-                        TextButton(onClick = onOpenPairing) { Text("配对", fontSize = 11.sp) }
-                    }
+                    Icon(Icons.Rounded.CreateNewFolder, contentDescription = "新建分组", tint = palette.primaryText, modifier = Modifier.size(19.dp))
                 }
-            }
-
-            if (model.hosts.isEmpty()) {
-                item("no-hosts") {
-                    Text(
-                        "尚未连接电脑。登录 GitHub 账号或扫码配对即可远程控制 mtty 终端。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(CircleShape)
+                        .background(if (searching) palette.accent.copy(alpha = 0.14f) else palette.subtleFill)
+                        .clickable { searching = !searching; if (!searching) query = "" },
+                ) {
+                    Icon(
+                        Icons.Rounded.Search,
+                        contentDescription = "搜索会话",
+                        tint = if (searching) palette.accent else palette.primaryText,
+                        modifier = Modifier.size(20.dp),
                     )
                 }
-            } else {
-                for (host in model.hosts) {
-                    val client = model.hostClient(host.id)
-                    val hostKey = host.host.target.hostID
-                    val collapsed = model.collapsedComputers.contains(hostKey)
-                    val allSessions = client?.lists?.values?.flatten().orEmpty()
-                        .distinctBy { it.id }
-                        .filterNot { it.archived }
+            }
+        }
 
-                    item("host-$hostKey") {
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-                            modifier = Modifier.fillMaxWidth().clickable { model.toggleComputerCollapsed(hostKey) },
-                        ) {
-                            Row(
-                                Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Column(Modifier.weight(1f)) {
-                                    Text(
-                                        "${if (collapsed) "▸" else "▾"} ${host.host.label}",
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    Text(
-                                        client?.connectionDescription() ?: "未连接",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = if (client?.ready == true) MiaoBlue else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                                if (client != null && client.ready && host.grant.permissions.contains(RemotePermission.SessionCreate)) {
-                                    TextButton(onClick = { onNewRemoteTerminal(client) }) {
-                                        Text("+ 终端", fontSize = 11.sp, color = MiaoBlue)
-                                    }
-                                }
-                            }
-                        }
+        AnimatedVisibility(visible = searching) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = palette.subtleFill,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp).padding(bottom = 10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(Icons.Rounded.Search, contentDescription = null, tint = palette.secondaryText, modifier = Modifier.size(16.dp))
+                    Box(Modifier.weight(1f)) {
+                        if (query.isEmpty()) Text("搜索会话或分组", fontSize = 14.sp, color = palette.tertiaryText)
+                        BasicTextField(
+                            value = query,
+                            onValueChange = { query = it },
+                            singleLine = true,
+                            textStyle = TextStyle(color = palette.primaryText, fontSize = 14.sp),
+                            cursorBrush = SolidColor(palette.accent),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
                     }
-
-                    if (!collapsed && client != null) {
-                        items(allSessions, key = { "remote-${hostKey}-${it.id}" }) { summary ->
-                            val selected = activeSessionID == summary.id
-                            Surface(
-                                shape = RoundedCornerShape(8.dp),
-                                color = if (selected) MiaoBlue.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surface,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(start = 10.dp)
-                                    .clickable { onSelectRemote(client, summary) },
-                            ) {
-                                Row(
-                                    Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Text(
-                                        (if (summary.isTerminal) "⌘ " else "💬 ") + summary.title.ifBlank { summary.id },
-                                        style = MaterialTheme.typography.bodySmall,
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    Text(
-                                        "✕",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.clickable { onRequestCloseRemote(client, summary) }.padding(start = 8.dp),
-                                    )
-                                }
-                            }
-                        }
+                    if (query.isNotEmpty()) {
+                        Icon(
+                            Icons.Rounded.Close,
+                            contentDescription = "清除",
+                            tint = palette.secondaryText,
+                            modifier = Modifier.size(16.dp).clickable { query = "" },
+                        )
                     }
                 }
             }
+        }
 
-            item("local-divider") {
-                Spacer(Modifier.height(6.dp))
-                HorizontalDivider()
-                Spacer(Modifier.height(6.dp))
-                Text("本地对话", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
+        // 4 Quick Navigation Rows matching iOS SessionDrawer
+        Column(Modifier.padding(horizontal = 8.dp)) {
+            DrawerActionRow("服务商与模型", Icons.Rounded.Key, onOpenProviders)
+            DrawerActionRow("外观", Icons.Rounded.Palette, onOpenAppearance)
+            DrawerActionRow("设置", Icons.Rounded.Settings, onOpenSettings)
+            DrawerActionRow("使用手册", Icons.Rounded.MenuBook, onOpenGuide)
+        }
 
-            items(agent.sessions, key = { "local-${it.id}" }) { s ->
-                val selected = activeSessionID == null && agent.currentID == s.id
-                Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = if (selected) MiaoBlue.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surface,
-                    modifier = Modifier.fillMaxWidth().clickable { onSelectLocal(s.id) },
-                ) {
+        HorizontalDivider(color = palette.hairline, modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp))
+
+        // Scrollable Remote Computers + Local Sessions Tree
+        LazyColumn(
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            if (remoteVisible) {
+                item("remote-header") {
                     Row(
-                        Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        Text(
-                            s.title.ifBlank { "新对话" },
-                            style = MaterialTheme.typography.bodySmall,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                        if (agent.sessions.size > 1) {
-                            Text(
-                                "✕",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.clickable { agent.deleteSession(s.id) }.padding(start = 8.dp),
+                        Text("远程电脑", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.secondaryText)
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                Icons.Rounded.Refresh,
+                                contentDescription = "刷新电脑列表",
+                                tint = palette.secondaryText,
+                                modifier = Modifier.size(17.dp).clickable {
+                                    model.refreshDirectory()
+                                    model.connectAccountDevices()
+                                },
+                            )
+                            Icon(
+                                Icons.Rounded.QrCodeScanner,
+                                contentDescription = "扫码配对",
+                                tint = palette.accent,
+                                modifier = Modifier.size(17.dp).clickable(onClick = onOpenPairing),
                             )
                         }
                     }
                 }
+
+                if (model.hosts.isEmpty()) {
+                    item("no-hosts") {
+                        Text(
+                            if (model.accountBusy) "正在同步电脑列表…" else "暂无已连接电脑，点击上方扫码或去账号页连接。",
+                            fontSize = 12.5.sp,
+                            color = palette.secondaryText,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        )
+                    }
+                }
+
+                for (record in model.hosts) {
+                    val client = model.client(record) ?: continue
+                    val hostKey = "host:${record.id}"
+                    val hostExpanded = !collapsedKeys.contains(hostKey) || trimmedQuery.isNotEmpty()
+                    val allSessions = client.lists.values.flatten()
+                        .distinctBy { it.id }
+                        .filter { !it.archived && (trimmedQuery.isEmpty() || it.title.contains(trimmedQuery, ignoreCase = true)) }
+                        .sortedWith(compareByDescending<SessionSummary> { it.pinned }.thenByDescending { it.updatedMs ?: it.createdMs ?: 0L })
+                    val openTerminals = allSessions.filter { it.isTerminal || it.active }
+                    val historySessions = allSessions.filter { !it.isTerminal && !it.active }
+
+                    item(hostKey) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { toggleCollapse(hostKey) }
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(
+                                if (hostExpanded) Icons.Rounded.ExpandMore else Icons.Rounded.ChevronRight,
+                                contentDescription = null,
+                                tint = palette.secondaryText,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Box(
+                                Modifier
+                                    .size(8.dp)
+                                    .background(if (client.ready) MiaoGreen else MiaoOrange, CircleShape),
+                            )
+                            Text(
+                                text = record.host.label,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.primaryText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text("${allSessions.size}", fontSize = 11.5.sp, color = palette.tertiaryText)
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(26.dp)
+                                    .clip(CircleShape)
+                                    .clickable { onNewRemoteTerminal(client) },
+                            ) {
+                                Icon(Icons.Rounded.Add, contentDescription = "新建终端", tint = palette.accent, modifier = Modifier.size(18.dp))
+                            }
+                        }
+                    }
+
+                    if (hostExpanded) {
+                        if (openTerminals.isNotEmpty()) {
+                            item("$hostKey:open-hdr") {
+                                Text(
+                                    "打开中的终端 (${openTerminals.size})",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = palette.tertiaryText,
+                                    modifier = Modifier.padding(start = 26.dp, top = 4.dp, bottom = 2.dp),
+                                )
+                            }
+                            items(openTerminals, key = { "${record.id}:open:${it.id}" }) { s ->
+                                RemoteDrawerRow(
+                                    summary = s,
+                                    selected = activeSessionID == s.id,
+                                    isOpen = true,
+                                    onClick = { onSelectRemote(client, s) },
+                                    onClose = { onRequestCloseRemote(client, s) },
+                                )
+                            }
+                        }
+
+                        if (historySessions.isNotEmpty()) {
+                            val histKey = "$hostKey:history"
+                            val histExpanded = !collapsedKeys.contains(histKey) || trimmedQuery.isNotEmpty()
+                            item("$hostKey:hist-hdr") {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable { toggleCollapse(histKey) }
+                                        .padding(start = 24.dp, top = 6.dp, bottom = 2.dp, end = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Icon(
+                                        if (histExpanded) Icons.Rounded.ExpandMore else Icons.Rounded.ChevronRight,
+                                        contentDescription = null,
+                                        tint = palette.tertiaryText,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                    Text("历史会话 (${historySessions.size})", fontSize = 11.5.sp, color = palette.tertiaryText)
+                                }
+                            }
+                            if (histExpanded) {
+                                items(historySessions.take(40), key = { "${record.id}:hist:${it.id}" }) { s ->
+                                    RemoteDrawerRow(
+                                        summary = s,
+                                        selected = activeSessionID == s.id,
+                                        isOpen = false,
+                                        onClick = { onSelectRemote(client, s) },
+                                        onClose = { onRequestCloseRemote(client, s) },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Local Sessions Section (Groups + Ungrouped)
+            if (remoteVisible && filteredLocal.isNotEmpty()) {
+                item("local-hdr") {
+                    Text(
+                        "本机",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.secondaryText,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    )
+                }
+            }
+
+            for (group in agent.groups) {
+                val itemsInGroup = filteredLocal.filter { it.groupID == group.id }
+                val gKey = "group:${group.id}"
+                val expanded = !collapsedKeys.contains(gKey) || trimmedQuery.isNotEmpty()
+                if (trimmedQuery.isEmpty() || itemsInGroup.isNotEmpty() || group.name.contains(trimmedQuery, ignoreCase = true)) {
+                    item(gKey) {
+                        LocalGroupHeaderRow(
+                            group = group,
+                            count = itemsInGroup.size,
+                            expanded = expanded,
+                            onToggle = { toggleCollapse(gKey) },
+                            onDelete = { agent.deleteGroup(group.id) },
+                        )
+                    }
+                    if (expanded) {
+                        items(itemsInGroup, key = { "local:${it.id}" }) { s ->
+                            LocalDrawerRow(
+                                session = s,
+                                selected = activeSessionID == null && agent.currentID == s.id,
+                                indented = true,
+                                onClick = { onSelectLocal(s.id) },
+                                onDelete = { agent.deleteSession(s.id) },
+                            )
+                        }
+                    }
+                }
+            }
+
+            val ungrouped = filteredLocal.filter { it.groupID == null }
+            if (agent.groups.isNotEmpty() && ungrouped.isNotEmpty()) {
+                item("ungrouped-hdr") {
+                    Text(
+                        "未分组",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.tertiaryText,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    )
+                }
+            }
+            items(ungrouped, key = { "local:${it.id}" }) { s ->
+                LocalDrawerRow(
+                    session = s,
+                    selected = activeSessionID == null && agent.currentID == s.id,
+                    indented = false,
+                    onClick = { onSelectLocal(s.id) },
+                    onDelete = { agent.deleteSession(s.id) },
+                )
+            }
+        }
+
+        // Bottom Pinned Remote Control Footer (matching iOS bottom toggle!)
+        HorizontalDivider(color = palette.hairline, modifier = Modifier.padding(horizontal = 16.dp))
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(
+                    Icons.Rounded.DesktopWindows,
+                    contentDescription = null,
+                    tint = if (remoteVisible) palette.accent else palette.secondaryText,
+                    modifier = Modifier.size(20.dp),
+                )
+                Column(Modifier.weight(1f).clickable(onClick = onOpenAccount), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("远程控制", fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = palette.primaryText)
+                    when {
+                        model.accountBusy -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(11.dp), color = palette.accent)
+                            Text("正在连接中继…", fontSize = 11.5.sp, color = palette.secondaryText)
+                        }
+                        model.accountError != null -> Text(model.accountError!!, fontSize = 11.5.sp, color = MiaoRed, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        remoteVisible -> Text(
+                            "已连接 ${model.hosts.size} 台电脑 · 点击管理账号",
+                            fontSize = 11.5.sp,
+                            color = palette.secondaryText,
+                        )
+                        else -> Text("开启后可远程控制电脑终端", fontSize = 11.5.sp, color = palette.secondaryText)
+                    }
+                }
+                Switch(
+                    checked = ThemePrefs.remoteEnabled,
+                    onCheckedChange = onToggleRemote,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = MiaoGreen,
+                    ),
+                )
+            }
+        }
+    }
+
+    if (creatingGroup) {
+        AlertDialog(
+            onDismissRequest = { creatingGroup = false },
+            title = { Text("新建本机分组") },
+            text = {
+                OutlinedTextField(
+                    value = newGroupName,
+                    onValueChange = { newGroupName = it },
+                    placeholder = { Text("例如：工作 / 学习") },
+                    singleLine = true,
+                )
+            },
+            confirmButton = {
+                BlueDoneButton("创建") {
+                    if (newGroupName.isNotBlank()) agent.createGroup(newGroupName.trim())
+                    creatingGroup = false
+                }
+            },
+            dismissButton = { TextButton(onClick = { creatingGroup = false }) { Text("取消") } },
+        )
+    }
+}
+
+@Composable
+private fun DrawerActionRow(label: String, icon: ImageVector, onClick: () -> Unit) {
+    val palette = LocalMiaoPalette.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Icon(icon, contentDescription = null, tint = palette.primaryText.copy(alpha = 0.8f), modifier = Modifier.size(20.dp))
+        Text(label, fontSize = 15.sp, fontWeight = FontWeight.Medium, color = palette.primaryText)
+    }
+}
+
+@Composable
+private fun RemoteDrawerRow(
+    summary: SessionSummary,
+    selected: Boolean,
+    isOpen: Boolean,
+    onClick: () -> Unit,
+    onClose: () -> Unit,
+) {
+    val palette = LocalMiaoPalette.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 18.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (selected) palette.accent.copy(alpha = 0.14f) else Color.Transparent)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.Terminal,
+            contentDescription = null,
+            tint = if (selected) palette.accent else if (isOpen) MiaoGreen else palette.secondaryText,
+            modifier = Modifier.size(16.dp),
+        )
+        Text(
+            text = summary.title.ifBlank { summary.id },
+            fontSize = 14.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            color = if (selected) palette.accent else palette.primaryText,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (isOpen) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier.size(24.dp).clip(CircleShape).clickable(onClick = onClose),
+            ) {
+                Icon(Icons.Rounded.Close, contentDescription = "关闭终端页", tint = palette.tertiaryText, modifier = Modifier.size(15.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun LocalGroupHeaderRow(
+    group: LocalSessionGroup,
+    count: Int,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val palette = LocalMiaoPalette.current
+    var showMenu by remember { mutableStateOf(false) }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onToggle)
+            .padding(horizontal = 10.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Icon(if (expanded) Icons.Rounded.ExpandMore else Icons.Rounded.ChevronRight, contentDescription = null, tint = palette.secondaryText, modifier = Modifier.size(16.dp))
+        Icon(Icons.Rounded.Folder, contentDescription = null, tint = palette.accent, modifier = Modifier.size(16.dp))
+        Text(group.name, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = palette.primaryText, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text("$count", fontSize = 11.5.sp, color = palette.tertiaryText)
+        Box {
+            Icon(
+                Icons.Rounded.MoreVert,
+                contentDescription = "分组操作",
+                tint = palette.tertiaryText,
+                modifier = Modifier.size(16.dp).clickable { showMenu = true },
+            )
+            DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
+                DropdownMenuItem(text = { Text("删除分组", color = MiaoRed) }, onClick = { showMenu = false; onDelete() })
+            }
+        }
+    }
+}
+
+@Composable
+private fun LocalDrawerRow(
+    session: LocalSession,
+    selected: Boolean,
+    indented: Boolean,
+    onClick: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val palette = LocalMiaoPalette.current
+    var showMenu by remember { mutableStateOf(false) }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = if (indented) 18.dp else 0.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (selected) palette.accent.copy(alpha = 0.14f) else Color.Transparent)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = session.title.ifBlank { "新对话" },
+            fontSize = 14.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            color = if (selected) palette.accent else palette.primaryText,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Box {
+            Icon(
+                Icons.Rounded.MoreVert,
+                contentDescription = "会话操作",
+                tint = palette.tertiaryText,
+                modifier = Modifier.size(16.dp).clickable { showMenu = true },
+            )
+            DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
+                DropdownMenuItem(text = { Text("删除对话", color = MiaoRed) }, onClick = { showMenu = false; onDelete() })
             }
         }
     }
@@ -405,98 +880,53 @@ private fun SidebarContent(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun RemoteHomeScreen(
-    model: AppModel,
-    onOpenDrawer: () -> Unit,
-    onOpenSettings: () -> Unit,
-    onOpenSession: (HostClient, SessionSummary) -> Unit,
-    onNewTerminal: (HostClient) -> Unit,
-    onCloseSession: (HostClient, SessionSummary) -> Unit,
-    onOpenAccount: () -> Unit,
-    onPair: () -> Unit,
-) {
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                navigationIcon = { TextButton(onClick = onOpenDrawer) { Text("☰") } },
-                title = {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        MiaoCatMark(size = 26.dp)
-                        Text("远程控制", fontWeight = FontWeight.SemiBold)
-                    }
-                },
-                actions = {
-                    TextButton(onClick = { model.refreshDirectory() }) { Text("刷新") }
-                    TextButton(onClick = onOpenSettings) { Text("设置") }
-                },
-            )
-        },
-    ) { padding ->
-        LazyColumn(
-            Modifier.fillMaxSize().padding(padding).padding(horizontal = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+fun AppearanceBottomSheet(onDismiss: () -> Unit) {
+    val palette = LocalMiaoPalette.current
+    val context = LocalContext.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = palette.groupedBackground,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            if (model.hosts.isEmpty()) {
-                item("empty") {
-                    Column(
-                        Modifier.fillMaxWidth().padding(vertical = 48.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        MiaoCatMark(size = 56.dp)
-                        Text("还没有连接的电脑", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            BlueDoneButton("登录中继账户", onClick = onOpenAccount)
-                            OutlinedButton(onClick = onPair) { Text("扫码配对") }
-                        }
-                    }
+            Text("外观与字体", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = palette.primaryText, modifier = Modifier.align(Alignment.CenterHorizontally))
+
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = palette.cardBackground,
+                border = BorderStroke(0.75.dp, palette.hairline),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column {
+                    ConfigDropdownRow(
+                        label = "外观模式",
+                        currentText = ThemePrefs.appearance.labelZh,
+                        options = AppearanceMode.entries.map { it.key to it.labelZh },
+                        selectedKey = ThemePrefs.appearance.key,
+                        onSelect = { ThemePrefs.setAppearance(context, AppearanceMode.fromKey(it)) },
+                    )
+                    HorizontalDivider(color = palette.hairline, modifier = Modifier.padding(horizontal = 16.dp))
+                    val scaleOptions = listOf("-1" to "小", "0" to "标准", "1" to "大", "2" to "特大")
+                    ConfigDropdownRow(
+                        label = "字体大小",
+                        currentText = scaleOptions.firstOrNull { it.first == ThemePrefs.fontScale.toString() }?.second ?: "标准",
+                        options = scaleOptions,
+                        selectedKey = ThemePrefs.fontScale.toString(),
+                        onSelect = { ThemePrefs.setFontScale(context, it.toIntOrNull() ?: 0) },
+                    )
                 }
             }
-            items(model.hosts, key = { it.id }) { host ->
-                val client = model.hostClient(host.id) ?: return@items
-                val sessions = client.lists.values.flatten().distinctBy { it.id }.filterNot { it.archived }
-                Surface(shape = RoundedCornerShape(14.dp), tonalElevation = 1.dp, modifier = Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(
-                            Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(Modifier.weight(1f)) {
-                                Text(host.host.label, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                                Text(client.connectionDescription(), style = MaterialTheme.typography.bodySmall, color = if (client.ready) MiaoBlue else MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                            if (client.ready && host.grant.permissions.contains(RemotePermission.SessionCreate)) {
-                                BlueDoneButton("+ 新建终端") { onNewTerminal(client) }
-                            }
-                        }
-                        for (s in sessions.take(8)) {
-                            Surface(
-                                shape = RoundedCornerShape(8.dp),
-                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
-                                modifier = Modifier.fillMaxWidth().clickable { onOpenSession(client, s) },
-                            ) {
-                                Row(
-                                    Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Text(
-                                        (if (s.isTerminal) "⌘ " else "💬 ") + s.title.ifBlank { s.id },
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    TextButton(onClick = { onCloseSession(client, s) }) {
-                                        Text(if (s.isTerminal) "关闭" else "删除", fontSize = 11.sp, color = MaterialTheme.colorScheme.error)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+
+            BlueDoneButton("完成", modifier = Modifier.fillMaxWidth().height(50.dp), onClick = onDismiss)
         }
     }
 }

@@ -143,4 +143,61 @@ class CoreParityTest {
             assertEquals(2L, store.snapshot().sessions.single().cursor)
         }
     }
+
+    @Test
+    fun `parses real agy selection payload with skip-permissions and variants`() {
+        val raw = JsonValue.obj(
+            "runtime" to JsonValue.obj(
+                "id" to JsonValue.of("agy"),
+                "name" to JsonValue.of("Antigravity (agy)"),
+                "kind" to JsonValue.of("terminal"),
+                "modeLabel" to JsonValue.of("执行模式"),
+                "modeDescription" to JsonValue.of("skip-permissions：免确认模式"),
+            ),
+            "current" to JsonValue.obj(
+                "agent" to JsonValue.of("skip-permissions"),
+                "providerID" to JsonValue.of("Gemini"),
+                "modelID" to JsonValue.of("gemini-4-neon"),
+                "modelName" to JsonValue.of("Gemini 4 Neon"),
+                "variant" to JsonValue.of("high"),
+            ),
+            "agents" to JsonValue.Arr(
+                listOf(
+                    JsonValue.obj(
+                        "id" to JsonValue.of("skip-permissions"),
+                        "label" to JsonValue.of("skip-permissions · 跳过权限确认"),
+                        "description" to JsonValue.of("自动放行全部权限"),
+                    ),
+                    JsonValue.obj("id" to JsonValue.of("auto"), "label" to JsonValue.of("auto · 自动模式")),
+                ),
+            ),
+            "models" to JsonValue.Arr(
+                listOf(
+                    JsonValue.obj(
+                        "id" to JsonValue.of("gemini-4-neon"),
+                        "providerID" to JsonValue.of("Gemini"),
+                        "name" to JsonValue.of("Gemini 4 Neon"),
+                        "variants" to JsonValue.Arr(
+                            listOf(
+                                JsonValue.obj("id" to JsonValue.of("low")),
+                                JsonValue.obj("id" to JsonValue.of("high")),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        val sel = SessionSelection.parse(raw, isTerminalSession = true)
+        assertEquals("agy", sel.effectiveRuntimeID)
+        assertEquals("当前在 agy 中", sel.statusTitle)
+        assertEquals("Gemini 4 Neon · high", sel.statusHint)
+        assertEquals("Gemini 4 Neon · high", sel.modelPillLabel)
+        assertEquals("skip-permissions", sel.currentAgent)
+        assertEquals("Gemini", sel.currentProviderID)
+        assertEquals("gemini-4-neon", sel.currentModelID)
+        assertEquals("high", sel.currentVariant)
+        assertEquals(2, sel.agents.size)
+        assertEquals("跳过权限 (skip)", sel.agents[0].displayLabel)
+        assertEquals(listOf("low", "high"), sel.models[0].variants)
+    }
 }

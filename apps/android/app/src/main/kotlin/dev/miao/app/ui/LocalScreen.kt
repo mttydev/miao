@@ -10,7 +10,11 @@ import android.speech.SpeechRecognizer
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -18,23 +22,54 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.DriveFileRenameOutline
+import androidx.compose.material.icons.rounded.EditNote
+import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.MoreHoriz
+import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -46,214 +81,281 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import dev.miao.app.local.LocalAgent
 import dev.miao.app.local.LocalImages
 import dev.miao.app.local.LocalMessage
+import dev.miao.app.local.LocalPresets
+import dev.miao.app.local.LocalProvider
 import dev.miao.core.DictationText
 import java.util.Locale
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
-/**
- * ChatGPT-mobile style local chat surface (iOS #3498, #3591, #3593, #3594, #3595).
- */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LocalScreen(
     agent: LocalAgent,
-    onOpenDrawer: () -> Unit = {},
-    onOpenSettings: () -> Unit = {},
+    onOpenDrawer: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onOpenAppearance: () -> Unit,
+    onOpenConfigExternal: Boolean = false,
+    onConfigClosed: () -> Unit = {},
 ) {
+    val palette = LocalMiaoPalette.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
+
     var draft by rememberSaveable { mutableStateOf("") }
     var images by remember { mutableStateOf<List<String>>(emptyList()) }
-    var showModelConfig by remember { mutableStateOf(false) }
-    var speech by remember { mutableStateOf(false) }
+    var showMenu by remember { mutableStateOf(false) }
+    var showConfig by rememberSaveable { mutableStateOf(false) }
+    var showRename by rememberSaveable { mutableStateOf(false) }
+    var showMoveGroup by rememberSaveable { mutableStateOf(false) }
+    var selectModalText by remember { mutableStateOf<String?>(null) }
+    var speechActive by rememberSaveable { mutableStateOf(false) }
+    var speechBackup by remember { mutableStateOf("") }
 
-    val audioPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) speech = true
+    LaunchedEffect(onOpenConfigExternal) {
+        if (onOpenConfigExternal) showConfig = true
     }
 
     val photoPicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.PickMultipleVisualMedia(maxItems = 4),
+        ActivityResultContracts.PickMultipleVisualMedia(LocalImages.MAX_IMAGES),
     ) { uris ->
         if (uris.isEmpty()) return@rememberLauncherForActivityResult
         scope.launch {
-            val encoded = withContext(Dispatchers.IO) {
-                uris.mapNotNull { uri -> LocalImages.encode(context, uri) }
-            }
-            images = images + encoded
+            val encoded = uris.mapNotNull { uri -> LocalImages.encode(context, uri) }
+            images = (images + encoded).take(LocalImages.MAX_IMAGES)
         }
     }
 
-    val messages = agent.messages
-    LaunchedEffect(messages.size) {
-        if (messages.isNotEmpty()) listState.animateScrollToItem(messages.lastIndex)
+    val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) {
+            speechBackup = draft
+            speechActive = true
+        }
+    }
+
+    val currentSession = agent.sessions.firstOrNull { it.id == agent.currentID }
+    val title = currentSession?.title?.ifBlank { "新对话" } ?: "新对话"
+
+    LaunchedEffect(agent.messages.size) {
+        if (agent.messages.isNotEmpty()) {
+            listState.animateScrollToItem(agent.messages.lastIndex)
+        }
     }
 
     Scaffold(
+        containerColor = palette.canvas,
         topBar = {
-            TopAppBar(
-                navigationIcon = { TextButton(onClick = onOpenDrawer) { Text("☰") } },
-                title = {
-                    Column {
-                        Text(
-                            agent.sessions.firstOrNull { it.id == agent.currentID }?.title?.ifBlank { "miao 本地助手" } ?: "miao 本地助手",
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
+            FloatingChatTopBar(title = title, onOpenDrawer = onOpenDrawer) {
+                TopBarPillIcon(
+                    icon = Icons.Rounded.EditNote,
+                    contentDescription = "新对话",
+                    onClick = { agent.newSession() },
+                )
+                Box {
+                    TopBarPillIcon(
+                        icon = Icons.Rounded.MoreHoriz,
+                        contentDescription = "更多",
+                        onClick = { showMenu = true },
+                    )
+                    DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
+                        DropdownMenuItem(
+                            text = { Text(if (agent.provider.model.isBlank()) "配置模型" else "模型：${agent.provider.model}") },
+                            leadingIcon = { Icon(Icons.Rounded.Tune, contentDescription = null) },
+                            onClick = { showMenu = false; showConfig = true },
                         )
-                        Text(
-                            if (agent.ready) "${agent.provider.name} · ${agent.provider.model}" else "未配置本地模型",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
+                        if (currentSession != null) {
+                            DropdownMenuItem(
+                                text = { Text("重命名会话") },
+                                leadingIcon = { Icon(Icons.Rounded.DriveFileRenameOutline, contentDescription = null) },
+                                onClick = { showMenu = false; showRename = true },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("移动到分组") },
+                                leadingIcon = { Icon(Icons.Rounded.Folder, contentDescription = null) },
+                                onClick = { showMenu = false; showMoveGroup = true },
+                            )
+                        }
+                        HorizontalDivider(color = palette.hairline)
+                        DropdownMenuItem(
+                            text = { Text("外观") },
+                            leadingIcon = { Icon(Icons.Rounded.Palette, contentDescription = null) },
+                            onClick = { showMenu = false; onOpenAppearance() },
                         )
+                        DropdownMenuItem(
+                            text = { Text("设置") },
+                            leadingIcon = { Icon(Icons.Rounded.Settings, contentDescription = null) },
+                            onClick = { showMenu = false; onOpenSettings() },
+                        )
+                        if (agent.messages.isNotEmpty()) {
+                            HorizontalDivider(color = palette.hairline)
+                            DropdownMenuItem(
+                                text = { Text("清空当前对话", color = MiaoRed) },
+                                leadingIcon = { Icon(Icons.Rounded.Delete, contentDescription = null, tint = MiaoRed) },
+                                onClick = { showMenu = false; agent.clear() },
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        bottomBar = {
+            LocalFloatingComposer(
+                agent = agent,
+                draft = draft,
+                imagesCount = images.size,
+                speechActive = speechActive,
+                onDraftChange = { draft = it },
+                onClearImages = { images = emptyList() },
+                onPickImages = {
+                    photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                },
+                onOpenConfig = { showConfig = true },
+                onSpeech = {
+                    if (speechActive) {
+                        speechActive = false
+                    } else if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                        speechBackup = draft
+                        speechActive = true
+                    } else {
+                        micPermission.launch(Manifest.permission.RECORD_AUDIO)
                     }
                 },
-                actions = {
-                    TextButton(onClick = { showModelConfig = true }) { Text("模型") }
-                    TextButton(onClick = { agent.newSession() }) { Text("新对话") }
+                onCancelSpeech = {
+                    speechActive = false
+                    draft = speechBackup
+                },
+                onSend = {
+                    val text = draft.trim()
+                    if (text.isEmpty() && images.isEmpty()) return@LocalFloatingComposer
+                    val toSendImages = images
+                    draft = ""
+                    images = emptyList()
+                    agent.send(text, toSendImages)
                 },
             )
         },
-        bottomBar = {
-            Surface(tonalElevation = 2.dp) {
-                Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (images.isNotEmpty()) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text("已附带 ${images.size} 张图片", style = MaterialTheme.typography.labelSmall, color = MiaoBlue)
-                            TextButton(onClick = { images = emptyList() }) { Text("清空") }
-                        }
-                    }
-                    OutlinedTextField(
-                        value = draft,
-                        onValueChange = { draft = it },
-                        modifier = Modifier.fillMaxWidth(),
-                        placeholder = { Text(if (agent.ready) "向 miao 提问，或让我联网搜索…" else "请先点击右上角「模型」配置 API Key") },
-                        shape = RoundedCornerShape(18.dp),
-                        maxLines = 6,
-                    )
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+    ) { padding ->
+        Column(Modifier.fillMaxSize().padding(padding)) {
+            if (!agent.ready && agent.messages.isEmpty()) {
+                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 32.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
+                        MiaoCatMark(size = 64.dp)
+                        Text(
+                            "欢迎使用 miao",
+                            fontSize = 22.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = palette.primaryText,
+                        )
+                        Text(
+                            "配置本地模型即可直接对话，或从左侧栏开启「远程控制」连接电脑上的 mtty 与 agy。",
+                            fontSize = 14.sp,
+                            lineHeight = 21.sp,
+                            color = palette.secondaryText,
+                            textAlign = TextAlign.Center,
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        BlueDoneButton("配置本机模型", modifier = Modifier.fillMaxWidth(0.75f).height(46.dp)) {
+                            showConfig = true
+                        }
                         OutlinedButton(
-                            onClick = { photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                        ) { Text("+ 图片", fontSize = 12.sp) }
-                        OutlinedButton(
-                            onClick = {
-                                if (speech) { speech = false; return@OutlinedButton }
-                                val granted = context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-                                if (granted) speech = true else audioPermission.launch(Manifest.permission.RECORD_AUDIO)
-                            },
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                        ) { Text(if (speech) "停止语音" else "语音", fontSize = 12.sp) }
-                        Spacer(Modifier.weight(1f))
-                        if (agent.busy) {
-                            Button(
-                                onClick = { agent.stop() },
-                                shape = RoundedCornerShape(50),
-                                colors = ButtonDefaults.buttonColors(containerColor = MiaoBlue, contentColor = Color.White),
-                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                            ) { Text("停止", fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
-                        } else {
-                            Button(
-                                onClick = {
-                                    if (!agent.ready) { showModelConfig = true; return@Button }
-                                    val text = draft
-                                    val imgs = images
-                                    draft = ""
-                                    images = emptyList()
-                                    agent.send(text, imgs)
-                                },
-                                enabled = draft.isNotBlank() || images.isNotEmpty(),
-                                shape = RoundedCornerShape(50),
-                                colors = ButtonDefaults.buttonColors(containerColor = MiaoBlue, contentColor = Color.White),
-                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
-                            ) { Text("发送", fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
+                            onClick = onOpenDrawer,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth(0.75f).height(46.dp),
+                        ) {
+                            Text("打开侧栏 / 远程控制", color = palette.primaryText)
                         }
                     }
                 }
-            }
-        },
-    ) { padding ->
-        LazyColumn(
-            state = listState,
-            modifier = Modifier.fillMaxSize().padding(padding).padding(horizontal = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            agent.error?.let { err ->
-                item("local-err") {
-                    Surface(shape = RoundedCornerShape(10.dp), color = MaterialTheme.colorScheme.errorContainer) {
-                        Row(
-                            Modifier.fillMaxWidth().padding(10.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(err, color = MaterialTheme.colorScheme.onErrorContainer, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-                            TextButton(onClick = { agent.retryLast() }) { Text("重试") }
+            } else if (agent.messages.isEmpty()) {
+                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.padding(32.dp),
+                    ) {
+                        MiaoCatMark(size = 54.dp)
+                        Text("有什么可以帮你？", fontSize = 19.sp, fontWeight = FontWeight.SemiBold, color = palette.primaryText)
+                        Text(
+                            "当前模型：${agent.provider.model.ifBlank { agent.provider.name }}",
+                            fontSize = 13.sp,
+                            color = palette.secondaryText,
+                        )
+                    }
+                }
+            } else {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    agent.error?.let { err ->
+                        item("local-err") {
+                            Surface(shape = RoundedCornerShape(12.dp), color = MiaoRed.copy(alpha = 0.12f), modifier = Modifier.fillMaxWidth()) {
+                                Text(err, color = MiaoRed, fontSize = 13.sp, modifier = Modifier.padding(12.dp))
+                            }
                         }
                     }
+                    items(agent.messages, key = { it.id }) { msg ->
+                        LocalMessageRow(msg = msg, onOpenSelectSheet = { selectModalText = it })
+                    }
+                    if (agent.busy) {
+                        item("local-typing") { TypingDotsBubble() }
+                    }
+                    item("local-spacer") { Spacer(Modifier.height(8.dp)) }
                 }
             }
 
-            if (messages.isEmpty()) {
-                item("local-empty") {
-                    Column(
-                        Modifier.fillMaxWidth().padding(vertical = 56.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        MiaoCatMark(size = 56.dp)
-                        Text("有什么可以帮你？", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                        Text(
-                            "支持联网搜索、抓取网页、读写手机工作区与自定义 MCP 工具。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        if (!agent.ready) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                BlueDoneButton("配置本地模型") { showModelConfig = true }
-                                OutlinedButton(onClick = onOpenSettings) { Text("前往设置") }
+            agent.approval?.let { approval ->
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MiaoOrange.copy(alpha = 0.12f),
+                    border = BorderStroke(0.75.dp, MiaoOrange.copy(alpha = 0.30f)),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp),
+                ) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("工具审批 · ${approval.tool}", fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = palette.primaryText)
+                        Text(approval.summary, fontSize = 13.sp, color = palette.secondaryText)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            BlueDoneButton("允许", modifier = Modifier.weight(1f)) { agent.resolve(true) }
+                            OutlinedButton(onClick = { agent.resolve(false) }, modifier = Modifier.weight(1f)) {
+                                Text("拒绝", color = MiaoRed)
                             }
                         }
                     }
                 }
-            } else {
-                items(messages, key = { it.id }) { msg ->
-                    LocalBubble(msg, onRewind = { agent.rewind(msg.id)?.let { draft = it } })
-                }
             }
-            item("bottom-spacer") { Spacer(Modifier.height(12.dp)) }
         }
     }
 
-    if (speech) {
+    if (speechActive) {
         LocalSpeechCapture(
             currentDraft = draft,
-            onUpdate = { draft = it },
-            onDone = { speech = false },
+            onUpdateDraft = { draft = it },
+            onDone = { speechActive = false },
         )
     }
 
-    agent.approval?.let { approval ->
-        AlertDialog(
-            onDismissRequest = { agent.resolve(false) },
-            title = { Text("允许本地工具调用？") },
-            text = { Text("${approval.tool}\n\n${approval.detail}") },
-            confirmButton = { BlueDoneButton("允许") { agent.resolve(true) } },
-            dismissButton = { OutlinedButton(onClick = { agent.resolve(false) }) { Text("拒绝") } },
-        )
+    selectModalText?.let { txt ->
+        SelectableTextModal(text = txt, onDismiss = { selectModalText = null })
     }
 
     agent.pendingQuestion?.let { q ->
@@ -264,35 +366,250 @@ fun LocalScreen(
         )
     }
 
-    if (showModelConfig) {
-        CardBasedLocalModelConfigDialog(agent = agent, onDismiss = { showModelConfig = false })
+    if (showConfig) {
+        LocalConfigSheet(
+            agent = agent,
+            onDismiss = {
+                showConfig = false
+                onConfigClosed()
+            },
+        )
+    }
+
+    if (showRename && currentSession != null) {
+        var name by rememberSaveable { mutableStateOf(currentSession.title) }
+        AlertDialog(
+            onDismissRequest = { showRename = false },
+            title = { Text("重命名会话") },
+            text = { OutlinedTextField(value = name, onValueChange = { name = it }, singleLine = true) },
+            confirmButton = {
+                BlueDoneButton("保存") {
+                    agent.renameSession(currentSession.id, name)
+                    showRename = false
+                }
+            },
+            dismissButton = { TextButton(onClick = { showRename = false }) { Text("取消") } },
+        )
+    }
+
+    if (showMoveGroup && currentSession != null) {
+        AlertDialog(
+            onDismissRequest = { showMoveGroup = false },
+            title = { Text("移动到分组") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    for (group in agent.groups) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (currentSession.groupID == group.id) palette.accent.copy(alpha = 0.12f) else palette.subtleFill,
+                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).clickable {
+                                agent.moveSession(currentSession.id, group.id)
+                                showMoveGroup = false
+                            },
+                        ) {
+                            Row(Modifier.padding(12.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text(group.name, color = palette.primaryText)
+                                if (currentSession.groupID == group.id) {
+                                    Icon(Icons.Rounded.Check, contentDescription = null, tint = palette.accent, modifier = Modifier.size(18.dp))
+                                }
+                            }
+                        }
+                    }
+                    if (currentSession.groupID != null) {
+                        TextButton(onClick = {
+                            agent.moveSession(currentSession.id, null)
+                            showMoveGroup = false
+                        }) { Text("移出当前分组") }
+                    }
+                    if (agent.groups.isEmpty()) {
+                        Text("暂无自定义分组，可在左侧栏右上角新建分组。", fontSize = 13.sp, color = palette.secondaryText)
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showMoveGroup = false }) { Text("关闭") } },
+        )
     }
 }
 
 @Composable
-private fun LocalBubble(message: LocalMessage, onRewind: () -> Unit) {
-    val isUser = message.role == LocalMessage.Role.User
-    Row(
-        Modifier.fillMaxWidth(),
-        horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start,
+private fun LocalMessageRow(msg: LocalMessage, onOpenSelectSheet: (String) -> Unit) {
+    when (msg.role) {
+        "user" -> ChatMessageBubble(isUser = true, text = msg.text)
+        "tool" -> CollapsibleToolCard(title = msg.tool ?: "工具调用", detail = msg.text)
+        else -> ChatMessageBubble(
+            isUser = false,
+            text = msg.text,
+            showActions = msg.text.isNotBlank(),
+            onOpenSelectSheet = onOpenSelectSheet,
+        )
+    }
+}
+
+@Composable
+private fun LocalFloatingComposer(
+    agent: LocalAgent,
+    draft: String,
+    imagesCount: Int,
+    speechActive: Boolean,
+    onDraftChange: (String) -> Unit,
+    onClearImages: () -> Unit,
+    onPickImages: () -> Unit,
+    onOpenConfig: () -> Unit,
+    onSpeech: () -> Unit,
+    onCancelSpeech: () -> Unit,
+    onSend: () -> Unit,
+) {
+    val palette = LocalMiaoPalette.current
+    val hasInput = draft.trim().isNotEmpty() || imagesCount > 0
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(palette.canvas)
+            .navigationBarsPadding()
+            .imePadding()
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
+        if (speechActive) {
+            VoiceWaveformStrip(onFinish = onSpeech, onCancel = onCancelSpeech)
+        }
+
         Surface(
-            shape = RoundedCornerShape(16.dp),
-            color = if (isUser) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-            modifier = Modifier.fillMaxWidth(if (isUser) 0.85f else 0.96f),
+            shape = RoundedCornerShape(24.dp),
+            color = palette.composerBackground,
+            border = BorderStroke(0.75.dp, palette.hairline),
+            modifier = Modifier.fillMaxWidth(),
         ) {
-            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (message.role == LocalMessage.Role.Tool) {
-                    Text(
-                        "工具：${message.toolName ?: "tool"}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MiaoBlue,
+            Column(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (imagesCount > 0) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = palette.cardBackground,
+                            border = BorderStroke(0.75.dp, palette.hairline),
+                        ) {
+                            Row(
+                                Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Icon(Icons.Rounded.Image, contentDescription = null, tint = palette.accent, modifier = Modifier.size(15.dp))
+                                Text("已选 $imagesCount 张图片", fontSize = 12.sp, color = palette.primaryText)
+                                Icon(
+                                    Icons.Rounded.Close,
+                                    contentDescription = "清除图片",
+                                    tint = palette.secondaryText,
+                                    modifier = Modifier.size(15.dp).clickable(onClick = onClearImages),
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Box(modifier = Modifier.fillMaxWidth().padding(top = 2.dp)) {
+                    if (draft.isEmpty()) {
+                        Text(
+                            text = if (agent.ready) "给 miao 发消息…" else "先配置模型后即可开始对话…",
+                            color = palette.tertiaryText,
+                            fontSize = 15.5.sp,
+                        )
+                    }
+                    BasicTextField(
+                        value = draft,
+                        onValueChange = onDraftChange,
+                        textStyle = TextStyle(color = palette.primaryText, fontSize = 15.5.sp, lineHeight = 22.sp),
+                        cursorBrush = SolidColor(palette.accent),
+                        maxLines = 5,
+                        modifier = Modifier.fillMaxWidth(),
                     )
                 }
-                MarkdownMessageView(text = message.text)
-                if (isUser) {
-                    TextButton(onClick = onRewind, contentPadding = PaddingValues(0.dp)) {
-                        Text("撤回并重新编辑", fontSize = 11.sp)
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier.size(32.dp).clip(CircleShape).clickable(onClick = onPickImages),
+                    ) {
+                        Icon(Icons.Rounded.Add, contentDescription = "选择图片", tint = palette.accent, modifier = Modifier.size(22.dp))
+                    }
+
+                    Spacer(Modifier.weight(1f))
+
+                    Surface(
+                        shape = CircleShape,
+                        color = palette.subtleFill,
+                        modifier = Modifier.widthIn(max = 165.dp).clip(CircleShape).clickable(onClick = onOpenConfig),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(Icons.Rounded.Memory, contentDescription = null, tint = palette.secondaryText, modifier = Modifier.size(13.dp))
+                            Text(
+                                text = agent.provider.model.ifBlank { "配置本地模型" },
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = palette.primaryText.copy(alpha = 0.82f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier.size(32.dp).clip(CircleShape).clickable(onClick = onSpeech),
+                    ) {
+                        Icon(
+                            Icons.Rounded.Mic,
+                            contentDescription = "语音输入",
+                            tint = if (speechActive) palette.accent else palette.secondaryText,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+
+                    when {
+                        agent.busy -> {
+                            Surface(
+                                shape = CircleShape,
+                                color = palette.accent,
+                                modifier = Modifier.size(34.dp).clip(CircleShape).clickable { agent.stop() },
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(Icons.Rounded.Stop, contentDescription = "停止生成", tint = Color.White, modifier = Modifier.size(16.dp))
+                                }
+                            }
+                        }
+                        hasInput -> {
+                            Surface(
+                                shape = CircleShape,
+                                color = if (agent.ready) palette.accent else palette.tertiaryText,
+                                modifier = Modifier.size(34.dp).clip(CircleShape).clickable(enabled = agent.ready, onClick = onSend),
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(Icons.Rounded.ArrowUpward, contentDescription = "发送", tint = Color.White, modifier = Modifier.size(19.dp))
+                                }
+                            }
+                        }
+                        else -> {
+                            Surface(
+                                shape = CircleShape,
+                                color = palette.accent,
+                                modifier = Modifier.size(34.dp).clip(CircleShape).clickable(onClick = onSpeech),
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(Icons.Rounded.GraphicEq, contentDescription = "语音对话", tint = Color.White, modifier = Modifier.size(18.dp))
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -301,41 +618,269 @@ private fun LocalBubble(message: LocalMessage, onRewind: () -> Unit) {
 }
 
 @Composable
-private fun LocalSpeechCapture(currentDraft: String, onUpdate: (String) -> Unit, onDone: () -> Unit) {
+private fun LocalSpeechCapture(
+    currentDraft: String,
+    onUpdateDraft: (String) -> Unit,
+    onDone: () -> Unit,
+) {
     val context = LocalContext.current
     val base = remember { currentDraft }
+    var expected by remember { mutableStateOf(base) }
     DisposableEffect(Unit) {
         if (!SpeechRecognizer.isRecognitionAvailable(context)) {
             onDone()
             return@DisposableEffect onDispose {}
         }
-        val isZh = Locale.getDefault().language.startsWith("zh")
         val recognizer = SpeechRecognizer.createSpeechRecognizer(context)
-        recognizer.setRecognitionListener(
-            object : RecognitionListener {
-                override fun onReadyForSpeech(params: Bundle?) = Unit
-                override fun onBeginningOfSpeech() = Unit
-                override fun onRmsChanged(rmsdB: Float) = Unit
-                override fun onBufferReceived(buffer: ByteArray?) = Unit
-                override fun onEndOfSpeech() = Unit
-                override fun onError(error: Int) = onDone()
-                override fun onEvent(eventType: Int, params: Bundle?) = Unit
-                override fun onPartialResults(partialResults: Bundle?) {
-                    val spoken = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: return
-                    onUpdate(DictationText.merge(base, DictationText.punctuate(spoken, chinese = isZh)))
-                }
-                override fun onResults(results: Bundle?) {
-                    val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
-                    if (!spoken.isNullOrBlank()) onUpdate(DictationText.merge(base, DictationText.punctuate(spoken, chinese = isZh)))
-                    onDone()
-                }
-            },
-        )
+        recognizer.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) = Unit
+            override fun onBeginningOfSpeech() = Unit
+            override fun onRmsChanged(rmsdB: Float) = Unit
+            override fun onBufferReceived(buffer: ByteArray?) = Unit
+            override fun onEndOfSpeech() = Unit
+            override fun onEvent(eventType: Int, params: Bundle?) = Unit
+            override fun onError(error: Int) = onDone()
+            override fun onPartialResults(partialResults: Bundle?) = apply(partialResults)
+            override fun onResults(results: Bundle?) { apply(results); onDone() }
+            private fun apply(bundle: Bundle?) {
+                val spoken = bundle?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: return
+                val next = DictationText.merge(base, spoken)
+                expected = next
+                onUpdateDraft(next)
+            }
+        })
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
         }
         recognizer.startListening(intent)
-        onDispose { recognizer.destroy() }
+        onDispose { recognizer.cancel(); recognizer.destroy() }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun LocalConfigSheet(agent: LocalAgent, onDismiss: () -> Unit) {
+    val palette = LocalMiaoPalette.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var editing by remember { mutableStateOf<LocalProvider?>(null) }
+    var mcpDraft by rememberSaveable { mutableStateOf(agent.mcpURL.orEmpty()) }
+    val scope = rememberCoroutineScope()
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = palette.groupedBackground,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Text(
+                "服务商与模型",
+                fontSize = 18.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.primaryText,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            // Quick selection card
+            if (agent.providers.isNotEmpty()) {
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = palette.cardBackground,
+                    border = BorderStroke(0.75.dp, palette.hairline),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    ConfigDropdownRow(
+                        label = "当前生效模型",
+                        currentText = agent.provider.model.ifBlank { agent.provider.name.ifBlank { "请选择" } },
+                        options = agent.providers.map { it.id to "${it.name.ifBlank { "未命名" }} · ${it.model}" },
+                        selectedKey = agent.selectedID.orEmpty(),
+                        onSelect = { agent.select(it) },
+                    )
+                }
+            }
+
+            // Saved providers card
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = palette.cardBackground,
+                border = BorderStroke(0.75.dp, palette.hairline),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(Modifier.padding(vertical = 6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("已保存的服务商", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.secondaryText)
+                        Text(
+                            "+ 添加",
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.accent,
+                            modifier = Modifier.clickable { editing = LocalProvider() },
+                        )
+                    }
+                    if (agent.providers.isEmpty()) {
+                        Text(
+                            "暂无服务商，点击下方预设快速创建。",
+                            fontSize = 13.5.sp,
+                            color = palette.secondaryText,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                        )
+                    } else {
+                        agent.providers.forEachIndexed { idx, item ->
+                            if (idx > 0) HorizontalDivider(color = palette.hairline, modifier = Modifier.padding(horizontal = 16.dp))
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { agent.select(item.id) }
+                                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Key,
+                                    contentDescription = null,
+                                    tint = if (item.id == agent.selectedID) palette.accent else palette.secondaryText,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Column(Modifier.weight(1f)) {
+                                    Text(item.name.ifBlank { "未命名" }, fontSize = 15.sp, fontWeight = FontWeight.Medium, color = palette.primaryText)
+                                    Text(item.model.ifBlank { item.baseURL }, fontSize = 12.sp, color = palette.secondaryText, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                if (item.id == agent.selectedID) {
+                                    Icon(Icons.Rounded.Check, contentDescription = null, tint = palette.accent, modifier = Modifier.size(18.dp))
+                                }
+                                Text(
+                                    "编辑",
+                                    fontSize = 13.sp,
+                                    color = palette.accent,
+                                    modifier = Modifier.clickable { editing = item }.padding(horizontal = 4.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Built-in presets strip
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = palette.cardBackground,
+                border = BorderStroke(0.75.dp, palette.hairline),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("快速添加常用服务商", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.secondaryText)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(LocalPresets.all) { preset ->
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = palette.subtleFill,
+                                modifier = Modifier.clip(RoundedCornerShape(12.dp)).clickable {
+                                    editing = LocalProvider(
+                                        name = preset.name,
+                                        baseURL = preset.baseURL,
+                                        model = preset.model,
+                                    )
+                                },
+                            ) {
+                                Text(
+                                    preset.name,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = palette.primaryText,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // MCP card
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = palette.cardBackground,
+                border = BorderStroke(0.75.dp, palette.hairline),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("MCP 工具服务器（可选）", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.secondaryText)
+                    OutlinedTextField(
+                        value = mcpDraft,
+                        onValueChange = { mcpDraft = it },
+                        placeholder = { Text("https://mcp.example.com/sse") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(onClick = {
+                            agent.setMcp(mcpDraft)
+                            scope.launch { agent.refreshMcp() }
+                        }) { Text("保存并刷新工具") }
+                        if (agent.mcpTools.isNotEmpty()) {
+                            Text("已发现 ${agent.mcpTools.size} 个工具", fontSize = 12.sp, color = MiaoGreen)
+                        }
+                    }
+                }
+            }
+
+            BlueDoneButton("完成", modifier = Modifier.fillMaxWidth().height(50.dp), onClick = onDismiss)
+        }
+    }
+
+    editing?.let { provider ->
+        var name by remember(provider) { mutableStateOf(provider.name) }
+        var baseURL by remember(provider) { mutableStateOf(provider.baseURL) }
+        var apiKey by remember(provider) { mutableStateOf(provider.apiKey) }
+        var model by remember(provider) { mutableStateOf(provider.model) }
+        val exists = agent.providers.any { it.id == provider.id }
+
+        AlertDialog(
+            onDismissRequest = { editing = null },
+            title = { Text(if (exists) "编辑服务商" else "添加服务商") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("名称") }, singleLine = true)
+                    OutlinedTextField(value = baseURL, onValueChange = { baseURL = it }, label = { Text("Base URL") }, singleLine = true)
+                    OutlinedTextField(
+                        value = apiKey,
+                        onValueChange = { apiKey = it },
+                        label = { Text("API Key") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                    )
+                    OutlinedTextField(value = model, onValueChange = { model = it }, label = { Text("模型 ID") }, singleLine = true)
+                }
+            },
+            confirmButton = {
+                BlueDoneButton("保存") {
+                    val saved = provider.copy(name = name.trim(), baseURL = baseURL.trim(), apiKey = apiKey.trim(), model = model.trim())
+                    agent.save(saved)
+                    agent.select(saved.id)
+                    editing = null
+                }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (exists) {
+                        TextButton(onClick = { agent.remove(provider.id); editing = null }) { Text("删除", color = MiaoRed) }
+                    }
+                    TextButton(onClick = { editing = null }) { Text("取消") }
+                }
+            },
+        )
     }
 }
