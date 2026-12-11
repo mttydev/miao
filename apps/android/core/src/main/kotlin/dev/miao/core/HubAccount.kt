@@ -421,13 +421,16 @@ class HubAccount(
                 }
             }
         }
+        val resolvedMethod = method ?: if (body == null) "GET" else "POST"
         val request = Request.Builder().url(url).apply {
-            method(method ?: if (body == null) "GET" else "POST", body?.toRequestBody("application/json".toMediaType()))
+            method(resolvedMethod, body?.toRequestBody("application/json".toMediaType()))
             header("Origin", origin)
             header("Accept", "application/json")
             credential?.let { header("Authorization", "Bearer $it") }
         }.build()
-        val maxAttempts = if (retryable || retryTransportOnly) 3 else 1
+        val canRetryHTTP = retryable || resolvedMethod == "GET"
+        val canRetryTransport = canRetryHTTP || retryTransportOnly
+        val maxAttempts = if (canRetryTransport) 3 else 1
         var lastError: Throwable? = null
         for (attempt in 0 until maxAttempts) {
             try {
@@ -439,10 +442,12 @@ class HubAccount(
                         for (name in listOf("set-auth-token")) value.header(name)?.let { put(name, it) }
                     }
                     if (value.code !in 200..299) {
-                        if (value.code == 401 || value.code == 403) {
+                        // Match iOS HubAccount: only HTTP 401 means the session is invalid;
+                        // 403 (e.g. WAF/transient policy) must never wipe stored login credentials.
+                        if (value.code == 401) {
                             throw HubAccountException(HubAccountException.Kind.AUTHENTICATION_REQUIRED, value.code)
                         }
-                        if (retryable && value.code in 500..599 && attempt + 1 < maxAttempts) {
+                        if (canRetryHTTP && value.code in 500..599 && attempt + 1 < maxAttempts) {
                             lastError = HubAccountException(HubAccountException.Kind.REJECTED, value.code)
                         } else {
                             throw HubAccountException(HubAccountException.Kind.REJECTED, value.code)
@@ -453,9 +458,9 @@ class HubAccount(
                 }
             } catch (error: java.io.IOException) {
                 lastError = error
-                if (attempt + 1 >= maxAttempts) throw error
+                if (!canRetryTransport || attempt + 1 >= maxAttempts) throw error
             }
-            delay(300L * (attempt + 1))
+            delay(if (attempt == 0) 500L else 1200L)
         }
         throw lastError ?: HubAccountException(HubAccountException.Kind.REJECTED, 503)
     }

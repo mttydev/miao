@@ -77,6 +77,8 @@ class AppModel(private val context: Context) {
     private var accountIdentityID: String? = null
     private var accountEpoch = 0
     private var pendingOAuthOrigin: String? = null
+    private var pendingOAuthActive = false
+    private var sessionSlideTask: Job? = null
     private var pairTask: Job? = null
     private var loadTask: Job? = null
     private var directoryRefreshing = false
@@ -222,6 +224,7 @@ class AppModel(private val context: Context) {
             val restored = HubAccount(saved, KeystoreCredentialStorage(context, saved))
             account = restored
             accountSignedIn = restored.restore()
+            if (accountSignedIn) scheduleSessionSlide(delayMs = 35_000L)
         }.onFailure { accountError = "中继登录未恢复，请重新使用 GitHub 登录" }
     }
 
@@ -569,6 +572,35 @@ class AppModel(private val context: Context) {
         for (client in clientsSnapshot()) {
             scope.launch { client.scene(sceneID, phase) }
         }
+        if (phase == ClientScenePhase.ACTIVE && accountSignedIn && !accountBusy) {
+            scheduleSessionSlide(delayMs = 0L)
+            if (hosts.isEmpty()) refreshDirectory()
+        }
+    }
+
+    /** Proactively slide mhub's 30-day session forward daily when active (matching iOS). */
+    private fun scheduleSessionSlide(delayMs: Long) {
+        val current = account ?: return
+        val generation = accountEpoch
+        sessionSlideTask?.cancel()
+        sessionSlideTask = scope.launch {
+            if (delayMs > 0L) kotlinx.coroutines.delay(delayMs)
+            if (generation != accountEpoch || !accountSignedIn) return@launch
+            try {
+                current.bearer()
+            } catch (failure: HubAccountException) {
+                if (generation == accountEpoch && failure.kind == HubAccountException.Kind.AUTHENTICATION_REQUIRED) {
+                    accountIdentityID = null
+                    accountSignedIn = false
+                    discoveredHosts = emptyList()
+                    clientsSnapshot().forEach { it.close() }
+                    clients.clear()
+                    accountError = accountMessage(failure)
+                }
+            } catch (_: Throwable) {
+                // Transient network error while sliding: keep stored credentials intact.
+            }
+        }
     }
 
     fun forget(id: UUID) {
@@ -640,6 +672,7 @@ class AppModel(private val context: Context) {
         val target = origin.trim().ifEmpty { defaultAccountURL }
         accountURL = target
         pendingOAuthOrigin = target
+        pendingOAuthActive = true
         preferences.edit().putString("hub-origin", target).apply()
         accountBusy = true
         accountError = null
@@ -653,6 +686,7 @@ class AppModel(private val context: Context) {
                 accountBusy = false
                 onUrlReady(url)
             } catch (failure: Throwable) {
+                pendingOAuthActive = false
                 accountBusy = false
                 accountError = accountMessage(failure)
             }
@@ -662,6 +696,7 @@ class AppModel(private val context: Context) {
     fun completeOAuthSignIn(code: String) {
         val trimmedCode = code.trim()
         if (trimmedCode.isEmpty()) return
+        pendingOAuthActive = false
         accountEpoch += 1
         val generation = accountEpoch
         accountBusy = true
@@ -707,11 +742,14 @@ class AppModel(private val context: Context) {
     }
 
     fun failOAuthSignIn(reason: String) {
+        // Ignore stale callback errors from browser tab restores when already signed in or idle.
+        if (accountSignedIn || !pendingOAuthActive) return
+        pendingOAuthActive = false
         accountBusy = false
         accountError = when (reason.lowercase()) {
             "access_denied" -> "已取消 GitHub 登录"
             "registration_closed" -> "当前 mhub 暂未开放新账号注册"
-            "exchange_failed" -> "GitHub 授权验证失败，请重试"
+            "exchange_failed" -> "GitHub 授权验证超时或被浏览器重复触发，请再点一次重试"
             else -> "GitHub 登录未完成：$reason"
         }
     }
