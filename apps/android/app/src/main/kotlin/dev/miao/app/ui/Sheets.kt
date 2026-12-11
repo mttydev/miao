@@ -1,7 +1,14 @@
 package dev.miao.app.ui
 
+import android.annotation.SuppressLint
 import android.content.Intent
+import android.graphics.Bitmap
 import android.net.Uri
+import android.webkit.CookieManager
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
@@ -12,12 +19,15 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -25,6 +35,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.ExpandMore
@@ -39,6 +50,8 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -48,7 +61,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -67,6 +82,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import dev.miao.app.AppModel
@@ -84,6 +102,7 @@ fun AccountDialog(model: AppModel, onDismiss: () -> Unit) {
 
     var showAdvanced by rememberSaveable { mutableStateOf(false) }
     var showEnrollment by rememberSaveable { mutableStateOf(false) }
+    var oauthUrl by rememberSaveable { mutableStateOf<String?>(null) }
     var origin by rememberSaveable { mutableStateOf(if (model.accountURL == model.defaultAccountURL) "" else model.accountURL) }
     var email by rememberSaveable { mutableStateOf("") }
     var password by rememberSaveable { mutableStateOf("") }
@@ -158,14 +177,7 @@ fun AccountDialog(model: AppModel, onDismiss: () -> Unit) {
                         Button(
                             onClick = {
                                 model.startOAuthSignIn(origin, "github") { url ->
-                                    runCatching {
-                                        val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
-                                            .addFlags(Intent.FLAG_ACTIVITY_NO_HISTORY)
-                                            .putExtra(android.provider.Browser.EXTRA_APPLICATION_ID, context.packageName)
-                                        context.startActivity(browserIntent)
-                                    }.onFailure {
-                                        model.accountError = "无法打开浏览器完成 GitHub 登录"
-                                    }
+                                    oauthUrl = url
                                 }
                             },
                             enabled = !model.accountBusy,
@@ -492,6 +504,137 @@ fun AccountDialog(model: AppModel, onDismiss: () -> Unit) {
                         modifier = Modifier.fillMaxWidth().padding(vertical = 14.dp),
                     )
                 }
+            }
+        }
+    }
+
+    oauthUrl?.let { authUrl ->
+        OAuthWebViewDialog(
+            url = authUrl,
+            onCallback = { uri ->
+                oauthUrl = null
+                val code = uri.getQueryParameter("code")
+                val err = uri.getQueryParameter("error_description") ?: uri.getQueryParameter("error")
+                when {
+                    !code.isNullOrBlank() -> {
+                        ThemePrefs.setRemoteEnabled(context, true)
+                        model.completeOAuthSignIn(code)
+                    }
+                    !err.isNullOrBlank() -> model.failOAuthSignIn(err)
+                }
+            },
+            onOpenExternal = {
+                oauthUrl = null
+                runCatching {
+                    val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse(authUrl))
+                        .addFlags(Intent.FLAG_ACTIVITY_NO_HISTORY)
+                        .putExtra(android.provider.Browser.EXTRA_APPLICATION_ID, context.packageName)
+                    context.startActivity(browserIntent)
+                }.onFailure {
+                    model.accountError = "无法打开浏览器完成 GitHub 登录"
+                }
+            },
+            onDismiss = { oauthUrl = null },
+        )
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+fun OAuthWebViewDialog(
+    url: String,
+    onCallback: (Uri) -> Unit,
+    onOpenExternal: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val palette = LocalMiaoPalette.current
+    var progress by remember { mutableIntStateOf(15) }
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            webViewRef?.apply {
+                stopLoading()
+                destroy()
+            }
+            webViewRef = null
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnBackPress = true, dismissOnClickOutside = false),
+    ) {
+        Surface(color = palette.canvas, modifier = Modifier.fillMaxSize()) {
+            Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = palette.primaryText)
+                    }
+                    Column(Modifier.weight(1f)) {
+                        Text("GitHub 账号登录", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = palette.primaryText)
+                        Text("应用内安全验证 · 避免浏览器重复跳转", fontSize = 11.5.sp, color = palette.secondaryText)
+                    }
+                    TextButton(onClick = onOpenExternal) {
+                        Text("外部浏览器", fontSize = 13.sp, color = palette.accent)
+                    }
+                }
+                if (progress < 100) {
+                    LinearProgressIndicator(
+                        progress = { (progress / 100f).coerceIn(0.05f, 1f) },
+                        color = palette.accent,
+                        trackColor = palette.hairline,
+                        modifier = Modifier.fillMaxWidth().height(2.dp),
+                    )
+                } else {
+                    HorizontalDivider(color = palette.hairline)
+                }
+                AndroidView(
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    factory = { ctx ->
+                        var handled = false
+                        WebView(ctx).apply {
+                            webViewRef = this
+                            settings.javaScriptEnabled = true
+                            settings.domStorageEnabled = true
+                            settings.databaseEnabled = true
+                            settings.useWideViewPort = true
+                            settings.loadWithOverviewMode = true
+                            CookieManager.getInstance().setAcceptCookie(true)
+                            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                            webChromeClient = object : WebChromeClient() {
+                                override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                                    progress = newProgress
+                                }
+                            }
+                            webViewClient = object : WebViewClient() {
+                                private fun intercept(target: Uri?): Boolean {
+                                    val uri = target ?: return false
+                                    if (!uri.scheme.equals("miao", ignoreCase = true)) return false
+                                    if (!handled) {
+                                        handled = true
+                                        stopLoading()
+                                        post { onCallback(uri) }
+                                    }
+                                    return true
+                                }
+
+                                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean =
+                                    intercept(request?.url)
+
+                                override fun onPageStarted(view: WebView?, pageUrl: String?, favicon: Bitmap?) {
+                                    if (pageUrl != null && pageUrl.startsWith("miao://", ignoreCase = true)) {
+                                        intercept(Uri.parse(pageUrl))
+                                    }
+                                }
+                            }
+                            loadUrl(url)
+                        }
+                    },
+                )
             }
         }
     }
