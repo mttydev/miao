@@ -776,6 +776,8 @@ export function methods(engine: Engine, options: Options = {}) {
       guard(false, async () => {
         const payload = record(request.payload) ?? {}
         const after = Math.max(number(payload.after) ?? 0, 0)
+        const before = number(payload.before)
+        const tail = payload.tail === true
         const limit = Math.min(Math.max(number(payload.limit) ?? 100, 1), 100)
         const waitMs = Math.min(Math.max(number(payload.waitMs) ?? 0, 0), options.waitMsCeiling ?? DEFAULT_WAIT_MS_CEILING)
         const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)))
@@ -1016,6 +1018,27 @@ export function methods(engine: Engine, options: Options = {}) {
             }
             const first = await buildTranscript()
             if (first) {
+              if (before !== undefined && before > 0) {
+                const { page, hasEarlier, oldestSeq } = boundedEarlierPage(first.events, before, limit)
+                return {
+                  data: page,
+                  cursor: page.length ? page[page.length - 1]!.durable.seq : 0,
+                  hasMore: false,
+                  hasEarlier,
+                  ...(oldestSeq !== undefined ? { oldestSeq } : {}),
+                }
+              }
+              if (tail && after === 0) {
+                const { page, hasEarlier, oldestSeq } = boundedTailPage(first.events, limit)
+                return {
+                  data: page,
+                  cursor: page.length ? page[page.length - 1]!.durable.seq : 0,
+                  hasMore: false,
+                  hasEarlier,
+                  ...(oldestSeq !== undefined ? { oldestSeq } : {}),
+                  ...(first.live ? { live: first.live } : {}),
+                }
+              }
               for (let current = first; ; ) {
                 const { page, hasMore } = boundedSparsePage(current.events, after, limit)
                 if (page.length > 0 || current.changed || Date.now() >= deadline) {
@@ -1101,6 +1124,9 @@ export function methods(engine: Engine, options: Options = {}) {
               data: { sessionID: request.sessionID, assistantMessageID: messageID, reasoningID: "activity", timestamp: Date.now() },
             },
           ]
+          if (before !== undefined && before > 0) {
+            return { data: [], cursor: 0, hasMore: false, hasEarlier: false }
+          }
           if (after < initial.length) {
             const { live } = await readLive()
             const page = initial.slice(after, after + limit)
@@ -1124,6 +1150,26 @@ export function methods(engine: Engine, options: Options = {}) {
           const projection = ControlProjection.history(request.sessionID!, messages(snapshot), {
             ...(text(snapshot.title) === undefined ? {} : { title: text(snapshot.title) }),
           })
+          if (before !== undefined && before > 0) {
+            const { page, hasEarlier, oldestSeq } = boundedEarlierPage(projection.data, before, limit)
+            return {
+              data: page,
+              cursor: page.length ? page[page.length - 1]!.durable.seq : 0,
+              hasMore: false,
+              hasEarlier,
+              ...(oldestSeq !== undefined ? { oldestSeq } : {}),
+            }
+          }
+          if (tail && after === 0) {
+            const { page, hasEarlier, oldestSeq } = boundedTailPage(projection.data, limit)
+            return {
+              data: page,
+              cursor: page.length ? page[page.length - 1]!.durable.seq : 0,
+              hasMore: false,
+              hasEarlier,
+              ...(oldestSeq !== undefined ? { oldestSeq } : {}),
+            }
+          }
           if (projection.cursor > after || Date.now() >= deadline) {
             const page = boundedPage(projection.data, after, limit)
             return {
@@ -1433,6 +1479,100 @@ function boundedSparsePage(data: readonly ControlProjection.Event[], after: numb
     bytes += size
   }
   return { page, hasMore: remaining.length > page.length }
+}
+
+const EVENT_HEADER_TYPES = new Set(["session.next.created", "session.next.info.updated"])
+const EVENT_BOUNDARY_TYPES = new Set([
+  "session.next.prompted",
+  "session.next.step.started",
+  "session.next.agent.switched",
+  "session.next.model.switched",
+  "session.next.context.updated",
+  "session.next.synthetic",
+  "session.next.shell.started",
+])
+
+function groupEventsByTurn(events: readonly ControlProjection.Event[]): ControlProjection.Event[][] {
+  const groups: ControlProjection.Event[][] = []
+  for (const event of events) {
+    if (groups.length === 0 || EVENT_BOUNDARY_TYPES.has(event.type)) {
+      groups.push([event])
+    } else {
+      groups[groups.length - 1]!.push(event)
+    }
+  }
+  return groups
+}
+
+function selectTrailingGroups(
+  groups: readonly ControlProjection.Event[][],
+  maxEvents: number,
+  maxBytes: number,
+): { readonly events: ControlProjection.Event[]; readonly hasEarlier: boolean; readonly oldestSeq?: number } {
+  const chosen: ControlProjection.Event[][] = []
+  let count = 0
+  let bytes = 0
+  let firstIndex = groups.length
+  for (let i = groups.length - 1; i >= 0; i -= 1) {
+    const compacted = groups[i]!.map(compactEvent)
+    const groupBytes = compacted.reduce((sum, item) => sum + Buffer.byteLength(JSON.stringify(item), "utf8"), 0)
+    if (chosen.length > 0 && (count + compacted.length > maxEvents || bytes + groupBytes > maxBytes)) {
+      break
+    }
+    if (chosen.length === 0 && compacted.length > maxEvents) {
+      // Fall back to keeping the tail of a single oversized group so limit is never exceeded.
+      const trimmed = compacted.slice(-maxEvents)
+      chosen.push(trimmed)
+      count += trimmed.length
+      bytes += groupBytes
+      firstIndex = i
+      break
+    }
+    chosen.push(compacted)
+    count += compacted.length
+    bytes += groupBytes
+    firstIndex = i
+  }
+  chosen.reverse()
+  const flat = chosen.flat()
+  return {
+    events: flat,
+    hasEarlier: firstIndex > 0,
+    oldestSeq: flat[0]?.durable.seq,
+  }
+}
+
+function boundedTailPage(data: readonly ControlProjection.Event[], limit: number) {
+  const headers: ControlProjection.Event[] = []
+  const body: ControlProjection.Event[] = []
+  for (const event of data) {
+    if (EVENT_HEADER_TYPES.has(event.type) && body.length === 0) {
+      headers.push(compactEvent(event))
+    } else {
+      body.push(event)
+    }
+  }
+  const headerBytes = headers.reduce((sum, item) => sum + Buffer.byteLength(JSON.stringify(item), "utf8"), 0)
+  const groups = groupEventsByTurn(body)
+  const budgetEvents = Math.max(1, limit - headers.length)
+  const budgetBytes = Math.max(16 * 1024, MAX_PAGE_BYTES - headerBytes)
+  const selected = selectTrailingGroups(groups, budgetEvents, budgetBytes)
+  return {
+    page: [...headers, ...selected.events],
+    hasEarlier: selected.hasEarlier,
+    oldestSeq: selected.oldestSeq,
+  }
+}
+
+function boundedEarlierPage(data: readonly ControlProjection.Event[], before: number, limit: number) {
+  const body = data.filter((event) => !EVENT_HEADER_TYPES.has(event.type) && event.durable.seq < before)
+  const groups = groupEventsByTurn(body)
+  const selected = selectTrailingGroups(groups, limit, MAX_PAGE_BYTES)
+  return {
+    page: selected.events,
+    hasEarlier: selected.hasEarlier,
+    oldestSeq: selected.oldestSeq,
+  }
 }
 
 function compactEvent(event: ControlProjection.Event): ControlProjection.Event {

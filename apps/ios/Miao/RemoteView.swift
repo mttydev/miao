@@ -1480,7 +1480,17 @@ struct SessionView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 20) {
-                    if session.loading { ProgressView("正在同步会话…") }
+                    if session.loading { ProgressView("正在同步最新会话…") }
+                    if session.loadingEarlier {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.mini)
+                            Text("正在由近及远加载更早记录…")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.bottom, 4)
+                    }
                     if session.timeline.revert != nil { Label("电脑上有待确认的回退操作", systemImage: "arrow.uturn.backward").font(.footnote) }
                     let visibleMessages = session.displayed.filter(MessageView.isVisible)
                     ForEach(Array(visibleMessages.enumerated()), id: \.element.messageID) { index, message in
@@ -1534,7 +1544,11 @@ struct SessionView: View {
                         .background(GeometryReader { geo in
                             Color.clear.onChange(of: geo.frame(in: .named("session")).minY) { _, y in
                                 guard viewport > 0 else { return }
-                                followsLatest = y <= viewport
+                                // Do not lose bottom pinning while initial restore or reverse backfill
+                                // shifts layout height above the viewport.
+                                if !session.loading && !session.loadingEarlier {
+                                    followsLatest = y <= viewport + 48
+                                }
                             }
                         })
                 }.padding()
@@ -1547,6 +1561,16 @@ struct SessionView: View {
                 if active {
                     followsLatest = true
                     pin(proxy)
+                }
+            }
+            .onChange(of: session.loading) { wasLoading, isLoading in
+                if wasLoading && !isLoading {
+                    followsLatest = true
+                    pin(proxy)
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(120))
+                        if followsLatest { pin(proxy) }
+                    }
                 }
             }
             .onChange(of: session.revision) { _, _ in pin(proxy) }

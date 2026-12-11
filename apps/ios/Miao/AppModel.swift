@@ -1239,6 +1239,8 @@ final class RemoteSession {
     var draft = ""
     var error: String?
     var loading = true
+    private(set) var loadingEarlier = false
+    private(set) var hasEarlierHistory = false
     var diff: JSONValue?
     var outbox: [OutboxPrompt] = []
     /// Accepted-but-still-queued prompts, newest last. Cleared when the
@@ -1246,6 +1248,8 @@ final class RemoteSession {
     var queuedPrompts: [QueuedPrompt] = []
     private var viewers = 0
     private var poll: Task<Void, Never>?
+    private var backfill: Task<Void, Never>?
+    private var earliestSeq: Int64?
     private var draftTail: Task<Void, Never>?
     private var checkpointTail: Task<Void, Never>?
     private var checkpointSavedAt = Date.distantPast
@@ -1262,8 +1266,16 @@ final class RemoteSession {
         guard address.runtimeID != runtimeID else { return }
         pause()
         address = SessionAddress(hostID: address.hostID, runtimeID: runtimeID, sessionID: address.sessionID)
-        timeline = SessionTimeline(); pending = .object([:]); loading = true
-        install(timeline, live: nil)
+        // Reset the internal cursor so reconnect fetches latest-first (`tail: true`),
+        // but keep the current `displayed` messages on screen until the fresh tail
+        // arrives so reconnecting never flashes blank or replays from earliest.
+        timeline = SessionTimeline()
+        initialHistoryLoaded = false
+        earliestSeq = nil
+        hasEarlierHistory = false
+        loadingEarlier = false
+        pending = .object([:])
+        loading = true
         edit(draft)
     }
     func appear() { viewers += 1; resume() }
@@ -1280,6 +1292,9 @@ final class RemoteSession {
             guard epoch == generation else { return }
             timeline = SessionTimeline()
             initialHistoryLoaded = false
+            earliestSeq = nil
+            hasEarlierHistory = false
+            loadingEarlier = false
             knownAssistantIDs.removeAll()
             streamingIDs.removeAll()
             settledOutboxIDs.removeAll()
@@ -1291,6 +1306,9 @@ final class RemoteSession {
     func pause() {
         epoch += 1
         poll?.cancel()
+        backfill?.cancel()
+        backfill = nil
+        loadingEarlier = false
         install(timeline, live: nil)
     }
     func drain() async {
@@ -1399,8 +1417,16 @@ final class RemoteSession {
                 var transientFailures = 0
                 while !Task.isCancelled, epoch == generation, client.ready {
                     do {
-                        let page = try await client.request(.sessionEvents, sessionID: summary.id, payload: .object([
-                            "after": .number(Double(timeline.cursor)), "limit": .number(100), "waitMs": .number(10_000)]))
+                        let requestingTail = timeline.cursor == 0
+                        var reqPayload: [String: JSONValue] = [
+                            "after": .number(Double(timeline.cursor)),
+                            "limit": .number(100),
+                            "waitMs": .number(10_000),
+                        ]
+                        if requestingTail {
+                            reqPayload["tail"] = .bool(true)
+                        }
+                        let page = try await client.request(.sessionEvents, sessionID: summary.id, payload: .object(reqPayload))
                         try Task.checkCancellation()
                         guard epoch == generation else { return }
                         transientFailures = 0
@@ -1414,9 +1440,29 @@ final class RemoteSession {
                             return value
                         }
                         guard epoch == generation else { return }
+                        let moreForward = page["hasMore"]?.bool == true
+                        if !initialHistoryLoaded && moreForward {
+                            // Legacy hosts that ignore `tail: true` replay forward from seq 1.
+                            // Accumulate catch-up pages before installing so the user lands
+                            // straight on the latest messages instead of watching oldest pages flash by.
+                            timeline = merged
+                            loading = true
+                            continue
+                        }
                         install(merged, live: projection)
-                        loading = page["hasMore"]?.bool == true
+                        loading = moreForward
                         if !loading { initialHistoryLoaded = true }
+                        if requestingTail,
+                           page["hasEarlier"]?.bool == true,
+                           let oldest = page["oldestSeq"]?.number,
+                           oldest > 1 {
+                            earliestSeq = Int64(oldest)
+                            hasEarlierHistory = true
+                            startBackfillEarlier(generation: generation)
+                        } else if requestingTail {
+                            earliestSeq = nil
+                            hasEarlierHistory = false
+                        }
                         if merged.cursor != base.cursor { enqueueCheckpoint(merged) }
                         if !loading {
                             let value = try await client.request(.sessionPending, sessionID: summary.id)
@@ -1439,6 +1485,74 @@ final class RemoteSession {
                 if epoch == generation, client.ready {
                     install(timeline, live: nil)
                     self.error = userMessage(error)
+                }
+            }
+        }
+    }
+
+    /// Backfills earlier turns from newest to oldest (`before: earliestSeq`)
+    /// after the latest tail is already on screen, without interrupting live polling.
+    private func startBackfillEarlier(generation: Int) {
+        backfill?.cancel()
+        backfill = Task { [weak self] in
+            guard let self else { return }
+            self.loadingEarlier = true
+            defer {
+                if self.epoch == generation {
+                    self.loadingEarlier = false
+                    self.backfill = nil
+                }
+            }
+            while !Task.isCancelled,
+                  self.epoch == generation,
+                  let client = self.client,
+                  client.ready,
+                  self.hasEarlierHistory,
+                  let before = self.earliestSeq,
+                  before > 1 {
+                do {
+                    let page = try await client.request(.sessionEvents, sessionID: self.summary.id, payload: .object([
+                        "before": .number(Double(before)),
+                        "limit": .number(100),
+                    ]))
+                    try Task.checkCancellation()
+                    guard self.epoch == generation else { return }
+                    let sessionID = self.summary.id
+                    let current = self.timeline
+                    let updated = try await offMain {
+                        var value = current
+                        try value.prependEarlier(page, sessionID: sessionID)
+                        return value
+                    }
+                    guard self.epoch == generation else { return }
+                    // Re-apply onto the freshest timeline if live polling advanced while off-main.
+                    var finalTimeline = self.timeline
+                    if finalTimeline.cursor != current.cursor || finalTimeline.messages.count != current.messages.count {
+                        try finalTimeline.prependEarlier(page, sessionID: sessionID)
+                    } else {
+                        finalTimeline = updated
+                    }
+                    // Mark prepended assistant IDs as already known so older history never animates.
+                    for message in finalTimeline.messages where message["type"]?.string == "assistant" {
+                        if let id = message["id"]?.string, !id.isEmpty {
+                            self.knownAssistantIDs.insert(id)
+                        }
+                    }
+                    self.install(finalTimeline, live: self.live)
+                    if page["hasEarlier"]?.bool == true,
+                       let nextOldest = page["oldestSeq"]?.number,
+                       Int64(nextOldest) < before,
+                       nextOldest > 1 {
+                        self.earliestSeq = Int64(nextOldest)
+                        self.hasEarlierHistory = true
+                    } else {
+                        self.earliestSeq = nil
+                        self.hasEarlierHistory = false
+                    }
+                    self.enqueueCheckpoint(finalTimeline)
+                } catch {
+                    // Stop background backfill quietly on transient errors; latest messages stay live.
+                    return
                 }
             }
         }
