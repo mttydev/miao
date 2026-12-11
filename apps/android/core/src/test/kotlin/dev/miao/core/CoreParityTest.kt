@@ -52,12 +52,12 @@ class CoreParityTest {
                 listOf(
                     JsonValue.obj(
                         "label" to JsonValue.of("Gemini Pro"),
-                        "remainingPercent" to JsonValue.Num(15.0),
+                        "remainingPercent" to JsonValue.Number("15.0"),
                         "resetText" to JsonValue.of("2h 10m"),
                     ),
                     JsonValue.obj(
                         "label" to JsonValue.of("Claude"),
-                        "remainingPercent" to JsonValue.Num(4.0),
+                        "remainingPercent" to JsonValue.Number("4.0"),
                     ),
                 ),
             ),

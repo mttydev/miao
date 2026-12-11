@@ -42,7 +42,7 @@ import dev.miao.app.AppModel
 import dev.miao.app.HostClient
 import dev.miao.app.KeepAlive
 import dev.miao.app.local.LocalAgent
-import dev.miao.app.local.LocalPreset
+import dev.miao.app.local.LocalPresets
 import dev.miao.app.local.LocalProvider
 
 /**
@@ -302,7 +302,7 @@ fun CardBasedLocalModelConfigDialog(agent: LocalAgent, onDismiss: () -> Unit) {
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Text("快速预设", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                for (preset in LocalPreset.all) {
+                for (preset in LocalPresets.all) {
                     val active = baseURL.trim().equals(preset.baseURL, ignoreCase = true)
                     Surface(
                         shape = RoundedCornerShape(10.dp),

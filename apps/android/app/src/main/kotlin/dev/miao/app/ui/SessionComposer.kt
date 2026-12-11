@@ -224,7 +224,8 @@ internal fun MessageCard(message: Map<String, JsonValue>) {
                     "tool" -> {
                         val name = part["name"]?.string ?: "tool"
                         val status = part["state"]?.get("status"]?.string ?: ""
-                        "`[$name${if (status.isNotEmpty()) " · $status" else ""}]`"
+                        "val suffix = if (status.isNotEmpty()) " · $status" else ""
+                        "`[$name$suffix]`""
                     }
                     else -> null
                 }
@@ -344,7 +345,7 @@ internal fun readAttachment(context: Context, uri: Uri): ComposerAttachment? {
 
 fun renderValue(value: JsonValue): String = when (value) {
     is JsonValue.Str -> value.value
-    is JsonValue.Num -> value.value.toString()
+    is JsonValue.Number -> value.token
     is JsonValue.Bool -> value.value.toString()
     else -> value.toString()
 }

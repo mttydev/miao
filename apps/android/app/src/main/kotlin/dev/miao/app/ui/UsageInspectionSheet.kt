@@ -125,19 +125,20 @@ fun UsageInspectionDialog(
                             }
                         }
 
-                        if (result.rawText != null) {
+                        val raw = result.rawText
+                        if (raw != null) {
                             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 TextButton(onClick = { showRaw = !showRaw }) {
                                     Text(if (showRaw) "收起原始输出" else "查看原始输出")
                                 }
-                                TextButton(onClick = { copyToClipboard(context, "usage", result.rawText) }) {
+                                TextButton(onClick = { copyToClipboard(context, "usage", raw) }) {
                                     Text("复制原始文本")
                                 }
                             }
                             if (showRaw || (result.windows.isEmpty() && result.metrics.isEmpty())) {
                                 Surface(shape = RoundedCornerShape(8.dp), color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)) {
                                     Text(
-                                        result.rawText,
+                                        raw,
                                         fontFamily = FontFamily.Monospace,
                                         fontSize = 11.sp,
                                         modifier = Modifier.padding(10.dp),
