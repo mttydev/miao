@@ -1,0 +1,17 @@
+{
+  "string": [
+    { "name": "app_name", "value": "miao" },
+    { "name": "module_desc", "value": "miao 移动端（远程控制与本地助手）" },
+    { "name": "ability_desc", "value": "miao 主界面" },
+    { "name": "perm_camera_reason", "value": "用于扫描电脑端 mtty 配对二维码" },
+    { "name": "perm_mic_reason", "value": "用于语音输入指令与消息" },
+    { "name": "tab_local", "value": "本地助手" },
+    { "name": "tab_remote", "value": "远程电脑" },
+    { "name": "settings", "value": "设置" },
+    { "name": "done", "value": "完成" },
+    { "name": "send", "value": "发送" },
+    { "name": "stop", "value": "停止" },
+    { "name": "queue", "value": "排队" },
+    { "name": "usage", "value": "用量" }
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "string": [
+    { "name": "app_name", "value": "miao" },
+    { "name": "module_desc", "value": "miao mobile client (remote control and local assistant)" },
+    { "name": "ability_desc", "value": "miao main screen" },
+    { "name": "perm_camera_reason", "value": "Scan QR codes displayed on desktop mtty to pair" },
+    { "name": "perm_mic_reason", "value": "Dictate prompts and messages with voice input" },
+    { "name": "tab_local", "value": "Local" },
+    { "name": "tab_remote", "value": "Computers" },
+    { "name": "settings", "value": "Settings" },
+    { "name": "done", "value": "Done" },
+    { "name": "send", "value": "Send" },
+    { "name": "stop", "value": "Stop" },
+    { "name": "queue", "value": "Queue" },
+    { "name": "usage", "value": "Usage" }
+  ]
+}
