@@ -109,6 +109,7 @@ fun MiaoRoot(model: AppModel) {
     var showAppearance by rememberSaveable { mutableStateOf(false) }
     var showLocalConfig by rememberSaveable { mutableStateOf(false) }
     var showAccount by rememberSaveable { mutableStateOf(false) }
+    var oauthUrl by rememberSaveable { mutableStateOf<String?>(null) }
     var showPairing by rememberSaveable { mutableStateOf(false) }
     var showKeepAlive by rememberSaveable { mutableStateOf(true) }
     var pairingLink by rememberSaveable { mutableStateOf("") }
@@ -209,15 +210,7 @@ fun MiaoRoot(model: AppModel) {
                                         model.connectAccountDevices()
                                     } else {
                                         model.startOAuthSignIn("", "github") { authUrl ->
-                                            runCatching {
-                                                val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse(authUrl))
-                                                    .addFlags(Intent.FLAG_ACTIVITY_NO_HISTORY)
-                                                    .putExtra(android.provider.Browser.EXTRA_APPLICATION_ID, context.packageName)
-                                                context.startActivity(browserIntent)
-                                            }.onFailure {
-                                                ThemePrefs.setRemoteEnabled(context, false)
-                                                showAccount = true
-                                            }
+                                            oauthUrl = authUrl
                                         }
                                     }
                                 } else {
@@ -264,6 +257,36 @@ fun MiaoRoot(model: AppModel) {
     }
 
     if (showAccount) AccountDialog(model, onDismiss = { showAccount = false })
+    oauthUrl?.let { authUrl ->
+        OAuthWebViewDialog(
+            url = authUrl,
+            onCallback = { uri ->
+                oauthUrl = null
+                val code = uri.getQueryParameter("code")
+                val err = uri.getQueryParameter("error_description") ?: uri.getQueryParameter("error")
+                when {
+                    !code.isNullOrBlank() -> {
+                        ThemePrefs.setRemoteEnabled(context, true)
+                        model.completeOAuthSignIn(code)
+                    }
+                    !err.isNullOrBlank() -> model.failOAuthSignIn(err)
+                }
+            },
+            onOpenExternal = {
+                oauthUrl = null
+                runCatching {
+                    val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse(authUrl))
+                        .addFlags(Intent.FLAG_ACTIVITY_NO_HISTORY)
+                        .putExtra(android.provider.Browser.EXTRA_APPLICATION_ID, context.packageName)
+                    context.startActivity(browserIntent)
+                }.onFailure {
+                    ThemePrefs.setRemoteEnabled(context, false)
+                    showAccount = true
+                }
+            },
+            onDismiss = { oauthUrl = null },
+        )
+    }
     if (showPairing) {
         PairingDialog(
             model = model,
