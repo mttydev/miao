@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "dev.miao.harmony",
     "vendor": "mttydev",
-    "versionCode": 1000000,
-    "versionName": "0.5.36",
+    "versionCode": 1000037,
+    "versionName": "0.5.37",
     "icon": "$media:app_icon",
     "label": "$string:app_name"
   }
