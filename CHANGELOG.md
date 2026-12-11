@@ -16,6 +16,16 @@ at `docs/releases/vX.Y.Z.md` and `docs/releases/vX.Y.Z.zh.md`; both are required
 
 ## [Unreleased]
 
+## [0.5.37] - 2026-12-11
+
+### Added
+- **harmonyos**: add native HarmonyOS NEXT (ArkTS) client aligned with iOS and Android (#3610) (`eff3afc7b`)
+- **android**: bring Android client to full iOS feature parity (#3609) (`44ef6d86d`)
+
+### Fixed
+- **remote-control**: skip WIDE_CHAR_SPACER cells when reading mtty host snapshots (#3608) (`707e60525`)
+- **remote-control**: read alt and main screen buffers from mtty host snapshots (#3607) (`34bbf5ff6`)
+
 ## [0.5.36] - 2026-12-10
 
 ### Added
