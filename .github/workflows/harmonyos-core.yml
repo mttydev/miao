@@ -1,0 +1,25 @@
+name: harmonyos-core
+
+on:
+  pull_request:
+    paths:
+      - "apps/harmonyos/**"
+      - ".github/workflows/harmonyos-core.yml"
+  push:
+    branches: [main]
+    paths:
+      - "apps/harmonyos/**"
+      - ".github/workflows/harmonyos-core.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - name: Run HarmonyOS protocol & feature core tests
+        working-directory: apps/harmonyos/core
+        run: bun test

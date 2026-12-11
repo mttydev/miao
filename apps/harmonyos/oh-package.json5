@@ -1,0 +1,6 @@
+{
+  "modelVersion": "5.0.0",
+  "description": "Native HarmonyOS NEXT client for miao & mtty remote control and local AI assistant",
+  "dependencies": {},
+  "devDependencies": {}
+}
