@@ -12,7 +12,10 @@ import dev.miao.core.CheckpointStore
 import dev.miao.core.ClientScenePhase
 import dev.miao.core.ConnectionCoordinator
 import dev.miao.core.DeviceIdentity
+import dev.miao.core.CommandInspectionResult
+import dev.miao.core.HostCapabilities
 import dev.miao.core.HubAccount
+import dev.miao.core.SessionSelection
 import dev.miao.core.HubConnection
 import dev.miao.core.JsonValue
 import dev.miao.core.OperationKind
@@ -49,6 +52,7 @@ class HostClient(
         AuthorizationScope(initial.grant.publicKey, initial.grant.id, initial.host.target.hostID),
     )
     var state by mutableStateOf(RemoteConnectionState.QUIESCENT)
+    var capabilities by mutableStateOf(HostCapabilities.LEGACY)
     var projects by mutableStateOf<List<JsonValue>>(emptyList())
     var lists by mutableStateOf<Map<String, List<SessionSummary>>>(emptyMap())
     var next by mutableStateOf<Map<String, String>>(emptyMap())
@@ -141,7 +145,7 @@ class HostClient(
         val currentRecord = record
         if (currentRecord.accountID != null && account != null) {
             if (account.authenticatedAccountID() != currentRecord.accountID) throw AuthorizationBlockedException()
-            val discovered = account.hosts().firstOrNull {
+            val discovered = account.cachedOrFreshHosts().firstOrNull {
                 it.hostID == currentRecord.host.target.hostID && it.runtimeID == currentRecord.host.target.runtimeID &&
                     it.online && it.revokedAt == null
             } ?: throw AuthorizationBlockedException()
@@ -302,6 +306,7 @@ class HostClient(
         kind: OperationKind,
         target: OperationTarget,
         payload: JsonValue,
+        operationID: UUID = UUID.randomUUID(),
     ): JsonValue {
         val key = target.sessionID ?: "project:" + (target.projectID ?: "")
         val current = connection
@@ -420,4 +425,95 @@ fun userMessage(error: Throwable): String = when (error) {
         if (error.code == "uncertain") "操作结果待核对，不会自动重新发送" else "状态或授权已更新，请刷新后再试"
     }
     else -> "连接暂时不可用，已保留输入，请重新连接后核对结果"
+
+    fun fallbackProjectEntries(): List<BrowseEntry> {
+        val result = mutableListOf<BrowseEntry>()
+        val seen = mutableSetOf<String>()
+        for (project in projects) {
+            for (directory in project["directories"]?.array ?: emptyList()) {
+                val rawID = directory["id"]?.string?.trim().orEmpty()
+                if (rawID.isEmpty() || !seen.add(rawID.lowercase())) continue
+                val path = directory["path"]?.string ?: rawID
+                val name = directory["name"]?.string ?: rawID
+                val kind = if (path.length <= 3 && path.contains(":")) "drive" else "folder"
+                result += BrowseEntry(name = name, path = path, kind = kind, childCount = null)
+            }
+        }
+        return result
+    }
+
+    suspend fun listDirectory(path: String): Pair<String, List<BrowseEntry>> {
+        if (!capabilities.supportsFileSearch) {
+            return if (path.isEmpty()) record.host.label to fallbackProjectEntries() else path to emptyList()
+        }
+        val response = request(
+            method = RemoteMethod.FsList,
+            payload = JsonValue.obj("path" to JsonValue.of(path)),
+            timeoutMs = 20_000L,
+        )
+        val currentName = response["name"]?.string?.takeIf { it.isNotEmpty() }
+            ?: if (path.isEmpty()) record.host.label else path
+        val entries = (response["entries"]?.array ?: emptyList()).mapNotNull { item ->
+            val name = item["name"]?.string?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            val itemPath = item["path"]?.string?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            val kind = item["kind"]?.string ?: "folder"
+            val count = item["childCount"]?.long?.toInt()
+            BrowseEntry(name = name, path = itemPath, kind = kind, childCount = count)
+        }
+        return currentName to entries
+    }
+
+    /**
+     * Defaults new remote sessions to a desktop `mtty` terminal tab in `directoryID`,
+     * falling back cleanly to a `miao` session if the host does not support `pane.new`.
+     */
+    suspend fun createTerminalOrSession(directoryID: String, fallbackProjectID: String? = null): String? {
+        try {
+            val created = mutate(
+                RemoteMethod.SessionCreate,
+                OperationKind.SessionCreate,
+                OperationTarget.ofProject(record.host.target.hostID, runtimeID, "mtty"),
+                JsonValue.obj("kind" to JsonValue.of("terminal"), "directoryID" to JsonValue.of(directoryID)),
+            )
+            refreshLists()
+            return created["data"]?.get("id")?.string
+        } catch (rejected: RemoteRPCException.Rejected) {
+            if (rejected.code != "mtty_pane_new_unavailable") throw rejected
+            val projectID = fallbackProjectID ?: projects.firstOrNull()?.get("id")?.string ?: throw rejected
+            val created = mutate(
+                RemoteMethod.SessionCreate,
+                OperationKind.SessionCreate,
+                OperationTarget.ofProject(record.host.target.hostID, runtimeID, projectID),
+                JsonValue.obj("directoryID" to JsonValue.of(directoryID)),
+            )
+            refreshLists()
+            return created["data"]?.get("id")?.string
+        }
+    }
+
+    suspend fun closeOrRemoveSession(summary: SessionSummary): Boolean {
+        return try {
+            session(summary).command(RemoteMethod.SessionRemove, OperationKind.SessionRemove, JsonValue.obj())
+            refreshLists()
+            true
+        } catch (failure: Throwable) {
+            error = userMessage(failure)
+            false
+        }
+    }
+
+    suspend fun loadSelection(sessionID: String, isTerminal: Boolean): SessionSelection {
+        val value = request(RemoteMethod.SelectionList, sessionID = sessionID, timeoutMs = 20_000L)
+        return SessionSelection.parse(value, isTerminalSession = isTerminal)
+    }
+
+    suspend fun runInspectionCommand(sessionID: String, command: String): CommandInspectionResult {
+        val response = request(
+            method = RemoteMethod.SessionCommand,
+            sessionID = sessionID,
+            payload = JsonValue.obj("command" to JsonValue.of(command)),
+            timeoutMs = 45_000L,
+        )
+        return CommandInspectionResult.parse(response, fallbackCommand = command)
+    }
 }

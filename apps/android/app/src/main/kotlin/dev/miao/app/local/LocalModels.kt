@@ -72,17 +72,34 @@ data class LocalMessage(
     }
 }
 
+data class LocalSessionGroup(
+    val id: String = UUID.randomUUID().toString(),
+    val name: String,
+) {
+    fun toJson(): JsonValue = JsonValue.obj("id" to JsonValue.of(id), "name" to JsonValue.of(name))
+
+    companion object {
+        fun fromJson(value: JsonValue): LocalSessionGroup? {
+            val id = value["id"]?.string ?: return null
+            val name = value["name"]?.string ?: return null
+            return LocalSessionGroup(id = id, name = name)
+        }
+    }
+}
+
 data class LocalSession(
     val id: String = UUID.randomUUID().toString(),
     val title: String = "",
     val messages: List<LocalMessage> = emptyList(),
     val updated: Long = System.currentTimeMillis(),
+    val groupID: String? = null,
 ) {
     fun toJson(): JsonValue = JsonValue.obj(
         "id" to JsonValue.of(id),
         "title" to JsonValue.of(title),
         "messages" to JsonValue.Arr(messages.map { it.toJson() }),
         "updated" to JsonValue.of(updated),
+        "groupID" to (groupID?.let { JsonValue.of(it) } ?: JsonValue.Null),
     )
 
     companion object {

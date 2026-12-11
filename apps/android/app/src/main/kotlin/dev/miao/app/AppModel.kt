@@ -593,4 +593,66 @@ class AppModel(private val context: Context) {
         is dev.miao.core.ProtocolIncompatibleException -> "请更新电脑和 App 后重试账号远控"
         else -> "暂时无法连接中继，请检查网络后重试"
     }
+
+    var collapsedComputers by mutableStateOf(loadCollapsedSet("collapsed_computers"))
+        private set
+    var collapsedLocalGroups by mutableStateOf(loadCollapsedSet("collapsed_local_groups"))
+        private set
+
+    private fun loadCollapsedSet(key: String): Set<String> =
+        preferences.getStringSet(key, emptySet())?.toSet() ?: emptySet()
+
+    fun toggleComputerCollapsed(hostID: String) {
+        val next = if (collapsedComputers.contains(hostID)) collapsedComputers - hostID else collapsedComputers + hostID
+        collapsedComputers = next
+        preferences.edit().putStringSet("collapsed_computers", next).apply()
+    }
+
+    fun toggleLocalGroupCollapsed(groupID: String) {
+        val next = if (collapsedLocalGroups.contains(groupID)) collapsedLocalGroups - groupID else collapsedLocalGroups + groupID
+        collapsedLocalGroups = next
+        preferences.edit().putStringSet("collapsed_local_groups", next).apply()
+    }
+
+    fun startOAuthSignIn(origin: String, provider: String = "github", onUrlReady: (String) -> Unit) {
+        val target = origin.trim().ifEmpty { defaultAccountURL }
+        if (target.isEmpty()) {
+            accountError = "请输入中继服务器地址"
+            return
+        }
+        accountURL = target
+        preferences.edit().putString("hub_origin", target).apply()
+        accountBusy = true
+        accountError = null
+        scope.launch {
+            try {
+                val hub = accountFor(target) ?: throw IllegalStateException("无效的中继地址")
+                val url = hub.oauthAuthorizeURL(provider, "miao://auth")
+                accountBusy = false
+                onUrlReady(url)
+            } catch (failure: Throwable) {
+                accountBusy = false
+                accountError = accountMessage(failure)
+            }
+        }
+    }
+
+    fun completeOAuthSignIn(code: String) {
+        val target = accountURL.trim().ifEmpty { defaultAccountURL }
+        if (target.isEmpty()) return
+        accountBusy = true
+        accountError = null
+        scope.launch {
+            try {
+                val hub = accountFor(target) ?: throw IllegalStateException("无效的中继地址")
+                hub.signInWithOAuth(code)
+                accountSignedIn = true
+                accountBusy = false
+                refreshDirectory()
+            } catch (failure: Throwable) {
+                accountBusy = false
+                accountError = accountMessage(failure)
+            }
+        }
+    }
 }

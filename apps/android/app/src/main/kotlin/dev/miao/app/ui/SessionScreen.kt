@@ -1,33 +1,31 @@
 package dev.miao.app.ui
 
 import android.Manifest
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.speech.RecognitionListener
-import android.speech.RecognizerIntent
-import android.speech.SpeechRecognizer
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -47,33 +45,50 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import dev.miao.app.QueuedPrompt
+import dev.miao.app.ComposerAttachment
+import dev.miao.app.InteractiveQuestion
 import dev.miao.app.R
 import dev.miao.app.RemoteSession
-import dev.miao.core.JsonValue
-import dev.miao.core.OperationKind
-import dev.miao.core.RemoteMethod
+import dev.miao.app.SlashSuggestion
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SessionScreen(remote: RemoteSession, onBack: () -> Unit) {
+fun SessionScreen(
+    remote: RemoteSession,
+    onBack: () -> Unit,
+    onClosed: (() -> Unit)? = null,
+) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
-    var showRename by rememberSaveable { mutableStateOf(false) }
-    var showDiff by rememberSaveable { mutableStateOf(false) }
-    var showSettings by rememberSaveable { mutableStateOf(false) }
+    var menu by remember { mutableStateOf(false) }
+    var showRename by remember { mutableStateOf(false) }
+    var showSettings by remember { mutableStateOf(false) }
+    var showDiff by remember { mutableStateOf(false) }
+    var showCloseConfirm by remember { mutableStateOf(false) }
     var speech by remember { mutableStateOf(false) }
-    val context = LocalContext.current
-    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        speech = granted
+    var attachments by remember { mutableStateOf<List<ComposerAttachment>>(emptyList()) }
+    var activeQuestion by remember { mutableStateOf<InteractiveQuestion?>(null) }
+
+    val audioPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) speech = true
+    }
+
+    val mediaPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(maxItems = 5),
+    ) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        scope.launch {
+            val loaded = withContext(Dispatchers.IO) { uris.mapNotNull { readAttachment(context, it) } }
+            attachments = attachments + loaded
+        }
     }
 
     DisposableEffect(remote) {
@@ -82,59 +97,96 @@ fun SessionScreen(remote: RemoteSession, onBack: () -> Unit) {
     }
 
     val messages = remote.visibleMessages
-    LaunchedEffect(messages.size) {
-        if (messages.isNotEmpty()) listState.animateScrollToItem(messages.lastIndex)
+    LaunchedEffect(messages.size, remote.outbox.size) {
+        val total = messages.size + remote.outbox.size
+        if (total > 0) listState.animateScrollToItem((total - 1).coerceAtLeast(0))
+    }
+
+    val slashSuggestions = remember(remote.draft, remote.clientAccess().capabilities.commands) {
+        val trimmed = remote.draft.trimStart()
+        if (!trimmed.startsWith("/") || trimmed.contains(" ") || trimmed.contains("\n")) {
+            emptyList()
+        } else {
+            val needle = trimmed.lowercase()
+            val builtIns = listOf(
+                SlashSuggestion("/agent", "切换智能体模式（build / plan）"),
+                SlashSuggestion("/diff", "查看当前工作区变更"),
+                SlashSuggestion("/model", "切换当前终端或会话模型"),
+                SlashSuggestion("/usage", "查看智能体剩余用量限额", isInspection = true),
+            )
+            val advertised = remote.clientAccess().capabilities.commands.map { cmd ->
+                val normalized = if (cmd.name.startsWith("/")) cmd.name else "/${cmd.name}"
+                SlashSuggestion(normalized, cmd.description, isInspection = normalized == "/usage")
+            }
+            (builtIns + advertised)
+                .distinctBy { it.command.lowercase() }
+                .sortedBy { it.command.lowercase() }
+                .filter { it.command.lowercase().startsWith(needle) }
+        }
+    }
+
+    val runtimeHint = remember(remote.selection, remote.summary.isTerminal) {
+        when (remote.selection?.runtime?.id) {
+            "agy" -> "Antigravity CLI (agy) 运行中"
+            "claude" -> "Claude Code 运行中"
+            "codex" -> "Codex CLI 运行中"
+            "gemini" -> "Gemini CLI 运行中"
+            "terminal" -> "当前在 mtty 终端内，输入命令或 agy / codex / miao 启动 AI"
+            else -> if (remote.summary.isTerminal) "当前在 mtty 终端内" else null
+        }
     }
 
     Scaffold(
         topBar = {
             TopAppBar(
+                navigationIcon = { TextButton(onClick = onBack) { Text("‹ 菜单") } },
                 title = {
                     Column {
-                        Text(remote.summary.title.ifEmpty { stringResource(R.string.session_fallback_title) }, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        if (remote.loading) Text(stringResource(R.string.session_syncing), fontSize = 11.sp)
-                        else remote.error?.let { Text(it, fontSize = 10.sp, color = MaterialTheme.colorScheme.error) }
+                        Text(
+                            remote.timeline.title.ifBlank { remote.summary.title },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        runtimeHint?.let {
+                            Text(it, style = MaterialTheme.typography.labelSmall, color = MiaoBlue, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
                     }
                 },
-                navigationIcon = { TextButton(onClick = onBack) { Text(stringResource(R.string.common_back)) } },
                 actions = {
-                    TextButton(onClick = { showSettings = true }) { Text(stringResource(R.string.common_settings)) }
-                    TextButton(onClick = { showRename = true }) { Text(stringResource(R.string.common_rename)) }
-                    TextButton(onClick = { showDiff = true }) { Text(stringResource(R.string.session_changes)) }
-                    var menuExpanded by remember { mutableStateOf(false) }
-                    TextButton(onClick = { menuExpanded = true }) { Text(stringResource(R.string.common_more)) }
-                    DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
-                        remote.summary.share?.let { share ->
-                            DropdownMenuItem(
-                                text = { Text(stringResource(R.string.session_share_link)) },
-                                onClick = {
-                                    menuExpanded = false
-                                    val send = Intent(Intent.ACTION_SEND).apply {
-                                        type = "text/plain"
-                                        putExtra(Intent.EXTRA_TEXT, share)
-                                    }
-                                    context.startActivity(Intent.createChooser(send, context.getString(R.string.session_share_link)))
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = { Text(stringResource(R.string.session_copy_link)) },
-                                onClick = {
-                                    menuExpanded = false
-                                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                    clipboard.setPrimaryClip(ClipData.newPlainText("miao", share))
-                                },
-                            )
-                        }
+                    TextButton(onClick = { remote.runInspection("/usage") }) { Text("用量") }
+                    TextButton(onClick = { showSettings = true }) { Text("模型") }
+                    TextButton(onClick = { menu = true }) { Text("更多") }
+                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                        DropdownMenuItem(text = { Text("查看代码变更 (/diff)") }, onClick = { menu = false; showDiff = true })
+                        DropdownMenuItem(text = { Text("重命名会话") }, onClick = { menu = false; showRename = true })
                         DropdownMenuItem(
-                            text = { Text(stringResource(R.string.session_export)) },
+                            text = { Text(if (remote.summary.pinned) "取消置顶" else "置顶会话") },
+                            onClick = { menu = false; scope.launch { remote.pin(!remote.summary.pinned) } },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(if (remote.summary.archived) "取消归档" else "归档会话") },
+                            onClick = { menu = false; scope.launch { remote.archive(!remote.summary.archived) } },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("导出 Markdown") },
                             onClick = {
-                                menuExpanded = false
+                                menu = false
                                 val send = Intent(Intent.ACTION_SEND).apply {
                                     type = "text/plain"
                                     putExtra(Intent.EXTRA_TEXT, transcriptMarkdown(context, remote.visibleMessages))
                                 }
                                 context.startActivity(Intent.createChooser(send, context.getString(R.string.session_export)))
                             },
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    if (remote.summary.isTerminal) "关闭电脑端终端标签页" else "删除会话",
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                            },
+                            onClick = { menu = false; showCloseConfirm = true },
                         )
                     }
                 },
@@ -143,32 +195,104 @@ fun SessionScreen(remote: RemoteSession, onBack: () -> Unit) {
         bottomBar = {
             Column {
                 QueuedList(remote.queuedPrompts)
-                Composer(
-                    remote = remote,
-                    speechActive = speech,
-                    onSpeech = {
-                        if (speech) {
-                            speech = false
-                            return@Composer
+                if (slashSuggestions.isNotEmpty()) {
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(slashSuggestions, key = { it.command }) { item ->
+                            AssistChip(
+                                onClick = {
+                                    when {
+                                        item.isInspection -> { remote.edit(""); remote.runInspection(item.command) }
+                                        item.command == "/model" || item.command == "/agent" -> { remote.edit(""); showSettings = true }
+                                        item.command == "/diff" -> { remote.edit(""); showDiff = true }
+                                        else -> remote.edit("${item.command} ")
+                                    }
+                                },
+                                label = { Text("${item.command} · ${item.description}", maxLines = 1) },
+                            )
                         }
-                        val granted = context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
-                            PackageManager.PERMISSION_GRANTED
-                        if (granted) speech = true else permission.launch(Manifest.permission.RECORD_AUDIO)
+                    }
+                }
+                RemoteComposer(
+                    remote = remote,
+                    attachments = attachments,
+                    speechActive = speech,
+                    onPickMedia = {
+                        mediaPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
                     },
-                    onSend = { _, _ -> },
+                    onRemoveAttachment = { id -> attachments = attachments.filterNot { it.id == id } },
+                    onSpeech = {
+                        if (speech) { speech = false; return@RemoteComposer }
+                        val granted = context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                        if (granted) speech = true else audioPermission.launch(Manifest.permission.RECORD_AUDIO)
+                    },
+                    onSend = { queue, immediate ->
+                        val trimmed = remote.draft.trim()
+                        if (trimmed == "/usage" && attachments.isEmpty()) {
+                            remote.edit("")
+                            remote.runInspection("/usage")
+                            return@RemoteComposer
+                        }
+                        val toSend = attachments
+                        attachments = emptyList()
+                        scope.launch { remote.send(queue = queue, immediate = immediate, attachments = toSend) }
+                    },
                 )
             }
         },
     ) { padding ->
         LazyColumn(
             state = listState,
-            modifier = Modifier.fillMaxSize().padding(padding).padding(horizontal = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxSize().padding(padding).padding(horizontal = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            remote.error?.let { err ->
+                item("remote-error") {
+                    Surface(shape = RoundedCornerShape(10.dp), color = MaterialTheme.colorScheme.errorContainer) {
+                        Text(err, color = MaterialTheme.colorScheme.onErrorContainer, modifier = Modifier.padding(10.dp), style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
             items(messages) { message -> MessageCard(message) }
-            item { PendingCard(remote) }
-            item { Spacer(Modifier.height(12.dp)) }
+            items(remote.outbox, key = { it.id }) { item ->
+                OutboxCard(
+                    item = item,
+                    onRetry = { scope.launch { remote.retry(item) } },
+                    onDismiss = { remote.dismissOutbox(item.id) },
+                )
+            }
+            item("pending") { PendingCard(remote = remote, onOpenQuestion = { activeQuestion = it }) }
+            item("spacer") { Spacer(Modifier.height(12.dp)) }
         }
+    }
+
+    if (speech) SpeechCapture(remote, onDone = { speech = false })
+
+    activeQuestion?.let { q ->
+        InteractiveQuestionDialog(
+            question = q,
+            onSubmit = { answers ->
+                scope.launch { remote.replyQuestion(q.requestID, answers, rejected = false); activeQuestion = null }
+            },
+            onDismiss = {
+                scope.launch { remote.replyQuestion(q.requestID, emptyList(), rejected = true); activeQuestion = null }
+            },
+        )
+    }
+
+    remote.inspection?.let { state ->
+        UsageInspectionDialog(
+            state = state,
+            onRefresh = { remote.runInspection(state.command, state.title) },
+            onSendAsPrompt = {
+                remote.dismissInspection()
+                remote.edit(state.command)
+                scope.launch { remote.send(queue = false, immediate = true) }
+            },
+            onDismiss = { remote.dismissInspection() },
+        )
     }
 
     if (showRename) {
@@ -177,13 +301,34 @@ fun SessionScreen(remote: RemoteSession, onBack: () -> Unit) {
             onDismissRequest = { showRename = false },
             title = { Text(stringResource(R.string.session_rename_title)) },
             text = { OutlinedTextField(value = title, onValueChange = { title = it }, singleLine = true) },
-            confirmButton = {
-                TextButton(onClick = {
-                    showRename = false
-                    scope.launch { remote.rename(title) }
-                }) { Text(stringResource(R.string.common_save)) }
+            confirmButton = { BlueDoneButton("保存") { showRename = false; scope.launch { remote.rename(title) } } },
+            dismissButton = { TextButton(onClick = { showRename = false }) { Text("取消") } },
+        )
+    }
+
+    if (showCloseConfirm) {
+        AlertDialog(
+            onDismissRequest = { showCloseConfirm = false },
+            title = { Text(if (remote.summary.isTerminal) "关闭电脑端终端标签页" else "删除会话") },
+            text = {
+                Text(
+                    if (remote.summary.isTerminal) "将关闭电脑 mtty 中对应的终端标签页，页面内正在运行的进程也会停止。"
+                    else "确定永久删除此会话记录吗？",
+                )
             },
-            dismissButton = { TextButton(onClick = { showRename = false }) { Text(stringResource(R.string.common_cancel)) } },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    onClick = {
+                        showCloseConfirm = false
+                        scope.launch {
+                            val ok = remote.clientAccess().closeOrRemoveSession(remote.summary)
+                            if (ok) (onClosed ?: onBack).invoke()
+                        }
+                    },
+                ) { Text(if (remote.summary.isTerminal) "关闭页面" else "永久删除") }
+            },
+            dismissButton = { TextButton(onClick = { showCloseConfirm = false }) { Text("取消") } },
         )
     }
 
@@ -201,321 +346,7 @@ fun SessionScreen(remote: RemoteSession, onBack: () -> Unit) {
                     fontSize = 11.sp,
                 )
             },
-            confirmButton = { TextButton(onClick = { showDiff = false }) { Text(stringResource(R.string.common_close)) } },
+            confirmButton = { BlueDoneButton("完成") { showDiff = false } },
         )
     }
 }
-
-@Composable
-private fun Composer(
-    remote: RemoteSession,
-    speechActive: Boolean,
-    onSpeech: () -> Unit,
-    onSend: (String, Boolean) -> Unit,
-) {
-    val execution = remote.pending["execution"]?.takeIf { it["type"]?.string == "running" }
-    val scope = rememberCoroutineScope()
-    Surface(tonalElevation = 2.dp) {
-        Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            OutlinedTextField(
-                value = remote.draft,
-                onValueChange = { remote.edit(it) },
-                modifier = Modifier.fillMaxWidth(),
-                placeholder = { Text(stringResource(R.string.composer_placeholder)) },
-                maxLines = 6,
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Button(
-                    onClick = { scope.launch { remote.send(queue = false) } },
-                    enabled = remote.draft.isNotBlank(),
-                ) { Text(stringResource(R.string.composer_send)) }
-                OutlinedButton(
-                    onClick = { scope.launch { remote.send(queue = true) } },
-                    enabled = remote.draft.isNotBlank(),
-                ) { Text(stringResource(R.string.composer_queue)) }
-                OutlinedButton(onClick = onSpeech) { Text(if (speechActive) stringResource(R.string.composer_speech_active) else stringResource(R.string.composer_speech_idle)) }
-                Spacer(Modifier.weight(1f))
-                if (execution != null) {
-                    OutlinedButton(onClick = {
-                        scope.launch { remote.interrupt(execution["executionID"]?.string) }
-                    }) { Text(stringResource(R.string.composer_interrupt)) }
-                }
-            }
-        }
-    }
-    if (speechActive) SpeechCapture(remote, onSpeech)
-}
-
-@Composable
-private fun SpeechCapture(remote: RemoteSession, onDone: () -> Unit) {
-    val context = LocalContext.current
-    val recognizer = remember { SpeechRecognizer.createSpeechRecognizer(context) }
-    DisposableEffect(recognizer) {
-        onDispose { recognizer.destroy() }
-    }
-    LaunchedEffect(Unit) {
-        val text = captureSpeech(recognizer)
-        if (!text.isNullOrBlank()) remote.edit(remote.draft + text)
-        onDone()
-    }
-}
-
-private suspend fun captureSpeech(recognizer: SpeechRecognizer): String? = suspendCancellableCoroutine { continuation ->
-    val listener = object : RecognitionListener {
-        override fun onResults(results: android.os.Bundle?) {
-            val values = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-            if (continuation.isActive) continuation.resumeWith(Result.success(values?.firstOrNull()))
-        }
-
-        override fun onError(error: Int) {
-            if (continuation.isActive) continuation.resumeWith(Result.success(null))
-        }
-
-        override fun onReadyForSpeech(params: android.os.Bundle?) = Unit
-        override fun onBeginningOfSpeech() = Unit
-        override fun onRmsChanged(rmsdB: Float) = Unit
-        override fun onBufferReceived(buffer: ByteArray?) = Unit
-        override fun onEndOfSpeech() = Unit
-        override fun onPartialResults(partialResults: android.os.Bundle?) = Unit
-        override fun onEvent(eventType: Int, params: android.os.Bundle?) = Unit
-    }
-    recognizer.setRecognitionListener(listener)
-    recognizer.startListening(
-        Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
-        },
-    )
-    continuation.invokeOnCancellation { recognizer.stopListening() }
-}
-
-@Composable
-private fun MessageCard(message: Map<String, JsonValue>) {
-    val type = message["type"]?.string ?: "system"
-    when (type) {
-        "user" -> Card(modifier = Modifier.fillMaxWidth()) {
-            Text(textOf(message), fontSize = 14.sp, modifier = Modifier.padding(10.dp))
-        }
-        "assistant" -> AssistantCard(message)
-        "tool" -> Card(modifier = Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(10.dp)) {
-                Text(stringResource(R.string.tool_label, message["name"]?.string ?: ""), fontSize = 12.sp)
-                Text(renderValue(message["state"] ?: JsonValue.Obj(emptyMap())), fontSize = 10.sp, fontFamily = FontFamily.Monospace)
-            }
-        }
-        "shell" -> Card(modifier = Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(10.dp)) {
-                Text("$ " + (message["command"]?.string ?: ""), fontFamily = FontFamily.Monospace, fontSize = 12.sp)
-                Text(message["output"]?.string ?: "", fontFamily = FontFamily.Monospace, fontSize = 11.sp)
-            }
-        }
-        "compaction" -> Card(modifier = Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(10.dp)) {
-                Text(stringResource(R.string.compaction_summary), style = MaterialTheme.typography.labelMedium)
-                Text(message["summary"]?.string ?: "", fontSize = 12.sp)
-            }
-        }
-        "agent-switched", "model-switched" -> Card(modifier = Modifier.fillMaxWidth()) {
-            Text(
-                type.replace("-switched", "") + " → " +
-                    (message["agent"]?.string ?: message["model"]?.get("id")?.string ?: ""),
-                fontSize = 11.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(8.dp),
-            )
-        }
-        else -> Card(modifier = Modifier.fillMaxWidth()) {
-            Text(textOf(message), fontSize = 12.sp, modifier = Modifier.padding(8.dp))
-        }
-    }
-}
-
-@Composable
-private fun AssistantCard(message: Map<String, JsonValue>) {
-    val content = message["content"]?.array ?: emptyList()
-    Card(modifier = Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            message["model"]?.get("id")?.string?.let {
-                Text(it, fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            content.forEach { part ->
-                when (part["type"]?.string) {
-                    "text" -> Text(part["text"]?.string ?: "", fontSize = 14.sp)
-                    "reasoning" -> Text(
-                        part["text"]?.string ?: "",
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    "tool" -> {
-                        val state = part["state"]
-                        Text(
-                            stringResource(R.string.tool_label, part["name"]?.string ?: "") + " · " + (state?.get("status")?.string ?: "pending"),
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace,
-                        )
-                        state?.get("input")?.let { Text(renderValue(it), fontSize = 10.sp, fontFamily = FontFamily.Monospace) }
-                        state?.get("content")?.array?.forEach { item ->
-                            Text(item["text"]?.string ?: "", fontSize = 10.sp, fontFamily = FontFamily.Monospace)
-                        }
-                        state?.get("error")?.let {
-                            Text(renderValue(it), fontSize = 10.sp, color = MaterialTheme.colorScheme.error)
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun PendingCard(remote: RemoteSession) {
-    val scope = rememberCoroutineScope()
-    val permissions = remote.pending["permissions"]?.array ?: emptyList()
-    val questions = remote.pending["questions"]?.array ?: emptyList()
-    if (permissions.isEmpty() && questions.isEmpty()) return
-    Card(modifier = Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(stringResource(R.string.pending_wait), style = MaterialTheme.typography.titleSmall)
-            permissions.forEach { permission ->
-                val id = permission["id"]?.string ?: return@forEach
-                Text(permission["action"]?.string ?: renderValue(permission), fontSize = 12.sp)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedButton(onClick = {
-                        scope.launch {
-                            remote.reply(
-                                RemoteMethod.PermissionReply,
-                                OperationKind.PermissionReply,
-                                JsonValue.obj("requestID" to JsonValue.of(id), "reply" to JsonValue.of("once")),
-                            )
-                        }
-                    }) { Text(stringResource(R.string.permission_allow_once)) }
-                    OutlinedButton(onClick = {
-                        scope.launch {
-                            remote.reply(
-                                RemoteMethod.PermissionReply,
-                                OperationKind.PermissionReply,
-                                JsonValue.obj("requestID" to JsonValue.of(id), "reply" to JsonValue.of("reject")),
-                            )
-                        }
-                    }) { Text(stringResource(R.string.permission_reject)) }
-                }
-            }
-            questions.forEach { question ->
-                val id = question["id"]?.string ?: return@forEach
-                val text = question["questions"]?.array?.firstOrNull()?.get("text")?.string
-                    ?: question["text"]?.string ?: renderValue(question)
-                Text(text, fontSize = 12.sp)
-                var answer by remember(id) { mutableStateOf("") }
-                OutlinedTextField(value = answer, onValueChange = { answer = it }, singleLine = true)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedButton(
-                        onClick = {
-                            scope.launch {
-                                remote.reply(
-                                    RemoteMethod.QuestionReply,
-                                    OperationKind.QuestionReply,
-                                    JsonValue.obj(
-                                        "requestID" to JsonValue.of(id),
-                                        "answers" to JsonValue.Arr(
-                                            listOf(JsonValue.Arr(listOf(JsonValue.of(answer)))),
-                                        ),
-                                    ),
-                                )
-                            }
-                        },
-                        enabled = answer.isNotBlank(),
-                    ) { Text(stringResource(R.string.question_answer)) }
-                    OutlinedButton(onClick = {
-                        scope.launch {
-                            remote.reply(
-                                RemoteMethod.QuestionReply,
-                                OperationKind.QuestionReply,
-                                JsonValue.obj("requestID" to JsonValue.of(id), "reject" to JsonValue.of(true)),
-                            )
-                        }
-                    }) { Text(stringResource(R.string.question_skip)) }
-                }
-            }
-        }
-    }
-}
-
-private fun textOf(message: Map<String, JsonValue>): String =
-    message["text"]?.string
-        ?: message["prompt"]?.get("text")?.string
-        ?: message["summary"]?.string
-        ?: renderValue(JsonValue.Obj(message))
-
-fun renderValue(value: JsonValue): String = when (value) {
-    JsonValue.Null -> "null"
-    is JsonValue.Bool -> value.value.toString()
-    is JsonValue.Number -> value.token
-    is JsonValue.Str -> value.value
-    is JsonValue.Arr -> value.values.joinToString(", ", "[", "]") { renderValue(it) }
-    is JsonValue.Obj -> value.entries.entries.joinToString(", ", "{", "}") { (key, item) -> "$key: ${renderValue(item)}" }
-}
-
-private fun renderDiff(context: Context, value: JsonValue): String {
-    val files = value["data"]?.array ?: value.array ?: return renderValue(value)
-    return files.joinToString("\n") { file ->
-        buildString {
-            append(file["file"]?.string ?: file["path"]?.string ?: context.getString(R.string.session_changes))
-            append("  +").append(file["additions"]?.long ?: 0)
-            append(" -").append(file["deletions"]?.long ?: 0)
-            file["diff"]?.string?.let { append('\n'); append(it) }
-        }
-    }
-}
-
-private fun Context.unused() = Unit
-
-/**
- * The admitted-but-not-yet-promoted prompts of this session, absorbed from the
- * dsh-go client: a visible queue instead of a toast that vanishes. A row
- * leaves when the transcript carries the prompt as a user message.
- */
-@Composable
-private fun QueuedList(prompts: List<QueuedPrompt>) {
-    if (prompts.isEmpty()) return
-    var expanded by rememberSaveable { mutableStateOf(false) }
-    Surface(tonalElevation = 2.dp) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp)) {
-            TextButton(onClick = { expanded = !expanded }) {
-                Text(
-                    if (expanded) stringResource(R.string.queued_expanded, prompts.size) else stringResource(R.string.queued_collapsed, prompts.size),
-                    fontSize = 12.sp,
-                )
-            }
-            if (expanded) {
-                prompts.forEach { prompt ->
-                    Column(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
-                        Text(prompt.text, fontSize = 12.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
-                        Text(
-                            java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(java.util.Date(prompt.at)),
-                            fontSize = 10.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-/** Plain Markdown so the export reads well in any editor or chat. */
-private fun transcriptMarkdown(context: Context, messages: List<Map<String, JsonValue>>): String =
-    messages.mapNotNull { message ->
-        when (message["type"]?.string) {
-            "user" -> "**${context.getString(R.string.export_user_label)}**\n\n" + textOf(message)
-            "assistant" -> {
-                val text = (message["content"]?.array ?: emptyList())
-                    .filter { it["type"]?.string == "text" }
-                    .joinToString("\n\n") { it["text"]?.string ?: "" }
-                text.ifBlank { null }?.let { "**miao**\n\n$it" }
-            }
-            "tool" -> "_" + context.getString(R.string.export_tool_label).let { "[${it}] " } + (message["name"]?.string ?: "tool") + "_"
-            "shell" -> "```\n$ " + (message["command"]?.string ?: "") + "\n" + (message["output"]?.string ?: "") + "\n```"
-            else -> null
-        }
-    }.joinToString("\n\n---\n\n")

@@ -200,4 +200,5 @@
     <string name="local_error_mcp_not_connected">MCP 未连接</string>
     <string name="local_error_unavailable">本机助手暂时不可用</string>
     <string name="local_error_save_failed">保存失败</string>
+    <string name="diff_empty">暂无文件变更</string>
 </resources>

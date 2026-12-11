@@ -3,58 +3,81 @@ package dev.miao.app
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import dev.miao.core.BinaryEncoding
+import dev.miao.core.CommandInspectionResult
 import dev.miao.core.CanonicalJson
-import dev.miao.core.ClientStateException
 import dev.miao.core.Draft
-import dev.miao.core.JsonParseException
 import dev.miao.core.JsonValue
+import dev.miao.core.LanUpload
 import dev.miao.core.LiveSessionProjection
 import dev.miao.core.OperationKind
 import dev.miao.core.OperationTarget
 import dev.miao.core.RemoteMethod
+import dev.miao.core.RemoteRPCException
 import dev.miao.core.SessionAddress
 import dev.miao.core.SessionCheckpoint
+import dev.miao.core.SessionSelection
 import dev.miao.core.SessionTimeline
+import java.util.UUID
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 
-class RemoteSession(val summary: SessionSummary, private val client: HostClient) {
-    private var address: SessionAddress = client.currentAddress(summary.id)
+data class CommandInspectionState(
+    val id: UUID = UUID.randomUUID(),
+    val command: String,
+    val title: String,
+    val loading: Boolean,
+    val result: CommandInspectionResult? = null,
+    val errorMessage: String? = null,
+)
+
+class RemoteSession(
+    val summary: SessionSummary,
+    private val client: HostClient,
+) {
+    private var runtimeID = client.runtime
+    val address: SessionAddress get() = SessionAddress(client.record.host.target.hostID, runtimeID, summary.id)
+
     var timeline by mutableStateOf(SessionTimeline())
-        private set
-    private var live by mutableStateOf<LiveSessionProjection?>(null)
-    val visibleMessages: List<Map<String, JsonValue>>
-        get() = live?.displaying(timeline.messages) ?: timeline.messages
+    var live by mutableStateOf<LiveSessionProjection?>(null)
     var pending by mutableStateOf<JsonValue>(JsonValue.Obj(emptyMap()))
-    var draft by mutableStateOf("")
-        private set
-    var error by mutableStateOf<String?>(null)
-    var loading by mutableStateOf(true)
     var diff by mutableStateOf<JsonValue?>(null)
-
-    /**
-     * Accepted-but-still-queued prompts, oldest first. An entry lives until the
-     * engine promotes it; the transcript carrying the prompt as a user message
-     * is the promotion signal, so a queued row cannot outlive the message it
-     * became.
-     */
+    var draft by mutableStateOf("")
+    var loading by mutableStateOf(false)
+    var error by mutableStateOf<String?>(null)
     var queuedPrompts by mutableStateOf<List<QueuedPrompt>>(emptyList())
-        private set
+    var outbox by mutableStateOf<List<OutboxPrompt>>(emptyList())
+    var selection by mutableStateOf<SessionSelection?>(null)
+    var inspection by mutableStateOf<CommandInspectionState?>(null)
+
+    private val revealedIDs = mutableSetOf<String>()
     private var viewers = 0
-    private var poll: Job? = null
-    private var draftTail: Job? = null
     private var epoch = 0
     private var draftRevision = 0
+    private var poll: Job? = null
+    private var draftTail: Job? = null
 
-    fun updateRuntime(runtimeID: String) {
-        if (address.runtimeID == runtimeID) return
-        pause()
-        address = SessionAddress(address.hostID, runtimeID, address.sessionID)
-        timeline = SessionTimeline()
-        pending = JsonValue.Obj(emptyMap())
-        loading = true
-        edit(draft)
+    val visibleMessages: List<Map<String, JsonValue>>
+        get() = live?.let { projection ->
+            if (projection.isEmpty) timeline.messages else projection.messages(timeline.messages)
+        } ?: timeline.messages
+
+    fun isRevealComplete(messageID: String): Boolean = revealedIDs.contains(messageID)
+    fun markRevealComplete(messageID: String) { revealedIDs.add(messageID) }
+
+    fun updateRuntime(value: String) {
+        if (runtimeID == value) return
+        runtimeID = value
+        if (viewers > 0 && client.ready) resume()
     }
 
     fun appear() {
@@ -63,52 +86,47 @@ class RemoteSession(val summary: SessionSummary, private val client: HostClient)
     }
 
     fun disappear() {
-        viewers = maxOf(0, viewers - 1)
+        viewers = (viewers - 1).coerceAtLeast(0)
         if (viewers == 0) pause()
     }
 
     fun pause() {
         epoch += 1
         poll?.cancel()
+        poll = null
         live = null
     }
 
     suspend fun drain() {
-        val old = poll
         pause()
-        old?.join()
         draftTail?.join()
     }
 
     fun resume() {
-        if (viewers <= 0 || poll != null || !client.ready) return
-        epoch += 1
+        if (viewers == 0 || !client.ready || poll != null) return
         val generation = epoch
-        val revision = draftRevision
         val captured = address
+        val revision = draftRevision
+
+        // Auto-retry queued/pending outbox prompts waiting for reconnect
+        val reconnectItems = outbox.filter { it.retryOnReconnect }
+        for (item in reconnectItems) {
+            client.scope.launch { submitOutbox(item, retrying = true) }
+        }
+
+        client.scope.launch { refreshSelection() }
+
         poll = client.scope.launch {
             try {
-                val checkpoint = client.store.snapshot()
+                val snapshot = client.store.snapshot()
                 if (generation != epoch) return@launch
-                checkpoint.sessions.firstOrNull { it.address == captured }?.let { saved ->
-                    val value = SessionTimeline.fromJson(
-                        try {
-                            CanonicalJson.parse(saved.state)
-                        } catch (_: JsonParseException) {
-                            throw ClientStateException(ClientStateException.Reason.INVALID_STORAGE)
-                        },
-                    )
-                    if (value.cursor != saved.cursor) throw ClientStateException(ClientStateException.Reason.INVALID_STORAGE)
-                    timeline = value
-                    reconcileQueued()
+                snapshot.sessions.firstOrNull { it.address == captured }?.let { saved ->
+                    if (timeline.cursor == 0L) timeline = SessionTimeline.fromJson(CanonicalJson.parse(saved.state))
                 }
                 if (draftRevision == revision) {
-                    val saved = checkpoint.drafts.firstOrNull { it.address == captured }
-                        ?: checkpoint.drafts.lastOrNull {
-                            it.address.hostID == captured.hostID && it.address.sessionID == captured.sessionID
-                        }
-                    if (saved != null) draft = saved.text
+                    draft = snapshot.drafts.firstOrNull { it.address == captured }?.text ?: ""
                 }
+                loading = true
                 while (generation == epoch && client.ready) {
                     val page = client.request(
                         RemoteMethod.SessionEvents,
@@ -116,8 +134,9 @@ class RemoteSession(val summary: SessionSummary, private val client: HostClient)
                         payload = JsonValue.obj(
                             "after" to JsonValue.of(timeline.cursor),
                             "limit" to JsonValue.of(100),
-                            "waitMs" to JsonValue.of(1000),
+                            "waitMs" to JsonValue.of(if (loading) 0 else 25_000),
                         ),
+                        timeoutMs = 35_000L,
                     )
                     if (generation != epoch) return@launch
                     val projection = LiveSessionProjection(page["live"])
@@ -125,10 +144,12 @@ class RemoteSession(val summary: SessionSummary, private val client: HostClient)
                     if (next.cursor != timeline.cursor) {
                         client.store.save(
                             SessionCheckpoint(captured, CanonicalJson.encodeBytes(next.toJson()), next.cursor, System.currentTimeMillis()),
+                            allowReset = summary.isTerminal,
                         )
                         if (generation != epoch) return@launch
                         timeline = next
                         reconcileQueued()
+                        reconcileAcceptedOutbox()
                     }
                     live = projection
                     loading = page["hasMore"]?.bool == true
@@ -139,16 +160,46 @@ class RemoteSession(val summary: SessionSummary, private val client: HostClient)
                     }
                 }
             } catch (_: CancellationException) {
-            } catch (error: Throwable) {
+            } catch (failure: Throwable) {
                 if (generation == epoch) {
                     live = null
-                    this@RemoteSession.error = userMessage(error)
+                    this@RemoteSession.error = userMessage(failure)
                 }
             } finally {
                 poll = null
                 if (generation != epoch && viewers > 0 && client.ready) resume()
             }
         }
+    }
+
+    suspend fun refreshSelection() {
+        if (!client.ready) return
+        try {
+            selection = client.loadSelection(summary.id, summary.isTerminal)
+        } catch (_: Throwable) {
+            // Optional on legacy hosts
+        }
+    }
+
+    fun runInspection(command: String, title: String = if (command.trim() == "/usage") "智能体使用限额" else command) {
+        val state = CommandInspectionState(command = command, title = title, loading = true)
+        inspection = state
+        client.scope.launch {
+            try {
+                val result = client.runInspectionCommand(summary.id, command)
+                if (inspection?.id == state.id) {
+                    inspection = state.copy(loading = false, result = result, title = result.title)
+                }
+            } catch (failure: Throwable) {
+                if (inspection?.id == state.id) {
+                    inspection = state.copy(loading = false, errorMessage = userMessage(failure))
+                }
+            }
+        }
+    }
+
+    fun dismissInspection() {
+        inspection = null
     }
 
     fun edit(text: String) {
@@ -160,40 +211,240 @@ class RemoteSession(val summary: SessionSummary, private val client: HostClient)
             previous?.join()
             try {
                 client.store.save(captured)
-            } catch (error: Throwable) {
-                this@RemoteSession.error = userMessage(error)
+            } catch (failure: Throwable) {
+                this@RemoteSession.error = userMessage(failure)
             }
         }
     }
 
-    suspend fun send(queue: Boolean) {
-        if (draft.trim().isEmpty()) return
+    suspend fun send(queue: Boolean, immediate: Boolean = false, attachments: List<ComposerAttachment> = emptyList()) {
         val text = draft
-        val accepted = command(
-            RemoteMethod.SessionPrompt,
-            OperationKind.Prompt,
-            JsonValue.obj("text" to JsonValue.of(text), "delivery" to JsonValue.of(if (queue) "queue" else "steer")),
+        if (text.trim().isEmpty() && attachments.isEmpty()) return
+        val item = OutboxPrompt(
+            id = UUID.randomUUID(),
+            text = text,
+            queued = queue,
+            immediate = immediate,
+            attachments = attachments,
+            status = OutboxStatus.SENDING,
         )
-        if (accepted && draft == text) {
-            if (queue) {
-                queuedPrompts = queuedPrompts + QueuedPrompt(
-                    id = java.util.UUID.randomUUID().toString(),
-                    text = text,
-                    at = System.currentTimeMillis(),
-                )
-                reconcileQueued()
+        outbox = outbox + item
+        if (draft == text) edit("")
+        submitOutbox(item, retrying = false)
+    }
+
+    suspend fun retry(item: OutboxPrompt) {
+        updateOutbox(item.id) { it.copy(status = OutboxStatus.SENDING, retryable = false, detail = null) }
+        submitOutbox(outbox.firstOrNull { it.id == item.id } ?: item, retrying = true)
+    }
+
+    fun dismissOutbox(id: UUID) {
+        outbox = outbox.filterNot { it.id == id }
+    }
+
+    private fun updateOutbox(id: UUID, transform: (OutboxPrompt) -> OutboxPrompt) {
+        outbox = outbox.map { if (it.id == id) transform(it) else it }
+    }
+
+    private suspend fun probeReachableLanUrl(rawUrls: List<String>): String? = withContext(Dispatchers.IO) {
+        val candidates = LanUpload.selectCandidates(rawUrls)
+        for (candidate in candidates) {
+            val ok = runCatching {
+                val req = Request.Builder().url(candidate.healthUrl).get().build()
+                lanProbeClient.newCall(req).execute().use { it.isSuccessful }
+            }.getOrDefault(false)
+            if (ok) return@withContext candidate.uploadUrl
+        }
+        null
+    }
+
+    private suspend fun directUploadLan(attachment: ComposerAttachment, url: String, token: String): String =
+        withContext(Dispatchers.IO) {
+            val body = attachment.bytes.toRequestBody("application/octet-stream".toMediaType())
+            val req = Request.Builder()
+                .url(url)
+                .put(body)
+                .header("Authorization", "Bearer $token")
+                .build()
+            lanUploadClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) throw RemoteRPCException.Disconnected()
+                val text = resp.body?.string().orEmpty()
+                val parsed = CanonicalJson.parse(text.toByteArray())
+                parsed["path"]?.string?.takeIf { it.isNotEmpty() } ?: throw RemoteRPCException.Malformed()
             }
-            edit("")
+        }
+
+    private suspend fun uploadAttachment(attachment: ComposerAttachment, outboxID: UUID): String {
+        val uploadID = "up_" + UUID.randomUUID().toString().replace("-", "").lowercase()
+        val total = attachment.sizeBytes
+        updateOutbox(outboxID) { it.copy(detail = "准备上传 ${attachment.name}…", uploadPercent = 0) }
+
+        val initResponse = runCatching {
+            client.request(
+                RemoteMethod.SessionUpload,
+                sessionID = summary.id,
+                payload = JsonValue.obj(
+                    "uploadID" to JsonValue.of(uploadID),
+                    "phase" to JsonValue.of("init"),
+                    "name" to JsonValue.of(attachment.name),
+                    "mime" to JsonValue.of(attachment.mimeType),
+                    "size" to JsonValue.of(total),
+                ),
+                timeoutMs = 25_000L,
+            )
+        }.getOrNull()
+
+        val rawLanUrls = initResponse?.get("lanUrls")?.array?.mapNotNull { it.string } ?: emptyList()
+        val token = initResponse?.get("token")?.string
+        if (rawLanUrls.isNotEmpty() && !token.isNullOrEmpty() && total <= LanUpload.FOREGROUND_DIRECT_UPLOAD_MAX_BYTES) {
+            val lanUrl = probeReachableLanUrl(rawLanUrls)
+            if (lanUrl != null) {
+                val direct = runCatching {
+                    updateOutbox(outboxID) { it.copy(detail = "局域网直传 ${attachment.name}…", uploadPercent = 30) }
+                    directUploadLan(attachment, lanUrl, token)
+                }.getOrNull()
+                if (direct != null) {
+                    updateOutbox(outboxID) { it.copy(detail = "已上传 ${attachment.name}", uploadPercent = 100) }
+                    return direct
+                }
+            }
+        }
+
+        val chunkSize = LanUpload.clampRelayChunkSize(initResponse?.get("chunkBytes")?.long?.toInt())
+        var offset = 0
+        while (offset < attachment.bytes.size || (offset == 0 && attachment.bytes.isEmpty())) {
+            val end = (offset + chunkSize).coerceAtMost(attachment.bytes.size)
+            val slice = attachment.bytes.copyOfRange(offset, end)
+            val done = end >= attachment.bytes.size
+            val resp = client.request(
+                RemoteMethod.SessionUpload,
+                sessionID = summary.id,
+                payload = JsonValue.obj(
+                    "uploadID" to JsonValue.of(uploadID),
+                    "name" to JsonValue.of(attachment.name),
+                    "mime" to JsonValue.of(attachment.mimeType),
+                    "offset" to JsonValue.of(offset.toLong()),
+                    "total" to JsonValue.of(total),
+                    "done" to JsonValue.of(done),
+                    "data" to JsonValue.of(BinaryEncoding.encode(slice)),
+                ),
+                timeoutMs = 25_000L,
+            )
+            offset = end
+            val pct = if (total > 0) ((offset.toDouble() / total.toDouble()) * 100).toInt().coerceIn(0, 100) else 100
+            updateOutbox(outboxID) { it.copy(detail = "上传中 ${attachment.name} ($pct%)", uploadPercent = pct) }
+            if (done) {
+                return resp["path"]?.string?.takeIf { it.isNotEmpty() } ?: throw RemoteRPCException.Malformed()
+            }
+        }
+        throw RemoteRPCException.Malformed()
+    }
+
+    private suspend fun submitOutbox(item: OutboxPrompt, retrying: Boolean) {
+        if (!client.ready) {
+            updateOutbox(item.id) {
+                it.copy(status = OutboxStatus.SENDING, retryable = true, retryOnReconnect = true, detail = "等待连接后自动发送…")
+            }
+            return
+        }
+        val inlineLimit = client.capabilities.maxAttachmentBytes ?: (256 * 1024)
+        var promptText = item.text
+        val inlineAttachments = mutableListOf<JsonValue>()
+        val uploaded = item.uploadedPaths.toMutableList()
+        var uploadCompleted = false
+
+        try {
+            if (item.attachments.isNotEmpty() && uploaded.isEmpty()) {
+                for (att in item.attachments) {
+                    if (!att.isVideo && att.sizeBytes <= inlineLimit) {
+                        inlineAttachments += JsonValue.obj(
+                            "name" to JsonValue.of(att.name),
+                            "mime" to JsonValue.of(att.mimeType),
+                            "data" to JsonValue.of(BinaryEncoding.encode(att.bytes)),
+                        )
+                    } else {
+                        val savedPath = uploadAttachment(att, item.id)
+                        uploaded += savedPath
+                        updateOutbox(item.id) { it.copy(uploadedPaths = uploaded.toList()) }
+                    }
+                }
+            }
+            if (uploaded.isNotEmpty()) {
+                val pathsBlock = uploaded.joinToString("\n") { "[attachment: $it]" }
+                promptText = if (promptText.isBlank()) pathsBlock else "$promptText\n$pathsBlock"
+            }
+            if (!client.ready) {
+                updateOutbox(item.id) {
+                    it.copy(status = OutboxStatus.SENDING, retryable = true, retryOnReconnect = true, detail = "文件已上传，等待重连发送…")
+                }
+                return
+            }
+            uploadCompleted = true
+            val delivery = when {
+                item.immediate -> "immediate"
+                item.queued -> "queue"
+                else -> "steer"
+            }
+            val fields = linkedMapOf<String, JsonValue>(
+                "text" to JsonValue.of(promptText),
+                "delivery" to JsonValue.of(delivery),
+            )
+            if (inlineAttachments.isNotEmpty()) {
+                fields["attachments"] = JsonValue.Arr(inlineAttachments)
+            }
+            client.mutate(
+                RemoteMethod.SessionPrompt,
+                OperationKind.Prompt,
+                OperationTarget.of(address),
+                JsonValue.Obj(fields),
+                operationID = item.id,
+            )
+            if (item.queued) {
+                queuedPrompts = queuedPrompts + QueuedPrompt(id = item.id.toString(), text = item.text, at = System.currentTimeMillis())
+                outbox = outbox.filterNot { it.id == item.id }
+                reconcileQueued()
+            } else {
+                updateOutbox(item.id) { it.copy(status = OutboxStatus.ACCEPTED, retryOnReconnect = false, detail = null, uploadPercent = null) }
+                reconcileAcceptedOutbox()
+            }
+            error = null
+        } catch (failure: Throwable) {
+            val waiting = !uploadCompleted && !client.ready
+            if (waiting) {
+                updateOutbox(item.id) {
+                    it.copy(status = OutboxStatus.SENDING, retryable = true, retryOnReconnect = true, detail = "等待重连后继续发送…")
+                }
+                return
+            }
+            val uncertain = failure is RemoteRPCException.Rejected && failure.code == "uncertain"
+            updateOutbox(item.id) {
+                it.copy(
+                    status = if (uncertain) OutboxStatus.UNCERTAIN else OutboxStatus.FAILED,
+                    retryable = !uncertain,
+                    retryOnReconnect = false,
+                    detail = userMessage(failure),
+                )
+            }
+            error = userMessage(failure)
         }
     }
 
-    /** A queued row leaves the list once the transcript carries it as a user message. */
     private fun reconcileQueued() {
         if (queuedPrompts.isEmpty()) return
         val promoted = timeline.messages.mapNotNull { message ->
             if (message["type"]?.string == "user") message["text"]?.string else null
         }.toSet()
         queuedPrompts = queuedPrompts.filterNot { promoted.contains(it.text) }
+    }
+
+    private fun reconcileAcceptedOutbox() {
+        if (outbox.isEmpty()) return
+        val promoted = timeline.messages.mapNotNull { message ->
+            if (message["type"]?.string == "user") message["text"]?.string else null
+        }.toSet()
+        outbox = outbox.filterNot { item ->
+            item.status == OutboxStatus.ACCEPTED && (promoted.contains(item.text) || item.uploadedPaths.any { p -> promoted.any { it.contains(p) } })
+        }
     }
 
     suspend fun command(method: RemoteMethod, kind: OperationKind, payload: JsonValue): Boolean {
@@ -207,8 +458,20 @@ class RemoteSession(val summary: SessionSummary, private val client: HostClient)
         }
     }
 
-    /** One-time approval or question reply; the payload names the exact observed item. */
     suspend fun reply(method: RemoteMethod, kind: OperationKind, payload: JsonValue): Boolean = command(method, kind, payload)
+
+    suspend fun replyQuestion(requestID: String, answers: List<List<String>>, rejected: Boolean): Boolean {
+        val payload = if (rejected) {
+            JsonValue.obj("requestID" to JsonValue.of(requestID), "reply" to JsonValue.of("reject"))
+        } else {
+            JsonValue.obj(
+                "requestID" to JsonValue.of(requestID),
+                "reply" to JsonValue.of("answer"),
+                "answers" to JsonValue.Arr(answers.map { group -> JsonValue.Arr(group.map { JsonValue.of(it) }) }),
+            )
+        }
+        return command(RemoteMethod.QuestionReply, OperationKind.QuestionReply, payload)
+    }
 
     suspend fun interrupt(executionID: String?): Boolean =
         if (executionID == null) false
@@ -223,21 +486,60 @@ class RemoteSession(val summary: SessionSummary, private val client: HostClient)
     suspend fun archive(archived: Boolean): Boolean =
         command(RemoteMethod.SessionArchive, OperationKind.SessionArchive, JsonValue.obj("archived" to JsonValue.of(archived)))
 
+    suspend fun switchModel(providerID: String, modelID: String): Boolean {
+        val ok = command(
+            RemoteMethod.SessionSwitchModel,
+            OperationKind.SessionSwitchModel,
+            JsonValue.obj("model" to JsonValue.obj("providerID" to JsonValue.of(providerID), "modelID" to JsonValue.of(modelID))),
+        )
+        if (ok) refreshSelection()
+        return ok
+    }
+
+    suspend fun switchAgent(agent: String): Boolean {
+        val ok = command(
+            RemoteMethod.SessionSwitchAgent,
+            OperationKind.SessionSwitchAgent,
+            JsonValue.obj("agent" to JsonValue.of(agent)),
+        )
+        if (ok) refreshSelection()
+        return ok
+    }
+
     suspend fun loadDiff() {
         try {
             diff = client.request(RemoteMethod.SessionDiff, sessionID = summary.id)
-        } catch (error: Throwable) {
-            this.error = userMessage(error)
+        } catch (failure: Throwable) {
+            error = userMessage(failure)
         }
     }
 
-    fun clientAccess(): dev.miao.app.HostClient = client
+    fun clientAccess(): HostClient = client
+
+    fun pendingPermissions(): List<JsonValue> = pending["permissions"]?.array ?: emptyList()
+    fun pendingQuestions(): List<InteractiveQuestion> =
+        (pending["questions"]?.array ?: emptyList()).mapNotNull { InteractiveQuestion.parseRemote(it) }
 
     fun pendingApprovals(): List<JsonValue> =
         (pending["permissions"]?.array ?: emptyList()) + (pending["questions"]?.array ?: emptyList())
+
+    companion object {
+        private val lanProbeClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(2, TimeUnit.SECONDS)
+                .readTimeout(2, TimeUnit.SECONDS)
+                .build()
+        }
+        private val lanUploadClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(8, TimeUnit.SECONDS)
+                .writeTimeout(25, TimeUnit.SECONDS)
+                .readTimeout(25, TimeUnit.SECONDS)
+                .build()
+        }
+    }
 }
 
-/** One admitted, still-queued prompt; removed when the transcript promotes it. */
 data class QueuedPrompt(
     val id: String,
     val text: String,

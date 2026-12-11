@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import dev.miao.app.InteractiveQuestion
 import dev.miao.app.R
 import dev.miao.core.CanonicalJson
 import dev.miao.core.JsonParseException
@@ -47,8 +48,12 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         private set
     var error by mutableStateOf<String?>(null)
     var approval by mutableStateOf<LocalApproval?>(null)
+    var pendingQuestion by mutableStateOf<InteractiveQuestion?>(null)
+    var groups by mutableStateOf<List<LocalSessionGroup>>(emptyList())
+    private var questionWaiter: CompletableDeferred<String>? = null
+    private var sessionsLoadedCleanly = true
         private set
-    var autoAllowTools by mutableStateOf(false)
+    var autoAllowTools by mutableStateOf(true)
     var mcpURL by mutableStateOf<String?>(null)
         private set
     var mcpTools by mutableStateOf<List<McpClient.Tool>>(emptyList())
@@ -391,6 +396,8 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         tool("list_files", "List files under a workspace directory", listOf("path")),
         tool("read_file", "Read a UTF-8 text file from the workspace", listOf("path")),
         tool("write_file", "Write a UTF-8 text file in the workspace", listOf("path", "content")),
+        tool("web_search", "Search the web for up-to-date news, facts, and real-time information.", listOf("query")),
+        tool("ask_question", "Ask the user a structured single- or multi-select question.", listOf("question")),
         tool("fetch_url", "Fetch an HTTP(S) URL and return its text", listOf("url")),
     ) + mcpTools.map { definition ->
         JsonValue.obj(
@@ -419,7 +426,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
     private suspend fun allowed(call: ToolCall): Boolean {
         if (autoAllowTools) return true
         // Reading the workspace needs no gate; writing it and reaching the network do.
-        if (call.name == "list_files" || call.name == "read_file") return true
+        if (call.name == "list_files" || call.name == "read_file" || call.name == "ask_question") return true
         val deferred = CompletableDeferred<Boolean>()
         decision = deferred
         approval = LocalApproval(call.name, call.arguments)
@@ -445,6 +452,8 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                         "list_files" -> list(arguments["path"]?.string ?: ".")
                         "read_file" -> read(arguments["path"]?.string ?: "")
                         "write_file" -> write(arguments["path"]?.string ?: "", arguments["content"]?.string ?: "")
+                        "web_search" -> webSearch(arguments["query"]?.string ?: "")
+                        "ask_question" -> askUserQuestion(arguments)
                         "fetch_url" -> fetch(arguments["url"]?.string ?: "")
                         else -> context.getString(R.string.local_tool_unknown, call.name)
                     }
@@ -540,7 +549,16 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         }
     }
 
+    private fun loadGroups() {
+        val file = File(context.filesDir, "LocalAgent/groups.json")
+        if (!file.isFile) return
+        runCatching {
+            groups = (CanonicalJson.parse(file.readBytes()).array ?: emptyList()).mapNotNull { LocalSessionGroup.fromJson(it) }
+        }
+    }
+
     private fun load() {
+        loadGroups()
         val config = readJson(configFile)
         if (config != null) {
             providers = (config["providers"]?.array ?: emptyList()).map { LocalProvider.fromJson(it) }
@@ -605,4 +623,123 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                 .build()
         }
     }
+
+    fun createGroup(name: String): LocalSessionGroup? {
+        val clean = name.trim()
+        if (clean.isEmpty()) return null
+        val group = LocalSessionGroup(name = clean)
+        groups = groups + group
+        saveGroups()
+        return group
+    }
+
+    fun renameGroup(id: String, name: String) {
+        val clean = name.trim()
+        if (clean.isEmpty()) return
+        groups = groups.map { if (it.id == id) it.copy(name = clean) else it }
+        saveGroups()
+    }
+
+    fun deleteGroup(id: String) {
+        groups = groups.filterNot { it.id == id }
+        sessions = sessions.map { if (it.groupID == id) it.copy(groupID = null) else it }
+        saveGroups()
+        persist()
+    }
+
+    fun moveSession(sessionID: String, groupID: String?) {
+        sessions = sessions.map { if (it.id == sessionID) it.copy(groupID = groupID) else it }
+        persist()
+    }
+
+    private fun saveGroups() {
+        runCatching {
+            val file = File(context.filesDir, "LocalAgent/groups.json")
+            file.parentFile?.mkdirs()
+            val tmp = File(file.parentFile, ".groups.json.tmp")
+            tmp.writeBytes(CanonicalJson.encodeBytes(JsonValue.Arr(groups.map { it.toJson() })))
+            tmp.renameTo(file)
+        }
+    }
+
+    fun resolveQuestion(answers: List<List<String>>, rejected: Boolean) {
+        val waiter = questionWaiter ?: return
+        questionWaiter = null
+        pendingQuestion = null
+        if (rejected) {
+            waiter.complete("User dismissed the question.")
+        } else {
+            val formatted = answers.mapIndexed { idx, chosen ->
+                "Q${idx + 1}: ${chosen.joinToString(", ")}"
+            }.joinToString("
+")
+            waiter.complete(formatted.ifEmpty { "No selection" })
+        }
+    }
+
+    private suspend fun askUserQuestion(args: JsonValue): String {
+        val parsed = InteractiveQuestion.parseRemote(
+            JsonValue.obj(
+                "id" to JsonValue.of(UUID.randomUUID().toString()),
+                "questions" to (args["questions"] ?: JsonValue.Arr(
+                    listOf(
+                        JsonValue.obj(
+                            "header" to (args["header"] ?: JsonValue.of("")),
+                            "question" to (args["question"] ?: JsonValue.of("请选择")),
+                            "options" to (args["options"] ?: JsonValue.Arr(emptyList())),
+                            "multiple" to (args["multiple"] ?: JsonValue.of(false)),
+                        ),
+                    ),
+                )),
+            ),
+        ) ?: return "Invalid question arguments"
+        val deferred = CompletableDeferred<String>()
+        questionWaiter = deferred
+        pendingQuestion = parsed
+        return deferred.await()
+    }
+
+    private suspend fun webSearch(rawQuery: String): String = withContext(Dispatchers.IO) {
+        val query = rawQuery.trim()
+        if (query.isEmpty()) return@withContext "Empty search query"
+        val encoded = java.net.URLEncoder.encode(query, "UTF-8")
+        val url = "https://cn.bing.com/search?q=$encoded&setlang=zh-hans"
+        val request = Request.Builder()
+            .url(url)
+            .header("User-Agent", "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36")
+            .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+            .build()
+        val html = client.newCall(request).execute().use { resp ->
+            if (!resp.isSuccessful) throw LocalAgentException("Search HTTP ${resp.code}")
+            resp.body?.string().orEmpty()
+        }
+        val items = Regex("<li class=\"b_algo\"[\\s\\S]*?</li>")
+            .findAll(html)
+            .take(6)
+            .mapNotNull { match ->
+                val block = match.value
+                val link = Regex("<a[^>]+href=\"(https?://[^\"]+)\"[^>]*>([\\s\\S]*?)</a>").find(block) ?: return@mapNotNull null
+                val href = link.groupValues[1]
+                val title = stripHtml(link.groupValues[2])
+                val snippet = Regex("<p[^>]*>([\\s\\S]*?)</p>").find(block)?.groupValues?.get(1)?.let(::stripHtml).orEmpty()
+                if (title.isEmpty()) null else "- $title
+  $href
+  $snippet"
+            }
+            .toList()
+        if (items.isEmpty()) "No search results found for: $query" else items.joinToString("
+
+")
+    }
+
+    private fun stripHtml(raw: String): String = raw
+        .replace(Regex("<[^>]+>"), " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", """)
+        .replace("&#39;", "'")
+        .replace("&nbsp;", " ")
+        .replace(Regex("\s+"), " ")
+        .trim()
 }
