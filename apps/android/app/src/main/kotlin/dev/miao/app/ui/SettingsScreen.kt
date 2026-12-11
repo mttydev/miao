@@ -119,8 +119,8 @@ fun SettingsScreen(
                     SettingsNavRow(
                         icon = Icons.Rounded.Person,
                         badgeColor = MiaoBlue,
-                        title = "中继账号",
-                        trailingText = if (model.accountSignedIn) "已登录" else "未登录",
+                        title = "GitHub 远程控制账号",
+                        trailingText = if (model.accountSignedIn) "已登录 · mhub" else "未登录",
                         onClick = onOpenAccount,
                     )
                     SettingsDivider()

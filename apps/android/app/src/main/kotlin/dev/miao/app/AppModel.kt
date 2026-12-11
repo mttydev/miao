@@ -76,6 +76,7 @@ class AppModel(private val context: Context) {
     private var accountLoaded = false
     private var accountIdentityID: String? = null
     private var accountEpoch = 0
+    private var pendingOAuthOrigin: String? = null
     private var pairTask: Job? = null
     private var loadTask: Job? = null
     private var directoryRefreshing = false
@@ -110,7 +111,7 @@ class AppModel(private val context: Context) {
             restoreAccount()
         }
         reload()
-        if (accountSignedIn) refreshDirectory()
+        if (accountSignedIn) connectAccountDevices()
     }
 
     private suspend fun reload() {
@@ -211,14 +212,17 @@ class AppModel(private val context: Context) {
     }
 
     private suspend fun restoreAccount() {
-        val saved = preferences.getString("hub-origin", null) ?: return
+        val saved = preferences.getString("hub-origin", null)
+            ?: preferences.getString("hub_origin", null)?.also { legacy ->
+                preferences.edit().putString("hub-origin", legacy).remove("hub_origin").apply()
+            }
+            ?: return
         accountURL = saved
         runCatching {
             val restored = HubAccount(saved, KeystoreCredentialStorage(context, saved))
             account = restored
             accountSignedIn = restored.restore()
-            if (accountSignedIn) refreshDirectory()
-        }.onFailure { accountError = "中继登录未恢复，请重新登录" }
+        }.onFailure { accountError = "中继登录未恢复，请重新使用 GitHub 登录" }
     }
 
     fun signIn(origin: String, email: String, password: String) {
@@ -334,19 +338,33 @@ class AppModel(private val context: Context) {
         val generation = accountEpoch
         scope.launch {
             try {
-                val directoryHosts = current.hosts()
-                if (generation != accountEpoch || !accountSignedIn) return@launch
-                val accountID = current.authenticatedAccountID()
-                registry?.restoreAccountHosts(current.origin, accountID)
-                admitSignedInHosts(directoryHosts, current, generation)
-                if (generation != accountEpoch || !accountSignedIn) return@launch
-                refreshDirectory()
+                syncAccountHosts(current, generation)
             } catch (failure: Throwable) {
-                if (generation == accountEpoch) accountError = accountMessage(failure)
+                if (generation == accountEpoch) {
+                    accountError = accountMessage(failure)
+                    if (failure is HubAccountException && failure.kind == HubAccountException.Kind.AUTHENTICATION_REQUIRED) {
+                        accountIdentityID = null
+                        accountSignedIn = false
+                        discoveredHosts = emptyList()
+                        clientsSnapshot().forEach { it.close() }
+                        clients.clear()
+                    }
+                }
             } finally {
-                accountBusy = false
+                if (generation == accountEpoch) accountBusy = false
             }
         }
+    }
+
+    private suspend fun syncAccountHosts(current: HubAccount, generation: Int) {
+        val directoryHosts = current.hosts()
+        if (generation != accountEpoch || !accountSignedIn) return
+        val accountID = current.authenticatedAccountID()
+        registry?.restoreAccountHosts(current.origin, accountID)
+        runCatching { registry?.rename(directoryHosts, current.origin) }
+        admitSignedInHosts(directoryHosts, current, generation)
+        if (generation != accountEpoch || !accountSignedIn) return
+        discoveredHosts = directoryHosts
     }
 
     private suspend fun admitSignedInHosts(
@@ -577,16 +595,16 @@ class AppModel(private val context: Context) {
 
     private fun accountMessage(error: Throwable): String = when (error) {
         is HubAccountException -> when (error.kind) {
-            HubAccountException.Kind.INVALID_ENDPOINT -> "请输入电脑配置的 HTTPS 中继地址"
-            HubAccountException.Kind.AUTHENTICATION_REQUIRED -> "登录已失效，请重新登录中继"
-            HubAccountException.Kind.INVALID_CREDENTIALS -> "登录未成功，请核对邮箱、密码和中继地址"
+            HubAccountException.Kind.INVALID_ENDPOINT -> "中继地址无效，默认使用 mhub ($defaultAccountURL)"
+            HubAccountException.Kind.AUTHENTICATION_REQUIRED -> "登录已失效，请重新使用 GitHub 登录"
+            HubAccountException.Kind.INVALID_CREDENTIALS -> "登录未成功，请重试 GitHub 登录或核对账号信息"
             HubAccountException.Kind.REJECTED -> if (error.status == 404) {
                 "这个中继不支持此功能，请更新 App 或核对中继地址"
             } else {
-                "登录未成功，请核对邮箱、密码和中继地址"
+                "登录未成功，请重试 GitHub 登录"
             }
             HubAccountException.Kind.STORAGE -> "设备凭证暂时不可用，请解锁后重试"
-            else -> "暂时无法连接中继，请检查网络后重试"
+            else -> "暂时无法连接 mhub，请检查网络后重试"
         }
         is dev.miao.core.AuthorizationBlockedException ->
             "账号远控接入被拒绝，请确认电脑与中继支持账号接入，且两端登录的是同一账号"
@@ -614,20 +632,21 @@ class AppModel(private val context: Context) {
         preferences.edit().putStringSet("collapsed_local_groups", next).apply()
     }
 
-    fun startOAuthSignIn(origin: String, provider: String = "github", onUrlReady: (String) -> Unit) {
+    fun startOAuthSignIn(origin: String = "", provider: String = "github", onUrlReady: (String) -> Unit) {
+        if (accountBusy) return
         val target = origin.trim().ifEmpty { defaultAccountURL }
-        if (target.isEmpty()) {
-            accountError = "请输入中继服务器地址"
-            return
-        }
         accountURL = target
-        preferences.edit().putString("hub_origin", target).apply()
+        pendingOAuthOrigin = target
+        preferences.edit().putString("hub-origin", target).apply()
         accountBusy = true
         accountError = null
         scope.launch {
             try {
-                val hub = accountFor(target) ?: throw IllegalStateException("无效的中继地址")
+                val hub = HubAccount(target, KeystoreCredentialStorage(context, target))
                 val url = hub.oauthAuthorizeURL(provider, "miao://auth")
+                pendingOAuthOrigin = hub.origin
+                accountURL = hub.origin
+                preferences.edit().putString("hub-origin", hub.origin).apply()
                 accountBusy = false
                 onUrlReady(url)
             } catch (failure: Throwable) {
@@ -638,21 +657,59 @@ class AppModel(private val context: Context) {
     }
 
     fun completeOAuthSignIn(code: String) {
-        val target = accountURL.trim().ifEmpty { defaultAccountURL }
-        if (target.isEmpty()) return
+        val trimmedCode = code.trim()
+        if (trimmedCode.isEmpty()) return
+        accountEpoch += 1
+        val generation = accountEpoch
         accountBusy = true
         accountError = null
         scope.launch {
             try {
-                val hub = accountFor(target) ?: throw IllegalStateException("无效的中继地址")
-                hub.signInWithOAuth(code)
+                if (registry == null) initialize()
+                val target = (
+                    pendingOAuthOrigin
+                        ?: accountURL.trim().ifEmpty { preferences.getString("hub-origin", null) }
+                        ?: defaultAccountURL
+                    ).ifBlank { defaultAccountURL }
+                val next = HubAccount(target, KeystoreCredentialStorage(context, target))
+                accountIdentityID = null
+                accountSignedIn = false
+                discoveredHosts = emptyList()
+                clearEnrollment()
+                pairTask?.cancel()
+                clientsSnapshot().forEach { it.close() }
+                clients.clear()
+                runCatching { account?.close() }
+                next.signInWithOAuth(trimmedCode)
+                if (generation != accountEpoch) {
+                    runCatching { next.close() }
+                    return@launch
+                }
+                account = next
+                accountURL = next.origin
+                pendingOAuthOrigin = null
                 accountSignedIn = true
-                accountBusy = false
-                refreshDirectory()
+                preferences.edit().putString("hub-origin", next.origin).apply()
+                reload()
+                syncAccountHosts(next, generation)
             } catch (failure: Throwable) {
-                accountBusy = false
-                accountError = accountMessage(failure)
+                if (generation == accountEpoch) {
+                    accountError = accountMessage(failure)
+                    runCatching { reload() }
+                }
+            } finally {
+                if (generation == accountEpoch) accountBusy = false
             }
+        }
+    }
+
+    fun failOAuthSignIn(reason: String) {
+        accountBusy = false
+        accountError = when (reason.lowercase()) {
+            "access_denied" -> "已取消 GitHub 登录"
+            "registration_closed" -> "当前 mhub 暂未开放新账号注册"
+            "exchange_failed" -> "GitHub 授权验证失败，请重试"
+            else -> "GitHub 登录未完成：$reason"
         }
     }
 }
