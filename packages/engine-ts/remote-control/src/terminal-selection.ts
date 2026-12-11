@@ -45,13 +45,18 @@ export type AgyModelCatalogEntry = SelectionModelOption & {
 
 const EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max"] as const
 const EFFORT_SET = new Set<string>(EFFORT_ORDER)
-const AGY_MODE_SET = new Set<string>(["default", "auto", "accept-edits", "plan"])
+const AGY_MODE_SET = new Set<string>(["skip-permissions", "default", "auto", "accept-edits", "plan"])
 const ANSI_RE = /\x1b(?:\][^\x07]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])/g
 
 const AGY_MODEL_NAME_RE =
   /\b(?:Gemini\s+4\s+(?:Neon|Carbon|Hydrogen|Argon)|Gemini\s+3\.\d+\s+(?:Pro|Flash)|Orchestrator(?:\s*\([^)]+\))?|Claude\s+(?:Opus|Sonnet)\s+5\.5)\b/i
 
 const AGY_AGENTS: readonly SelectionAgentOption[] = [
+  {
+    id: "skip-permissions",
+    label: "skip-permissions · 跳过权限确认",
+    description: "自动放行所有文件修改与终端命令（--dangerously-skip-permissions）",
+  },
   { id: "auto", label: "auto · 自动模式", description: "自动批准工作区编辑与安全命令" },
   { id: "accept-edits", label: "accept-edits · 自动接受编辑", description: "自动批准文件修改，终端命令仍需确认" },
   { id: "plan", label: "plan · 规划模式", description: "先分析与制定方案，不直接改代码" },
@@ -59,7 +64,7 @@ const AGY_AGENTS: readonly SelectionAgentOption[] = [
 ]
 
 const AGY_MODE_DESCRIPTION =
-  "auto：自动批准工作区编辑与安全命令。\naccept-edits：自动批准文件修改，命令仍需确认。\nplan：仅分析与规划。\ndefault：编辑和命令均先确认。"
+  "skip-permissions：免确认模式（--dangerously-skip-permissions），自动放行全部文件修改与命令。\nauto：自动批准工作区编辑与安全命令。\naccept-edits：自动批准文件修改，命令仍需确认。\nplan：仅分析与规划。\ndefault：编辑和命令均先确认。"
 
 const CLAUDE_MODELS: readonly SelectionModelOption[] = [
   { id: "claude-opus-4-6", providerID: "Claude", name: "Claude Opus 4.6", variants: [] },
@@ -337,7 +342,7 @@ const SHELL_PROMPT_LINE_RE =
 const MIAO_TUI_FOOTER_RE =
   /ctrl\+x\s+[bmf]|隐藏侧栏|模式\s+auto-approve|!\s*auto-approve|给\s*miao\s*的消息|24H\s*·\s*工作区|工作区\s*·/i
 
-function isAtBareShellPrompt(plainScreen: string): boolean {
+export function isAtBareShellPrompt(plainScreen: string): boolean {
   const lines = plainScreen
     .replace(ANSI_RE, "")
     .split("\n")
@@ -406,7 +411,13 @@ export function detectTerminalRuntime(input: {
     }
   }
   const reported = input.activeAgent?.trim().toLowerCase()
-  if (reported === "agy" || reported === "codex" || reported === "claude" || reported === "gemini" || reported === "miao") {
+  if (
+    reported === "agy" ||
+    reported === "codex" ||
+    reported === "claude" ||
+    reported === "gemini" ||
+    reported === "miao"
+  ) {
     return runtimeForID(reported)
   }
   const tail = cleaned.slice(-4000)
@@ -515,8 +526,7 @@ export function buildTerminalSelection(input: {
   }
 
   if (runtime.id === "claude" || runtime.id === "codex" || runtime.id === "gemini") {
-    const baseList =
-      runtime.id === "claude" ? CLAUDE_MODELS : runtime.id === "codex" ? CODEX_MODELS : GEMINI_CLI_MODELS
+    const baseList = runtime.id === "claude" ? CLAUDE_MODELS : runtime.id === "codex" ? CODEX_MODELS : GEMINI_CLI_MODELS
     const models: SelectionModelOption[] = [...baseList]
     const detectedName = status.modelName || input.settingsModel
     let matched = matchModelEntry(models, detectedName)

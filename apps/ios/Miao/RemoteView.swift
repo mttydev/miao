@@ -4034,6 +4034,7 @@ private struct SessionSelectionView: View {
         switch item.id {
         case "build": return "执行 (build)"
         case "plan": return "规划 (plan)"
+        case "skip-permissions": return "跳过权限 (skip)"
         case "auto": return "自动 (auto)"
         case "accept-edits": return "自动编辑"
         case "default": return "默认"

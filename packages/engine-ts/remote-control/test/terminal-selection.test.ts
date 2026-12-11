@@ -75,7 +75,7 @@ describe("terminal-selection", () => {
     const selection = buildTerminalSelection({ runtime, status })
     expect(selection.runtime.id).toBe("agy")
     expect(selection.runtime.modeLabel).toBe("执行模式")
-    expect(selection.agents.map((a) => a.id)).toEqual(["auto", "accept-edits", "plan", "default"])
+    expect(selection.agents.map((a) => a.id)).toEqual(["skip-permissions", "auto", "accept-edits", "plan", "default"])
     expect(selection.current).toEqual({
       modelID: "gemini-4-neon",
       modelName: "Gemini 4 Neon",
@@ -103,10 +103,7 @@ describe("terminal-selection", () => {
   })
 
   test("returns terminal when at a bare shell prompt even in a miao directory or after exiting an AI CLI", () => {
-    const screen = [
-      "Antigravity session ended.",
-      "(base) dingzg@xx03:~/workspace/github/miao$ ",
-    ].join("\n")
+    const screen = ["Antigravity session ended.", "(base) dingzg@xx03:~/workspace/github/miao$ "].join("\n")
     expect(
       detectTerminalRuntime({
         title: "dingzg@xx03: ~/workspace/github/miao",
@@ -140,5 +137,18 @@ describe("terminal-selection", () => {
     expect(miaoRuntime).toEqual({ id: "miao", name: "miao" })
     const miaoSelection = buildTerminalSelection({ runtime: miaoRuntime, status: {} })
     expect(miaoSelection.runtime).toEqual({ id: "miao", name: "miao", kind: "terminal" })
+  })
+
+  test("reports skip-permissions mode cleanly when active on agy", () => {
+    const runtime = detectTerminalRuntime({
+      title: "dingzg@xx03: ~/workspace/github",
+      plainScreen: "? for shortcuts   Gemini 4 Neon · high",
+    })
+    const selection = buildTerminalSelection({
+      runtime,
+      status: { mode: "skip-permissions", modelName: "Gemini 4 Neon", variant: "high" },
+    })
+    expect(selection.current?.agent).toBe("skip-permissions")
+    expect(selection.agents[0]?.id).toBe("skip-permissions")
   })
 })
