@@ -61,6 +61,8 @@ const OPEN_UPLOAD_IDLE_MS = 60_000
 type Row = Record<string, unknown>
 
 const MTTY_INTERRUPT_COOLDOWN_MS = 3_000
+const MTTY_SUBMIT_GRACE_MS = 12_000
+const MTTY_SCREEN_SUBMIT_GRACE_MS = 6_000
 
 type MttyPaneState = {
   revision: number
@@ -72,6 +74,10 @@ type MttyPaneState = {
   pendingQuestionID?: string
   interruptedStep?: number
   interruptedAt?: number
+  lastAssistantStep?: number
+  submittedAt?: number
+  submittedAssistantStep?: number
+  submittedScreenText?: string
   updatedAt: number
 }
 
@@ -114,14 +120,24 @@ export function methods(engine: Engine, options: Options = {}) {
             await options.mtty.sendPrompt(paneID, promptText)
           }
           const prev = mttyState.get(paneID)
-          if (prev) {
-            mttyState.set(paneID, {
-              ...prev,
-              interruptedStep: undefined,
-              interruptedAt: undefined,
-              updatedAt: Date.now(),
-            })
-          }
+          const now = Date.now()
+          const hasSubmission = Boolean(promptText) || admission.delivery === "immediate"
+          mttyState.set(paneID, {
+            revision: (prev?.revision ?? 0) + 1,
+            text: prev?.text ?? "",
+            activity: hasSubmission ? (prev?.activity || "已收到，正在处理…") : (prev?.activity ?? ""),
+            activityStep: prev?.activityStep,
+            liveStep: prev?.liveStep,
+            endedLiveSteps: prev?.endedLiveSteps ?? [],
+            pendingQuestionID: prev?.pendingQuestionID,
+            interruptedStep: undefined,
+            interruptedAt: undefined,
+            lastAssistantStep: prev?.lastAssistantStep,
+            submittedAt: hasSubmission ? now : prev?.submittedAt,
+            submittedAssistantStep: hasSubmission ? (prev?.lastAssistantStep ?? -1) : prev?.submittedAssistantStep,
+            submittedScreenText: hasSubmission ? prev?.text : prev?.submittedScreenText,
+            updatedAt: now,
+          })
           return {
             status: "accepted",
             messageID: inputID,
@@ -845,14 +861,37 @@ export function methods(engine: Engine, options: Options = {}) {
               }
               let live: Record<string, unknown> | undefined
               const prev = mttyState.get(paneID)
+              const now = Date.now()
+              let lastAssistantStep = -1
+              let lastAnyStep = 0
+              for (const turn of snapshot.turns) {
+                if (turn.step > lastAnyStep) lastAnyStep = turn.step
+                if (turn.role === "assistant" && turn.step > lastAssistantStep) {
+                  lastAssistantStep = turn.step
+                }
+              }
               const normalizedSnapshotStep =
                 snapshot.activityStep !== undefined ? Math.max(0, snapshot.activityStep) : undefined
               const suppressed =
                 prev?.interruptedStep !== undefined &&
                 normalizedSnapshotStep !== undefined &&
                 normalizedSnapshotStep === prev.interruptedStep
-              const activityText = suppressed ? "" : (snapshot.activity ?? "")
-              const activeStep = activityText && normalizedSnapshotStep !== undefined ? normalizedSnapshotStep : undefined
+              const realActivity = suppressed ? "" : (snapshot.activity ?? "")
+              const hasNewAssistantTurn =
+                prev?.submittedAssistantStep !== undefined && lastAssistantStep > prev.submittedAssistantStep
+              const inSubmitGrace =
+                !realActivity &&
+                !snapshot.pendingQuestion &&
+                !hasNewAssistantTurn &&
+                prev?.interruptedAt === undefined &&
+                prev?.submittedAt !== undefined &&
+                now - prev.submittedAt < MTTY_SUBMIT_GRACE_MS
+              const activityText = realActivity || (inSubmitGrace ? "已收到，正在处理…" : "")
+              const activeStep = realActivity
+                ? (normalizedSnapshotStep ?? lastAnyStep + 1)
+                : inSubmitGrace
+                  ? Math.max(prev?.liveStep ?? 0, lastAnyStep + 1)
+                  : undefined
               const endedLiveSteps = prev ? [...prev.endedLiveSteps] : []
               if (prev?.liveStep !== undefined && prev.liveStep !== activeStep && !endedLiveSteps.includes(prev.liveStep)) {
                 endedLiveSteps.push(prev.liveStep)
@@ -867,6 +906,7 @@ export function methods(engine: Engine, options: Options = {}) {
                 prev.text !== stateKey ||
                 prevEndedKey !== endedKey ||
                 prev.pendingQuestionID !== pendingQuestionID
+              const keepSubmitted = inSubmitGrace
               const next: MttyPaneState = changed
                 ? {
                     revision: (prev?.revision ?? 0) + 1,
@@ -878,9 +918,17 @@ export function methods(engine: Engine, options: Options = {}) {
                     pendingQuestionID,
                     interruptedStep: activeStep !== undefined ? undefined : prev?.interruptedStep,
                     interruptedAt: activeStep !== undefined ? undefined : prev?.interruptedAt,
-                    updatedAt: Date.now(),
+                    lastAssistantStep,
+                    submittedAt: keepSubmitted ? prev?.submittedAt : undefined,
+                    submittedAssistantStep: keepSubmitted ? prev?.submittedAssistantStep : undefined,
+                    submittedScreenText: undefined,
+                    updatedAt: now,
                   }
-                : prev
+                : {
+                    ...prev,
+                    lastAssistantStep,
+                    ...(keepSubmitted ? {} : { submittedAt: undefined, submittedAssistantStep: undefined }),
+                  }
               mttyState.set(paneID, next)
               for (const endedStep of endedLiveSteps) {
                 const liveBase = (endedStep + 1) * 10 + 5
@@ -992,9 +1040,17 @@ export function methods(engine: Engine, options: Options = {}) {
             const displayText =
               screen.text || "已进入 mtty 终端，可直接输入终端命令，或输入 agy / codex / claude / miao 启动对应 AI。"
             const prev = mttyState.get(paneID)
+            const now = Date.now()
             const inInterruptCooldown =
-              prev?.interruptedAt !== undefined && Date.now() - prev.interruptedAt < MTTY_INTERRUPT_COOLDOWN_MS
-            const activityText = inInterruptCooldown ? "" : (screen.activity ?? "")
+              prev?.interruptedAt !== undefined && now - prev.interruptedAt < MTTY_INTERRUPT_COOLDOWN_MS
+            const realScreenActivity = inInterruptCooldown ? "" : (screen.activity ?? "")
+            const inScreenSubmitGrace =
+              !inInterruptCooldown &&
+              !realScreenActivity &&
+              prev?.submittedAt !== undefined &&
+              now - prev.submittedAt < MTTY_SCREEN_SUBMIT_GRACE_MS &&
+              displayText === (prev.submittedScreenText ?? prev.text)
+            const activityText = realScreenActivity || (inScreenSubmitGrace ? "已收到，正在处理…" : "")
             const changed = !prev || prev.text !== displayText || prev.activity !== activityText
             const next: MttyPaneState = changed
               ? {
@@ -1004,7 +1060,9 @@ export function methods(engine: Engine, options: Options = {}) {
                   endedLiveSteps: prev?.endedLiveSteps ?? [],
                   interruptedStep: activityText ? undefined : prev?.interruptedStep,
                   interruptedAt: activityText ? undefined : prev?.interruptedAt,
-                  updatedAt: Date.now(),
+                  submittedAt: inScreenSubmitGrace ? prev?.submittedAt : undefined,
+                  submittedScreenText: inScreenSubmitGrace ? prev?.submittedScreenText : undefined,
+                  updatedAt: now,
                 }
               : prev
             mttyState.set(paneID, next)

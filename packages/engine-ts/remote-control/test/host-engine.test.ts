@@ -1352,4 +1352,70 @@ describe("ControlHostEngine writes", () => {
     expect(closedPanes).toEqual(["pane1", "pane2", "pane2"])
     expect(removedSessions).toEqual(["ses_hosted"])
   })
+
+  test("session.prompt immediately marks mtty pane busy and clears once a new assistant turn arrives or interrupted", async () => {
+    let turns: MttyBridge.TranscriptTurn[] = [
+      { step: 1, role: "user", text: "hi", timestamp: 1000 },
+      { step: 2, role: "assistant", text: "hello", timestamp: 1001 },
+    ]
+    const methods = ControlHostEngine.methods(
+      {
+        request: async () => ({}),
+        command: async () => [],
+        admit: async () => ({}),
+      },
+      {
+        mtty: {
+          listPanes: async () => [{ sessionID: "mtty:pane1", paneID: "pane1", title: "[终端] agy" }],
+          readScreen: async () => ({ text: "", truncated: false }),
+          readTranscript: async () => ({
+            id: "conv-1",
+            turns,
+          }),
+          sendPrompt: async () => {},
+          interrupt: async () => {},
+        },
+      },
+    )
+
+    // Seed baseline state (idle after step 2).
+    await methods["session.events"]!(request({ after: 0, limit: 100 }, { method: "session.events", sessionID: "mtty:pane1" }), context)
+    const idlePending = (await methods["session.pending"]!(
+      request({}, { method: "session.pending", sessionID: "mtty:pane1" }),
+      context,
+    )) as { execution: { type: string } }
+    expect(idlePending.execution.type).toBe("idle")
+
+    // Submitting a prompt immediately switches execution to running + optimistic activity.
+    await methods["session.prompt"]!(
+      request(
+        { text: "check logs", delivery: "steer" },
+        { method: "session.prompt", sessionID: "mtty:pane1", operationID: "55555555-5555-4555-8555-555555555551" },
+      ),
+      context,
+    )
+    const runningPending = (await methods["session.pending"]!(
+      request({}, { method: "session.pending", sessionID: "mtty:pane1" }),
+      context,
+    )) as { execution: { type: string } }
+    expect(runningPending.execution.type).toBe("running")
+
+    const eventsAfterSubmit = (await methods["session.events"]!(
+      request({ after: 0, limit: 100 }, { method: "session.events", sessionID: "mtty:pane1" }),
+      context,
+    )) as { live?: { parts: Array<{ text: string }> } }
+    expect(eventsAfterSubmit.live?.parts[0]?.text).toBe("已收到，正在处理…")
+
+    // Once a new assistant reply arrives, optimistic activity clears cleanly.
+    turns = [
+      ...turns,
+      { step: 3, role: "user", text: "check logs", timestamp: 2000 },
+      { step: 4, role: "assistant", text: "all clear", timestamp: 2001 },
+    ]
+    const eventsAfterReply = (await methods["session.events"]!(
+      request({ after: 0, limit: 100 }, { method: "session.events", sessionID: "mtty:pane1" }),
+      context,
+    )) as { live?: { parts: Array<{ text: string }> } }
+    expect(eventsAfterReply.live).toBeUndefined()
+  })
 })

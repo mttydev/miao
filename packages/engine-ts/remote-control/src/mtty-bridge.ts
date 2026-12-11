@@ -668,7 +668,27 @@ function describeAgyTool(tool: Record<string, unknown>): string {
   if (name === "search_web") return query ? `正在搜索：${query}` : "正在联网搜索…"
   if (name === "manage_task") return "正在检查后台任务…"
   if (name === "invoke_subagent") return "正在协调子任务…"
+  if (name === "update_steps") return "正在更新进度…"
   return name ? `正在调用 ${name}…` : "正在处理中…"
+}
+
+function pickPrimaryAgyTool(tools: readonly Record<string, unknown>[]): Record<string, unknown> {
+  for (let i = tools.length - 1; i >= 0; i -= 1) {
+    if (tools[i]?.name !== "update_steps") return tools[i]!
+  }
+  return tools[tools.length - 1]!
+}
+
+function detectScreenRunningActivity(plainScreen: string): string | undefined {
+  const lines = plainScreen
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+  if (lines.length === 0) return undefined
+  const tail = lines.slice(-12)
+  if (!tail.some((line) => TUI_RUNNING_MARKER.test(line))) return undefined
+  const cleaned = cleanTerminalScreen(plainScreen)
+  return cleaned.activity ?? "正在处理中…"
 }
 
 const AI_TUI_TITLE = /\bagy\b|antigravity|\bgemini\b|\bclaude\b|\bcodex\b|\bmiao\b/i
@@ -718,6 +738,7 @@ export function parseAgyTranscript(jsonl: string): {
     if (
       !trimmed.includes('"USER_INPUT"') &&
       !trimmed.includes('"PLANNER_RESPONSE"') &&
+      !trimmed.includes('"SYSTEM_MESSAGE"') &&
       !trimmed.includes('"RUNNING"') &&
       !trimmed.includes('"CANCELED"') &&
       !trimmed.includes('"CANCELLED"') &&
@@ -760,6 +781,14 @@ export function parseAgyTranscript(jsonl: string): {
       continue
     }
 
+    if (type === "SYSTEM_MESSAGE") {
+      if (content.includes("finished with result") || content.includes("priority=MESSAGE_PRIORITY_HIGH")) {
+        activity = "正在处理后台结果…"
+        activityStep = step
+      }
+      continue
+    }
+
     if (type === "PLANNER_RESPONSE") {
       if (status === "ERROR") {
         activity = undefined
@@ -768,13 +797,6 @@ export function parseAgyTranscript(jsonl: string): {
         continue
       }
       const reply = content.trim()
-      if (reply) {
-        turns.push({ step, role: "assistant", text: reply, timestamp })
-        activity = undefined
-        activityStep = undefined
-        pendingQuestion = undefined
-        continue
-      }
       const tools = Array.isArray(entry.tool_calls)
         ? entry.tool_calls.filter((item): item is Record<string, unknown> => typeof item === "object" && item !== null)
         : []
@@ -785,6 +807,12 @@ export function parseAgyTranscript(jsonl: string): {
         if (parsedQuestion) {
           pendingQuestion = parsedQuestion
         }
+        if (reply) {
+          turns.push({ step, role: "assistant", text: reply, timestamp })
+          activity = undefined
+          activityStep = undefined
+          continue
+        }
         if (formatted) {
           turns.push({ step, role: "assistant", text: formatted, timestamp })
           activity = undefined
@@ -792,9 +820,23 @@ export function parseAgyTranscript(jsonl: string): {
           continue
         }
       }
+      if (reply) {
+        turns.push({ step, role: "assistant", text: reply, timestamp })
+        pendingQuestion = undefined
+        if (tools.length > 0) {
+          // Interim status message paired with background tool calls: keep the
+          // live indicator active at this step so mobile shows what is running.
+          activity = describeAgyTool(pickPrimaryAgyTool(tools))
+          activityStep = step
+        } else {
+          activity = undefined
+          activityStep = undefined
+        }
+        continue
+      }
       if (tools.length > 0) {
         pendingQuestion = undefined
-        activity = describeAgyTool(tools[tools.length - 1]!)
+        activity = describeAgyTool(pickPrimaryAgyTool(tools))
         activityStep = activityStep ?? step
       } else if (typeof entry.thinking === "string" && entry.thinking.trim()) {
         activity = "正在思考分析…"
@@ -1031,13 +1073,17 @@ export function make(
     const screenIdle = isTerminalIdle(plainScreen)
     const screenQuestion = rawScreen ? detectTerminalScreenQuestion(rawScreen, pane.paneID) : undefined
     const pendingQuestion = screenQuestion?.request ?? chosen.parsed.pendingQuestion
+    const liveActivity =
+      !screenIdle && !screenQuestion
+        ? (chosen.parsed.activity ?? detectScreenRunningActivity(plainScreen))
+        : undefined
+    const lastTurnStep = chosen.parsed.turns[chosen.parsed.turns.length - 1]?.step ?? 0
+    const liveStep = liveActivity ? (chosen.parsed.activityStep ?? lastTurnStep + 1) : undefined
     return {
       id: chosen.id,
       ...(title ? { title } : {}),
       turns: chosen.parsed.turns,
-      ...(!screenIdle && !screenQuestion && chosen.parsed.activity
-        ? { activity: chosen.parsed.activity, activityStep: chosen.parsed.activityStep }
-        : {}),
+      ...(liveActivity ? { activity: liveActivity, activityStep: liveStep } : {}),
       ...(pendingQuestion ? { pendingQuestion } : {}),
     }
   }

@@ -689,4 +689,62 @@ PY
     expect(sent).toContain(`agy --dangerously-skip-permissions --resume ${convID}`)
     expect(sent).toContain(`agy --mode auto --resume ${convID}`)
   })
+
+  test("parseAgyTranscript preserves live activity when PLANNER_RESPONSE includes both interim text and tool calls", () => {
+    const jsonl = [
+      JSON.stringify({
+        step_index: 10,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: "2026-12-11T05:00:00Z",
+        content: "<USER_REQUEST>\n查一下日志\n</USER_REQUEST>",
+      }),
+      JSON.stringify({
+        step_index: 11,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-11T05:00:02Z",
+        content: "收到，我先查一下主机日志。",
+        tool_calls: [
+          { name: "update_steps", args: {} },
+          { name: "run_command", args: { toolSummary: '"Check host logs"' } },
+        ],
+      }),
+    ].join("\n")
+
+    const parsed = MttyBridge.parseAgyTranscript(jsonl)
+    expect(parsed.turns.length).toBe(2)
+    expect(parsed.turns[1]?.text).toBe("收到，我先查一下主机日志。")
+    expect(parsed.activity).toBe("正在执行：Check host logs")
+    expect(parsed.activityStep).toBe(11)
+
+    const withSystemWakeup = [
+      jsonl,
+      JSON.stringify({
+        step_index: 12,
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        created_at: "2026-12-11T05:00:05Z",
+        content: 'Task id "task-1" finished with result: ok',
+      }),
+    ].join("\n")
+    const afterWakeup = MttyBridge.parseAgyTranscript(withSystemWakeup)
+    expect(afterWakeup.activity).toBe("正在处理后台结果…")
+    expect(afterWakeup.activityStep).toBe(12)
+
+    const completed = [
+      withSystemWakeup,
+      JSON.stringify({
+        step_index: 13,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-11T05:00:08Z",
+        content: "日志正常，没有异常。",
+      }),
+    ].join("\n")
+    const afterFinal = MttyBridge.parseAgyTranscript(completed)
+    expect(afterFinal.activity).toBeUndefined()
+    expect(afterFinal.activityStep).toBeUndefined()
+  })
 })
