@@ -391,69 +391,76 @@ fun AccountDialog(model: AppModel, onDismiss: () -> Unit) {
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 HorizontalDivider(color = palette.hairline)
-                                if (model.hosts.isNotEmpty()) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Checkbox(
-                                            checked = model.enrollmentSignerConsent,
-                                            onCheckedChange = { model.enrollmentSignerConsent = it },
-                                        )
-                                        Text(stringResource(R.string.enrollment_signer_consent), fontSize = 12.sp, color = palette.primaryText)
-                                    }
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Checkbox(
+                                        checked = model.enrollmentSignerConsent,
+                                        onCheckedChange = { model.enrollmentSignerConsent = it },
+                                    )
+                                    Text(stringResource(R.string.enrollment_confirm_statement), fontSize = 12.sp, color = palette.primaryText)
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     OutlinedButton(
                                         onClick = { model.initializeAccountSigner() },
-                                        enabled = !model.enrollmentBusy && model.enrollmentSignerConsent,
-                                    ) { Text(stringResource(R.string.enrollment_initialize)) }
+                                        enabled = model.enrollmentSignerConsent && !model.enrollmentBusy,
+                                    ) { Text(stringResource(R.string.enrollment_init_signer)) }
+                                    OutlinedButton(
+                                        onClick = { model.createEnrollmentRequest() },
+                                        enabled = !model.enrollmentBusy,
+                                    ) { Text(stringResource(R.string.enrollment_gen_code)) }
                                 }
-                                OutlinedButton(
-                                    onClick = { model.createEnrollmentRequest() },
-                                    enabled = !model.enrollmentBusy,
-                                ) { Text(stringResource(R.string.enrollment_create_code)) }
+                                if (model.enrollmentSigner.isNotEmpty()) {
+                                    Text(stringResource(R.string.enrollment_signer_key, model.enrollmentSigner), fontSize = 10.sp, fontFamily = FontFamily.Monospace, color = palette.primaryText)
+                                }
                                 if (model.enrollmentRequest.isNotEmpty()) {
-                                    Text(model.enrollmentRequest, fontFamily = FontFamily.Monospace, fontSize = 10.sp, color = palette.primaryText)
+                                    Text(stringResource(R.string.enrollment_local_code), fontSize = 11.sp, color = palette.secondaryText)
+                                    Text(model.enrollmentRequest, fontFamily = FontFamily.Monospace, fontSize = 9.sp, color = palette.primaryText)
                                 }
                                 OutlinedTextField(
                                     value = model.enrollmentIncoming,
                                     onValueChange = { model.enrollmentIncoming = it },
-                                    label = { Text(stringResource(R.string.enrollment_incoming_label)) },
+                                    label = { Text(stringResource(R.string.enrollment_new_code_label)) },
                                     modifier = Modifier.fillMaxWidth(),
+                                    maxLines = 4,
                                 )
                                 OutlinedButton(
                                     onClick = { model.approveEnrollmentRequest() },
-                                    enabled = !model.enrollmentBusy && model.enrollmentIncoming.isNotBlank(),
-                                ) { Text(stringResource(R.string.enrollment_approve)) }
+                                    enabled = !model.enrollmentBusy,
+                                ) { Text(stringResource(R.string.enrollment_approve_device)) }
                                 if (model.enrollmentResponse.isNotEmpty()) {
-                                    Text(model.enrollmentResponse, fontFamily = FontFamily.Monospace, fontSize = 10.sp, color = palette.primaryText)
-                                }
-                                if (model.enrollmentSigner.isNotEmpty()) {
-                                    Text(model.enrollmentSigner, fontFamily = FontFamily.Monospace, fontSize = 10.sp, color = palette.primaryText)
+                                    Text(stringResource(R.string.enrollment_result_label), fontSize = 11.sp, color = palette.secondaryText)
+                                    Text(model.enrollmentResponse, fontFamily = FontFamily.Monospace, fontSize = 9.sp, color = palette.primaryText)
                                 }
                                 OutlinedTextField(
                                     value = model.enrollmentApproved,
                                     onValueChange = { model.enrollmentApproved = it },
-                                    label = { Text(stringResource(R.string.enrollment_approved_label)) },
+                                    label = { Text(stringResource(R.string.enrollment_paste_result)) },
                                     modifier = Modifier.fillMaxWidth(),
+                                    maxLines = 4,
                                 )
                                 OutlinedTextField(
                                     value = model.enrollmentPin,
                                     onValueChange = { model.enrollmentPin = it },
-                                    label = { Text(stringResource(R.string.enrollment_pin_label)) },
+                                    label = { Text(stringResource(R.string.enrollment_signer_key_label)) },
                                     modifier = Modifier.fillMaxWidth(),
+                                    singleLine = true,
                                 )
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Checkbox(
                                         checked = model.enrollmentIndependentPin,
                                         onCheckedChange = { model.enrollmentIndependentPin = it },
                                     )
-                                    Text(stringResource(R.string.enrollment_independent_pin), fontSize = 12.sp, color = palette.primaryText)
+                                    Text(stringResource(R.string.enrollment_verify_statement), fontSize = 12.sp, color = palette.primaryText)
                                 }
                                 OutlinedButton(
                                     onClick = { model.receiveEnrollmentApproval() },
-                                    enabled = !model.enrollmentBusy && model.enrollmentIndependentPin &&
-                                        model.enrollmentApproved.isNotBlank() && model.enrollmentPin.isNotBlank(),
-                                ) { Text(stringResource(R.string.enrollment_complete_button)) }
+                                    enabled = !model.enrollmentBusy,
+                                ) { Text(stringResource(R.string.enrollment_finish)) }
                                 model.enrollmentError?.let { Text(it, color = MiaoRed, fontSize = 12.sp) }
                                 if (model.enrollmentComplete) {
-                                    Text(stringResource(R.string.enrollment_complete), color = MiaoGreen, fontSize = 12.sp)
+                                    Text(stringResource(R.string.enrollment_done), color = MiaoGreen, fontSize = 12.sp)
+                                }
+                                if (model.enrollmentBusy) {
+                                    Text(stringResource(R.string.enrollment_busy), fontSize = 12.sp, color = palette.secondaryText)
                                 }
                             }
                         }
@@ -489,145 +496,151 @@ fun AccountDialog(model: AppModel, onDismiss: () -> Unit) {
 
 @Composable
 fun PairingDialog(model: AppModel, initialLink: String, onDismiss: () -> Unit) {
-    var link by rememberSaveable(initialLink) { mutableStateOf(initialLink) }
-    var label by rememberSaveable { mutableStateOf("Android 设备") }
-    val scanner = rememberLauncherForActivityResult(ScanContract()) { result ->
+    var link by rememberSaveable { mutableStateOf(initialLink) }
+    val defaultLabel = stringResource(R.string.pairing_default_device)
+    var label by rememberSaveable { mutableStateOf(defaultLabel) }
+    val scanPrompt = stringResource(R.string.pairing_scan_prompt)
+    val scanLauncher = rememberLauncherForActivityResult(ScanContract()) { result ->
         result.contents?.let { link = it }
     }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.pair_title)) },
+        title = { Text(stringResource(R.string.pairing_title)) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(
-                    onClick = {
-                        val options = ScanOptions().apply {
-                            setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-                            setPrompt("扫描电脑上的 miao 二维码")
-                            setBeepEnabled(false)
-                        }
-                        scanner.launch(options)
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                ) { Text(stringResource(R.string.pair_scan_qr)) }
                 OutlinedTextField(
                     value = link,
                     onValueChange = { link = it },
-                    label = { Text(stringResource(R.string.pair_link_label)) },
+                    label = { Text(stringResource(R.string.pairing_link_label)) },
                     modifier = Modifier.fillMaxWidth(),
+                    maxLines = 3,
                 )
                 OutlinedTextField(
                     value = label,
                     onValueChange = { label = it },
-                    label = { Text(stringResource(R.string.pair_device_label)) },
+                    label = { Text(stringResource(R.string.pairing_device_label)) },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
                 )
-                model.pairing?.let { Text(it, fontSize = 12.sp) }
-                model.fingerprint?.let {
-                    Text(it, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = {
+                        scanLauncher.launch(
+                            ScanOptions().apply {
+                                setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                                setPrompt(scanPrompt)
+                                setBeepEnabled(false)
+                                setOrientationLocked(false)
+                            },
+                        )
+                    }) { Text(stringResource(R.string.pairing_scan)) }
+                    Button(
+                        onClick = { model.pair(link, label) },
+                        enabled = link.isNotBlank() && !model.pairingBusy(),
+                    ) { Text(stringResource(R.string.pairing_start)) }
                 }
-                model.error?.let { Text(it, color = MaterialTheme.colorScheme.error, fontSize = 12.sp) }
+                model.pairing?.let { Text(it, fontSize = 13.sp) }
+                model.fingerprint?.let {
+                    Text(stringResource(R.string.pairing_fingerprint, it), fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                }
             }
         },
         confirmButton = {
-            Button(
-                onClick = { model.pair(link, label.ifBlank { "Android 设备" }) },
-                enabled = link.isNotBlank() && model.pairing == null,
-            ) { Text(stringResource(R.string.pair_connect)) }
+            TextButton(onClick = {
+                model.cancelPairing()
+                onDismiss()
+            }) { Text(stringResource(R.string.common_cancel)) }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
     )
 }
 
 @Composable
 fun ProvidersDialog(client: HostClient, onDismiss: () -> Unit) {
     val scope = rememberCoroutineScope()
-    var keyDrafts by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
-    var busy by remember { mutableStateOf(false) }
-    var message by remember { mutableStateOf<String?>(null) }
+    var keyProvider by remember { mutableStateOf<String?>(null) }
+    var apiKey by remember { mutableStateOf("") }
+
+    if (keyProvider != null) {
+        AlertDialog(
+            onDismissRequest = { keyProvider = null },
+            title = { Text(stringResource(R.string.providers_title)) },
+            text = {
+                Column {
+                    Text(stringResource(R.string.providers_key_note), fontSize = 12.sp)
+                    OutlinedTextField(
+                        value = apiKey,
+                        onValueChange = { apiKey = it },
+                        label = { Text("API Key") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val provider = keyProvider
+                    keyProvider = null
+                    if (provider != null) scope.launch { client.connectProviderKey(provider, apiKey) }
+                    apiKey = ""
+                }) { Text(stringResource(R.string.common_save)) }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    keyProvider = null
+                    apiKey = ""
+                }) { Text(stringResource(R.string.common_cancel)) }
+            },
+        )
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.providers_title, client.record.host.label)) },
+        title = { Text(stringResource(R.string.providers_list_title)) },
         text = {
             Column(
-                modifier = Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState()),
+                modifier = Modifier.heightIn(max = 480.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                client.providersError?.let { Text(it, color = MaterialTheme.colorScheme.error, fontSize = 12.sp) }
                 val directory = client.providers
                 if (directory == null) {
-                    Text(stringResource(R.string.providers_loading))
+                    Text(stringResource(R.string.diff_loading), fontSize = 12.sp)
                     return@Column
                 }
-                message?.let { Text(it, fontSize = 12.sp, color = MaterialTheme.colorScheme.secondary) }
-                for (provider in directory.providers) {
-                    Card(Modifier.fillMaxWidth()) {
-                        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                directory.providers.forEach { provider ->
+                    Card(modifier = Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(provider.name, style = MaterialTheme.typography.titleSmall)
+                            val status = if (provider.connected) stringResource(R.string.provider_status_connected) else stringResource(R.string.provider_status_disconnected)
                             Text(
-                                "${provider.name} (${if (provider.connected) stringResource(R.string.provider_connected) else stringResource(R.string.provider_disconnected)})",
-                                style = MaterialTheme.typography.titleSmall,
+                                status + if (provider.allowsKey) stringResource(R.string.provider_has_key) else "",
+                                fontSize = 11.sp,
                             )
-                            val models: List<ModelChoice> = directory.modelsOf(provider.id)
-                            for (choice in models.take(6)) {
-                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                    Text(choice.name, fontSize = 12.sp, modifier = Modifier.weight(1f))
-                                    TextButton(
-                                        enabled = !busy,
-                                        onClick = {
-                                            busy = true
-                                            scope.launch {
-                                                val ok = client.setDefaultModel(choice)
-                                                message = if (ok) "已设为默认模型：${choice.name}" else client.error
-                                                busy = false
-                                            }
-                                        },
-                                    ) { Text(stringResource(R.string.set_default), fontSize = 11.sp) }
-                                }
-                            }
-                            if (provider.apiKey) {
-                                val key = keyDrafts[provider.id] ?: ""
-                                OutlinedTextField(
-                                    value = key,
-                                    onValueChange = { keyDrafts = keyDrafts + (provider.id to it) },
-                                    label = { Text("API Key") },
-                                    singleLine = true,
-                                    visualTransformation = PasswordVisualTransformation(),
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Button(
-                                        enabled = !busy && key.isNotBlank(),
-                                        onClick = {
-                                            busy = true
-                                            scope.launch {
-                                                val ok = client.connectProviderKey(provider.id, key.trim())
-                                                if (ok) keyDrafts = keyDrafts - provider.id
-                                                message = if (ok) "已连接 ${provider.name}" else client.error
-                                                busy = false
-                                            }
-                                        },
-                                    ) { Text(stringResource(R.string.connect)) }
-                                    if (provider.connected) {
-                                        TextButton(
-                                            enabled = !busy,
-                                            onClick = {
-                                                busy = true
-                                                scope.launch {
-                                                    val ok = client.disconnectProvider(provider.id)
-                                                    message = if (ok) "已断开 ${provider.name}" else client.error
-                                                    busy = false
-                                                }
-                                            },
-                                        ) { Text(stringResource(R.string.disconnect)) }
-                                    }
+                            if (provider.editable) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    OutlinedButton(onClick = { keyProvider = provider.id }) { Text(stringResource(R.string.providers_connect_key)) }
+                                    OutlinedButton(onClick = {
+                                        scope.launch { client.disconnectProvider(provider.id) }
+                                    }) { Text(stringResource(R.string.local_mcp_disconnect)) }
                                 }
                             }
                         }
                     }
                 }
+                HorizontalDivider()
+                Text(stringResource(R.string.providers_default_model), style = MaterialTheme.typography.titleSmall)
+                directory.selected?.let { Text(stringResource(R.string.providers_current, it.name), fontSize = 12.sp) }
+                directory.providers.forEach { provider ->
+                    val models = directory.modelsOf(provider.id)
+                    if (models.isEmpty()) return@forEach
+                    Text(provider.name, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    models.take(12).forEach { model: ModelChoice ->
+                        val selected = directory.selected?.key == model.key
+                        TextButton(onClick = {
+                            scope.launch { client.setDefaultModel(model) }
+                        }) { Text((if (selected) "✓ " else "") + model.name) }
+                    }
+                }
             }
         },
-        confirmButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.close)) } },
+        confirmButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.common_close)) } },
     )
 }
