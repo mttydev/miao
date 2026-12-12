@@ -44,6 +44,7 @@ export const Method = Schema.Literals([
   "capabilities",
   "project.list",
   "fs.list",
+  "fs.download",
   "session.list",
   "session.get",
   "session.history",
@@ -151,6 +152,7 @@ type Peer = {
 const required: Partial<Record<Method, DeviceGrants.Permission>> = {
   "session.archive": "session.rename",
   "fs.list": "session.create",
+  "fs.download": "prompt",
   "session.create": "session.create",
   "session.prompt": "prompt",
   "session.command": "prompt",
@@ -167,7 +169,7 @@ const required: Partial<Record<Method, DeviceGrants.Permission>> = {
   "permission.reply": "permission.reply",
   "question.reply": "question.reply",
 }
-const noOperationIDRequired = new Set<Method>(["fs.list", "session.command"])
+const noOperationIDRequired = new Set<Method>(["fs.list", "fs.download", "session.command"])
 const sessionMethods = new Set<Method>([
   "session.archive",
   "session.get",

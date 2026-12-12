@@ -1,7 +1,9 @@
 import SwiftUI
 import UIKit
 import AVFoundation
+import Photos
 import PhotosUI
+import QuickLook
 import UniformTypeIdentifiers
 import MiaoCore
 
@@ -1450,6 +1452,7 @@ struct SessionView: View {
     @State private var questionSubmitting = false
     @State private var questionSubmitted = false
     @State private var questionError: String?
+    @State private var previewingFile: RemoteDownloadedFile?
     private let bottomID = "session-bottom"
     /// Queueing is only meaningful while a turn is running.
     private var running: Bool { session.pending["execution"]?["type"]?.string == "running" }
@@ -1493,7 +1496,14 @@ struct SessionView: View {
                     }
                     if session.timeline.revert != nil { Label("电脑上有待确认的回退操作", systemImage: "arrow.uturn.backward").font(.footnote) }
                     let visibleMessages = session.displayed.filter(MessageView.isVisible)
-                    ForEach(Array(visibleMessages.enumerated()), id: \.element.messageID) { index, message in
+                    let trailingLiveMessage: JSONValue? = {
+                        guard let last = visibleMessages.last,
+                              MessageView.isRunning(last),
+                              !MessageView.hasFinalContent(last) else { return nil }
+                        return last
+                    }()
+                    let mainMessages = trailingLiveMessage == nil ? visibleMessages : Array(visibleMessages.dropLast())
+                    ForEach(Array(mainMessages.enumerated()), id: \.element.messageID) { index, message in
                         if index > 0 && message["type"]?.string == "user" {
                             Divider()
                                 .opacity(0.35)
@@ -1503,6 +1513,8 @@ struct SessionView: View {
                             sessionID: session.summary.id,
                             message: message,
                             animateStreaming: session.streamingIDs.contains(message.messageID),
+                            client: client,
+                            onPreviewFile: { previewingFile = $0 },
                             onRevealTick: { pin(proxy) },
                             onRevealComplete: { session.markRevealComplete(message.messageID) }
                         )
@@ -1513,22 +1525,34 @@ struct SessionView: View {
                             reconcile: { Task { await session.reconcile(item) } },
                             dismiss: { session.dismissOutbox(item.id) })
                     }
-                    let hasLiveAssistantBubble = visibleMessages.last.map { MessageView.isRunning($0) } ?? false
-                    let hasActiveOutgoingPrompt = session.outbox.contains { item in
-                        !item.queued && (item.status == .accepted || (item.status == .sending && item.detail == nil))
-                    }
-                    if (hasActiveOutgoingPrompt || running) && !hasLiveAssistantBubble && activePendingQuestion == nil {
-                        HStack(alignment: .top, spacing: 0) {
-                            HStack(alignment: .center, spacing: 8) {
-                                TypingDotsView()
-                            }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 13)
-                            .background(Color.secondary.opacity(0.10), in: ChatBubbleShape(isFromCurrentUser: false))
-                            Spacer(minLength: 40)
+                    if let trailingLiveMessage {
+                        MessageView(
+                            sessionID: session.summary.id,
+                            message: trailingLiveMessage,
+                            animateStreaming: false,
+                            client: client,
+                            onPreviewFile: { previewingFile = $0 },
+                            onRevealTick: { pin(proxy) },
+                            onRevealComplete: { session.markRevealComplete(trailingLiveMessage.messageID) }
+                        )
+                    } else {
+                        let hasLiveAssistantBubble = mainMessages.last.map { MessageView.isRunning($0) } ?? false
+                        let hasActiveOutgoingPrompt = session.outbox.contains { item in
+                            !item.queued && (item.status == .accepted || (item.status == .sending && item.detail == nil))
                         }
-                        .accessibilityIdentifier("remotePendingTypingDots")
-                        .accessibilityLabel("电脑正在处理")
+                        if (hasActiveOutgoingPrompt || running) && !hasLiveAssistantBubble && activePendingQuestion == nil {
+                            HStack(alignment: .top, spacing: 0) {
+                                HStack(alignment: .center, spacing: 8) {
+                                    TypingDotsView()
+                                }
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 13)
+                                .background(Color.secondary.opacity(0.10), in: ChatBubbleShape(isFromCurrentUser: false))
+                                Spacer(minLength: 40)
+                            }
+                            .accessibilityIdentifier("remotePendingTypingDots")
+                            .accessibilityLabel("电脑正在处理")
+                        }
                     }
                     PendingView(
                         client: client,
@@ -1824,6 +1848,9 @@ struct SessionView: View {
             selectionRefreshTask?.cancel()
             selectionRefreshTask = nil
             selectionRefreshPending = false
+        }
+        .sheet(item: $previewingFile) { file in
+            RemoteFilePreviewSheet(file: file)
         }
         .sheet(isPresented: $renamePresented) {
             RenameSessionView(initialTitle: title) { value in
@@ -2950,6 +2977,8 @@ private struct MessageView: View, Equatable {
     let sessionID: String
     let message: JSONValue
     var animateStreaming: Bool = false
+    var client: HostClient? = nil
+    var onPreviewFile: ((RemoteDownloadedFile) -> Void)? = nil
     var onRevealTick: (() -> Void)? = nil
     var onRevealComplete: (() -> Void)? = nil
     @State private var copied = false
@@ -3248,6 +3277,17 @@ private struct MessageView: View, Equatable {
                     Text(label).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                 }
                 .padding(.top, 2)
+            }
+            if message["type"]?.string == "assistant", !isRunning, let client, let onPreviewFile {
+                let fileRefs = extractRemoteFileReferences(from: plainText)
+                if !fileRefs.isEmpty {
+                    RemoteFileCardList(
+                        references: fileRefs,
+                        client: client,
+                        onPreview: onPreviewFile
+                    )
+                    .padding(.top, 4)
+                }
             }
             if let command = message["command"]?.string {
                 DisclosureGroup { ExpandingText(text: command) } label: {
@@ -5325,5 +5365,427 @@ private struct CommandInspectionSheet: View {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
         )
+    }
+}
+
+private struct RemoteFileReference: Identifiable, Hashable, Sendable {
+    let path: String
+    let label: String
+    var id: String { path }
+}
+
+private func extractRemoteFileReferences(from text: String) -> [RemoteFileReference] {
+    guard !text.isEmpty else { return [] }
+    var seen = Set<String>()
+    var results: [RemoteFileReference] = []
+
+    func appendIfValid(rawPath: String, label: String?) {
+        guard results.count < 8 else { return }
+        var cleaned = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "`\"'()<>[]，。；、"))
+        if cleaned.hasPrefix("file://") {
+            if let url = URL(string: cleaned) {
+                cleaned = url.path
+            } else {
+                cleaned = String(cleaned.dropFirst("file://".count))
+            }
+        }
+        if let hashRange = cleaned.range(of: #"#L\d+(?:-L?\d+)?$"#, options: .regularExpression) {
+            cleaned.removeSubrange(hashRange)
+        }
+        guard !cleaned.isEmpty,
+              cleaned.hasPrefix("/") || cleaned.hasPrefix("~/") || cleaned.range(of: #"^[A-Za-z]:\\"#, options: .regularExpression) != nil else {
+            return
+        }
+        let fileName = (cleaned as NSString).lastPathComponent
+        guard fileName.contains("."), !fileName.hasSuffix("."), fileName.count >= 3 else { return }
+        guard seen.insert(cleaned).inserted else { return }
+        let displayLabel = (label?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? fileName
+        results.append(RemoteFileReference(path: cleaned, label: displayLabel))
+    }
+
+    let nsText = text as NSString
+    let fullRange = NSRange(location: 0, length: nsText.length)
+
+    // 1. Markdown file:// links: [report.pdf](file:///path/to/report.pdf#L1-L20)
+    if let regex = try? NSRegularExpression(pattern: #"\[([^\]]{1,120})\]\((file://[^\s)]+)\)"#) {
+        for match in regex.matches(in: text, range: fullRange) {
+            let label = nsText.substring(with: match.range(at: 1))
+            let urlStr = nsText.substring(with: match.range(at: 2))
+            appendIfValid(rawPath: urlStr, label: label)
+        }
+    }
+
+    // 2. Explicit file tags: [文件: /path/to/file] or [file: /path/to/file]
+    if let regex = try? NSRegularExpression(pattern: #"\[(?:文件|file|附件已保存到电脑)[:：]\s*([^\]]+)\]"#, options: .caseInsensitive) {
+        for match in regex.matches(in: text, range: fullRange) {
+            let raw = nsText.substring(with: match.range(at: 1))
+            appendIfValid(rawPath: raw, label: nil)
+        }
+    }
+
+    // 3. Standalone absolute paths with recognizable file extensions.
+    let extPattern = #"pdf|png|jpe?g|webp|gif|heic|svg|mp4|mov|webm|mp3|m4a|wav|zip|tar|gz|tgz|docx?|xlsx?|pptx?|csv|json|md|txt|html?|xml|ya?ml|log|swift|tsx?|jsx?|py|rs|go|sh|sql"#
+    if let regex = try? NSRegularExpression(
+        pattern: #"(?:^|[\s`('":：])((?:/(?:Users|home|tmp|var|opt|mnt|Volumes|etc)/|~/|[A-Za-z]:\\)[^\s`'")\]<>]+?\.(?:\#(extPattern)))(?=$|[\s`'")\]<>,，。；;])"#,
+        options: .caseInsensitive
+    ) {
+        for match in regex.matches(in: text, range: fullRange) {
+            let raw = nsText.substring(with: match.range(at: 1))
+            appendIfValid(rawPath: raw, label: nil)
+        }
+    }
+
+    return results
+}
+
+@MainActor
+private struct RemoteFileCardList: View {
+    let references: [RemoteFileReference]
+    let client: HostClient
+    let onPreview: (RemoteDownloadedFile) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(references) { ref in
+                RemoteFileCard(reference: ref, client: client, onPreview: onPreview)
+            }
+        }
+    }
+}
+
+@MainActor
+private struct RemoteFileCard: View {
+    let reference: RemoteFileReference
+    let client: HostClient
+    let onPreview: (RemoteDownloadedFile) -> Void
+
+    @State private var metadata: RemoteFileMetadata?
+    @State private var probeFinished = false
+    @State private var downloading = false
+    @State private var progress: Double = 0
+    @State private var errorText: String?
+
+    private var fileExtension: String {
+        let name = metadata?.name ?? reference.label
+        return (name as NSString).pathExtension.lowercased()
+    }
+
+    private var iconStyle: (symbol: String, color: Color) {
+        switch fileExtension {
+        case "pdf":
+            return ("doc.richtext.fill", .red)
+        case "png", "jpg", "jpeg", "gif", "webp", "heic", "svg":
+            return ("photo.fill", .blue)
+        case "mp4", "mov", "webm":
+            return ("film.fill", .purple)
+        case "mp3", "m4a", "wav":
+            return ("waveform", .pink)
+        case "zip", "tar", "gz", "tgz":
+            return ("doc.zipper", .orange)
+        case "xls", "xlsx", "csv":
+            return ("tablecells.fill", .green)
+        case "ppt", "pptx":
+            return ("rectangle.fill.on.rectangle.fill", .orange)
+        case "swift", "ts", "tsx", "js", "jsx", "py", "rs", "go", "json", "yaml", "yml", "sh", "sql", "html", "xml":
+            return ("chevron.left.forwardslash.chevron.right", .indigo)
+        default:
+            return ("doc.text.fill", .blue)
+        }
+    }
+
+    private var formattedSize: String {
+        guard let bytes = metadata?.size else { return "" }
+        return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+
+    var body: some View {
+        Group {
+            if let metadata {
+                VStack(alignment: .leading, spacing: 4) {
+                    Button {
+                        openPreview()
+                    } label: {
+                        HStack(spacing: 12) {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(iconStyle.color.opacity(0.14))
+                                    .frame(width: 38, height: 38)
+                                Image(systemName: iconStyle.symbol)
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundStyle(iconStyle.color)
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(metadata.name)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                HStack(spacing: 6) {
+                                    if !fileExtension.isEmpty {
+                                        Text(fileExtension.uppercased())
+                                    }
+                                    if !formattedSize.isEmpty {
+                                        Text("· \(formattedSize)")
+                                    }
+                                    if downloading {
+                                        Text("· \(Int(progress * 100))%")
+                                            .foregroundStyle(Color.blue)
+                                    } else {
+                                        Text("· 点击预览")
+                                    }
+                                }
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            }
+                            Spacer(minLength: 4)
+                            if downloading {
+                                ProgressView(value: progress)
+                                    .progressViewStyle(.circular)
+                                    .controlSize(.small)
+                            } else {
+                                Image(systemName: "eye")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(Color(uiColor: .systemBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(downloading || !client.ready)
+
+                    if let errorText {
+                        Text(errorText)
+                            .font(.caption2)
+                            .foregroundStyle(.red)
+                            .padding(.leading, 6)
+                    }
+                }
+            } else if !probeFinished {
+                EmptyView()
+            }
+        }
+        .task(id: "\(reference.path):\(client.ready)") {
+            guard client.ready, metadata == nil else { return }
+            let result = await client.statRemoteFile(path: reference.path)
+            metadata = result
+            probeFinished = true
+        }
+    }
+
+    private func openPreview() {
+        guard !downloading else { return }
+        downloading = true
+        progress = 0.02
+        errorText = nil
+        Task {
+            do {
+                let downloaded = try await client.downloadRemoteFileToTemp(path: metadata?.path ?? reference.path) { pct in
+                    progress = pct
+                }
+                downloading = false
+                onPreview(downloaded)
+            } catch {
+                downloading = false
+                errorText = "预览加载失败，请重试"
+            }
+        }
+    }
+}
+
+@MainActor
+private struct RemoteFilePreviewSheet: View {
+    let file: RemoteDownloadedFile
+    @Environment(\.dismiss) private var dismiss
+    @State private var exporting = false
+    @State private var savingToPhotos = false
+    @State private var statusBanner: (text: String, isError: Bool)?
+
+    private var sizeLabel: String {
+        ByteCountFormatter.string(fromByteCount: file.size, countStyle: .file)
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                QuickLookPreviewView(url: file.localURL)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color(uiColor: .systemGroupedBackground))
+
+                VStack(spacing: 10) {
+                    if let statusBanner {
+                        HStack(spacing: 6) {
+                            Image(systemName: statusBanner.isError ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+                            Text(statusBanner.text)
+                        }
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(statusBanner.isError ? Color.red : Color.green)
+                    }
+
+                    HStack(spacing: 10) {
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            exporting = true
+                        } label: {
+                            Label("下载到“文件”", systemImage: "arrow.down.circle.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 44)
+                                .background(Color.blue, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+
+                        if file.isImage || file.isVideo {
+                            Button {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                saveToPhotos()
+                            } label: {
+                                Label(savingToPhotos ? "保存中…" : "存到相册", systemImage: "photo.badge.arrow.down")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(Color.blue)
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 44)
+                                    .background(Color.blue.opacity(0.12), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(savingToPhotos)
+                        }
+                    }
+
+                    Text("当前仅临时预览，点击上方按钮才会保存到手机本地")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+                .padding(.bottom, 16)
+                .background(.ultraThinMaterial)
+                .overlay(alignment: .top) { Divider() }
+            }
+            .navigationTitle(file.name)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("关闭") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    HStack(spacing: 12) {
+                        Text(sizeLabel)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        ShareLink(item: file.localURL) {
+                            Image(systemName: "square.and.arrow.up")
+                        }
+                        .accessibilityLabel("分享文件")
+                    }
+                }
+            }
+            .sheet(isPresented: $exporting) {
+                DocumentExportPicker(url: file.localURL) { saved in
+                    if saved {
+                        statusBanner = ("已保存到本地“文件”", false)
+                    }
+                }
+            }
+        }
+    }
+
+    private func saveToPhotos() {
+        guard !savingToPhotos else { return }
+        savingToPhotos = true
+        statusBanner = nil
+        let targetURL = file.localURL
+        let isVideo = file.isVideo
+        Task {
+            let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+            guard status == .authorized || status == .limited else {
+                savingToPhotos = false
+                statusBanner = ("请在系统设置中允许访问相册", true)
+                return
+            }
+            do {
+                try await PHPhotoLibrary.shared().performChanges {
+                    if isVideo {
+                        PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: targetURL)
+                    } else {
+                        PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: targetURL)
+                    }
+                }
+                savingToPhotos = false
+                statusBanner = ("已保存到系统相册", false)
+            } catch {
+                savingToPhotos = false
+                statusBanner = ("保存到相册失败，请改用“下载到文件”", true)
+            }
+        }
+    }
+}
+
+private struct QuickLookPreviewView: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(url: url)
+    }
+
+    func makeUIViewController(context: Context) -> QLPreviewController {
+        let controller = QLPreviewController()
+        controller.dataSource = context.coordinator
+        return controller
+    }
+
+    func updateUIViewController(_ uiViewController: QLPreviewController, context: Context) {
+        if context.coordinator.url != url {
+            context.coordinator.url = url
+            uiViewController.reloadData()
+        }
+    }
+
+    final class Coordinator: NSObject, QLPreviewControllerDataSource {
+        var url: URL
+        init(url: URL) { self.url = url }
+
+        func numberOfPreviewItems(in controller: QLPreviewController) -> Int { 1 }
+        func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> any QLPreviewItem {
+            url as NSURL
+        }
+    }
+}
+
+private struct DocumentExportPicker: UIViewControllerRepresentable {
+    let url: URL
+    let onComplete: @MainActor (Bool) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onComplete: onComplete)
+    }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forExporting: [url], asCopy: true)
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onComplete: @MainActor (Bool) -> Void
+        init(onComplete: @escaping @MainActor (Bool) -> Void) { self.onComplete = onComplete }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            onComplete(!urls.isEmpty)
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            onComplete(false)
+        }
     }
 }

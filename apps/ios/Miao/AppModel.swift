@@ -812,6 +812,34 @@ struct SessionSummary: Identifiable {
     }
 }
 
+struct RemoteFileMetadata: Sendable, Equatable {
+    let path: String
+    let name: String
+    let size: Int64
+    let mimeType: String
+}
+
+struct RemoteDownloadedFile: Identifiable, Sendable, Equatable {
+    let id = UUID()
+    let remotePath: String
+    let localURL: URL
+    let name: String
+    let size: Int64
+    let mimeType: String
+
+    var isImage: Bool {
+        mimeType.lowercased().hasPrefix("image/")
+    }
+
+    var isVideo: Bool {
+        mimeType.lowercased().hasPrefix("video/")
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.id == rhs.id && lhs.localURL == rhs.localURL
+    }
+}
+
 struct NotificationDestination: Identifiable {
     let id = UUID()
     let hostID: UUID
@@ -851,6 +879,7 @@ final class HostClient {
     private var closed = false
     private var writes = 0
     private var activeSends = 0
+    private var fileStatCache: [String: RemoteFileMetadata?] = [:]
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     private var coordinator: ConnectionCoordinator!
     var ready: Bool { state == .ready && !record.expired && !closed }
@@ -1185,6 +1214,239 @@ final class HostClient {
             operations = (try? await store.snapshot().operations) ?? operations
             throw error
         }
+    }
+
+    func statRemoteFile(path: String) async -> RemoteFileMetadata? {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let cached = fileStatCache[trimmed] {
+            return cached
+        }
+        guard ready, record.grant.permissions.contains(.prompt) else { return nil }
+        do {
+            let result = try await request(.fsDownload, payload: .object([
+                "action": .string("stat"),
+                "path": .string(trimmed),
+            ]))
+            guard result["exists"]?.bool == true,
+                  result["isFile"]?.bool == true,
+                  let resolvedPath = result["path"]?.string,
+                  let name = result["name"]?.string else {
+                fileStatCache[trimmed] = .some(nil)
+                return nil
+            }
+            let size = Int64(result["size"]?.number ?? 0)
+            let mimeType = result["mimeType"]?.string ?? "application/octet-stream"
+            let meta = RemoteFileMetadata(path: resolvedPath, name: name, size: max(0, size), mimeType: mimeType)
+            fileStatCache[trimmed] = meta
+            return meta
+        } catch {
+            return nil
+        }
+    }
+
+    func downloadRemoteFileToTemp(
+        path: String,
+        onProgress: @MainActor @escaping (Double) -> Void
+    ) async throws -> RemoteDownloadedFile {
+        guard ready else { throw RemoteRPCError.disconnected }
+        let initRes = try await request(.fsDownload, payload: .object([
+            "action": .string("init"),
+            "path": .string(path),
+        ]))
+        guard let resolvedPath = initRes["path"]?.string,
+              let name = initRes["name"]?.string else {
+            throw RemoteRPCError.malformed
+        }
+        let size = max(0, Int64(initRes["size"]?.number ?? 0))
+        let mimeType = initRes["mimeType"]?.string ?? "application/octet-stream"
+        let chunkBytes = max(4096, min(65_536, Int(initRes["chunkBytes"]?.number ?? 65_536)))
+
+        let digest = SHA256.hash(data: Data("\(record.host.target.hostID)|\(resolvedPath)|\(size)".utf8))
+            .prefix(12)
+            .map { String(format: "%02x", $0) }
+            .joined()
+        let cacheDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("miao-preview", isDirectory: true)
+            .appendingPathComponent(digest, isDirectory: true)
+        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        let safeName = name.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: ":", with: "_")
+        let destination = cacheDir.appendingPathComponent(safeName.isEmpty ? "file.bin" : safeName)
+
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: destination.path),
+           let existingSize = attrs[.size] as? Int64,
+           existingSize == size {
+            onProgress(1.0)
+            return RemoteDownloadedFile(
+                remotePath: resolvedPath,
+                localURL: destination,
+                name: name,
+                size: size,
+                mimeType: mimeType
+            )
+        }
+
+        // Fast path: stream directly over LAN HTTP when phone and computer share Wi-Fi.
+        if let direct = initRes["direct"]?.object,
+           let token = direct["token"]?.string,
+           !token.isEmpty,
+           let urls = direct["urls"]?.array?.compactMap(\.string),
+           !urls.isEmpty,
+           let lanURL = await probeLANEndpoint(urls) {
+            do {
+                try await streamDirectDownload(
+                    from: lanURL,
+                    token: token,
+                    to: destination,
+                    expectedSize: size,
+                    onProgress: onProgress
+                )
+                onProgress(1.0)
+                return RemoteDownloadedFile(
+                    remotePath: resolvedPath,
+                    localURL: destination,
+                    name: name,
+                    size: size,
+                    mimeType: mimeType
+                )
+            } catch {
+                try? FileManager.default.removeItem(at: destination)
+            }
+        }
+
+        // Fallback path: end-to-end encrypted chunked RPC via hub.mtty.dev.
+        let tempPart = cacheDir.appendingPathComponent(".\(UUID().uuidString).part")
+        FileManager.default.createFile(atPath: tempPart.path, contents: nil)
+        let handle = try FileHandle(forWritingTo: tempPart)
+        defer {
+            try? handle.close()
+            try? FileManager.default.removeItem(at: tempPart)
+        }
+        var offset: Int64 = 0
+        if size == 0 {
+            onProgress(1.0)
+        } else {
+            while offset < size {
+                try Task.checkCancellation()
+                let chunkRes = try await request(.fsDownload, payload: .object([
+                    "action": .string("chunk"),
+                    "path": .string(resolvedPath),
+                    "offset": .number(Double(offset)),
+                    "length": .number(Double(chunkBytes)),
+                ]))
+                let b64 = chunkRes["data"]?.string ?? ""
+                let bytes = Data(base64Encoded: b64) ?? Data()
+                if !bytes.isEmpty {
+                    try handle.write(contentsOf: bytes)
+                    offset += Int64(bytes.count)
+                    onProgress(min(1.0, Double(offset) / Double(size)))
+                }
+                if chunkRes["eof"]?.bool == true || bytes.isEmpty {
+                    break
+                }
+            }
+        }
+        try handle.close()
+        if FileManager.default.fileExists(atPath: destination.path) {
+            try FileManager.default.removeItem(at: destination)
+        }
+        try FileManager.default.moveItem(at: tempPart, to: destination)
+        onProgress(1.0)
+        return RemoteDownloadedFile(
+            remotePath: resolvedPath,
+            localURL: destination,
+            name: name,
+            size: size,
+            mimeType: mimeType
+        )
+    }
+
+    private func probeLANEndpoint(_ rawURLs: [String]) async -> URL? {
+        let candidates: [(target: URL, health: URL)] = rawURLs.compactMap { raw in
+            guard let target = URL(string: raw),
+                  var components = URLComponents(url: target, resolvingAgainstBaseURL: false) else { return nil }
+            components.path = "/health"
+            components.query = nil
+            guard let health = components.url else { return nil }
+            return (target, health)
+        }
+        guard !candidates.isEmpty else { return nil }
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 0.8
+        config.timeoutIntervalForResource = 1.0
+        config.waitsForConnectivity = false
+        let probeSession = URLSession(configuration: config)
+        defer { probeSession.invalidateAndCancel() }
+        return await withTaskGroup(of: URL?.self) { group in
+            for pair in candidates {
+                group.addTask {
+                    var req = URLRequest(url: pair.health)
+                    req.timeoutInterval = 0.8
+                    guard let (_, response) = try? await probeSession.data(for: req),
+                          let http = response as? HTTPURLResponse,
+                          http.statusCode == 200 else { return nil }
+                    return pair.target
+                }
+            }
+            for await found in group {
+                if let url = found {
+                    group.cancelAll()
+                    return url
+                }
+            }
+            return nil
+        }
+    }
+
+    private func streamDirectDownload(
+        from url: URL,
+        token: String,
+        to destination: URL,
+        expectedSize: Int64,
+        onProgress: @MainActor @escaping (Double) -> Void
+    ) async throws {
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.timeoutInterval = 30
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 300
+        let urlSession = URLSession(configuration: config)
+        defer { urlSession.invalidateAndCancel() }
+        let (asyncBytes, response) = try await urlSession.bytes(for: req)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            throw RemoteRPCError.disconnected
+        }
+        let tempPart = destination.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).lan")
+        FileManager.default.createFile(atPath: tempPart.path, contents: nil)
+        let handle = try FileHandle(forWritingTo: tempPart)
+        defer {
+            try? handle.close()
+            try? FileManager.default.removeItem(at: tempPart)
+        }
+        var buffer = Data()
+        buffer.reserveCapacity(64 * 1024)
+        var received: Int64 = 0
+        let total = expectedSize > 0 ? expectedSize : max(1, http.expectedContentLength)
+        for try await byte in asyncBytes {
+            buffer.append(byte)
+            if buffer.count >= 64 * 1024 {
+                try handle.write(contentsOf: buffer)
+                received += Int64(buffer.count)
+                buffer.removeAll(keepingCapacity: true)
+                onProgress(min(0.99, Double(received) / Double(total)))
+            }
+        }
+        if !buffer.isEmpty {
+            try handle.write(contentsOf: buffer)
+            received += Int64(buffer.count)
+        }
+        try handle.close()
+        if FileManager.default.fileExists(atPath: destination.path) {
+            try FileManager.default.removeItem(at: destination)
+        }
+        try FileManager.default.moveItem(at: tempPart, to: destination)
     }
 }
 
