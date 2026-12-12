@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import MCP
+import Network
 import UIKit
 import Observation
 
@@ -3508,8 +3509,12 @@ enum LocalOAuthClient {
     }
 
     static func completeGoogleOAuth(prompt: LocalGoogleOAuthPrompt, callbackURLString: String) async throws -> LocalOAuthResult {
-        let trimmed = callbackURLString.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let callbackURL = URL(string: trimmed),
+        var normalized = callbackURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !normalized.contains("://"),
+           (normalized.lowercased().hasPrefix("localhost") || normalized.hasPrefix("127.0.0.1")) {
+            normalized = "http://\(normalized)"
+        }
+        guard let callbackURL = URL(string: normalized),
               let components = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false) else {
             throw LocalOAuthError.requestFailed("请粘贴浏览器地址栏中完整的 localhost 回调链接")
         }
@@ -3782,5 +3787,126 @@ enum LocalOAuthClient {
         if let orgs = claims["organizations"] as? [[String: Any]],
            let first = orgs.first?["id"] as? String, !first.isEmpty { return first }
         return nil
+    }
+}
+
+/// Ephemeral in-app loopback HTTP listener (`127.0.0.1` + `::1`) so in-app Safari
+/// (`SFSafariViewController`) OAuth redirects to `http://localhost:51121/oauth-callback`
+/// succeed automatically with zero copy-pasting.
+final class LocalOAuthLoopbackServer: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "miao.oauth.loopback")
+    private var listeners: [NWListener] = []
+    private var delivered = false
+    private var port: UInt16 = 51121
+    private var callbackPath: String = "/oauth-callback"
+    private var onCallback: (@Sendable (String) -> Void)?
+
+    @discardableResult
+    func start(
+        port: UInt16 = 51121,
+        callbackPath: String = "/oauth-callback",
+        onCallback: @escaping @Sendable (String) -> Void
+    ) -> Bool {
+        stop()
+        guard let nwPort = NWEndpoint.Port(rawValue: port) else { return false }
+        var created: [NWListener] = []
+        for host in [NWEndpoint.Host.ipv4(.loopback), NWEndpoint.Host.ipv6(.loopback)] {
+            let params = NWParameters.tcp
+            params.allowLocalEndpointReuse = true
+            params.requiredLocalEndpoint = NWEndpoint.hostPort(host: host, port: nwPort)
+            if let listener = try? NWListener(using: params) {
+                created.append(listener)
+            }
+        }
+        guard !created.isEmpty else { return false }
+        queue.sync {
+            self.port = port
+            self.callbackPath = callbackPath
+            self.onCallback = onCallback
+            self.delivered = false
+            self.listeners = created
+            for listener in created {
+                listener.newConnectionHandler = { [weak self] connection in
+                    self?.handle(connection)
+                }
+                listener.start(queue: self.queue)
+            }
+        }
+        return true
+    }
+
+    func stop() {
+        queue.sync {
+            let active = self.listeners
+            self.listeners = []
+            self.onCallback = nil
+            for listener in active {
+                listener.cancel()
+            }
+        }
+    }
+
+    deinit {
+        stop()
+    }
+
+    private func handle(_ connection: NWConnection) {
+        connection.start(queue: queue)
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, _, _, _ in
+            guard let self else {
+                connection.cancel()
+                return
+            }
+            guard let data,
+                  let raw = String(data: data, encoding: .utf8),
+                  let firstLine = raw.split(separator: "\r\n", maxSplits: 1, omittingEmptySubsequences: false).first else {
+                connection.cancel()
+                return
+            }
+            let parts = firstLine.split(separator: " ")
+            guard parts.count >= 2 else {
+                connection.cancel()
+                return
+            }
+            let target = String(parts[1])
+            let pathOnly = target.split(separator: "?", maxSplits: 1).first.map(String.init) ?? target
+            guard pathOnly == self.callbackPath else {
+                let notFound = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found"
+                connection.send(content: Data(notFound.utf8), completion: .contentProcessed { _ in
+                    connection.cancel()
+                })
+                return
+            }
+
+            let html = """
+            <!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>授权已收到</title></head>\
+            <body style="font-family:-apple-system,sans-serif;text-align:center;padding:48px 20px;color:#111;">\
+            <h2>授权成功</h2><p style="color:#555;">正在返回 Miao 完成登录…</p></body></html>
+            """
+            let bodyData = Data(html.utf8)
+            let response = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: \(bodyData.count)\r\nConnection: close\r\n\r\n"
+            var payload = Data(response.utf8)
+            payload.append(bodyData)
+
+            let fullURL = "http://localhost:\(self.port)\(target)"
+            let callbackToRun: (@Sendable (String) -> Void)?
+            if !self.delivered {
+                self.delivered = true
+                callbackToRun = self.onCallback
+            } else {
+                callbackToRun = nil
+            }
+
+            connection.send(content: payload, completion: .contentProcessed { [weak self] _ in
+                connection.cancel()
+                if let callbackToRun {
+                    let active = self?.listeners ?? []
+                    self?.listeners = []
+                    self?.onCallback = nil
+                    for listener in active { listener.cancel() }
+                    callbackToRun(fullURL)
+                }
+            })
+        }
     }
 }
