@@ -3017,21 +3017,50 @@ private struct MessageView: View, Equatable {
     var body: some View {
         Group {
             if message["type"]?.string == "user" {
+                let sentRefs = extractSentAttachmentRefs(from: userText)
+                let cleanedText = client != nil ? stripSentAttachmentTags(from: userText) : userText
+                let hasInlineAttachments = !(message["attachments"]?.array?.isEmpty ?? true)
                 VStack(alignment: .trailing, spacing: 6) {
-                    HStack(alignment: .bottom) {
-                        Spacer(minLength: 56)
-                        userContent
-                            .padding(.leading, 12)
-                            .padding(.trailing, 18)
-                            .padding(.vertical, 12)
-                            .foregroundStyle(.white)
-                            .background(Color.blue, in: ChatBubbleShape(isFromCurrentUser: true))
-                            .contentShape(Rectangle())
-                            .onTapGesture(count: 2) {
-                                if !inlineSelecting && !userText.isEmpty {
-                                    inlineSelecting = true
-                                }
+                    if !sentRefs.isEmpty, let client, let onPreviewFile {
+                        let imageRefs = sentRefs.filter { isSentImageFilePath($0.path) }
+                        let otherRefs = sentRefs.filter { !isSentImageFilePath($0.path) }
+                        if !imageRefs.isEmpty {
+                            HStack(alignment: .bottom) {
+                                Spacer(minLength: 56)
+                                RemoteSentImageStrip(
+                                    references: imageRefs,
+                                    client: client,
+                                    onPreview: onPreviewFile
+                                )
                             }
+                        }
+                        if !otherRefs.isEmpty {
+                            HStack(alignment: .bottom) {
+                                Spacer(minLength: 56)
+                                RemoteFileCardList(
+                                    references: otherRefs,
+                                    client: client,
+                                    onPreview: onPreviewFile
+                                )
+                            }
+                        }
+                    }
+                    if !cleanedText.isEmpty || hasInlineAttachments {
+                        HStack(alignment: .bottom) {
+                            Spacer(minLength: 56)
+                            userContent(displayText: cleanedText)
+                                .padding(.leading, 12)
+                                .padding(.trailing, 18)
+                                .padding(.vertical, 12)
+                                .foregroundStyle(.white)
+                                .background(Color.blue, in: ChatBubbleShape(isFromCurrentUser: true))
+                                .contentShape(Rectangle())
+                                .onTapGesture(count: 2) {
+                                    if !inlineSelecting && !cleanedText.isEmpty {
+                                        inlineSelecting = true
+                                    }
+                                }
+                        }
                     }
                     if inlineSelecting {
                         Button {
@@ -3263,7 +3292,10 @@ private struct MessageView: View, Equatable {
     }
 
     private var plainText: String {
-        if message["type"]?.string == "user" { return userText }
+        if message["type"]?.string == "user" {
+            let cleaned = stripSentAttachmentTags(from: userText)
+            return cleaned.isEmpty ? userText : cleaned
+        }
         let parts = [message["text"]?.string, message["summary"]?.string, message["command"]?.string,
                      message["output"]?.string]
             + (message["content"]?.array ?? []).compactMap { part in
@@ -3281,20 +3313,21 @@ private struct MessageView: View, Equatable {
             .joined(separator: "\n")
     }
 
-    private var userContent: some View {
+    @ViewBuilder
+    private func userContent(displayText: String) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             if let attachments = message["attachments"]?.array, !attachments.isEmpty {
                 AttachmentStrip(attachments: attachments)
             }
-            if !userText.isEmpty {
+            if !displayText.isEmpty {
                 if inlineSelecting {
                     InlineSelectableTextView(
-                        text: userText,
+                        text: displayText,
                         textColor: .white,
                         tintColor: .white
                     )
                 } else {
-                    Text(userText)
+                    Text(displayText)
                         .foregroundStyle(.white)
                         .textSelection(.enabled)
                 }
@@ -5539,6 +5572,233 @@ private func extractRemoteFileReferences(from text: String) -> [RemoteFileRefere
     }
 
     return results
+}
+
+private let sentImageExtensions: Set<String> = [
+    "png", "jpg", "jpeg", "webp", "gif", "heic", "heif",
+]
+
+private func isSentImageFilePath(_ path: String) -> Bool {
+    let ext = (path as NSString).pathExtension.lowercased()
+    return sentImageExtensions.contains(ext)
+}
+
+private func extractSentAttachmentRefs(from text: String) -> [RemoteFileReference] {
+    guard !text.isEmpty,
+          let regex = try? NSRegularExpression(
+              pattern: #"\[附件已保存到电脑[:：]\s*([^\]]+)\]"#,
+              options: .caseInsensitive
+          ) else {
+        return []
+    }
+    let nsText = text as NSString
+    let matches = regex.matches(in: text, range: NSRange(location: 0, length: nsText.length))
+    var seen = Set<String>()
+    var results: [RemoteFileReference] = []
+    for match in matches {
+        let raw = nsText.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty, seen.insert(raw).inserted else { continue }
+        let name = (raw as NSString).lastPathComponent
+        results.append(RemoteFileReference(path: raw, label: name.isEmpty ? raw : name, explicit: true))
+    }
+    return results
+}
+
+private func stripSentAttachmentTags(from text: String) -> String {
+    guard !text.isEmpty,
+          let regex = try? NSRegularExpression(
+              pattern: #"[ \t]*\[附件已保存到电脑[:：]\s*[^\]]+\][ \t]*"#,
+              options: .caseInsensitive
+          ) else {
+        return text
+    }
+    let range = NSRange(location: 0, length: (text as NSString).length)
+    let stripped = regex.stringByReplacingMatches(in: text, range: range, withTemplate: "")
+    let collapsed = stripped
+        .components(separatedBy: .newlines)
+        .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        .joined(separator: "\n")
+    return collapsed.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+@MainActor
+private final class RemoteSentThumbnailCache {
+    static let shared = RemoteSentThumbnailCache()
+    private var images: [String: UIImage] = [:]
+    private var order: [String] = []
+    private let capacity = 80
+
+    func image(for path: String) -> UIImage? {
+        images[path]
+    }
+
+    func store(_ image: UIImage, for path: String) {
+        if images[path] != nil {
+            images[path] = image
+            return
+        }
+        images[path] = image
+        order.append(path)
+        if order.count > capacity {
+            let overflow = order.count - capacity
+            for evicted in order.prefix(overflow) {
+                images.removeValue(forKey: evicted)
+            }
+            order.removeFirst(overflow)
+        }
+    }
+}
+
+@MainActor
+private struct RemoteSentImageStrip: View {
+    let references: [RemoteFileReference]
+    let client: HostClient
+    let onPreview: (RemoteDownloadedFile) -> Void
+
+    var body: some View {
+        let single = references.count == 1
+        if single, let ref = references.first {
+            RemoteSentImageThumbnail(reference: ref, client: client, single: true, onPreview: onPreview)
+        } else {
+            LazyVGrid(
+                columns: [
+                    GridItem(.fixed(112), spacing: 6),
+                    GridItem(.fixed(112), spacing: 6),
+                ],
+                alignment: .trailing,
+                spacing: 6
+            ) {
+                ForEach(references) { ref in
+                    RemoteSentImageThumbnail(reference: ref, client: client, single: false, onPreview: onPreview)
+                }
+            }
+        }
+    }
+}
+
+@MainActor
+private struct RemoteSentImageThumbnail: View {
+    let reference: RemoteFileReference
+    let client: HostClient
+    let single: Bool
+    let onPreview: (RemoteDownloadedFile) -> Void
+
+    @State private var thumbnail: UIImage?
+    @State private var downloadedFile: RemoteDownloadedFile?
+    @State private var loading = false
+    @State private var failed = false
+
+    private var cachedImage: UIImage? {
+        if let thumbnail { return thumbnail }
+        if let mem = RemoteSentThumbnailCache.shared.image(for: reference.path) { return mem }
+        if let cached = client.cachedDownloadedFile(path: reference.path),
+           let img = UIImage(contentsOfFile: cached.localURL.path) {
+            return img
+        }
+        return nil
+    }
+
+    var body: some View {
+        Button {
+            openPreview()
+        } label: {
+            Group {
+                if let image = cachedImage {
+                    if single {
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(maxWidth: 220, maxHeight: 220)
+                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    } else {
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 112, height: 112)
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                } else {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: single ? 16 : 12, style: .continuous)
+                            .fill(Color.secondary.opacity(0.12))
+                            .frame(width: single ? 168 : 112, height: single ? 132 : 112)
+                        VStack(spacing: 6) {
+                            if loading {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: failed ? "photo.badge.exclamationmark" : "photo")
+                                    .font(.title3)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text(reference.label)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .padding(.horizontal, 10)
+                        }
+                    }
+                }
+            }
+            .overlay(
+                RoundedRectangle(cornerRadius: single ? 16 : 12, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+            )
+        }
+        .buttonStyle(.plain)
+        .task(id: "\(reference.path):\(client.ready)") {
+            await loadThumbnailIfNeeded()
+        }
+    }
+
+    private func loadThumbnailIfNeeded() async {
+        if let cached = client.cachedDownloadedFile(path: reference.path) {
+            downloadedFile = cached
+            if thumbnail == nil, let img = RemoteSentThumbnailCache.shared.image(for: reference.path) ?? UIImage(contentsOfFile: cached.localURL.path) {
+                RemoteSentThumbnailCache.shared.store(img, for: reference.path)
+                thumbnail = img
+            }
+            return
+        }
+        guard client.ready, !loading else { return }
+        loading = true
+        failed = false
+        defer { loading = false }
+        do {
+            let file = try await client.downloadRemoteFileToTemp(path: reference.path) { _ in }
+            downloadedFile = file
+            if let img = UIImage(contentsOfFile: file.localURL.path) {
+                RemoteSentThumbnailCache.shared.store(img, for: reference.path)
+                thumbnail = img
+            }
+        } catch {
+            failed = true
+        }
+    }
+
+    private func openPreview() {
+        if let existing = downloadedFile ?? client.cachedDownloadedFile(path: reference.path) {
+            onPreview(existing)
+            return
+        }
+        guard client.ready, !loading else { return }
+        loading = true
+        failed = false
+        Task {
+            defer { loading = false }
+            do {
+                let file = try await client.downloadRemoteFileToTemp(path: reference.path) { _ in }
+                downloadedFile = file
+                if let img = UIImage(contentsOfFile: file.localURL.path) {
+                    RemoteSentThumbnailCache.shared.store(img, for: reference.path)
+                    thumbnail = img
+                }
+                onPreview(file)
+            } catch {
+                failed = true
+            }
+        }
+    }
 }
 
 @MainActor
