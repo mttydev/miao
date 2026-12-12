@@ -114,7 +114,7 @@ class HubConnection private constructor(
     private suspend fun receiveLoop(inbound: Channel<String>) {
         try {
             while (!stopped.get()) {
-                val text = inbound.receiveCatching().getOrNull() ?: return
+                val text = inbound.receiveCatching().getOrNull() ?: throw RemoteRPCException.Disconnected()
                 if (stopped.get()) return
                 val plaintext = channel.open(text)
                 val complete = assembler.append(plaintext) ?: continue
@@ -152,6 +152,7 @@ class HubConnection private constructor(
                 .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
                 .readTimeout(0, java.util.concurrent.TimeUnit.MILLISECONDS)
                 .writeTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+                .pingInterval(25, java.util.concurrent.TimeUnit.SECONDS)
                 .build()
         }
 

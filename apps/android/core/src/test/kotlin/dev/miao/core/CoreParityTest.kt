@@ -97,6 +97,11 @@ class CoreParityTest {
         assertFalse(selection.runtime?.canSwitchAgent == true)
         assertEquals("gemini-2.5-pro", selection.currentModelID)
         assertEquals(1, selection.models.size)
+
+        val legacyTerminal = SessionSelection.parse(JsonValue.obj(), isTerminalSession = true)
+        assertEquals("terminal", legacyTerminal.effectiveRuntimeID)
+        assertEquals("当前在 mtty 终端内", legacyTerminal.statusTitle)
+        assertFalse(legacyTerminal.runtime?.canSwitchModel == true)
     }
 
     @Test

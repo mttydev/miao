@@ -95,6 +95,7 @@ fun SessionScreen(
     onBack: () -> Unit,
     onNewTerminal: (() -> Unit)? = null,
     onClosed: (() -> Unit)? = null,
+    applyStatusBarPadding: Boolean = true,
 ) {
     val palette = LocalMiaoPalette.current
     val scope = rememberCoroutineScope()
@@ -246,6 +247,7 @@ fun SessionScreen(
                 FloatingChatTopBar(
                     title = remote.summary.title,
                     onOpenDrawer = onBack,
+                    applyStatusBarPadding = applyStatusBarPadding,
                 ) {
                     TopBarPillIcon(
                         icon = Icons.Rounded.Search,
@@ -363,7 +365,16 @@ fun SessionScreen(
                         color = MiaoRed.copy(alpha = 0.12f),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text(err, color = MiaoRed, fontSize = 13.sp, modifier = Modifier.padding(12.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(err, color = MiaoRed, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                            TextButton(onClick = { remote.retrySync() }) {
+                                Text("重试", color = MiaoRed, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                            }
+                        }
                     }
                 }
             }
@@ -566,14 +577,40 @@ fun SessionScreen(
                         }
                     }
                     HorizontalDivider(color = palette.hairline)
-                    Text(
-                        text = remote.diff?.let { renderDiff(context, it) } ?: stringResource(R.string.diff_loading),
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 12.sp,
-                        lineHeight = 18.sp,
-                        color = palette.primaryText,
-                        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp),
-                    )
+                    when {
+                        remote.diffLoading && remote.diff == null -> Box(
+                            modifier = Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                CircularProgressIndicator(strokeWidth = 2.5.dp, color = palette.accent, modifier = Modifier.size(24.dp))
+                                Text(stringResource(R.string.diff_loading), fontSize = 13.5.sp, color = palette.secondaryText)
+                            }
+                        }
+                        remote.diffError != null && remote.diff == null -> Box(
+                            modifier = Modifier.fillMaxSize().padding(24.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Text(remote.diffError.orEmpty(), color = MiaoRed, fontSize = 14.sp)
+                                BlueDoneButton("重试") { scope.launch { remote.loadDiff() } }
+                            }
+                        }
+                        else -> Text(
+                            text = remote.diff?.let { renderDiff(context, it) } ?: stringResource(R.string.diff_empty),
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 12.sp,
+                            lineHeight = 18.sp,
+                            color = palette.primaryText,
+                            modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp),
+                        )
+                    }
                 }
             }
         }

@@ -247,6 +247,16 @@ data class SessionSelection(
                     modeLabel = r["modeLabel"]?.string,
                     modeDescription = r["modeDescription"]?.string,
                 )
+            } ?: if (isTerminalSession) {
+                RuntimeInfo(
+                    id = "terminal",
+                    kind = "terminal",
+                    label = "终端 Shell",
+                    canSwitchModel = false,
+                    canSwitchAgent = false,
+                )
+            } else {
+                null
             }
             val currentObj = value["current"]
             val currentAgent = currentObj?.get("agent")?.string ?: value["agent"]?.string
