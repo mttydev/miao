@@ -3104,7 +3104,7 @@ private struct MessageView: View, Equatable {
                             ChatBubbleShape(isFromCurrentUser: false)
                                 .stroke(inlineSelecting ? Color.blue.opacity(0.4) : Color.clear, lineWidth: 1)
                         )
-                        Spacer(minLength: 40)
+                        Spacer(minLength: isTerminalScreenMessage ? 8 : 40)
                     }
                     if message["type"]?.string == "assistant", !isRunning, let client, let onPreviewFile {
                         let fileRefs = extractRemoteFileReferences(from: plainText)
@@ -3302,6 +3302,11 @@ private struct MessageView: View, Equatable {
         }
     }
 
+    private var isTerminalScreenMessage: Bool {
+        message.messageID.hasPrefix("mtty_screen_")
+            || (message["content"]?.array ?? []).contains { $0["id"]?.string == "screen" }
+    }
+
     private var content: some View {
         VStack(alignment: .leading, spacing: 8) {
             if let attachments = message["attachments"]?.array, !attachments.isEmpty {
@@ -3313,17 +3318,35 @@ private struct MessageView: View, Equatable {
                 let type = part["type"]?.string ?? ""
                 if type == "text", let text = part["text"]?.string, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     let partKey = part["id"]?.string ?? "\(partIndex)"
-                    StreamingMarkdown(
-                        revealKey: "remote:\(sessionID):\(message.messageID):\(partKey)",
-                        text: text,
-                        animate: animateStreaming,
-                        onTick: onRevealTick,
-                        onComplete: {
-                            if !isRunning {
-                                onRevealComplete?()
+                    let isTerminalPart = message.messageID.hasPrefix("mtty_screen_") || part["id"]?.string == "screen"
+                    if isTerminalPart {
+                        if text.hasPrefix("已进入 mtty 终端") {
+                            Text(text)
+                                .font(.subheadline)
+                                .foregroundStyle(.primary)
+                                .textSelection(.enabled)
+                        } else {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                Text(text)
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .foregroundStyle(.primary)
+                                    .textSelection(.enabled)
+                                    .fixedSize(horizontal: true, vertical: false)
                             }
                         }
-                    )
+                    } else {
+                        StreamingMarkdown(
+                            revealKey: "remote:\(sessionID):\(message.messageID):\(partKey)",
+                            text: text,
+                            animate: animateStreaming,
+                            onTick: onRevealTick,
+                            onComplete: {
+                                if !isRunning {
+                                    onRevealComplete?()
+                                }
+                            }
+                        )
+                    }
                 } else if type == "tool", part["state"]?["status"]?.string == "error" {
                     ToolPartView(part: part)
                 }
