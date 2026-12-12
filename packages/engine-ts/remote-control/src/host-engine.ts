@@ -63,8 +63,9 @@ const OPEN_UPLOAD_IDLE_MS = 60_000
 type Row = Record<string, unknown>
 
 const MTTY_INTERRUPT_COOLDOWN_MS = 3_000
-const MTTY_SUBMIT_GRACE_MS = 12_000
-const MTTY_SCREEN_SUBMIT_GRACE_MS = 6_000
+const MTTY_SUBMIT_GRACE_MS = 60_000
+const MTTY_AWAITING_REPLY_MS = 5 * 60_000
+const MTTY_SCREEN_SUBMIT_GRACE_MS = 15_000
 
 type MttyLiveRecord = {
   readonly id: string
@@ -1005,6 +1006,7 @@ export function methods(engine: Engine, options: Options = {}) {
                 normalizedSnapshotStep !== undefined &&
                 normalizedSnapshotStep === prev.interruptedStep
               const realActivity = suppressed ? "" : (snapshot.activity ?? "")
+              const lastTurn = snapshot.turns[snapshot.turns.length - 1]
               const hasNewAssistantTurn =
                 prev?.submittedAssistantStep !== undefined && lastAssistantStep > prev.submittedAssistantStep
               const inSubmitGrace =
@@ -1014,10 +1016,19 @@ export function methods(engine: Engine, options: Options = {}) {
                 prev?.interruptedAt === undefined &&
                 prev?.submittedAt !== undefined &&
                 now - prev.submittedAt < MTTY_SUBMIT_GRACE_MS
-              const activityText = realActivity || (inSubmitGrace ? "已收到，正在处理…" : "")
+              const awaitingUserReply =
+                !realActivity &&
+                !inSubmitGrace &&
+                !snapshot.pendingQuestion &&
+                prev?.interruptedAt === undefined &&
+                lastTurn?.role === "user" &&
+                now - lastTurn.timestamp >= 0 &&
+                now - lastTurn.timestamp < MTTY_AWAITING_REPLY_MS
+              const activityText =
+                realActivity || (inSubmitGrace ? "已收到，正在处理…" : awaitingUserReply ? "正在思考…" : "")
               const activeStep = realActivity
                 ? (normalizedSnapshotStep ?? lastAnyStep + 1)
-                : inSubmitGrace
+                : inSubmitGrace || awaitingUserReply
                   ? Math.max(prev?.liveStep ?? 0, lastAnyStep + 1)
                   : undefined
 

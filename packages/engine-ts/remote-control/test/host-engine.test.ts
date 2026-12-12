@@ -1716,4 +1716,52 @@ describe("ControlHostEngine writes", () => {
         .text,
     ).toBe("第二条回复")
   })
+
+  test("mtty transcript keeps running indicator alive while trailing recent user turn awaits reply", async () => {
+    const now = Date.now()
+    let turns: MttyBridge.TranscriptTurn[] = [
+      { step: 1, role: "user", text: "first", timestamp: now - 10_000 },
+      { step: 2, role: "assistant", text: "done", timestamp: now - 8_000 },
+      { step: 3, role: "user", text: "still thinking?", timestamp: now - 2_000 },
+    ]
+    const methods = ControlHostEngine.methods(
+      {
+        request: async () => ({}),
+        command: async () => [],
+        admit: async () => ({}),
+      },
+      {
+        mtty: {
+          listPanes: async () => [{ sessionID: "mtty:pane9", paneID: "pane9", title: "[终端] agy" }],
+          readScreen: async () => ({ text: "", truncated: false }),
+          readTranscript: async () => ({
+            id: "conv-awaiting",
+            title: "Awaiting Reply",
+            turns,
+          }),
+          sendPrompt: async () => {},
+          interrupt: async () => {},
+        },
+      },
+    )
+
+    const waitingEvents = (await methods["session.events"]!(
+      request({ after: 0, limit: 100 }, { method: "session.events", sessionID: "mtty:pane9" }),
+      context,
+    )) as { live?: { parts: Array<{ text: string }> } }
+    expect(waitingEvents.live?.parts[0]?.text).toBe("正在思考…")
+
+    const pendingWaiting = (await methods["session.pending"]!(
+      request({}, { method: "session.pending", sessionID: "mtty:pane9" }),
+      context,
+    )) as { execution: { type: string } }
+    expect(pendingWaiting.execution.type).toBe("running")
+
+    turns = [...turns, { step: 4, role: "assistant", text: "here is the answer", timestamp: now }]
+    const doneEvents = (await methods["session.events"]!(
+      request({ after: 0, limit: 100 }, { method: "session.events", sessionID: "mtty:pane9" }),
+      context,
+    )) as { live?: { parts: Array<{ text: string }> } }
+    expect(doneEvents.live).toBeUndefined()
+  })
 })
