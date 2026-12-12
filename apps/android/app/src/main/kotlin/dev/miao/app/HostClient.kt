@@ -203,6 +203,7 @@ class HostClient(
 
     private suspend fun synchronize(connection: HubConnection) {
         if (closed) throw CancellationException()
+        capabilities = connection.capabilities
         writes += 1
         try {
             // Query uncertain operations with their original IDs and payloads. Never resend them here.

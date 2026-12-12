@@ -21,7 +21,7 @@ data class HostCapabilities(
         get() = supports("commands") || commands.isNotEmpty()
 
     val supportsFileSearch: Boolean
-        get() = supports("fs.list") || supports("fileSearch") || supports("file-search") || supports("file.search")
+        get() = supports("fsBrowse") || supports("fs.list") || supports("fileSearch") || supports("file-search") || supports("file.search")
 
     val supportsSessionActivity: Boolean
         get() = supports("sessionActivity") || supports("session-activity") || supports("session.activity")
