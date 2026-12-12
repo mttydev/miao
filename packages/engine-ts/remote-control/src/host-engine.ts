@@ -64,13 +64,24 @@ const MTTY_INTERRUPT_COOLDOWN_MS = 3_000
 const MTTY_SUBMIT_GRACE_MS = 12_000
 const MTTY_SCREEN_SUBMIT_GRACE_MS = 6_000
 
+type MttyLiveRecord = {
+  readonly id: string
+  readonly step: number
+  readonly startBaseSeq: number
+  readonly startedAt: number
+  readonly endBaseSeq?: number
+  readonly endedAt?: number
+}
+
 type MttyPaneState = {
   revision: number
   text: string
   activity: string
   activityStep?: number
   liveStep?: number
-  endedLiveSteps: number[]
+  turnSeqByKey: Map<string, number>
+  liveRecords: MttyLiveRecord[]
+  nextSeqBase: number
   pendingQuestionID?: string
   interruptedStep?: number
   interruptedAt?: number
@@ -128,7 +139,9 @@ export function methods(engine: Engine, options: Options = {}) {
             activity: hasSubmission ? (prev?.activity || "已收到，正在处理…") : (prev?.activity ?? ""),
             activityStep: prev?.activityStep,
             liveStep: prev?.liveStep,
-            endedLiveSteps: prev?.endedLiveSteps ?? [],
+            turnSeqByKey: prev?.turnSeqByKey ?? new Map(),
+            liveRecords: prev?.liveRecords ?? [],
+            nextSeqBase: prev?.nextSeqBase ?? 10,
             pendingQuestionID: prev?.pendingQuestionID,
             interruptedStep: undefined,
             interruptedAt: undefined,
@@ -954,6 +967,123 @@ export function methods(engine: Engine, options: Options = {}) {
               const snapshot = await options.mtty!.readTranscript!(pane)
               if (!snapshot) return undefined
               const title = snapshot.title ? `[终端] ${snapshot.title}` : fallbackTitle
+              const prev = mttyState.get(paneID)
+              const now = Date.now()
+              let lastAssistantStep = -1
+              let lastAnyStep = 0
+              for (const turn of snapshot.turns) {
+                if (turn.step > lastAnyStep) lastAnyStep = turn.step
+                if (turn.role === "assistant" && turn.step > lastAssistantStep) {
+                  lastAssistantStep = turn.step
+                }
+              }
+              const normalizedSnapshotStep =
+                snapshot.activityStep !== undefined ? Math.max(0, snapshot.activityStep) : undefined
+              const suppressed =
+                prev?.interruptedStep !== undefined &&
+                normalizedSnapshotStep !== undefined &&
+                normalizedSnapshotStep === prev.interruptedStep
+              const realActivity = suppressed ? "" : (snapshot.activity ?? "")
+              const hasNewAssistantTurn =
+                prev?.submittedAssistantStep !== undefined && lastAssistantStep > prev.submittedAssistantStep
+              const inSubmitGrace =
+                !realActivity &&
+                !snapshot.pendingQuestion &&
+                !hasNewAssistantTurn &&
+                prev?.interruptedAt === undefined &&
+                prev?.submittedAt !== undefined &&
+                now - prev.submittedAt < MTTY_SUBMIT_GRACE_MS
+              const activityText = realActivity || (inSubmitGrace ? "已收到，正在处理…" : "")
+              const activeStep = realActivity
+                ? (normalizedSnapshotStep ?? lastAnyStep + 1)
+                : inSubmitGrace
+                  ? Math.max(prev?.liveStep ?? 0, lastAnyStep + 1)
+                  : undefined
+
+              // Assign strictly monotonic sequence bases so a live activity bubble can
+              // never advance a client's cursor past a subsequent durable user/assistant turn.
+              const turnSeqByKey = new Map(prev?.turnSeqByKey ?? [])
+              let nextSeqBase = prev?.nextSeqBase ?? 10
+              const liveRecords: MttyLiveRecord[] = [...(prev?.liveRecords ?? [])]
+              const hasNewTurns = snapshot.turns.some((turn) => !turnSeqByKey.has(`${turn.role}:${turn.step}`))
+
+              const openIndex = liveRecords.findIndex((entry) => entry.endBaseSeq === undefined)
+              if (openIndex >= 0) {
+                const openRecord = liveRecords[openIndex]!
+                if (activeStep === undefined || openRecord.step !== activeStep || hasNewTurns) {
+                  liveRecords[openIndex] = {
+                    ...openRecord,
+                    endBaseSeq: nextSeqBase,
+                    endedAt: now,
+                  }
+                  nextSeqBase += 10
+                }
+              }
+
+              for (const turn of snapshot.turns) {
+                const key = `${turn.role}:${turn.step}`
+                if (!turnSeqByKey.has(key)) {
+                  const base = Math.max((Math.max(0, turn.step) + 1) * 10, nextSeqBase)
+                  turnSeqByKey.set(key, base)
+                  nextSeqBase = base + 10
+                }
+              }
+
+              let activeRecord = liveRecords.find((entry) => entry.endBaseSeq === undefined)
+              if (activeStep !== undefined && !activeRecord) {
+                const baseID = `agy_live_${activeStep}`
+                const usedIDs = new Set(liveRecords.map((entry) => entry.id))
+                const id = usedIDs.has(baseID) ? `${baseID}_${nextSeqBase}` : baseID
+                activeRecord = {
+                  id,
+                  step: activeStep,
+                  startBaseSeq: nextSeqBase,
+                  startedAt: now,
+                }
+                liveRecords.push(activeRecord)
+                nextSeqBase += 10
+              }
+
+              const liveKey = liveRecords
+                .map((entry) => `${entry.id}:${entry.startBaseSeq}:${entry.endBaseSeq ?? "open"}`)
+                .join(",")
+              const pendingQuestionID = snapshot.pendingQuestion?.id
+              const stateKey = `${turnSeqByKey.size}:${liveKey}:${pendingQuestionID ?? ""}`
+              const changed =
+                !prev ||
+                prev.activity !== activityText ||
+                prev.text !== stateKey ||
+                prev.pendingQuestionID !== pendingQuestionID
+              const keepSubmitted = inSubmitGrace
+              const next: MttyPaneState = changed
+                ? {
+                    revision: (prev?.revision ?? 0) + 1,
+                    text: stateKey,
+                    activity: activityText,
+                    activityStep: activeStep,
+                    liveStep: activeStep,
+                    turnSeqByKey,
+                    liveRecords,
+                    nextSeqBase,
+                    pendingQuestionID,
+                    interruptedStep: activeStep !== undefined ? undefined : prev?.interruptedStep,
+                    interruptedAt: activeStep !== undefined ? undefined : prev?.interruptedAt,
+                    lastAssistantStep,
+                    submittedAt: keepSubmitted ? prev?.submittedAt : undefined,
+                    submittedAssistantStep: keepSubmitted ? prev?.submittedAssistantStep : undefined,
+                    submittedScreenText: undefined,
+                    updatedAt: now,
+                  }
+                : {
+                    ...prev,
+                    turnSeqByKey,
+                    liveRecords,
+                    nextSeqBase,
+                    lastAssistantStep,
+                    ...(keepSubmitted ? {} : { submittedAt: undefined, submittedAssistantStep: undefined }),
+                  }
+              mttyState.set(paneID, next)
+
               const events: ControlProjection.Event[] = [
                 {
                   type: "session.next.info.updated",
@@ -962,7 +1092,7 @@ export function methods(engine: Engine, options: Options = {}) {
                 },
               ]
               for (const turn of snapshot.turns) {
-                const base = (Math.max(0, turn.step) + 1) * 10
+                const base = turnSeqByKey.get(`${turn.role}:${turn.step}`)!
                 if (turn.role === "user") {
                   events.push({
                     type: "session.next.prompted",
@@ -1023,158 +1153,65 @@ export function methods(engine: Engine, options: Options = {}) {
                   },
                 )
               }
-              let live: Record<string, unknown> | undefined
-              const prev = mttyState.get(paneID)
-              const now = Date.now()
-              let lastAssistantStep = -1
-              let lastAnyStep = 0
-              for (const turn of snapshot.turns) {
-                if (turn.step > lastAnyStep) lastAnyStep = turn.step
-                if (turn.role === "assistant" && turn.step > lastAssistantStep) {
-                  lastAssistantStep = turn.step
+              for (const entry of liveRecords) {
+                events.push(
+                  {
+                    type: "session.next.step.started",
+                    durable: { seq: entry.startBaseSeq, aggregateID: request.sessionID!, version: 1 },
+                    data: {
+                      sessionID: request.sessionID!,
+                      assistantMessageID: entry.id,
+                      agent: "agy",
+                      model: "antigravity",
+                      timestamp: entry.startedAt,
+                    },
+                  },
+                  {
+                    type: "session.next.reasoning.started",
+                    durable: { seq: entry.startBaseSeq + 1, aggregateID: request.sessionID!, version: 1 },
+                    data: {
+                      sessionID: request.sessionID!,
+                      assistantMessageID: entry.id,
+                      reasoningID: "activity",
+                      timestamp: entry.startedAt,
+                    },
+                  },
+                )
+                if (entry.endBaseSeq !== undefined) {
+                  const endedAt = entry.endedAt ?? next.updatedAt
+                  events.push(
+                    {
+                      type: "session.next.reasoning.ended",
+                      durable: { seq: entry.endBaseSeq, aggregateID: request.sessionID!, version: 1 },
+                      data: {
+                        sessionID: request.sessionID!,
+                        assistantMessageID: entry.id,
+                        reasoningID: "activity",
+                        text: "",
+                        timestamp: endedAt,
+                      },
+                    },
+                    {
+                      type: "session.next.step.ended",
+                      durable: { seq: entry.endBaseSeq + 1, aggregateID: request.sessionID!, version: 1 },
+                      data: {
+                        sessionID: request.sessionID!,
+                        assistantMessageID: entry.id,
+                        finish: "cancelled",
+                        timestamp: endedAt,
+                      },
+                    },
+                  )
                 }
               }
-              const normalizedSnapshotStep =
-                snapshot.activityStep !== undefined ? Math.max(0, snapshot.activityStep) : undefined
-              const suppressed =
-                prev?.interruptedStep !== undefined &&
-                normalizedSnapshotStep !== undefined &&
-                normalizedSnapshotStep === prev.interruptedStep
-              const realActivity = suppressed ? "" : (snapshot.activity ?? "")
-              const hasNewAssistantTurn =
-                prev?.submittedAssistantStep !== undefined && lastAssistantStep > prev.submittedAssistantStep
-              const inSubmitGrace =
-                !realActivity &&
-                !snapshot.pendingQuestion &&
-                !hasNewAssistantTurn &&
-                prev?.interruptedAt === undefined &&
-                prev?.submittedAt !== undefined &&
-                now - prev.submittedAt < MTTY_SUBMIT_GRACE_MS
-              const activityText = realActivity || (inSubmitGrace ? "已收到，正在处理…" : "")
-              const activeStep = realActivity
-                ? (normalizedSnapshotStep ?? lastAnyStep + 1)
-                : inSubmitGrace
-                  ? Math.max(prev?.liveStep ?? 0, lastAnyStep + 1)
-                  : undefined
-              const endedLiveSteps = prev ? [...prev.endedLiveSteps] : []
-              if (prev?.liveStep !== undefined && prev.liveStep !== activeStep && !endedLiveSteps.includes(prev.liveStep)) {
-                endedLiveSteps.push(prev.liveStep)
-              }
-              const endedKey = endedLiveSteps.join(",")
-              const prevEndedKey = prev ? prev.endedLiveSteps.join(",") : ""
-              const pendingQuestionID = snapshot.pendingQuestion?.id
-              const stateKey = `${events.length}:${endedKey}:${pendingQuestionID ?? ""}`
-              const changed =
-                !prev ||
-                prev.activity !== activityText ||
-                prev.text !== stateKey ||
-                prevEndedKey !== endedKey ||
-                prev.pendingQuestionID !== pendingQuestionID
-              const keepSubmitted = inSubmitGrace
-              const next: MttyPaneState = changed
+              const live = activeRecord
                 ? {
-                    revision: (prev?.revision ?? 0) + 1,
-                    text: stateKey,
-                    activity: activityText,
-                    activityStep: activeStep,
-                    liveStep: activeStep,
-                    endedLiveSteps,
-                    pendingQuestionID,
-                    interruptedStep: activeStep !== undefined ? undefined : prev?.interruptedStep,
-                    interruptedAt: activeStep !== undefined ? undefined : prev?.interruptedAt,
-                    lastAssistantStep,
-                    submittedAt: keepSubmitted ? prev?.submittedAt : undefined,
-                    submittedAssistantStep: keepSubmitted ? prev?.submittedAssistantStep : undefined,
-                    submittedScreenText: undefined,
-                    updatedAt: now,
+                    epoch: mttyEpoch,
+                    revision: next.revision,
+                    messageID: activeRecord.id,
+                    parts: [{ id: "activity", kind: "reasoning", text: activityText, truncated: false }],
                   }
-                : {
-                    ...prev,
-                    lastAssistantStep,
-                    ...(keepSubmitted ? {} : { submittedAt: undefined, submittedAssistantStep: undefined }),
-                  }
-              mttyState.set(paneID, next)
-              for (const endedStep of endedLiveSteps) {
-                const liveBase = (endedStep + 1) * 10 + 5
-                const liveMessageID = `agy_live_${endedStep}`
-                events.push(
-                  {
-                    type: "session.next.step.started",
-                    durable: { seq: liveBase, aggregateID: request.sessionID!, version: 1 },
-                    data: {
-                      sessionID: request.sessionID!,
-                      assistantMessageID: liveMessageID,
-                      agent: "agy",
-                      model: "antigravity",
-                      timestamp: next.updatedAt,
-                    },
-                  },
-                  {
-                    type: "session.next.reasoning.started",
-                    durable: { seq: liveBase + 1, aggregateID: request.sessionID!, version: 1 },
-                    data: {
-                      sessionID: request.sessionID!,
-                      assistantMessageID: liveMessageID,
-                      reasoningID: "activity",
-                      timestamp: next.updatedAt,
-                    },
-                  },
-                  {
-                    type: "session.next.reasoning.ended",
-                    durable: { seq: liveBase + 2, aggregateID: request.sessionID!, version: 1 },
-                    data: {
-                      sessionID: request.sessionID!,
-                      assistantMessageID: liveMessageID,
-                      reasoningID: "activity",
-                      text: "",
-                      timestamp: next.updatedAt,
-                    },
-                  },
-                  {
-                    type: "session.next.step.ended",
-                    durable: { seq: liveBase + 3, aggregateID: request.sessionID!, version: 1 },
-                    data: {
-                      sessionID: request.sessionID!,
-                      assistantMessageID: liveMessageID,
-                      finish: "cancelled",
-                      timestamp: next.updatedAt,
-                    },
-                  },
-                )
-              }
-              if (activeStep !== undefined) {
-                const liveBase = (activeStep + 1) * 10 + 5
-                const liveMessageID = `agy_live_${activeStep}`
-                events.push(
-                  {
-                    type: "session.next.step.started",
-                    durable: { seq: liveBase, aggregateID: request.sessionID!, version: 1 },
-                    data: {
-                      sessionID: request.sessionID!,
-                      assistantMessageID: liveMessageID,
-                      agent: "agy",
-                      model: "antigravity",
-                      timestamp: Date.now(),
-                    },
-                  },
-                  {
-                    type: "session.next.reasoning.started",
-                    durable: { seq: liveBase + 1, aggregateID: request.sessionID!, version: 1 },
-                    data: {
-                      sessionID: request.sessionID!,
-                      assistantMessageID: liveMessageID,
-                      reasoningID: "activity",
-                      timestamp: Date.now(),
-                    },
-                  },
-                )
-                live = {
-                  epoch: mttyEpoch,
-                  revision: next.revision,
-                  messageID: liveMessageID,
-                  parts: [{ id: "activity", kind: "reasoning", text: activityText, truncated: false }],
-                }
-              }
+                : undefined
               events.sort((a, b) => a.durable.seq - b.durable.seq)
               return { events, changed, live }
             }
@@ -1242,7 +1279,9 @@ export function methods(engine: Engine, options: Options = {}) {
                   revision: (prev?.revision ?? 0) + 1,
                   text: displayText,
                   activity: activityText,
-                  endedLiveSteps: prev?.endedLiveSteps ?? [],
+                  turnSeqByKey: prev?.turnSeqByKey ?? new Map(),
+                  liveRecords: prev?.liveRecords ?? [],
+                  nextSeqBase: prev?.nextSeqBase ?? 10,
                   interruptedStep: activityText ? undefined : prev?.interruptedStep,
                   interruptedAt: activityText ? undefined : prev?.interruptedAt,
                   submittedAt: inScreenSubmitGrace ? prev?.submittedAt : undefined,
@@ -1585,17 +1624,22 @@ export function methods(engine: Engine, options: Options = {}) {
             return { status: "completed" }
           }
           await options.mtty.interrupt(paneID)
-          const endedLiveSteps = prev ? [...prev.endedLiveSteps] : []
-          if (prev?.liveStep !== undefined && !endedLiveSteps.includes(prev.liveStep)) {
-            endedLiveSteps.push(prev.liveStep)
-          }
+          let nextSeqBase = prev?.nextSeqBase ?? 10
+          const liveRecords = (prev?.liveRecords ?? []).map((entry) => {
+            if (entry.endBaseSeq !== undefined) return entry
+            const endBaseSeq = nextSeqBase
+            nextSeqBase += 10
+            return { ...entry, endBaseSeq, endedAt: now }
+          })
           mttyState.set(paneID, {
             revision: (prev?.revision ?? 0) + 1,
             text: prev?.text ?? "",
             activity: "",
             activityStep: undefined,
             liveStep: undefined,
-            endedLiveSteps,
+            turnSeqByKey: prev?.turnSeqByKey ?? new Map(),
+            liveRecords,
+            nextSeqBase,
             interruptedStep: prev?.activityStep ?? prev?.liveStep,
             interruptedAt: now,
             updatedAt: now,
