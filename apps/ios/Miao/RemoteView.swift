@@ -3063,6 +3063,20 @@ private struct MessageView: View, Equatable {
                         )
                         Spacer(minLength: 40)
                     }
+                    if message["type"]?.string == "assistant", !isRunning, let client, let onPreviewFile {
+                        let fileRefs = extractRemoteFileReferences(from: plainText)
+                        if !fileRefs.isEmpty {
+                            HStack(alignment: .top, spacing: 0) {
+                                RemoteFileCardList(
+                                    references: fileRefs,
+                                    client: client,
+                                    onPreview: onPreviewFile
+                                )
+                                .padding(.leading, 8)
+                                Spacer(minLength: 40)
+                            }
+                        }
+                    }
                     if !isRunning && !plainText.isEmpty {
                         HStack(spacing: 14) {
                             Button {
@@ -3277,17 +3291,6 @@ private struct MessageView: View, Equatable {
                     Text(label).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                 }
                 .padding(.top, 2)
-            }
-            if message["type"]?.string == "assistant", !isRunning, let client, let onPreviewFile {
-                let fileRefs = extractRemoteFileReferences(from: plainText)
-                if !fileRefs.isEmpty {
-                    RemoteFileCardList(
-                        references: fileRefs,
-                        client: client,
-                        onPreview: onPreviewFile
-                    )
-                    .padding(.top, 4)
-                }
             }
             if let command = message["command"]?.string {
                 DisclosureGroup { ExpandingText(text: command) } label: {
@@ -5371,6 +5374,7 @@ private struct CommandInspectionSheet: View {
 private struct RemoteFileReference: Identifiable, Hashable, Sendable {
     let path: String
     let label: String
+    let explicit: Bool
     var id: String { path }
 }
 
@@ -5379,7 +5383,7 @@ private func extractRemoteFileReferences(from text: String) -> [RemoteFileRefere
     var seen = Set<String>()
     var results: [RemoteFileReference] = []
 
-    func appendIfValid(rawPath: String, label: String?) {
+    func appendIfValid(rawPath: String, label: String?, explicit: Bool) {
         guard results.count < 8 else { return }
         var cleaned = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "`\"'()<>[]，。；、"))
@@ -5388,6 +5392,7 @@ private func extractRemoteFileReferences(from text: String) -> [RemoteFileRefere
                 cleaned = url.path
             } else {
                 cleaned = String(cleaned.dropFirst("file://".count))
+                    .removingPercentEncoding ?? String(cleaned.dropFirst("file://".count))
             }
         }
         if let hashRange = cleaned.range(of: #"#L\d+(?:-L?\d+)?$"#, options: .regularExpression) {
@@ -5401,18 +5406,18 @@ private func extractRemoteFileReferences(from text: String) -> [RemoteFileRefere
         guard fileName.contains("."), !fileName.hasSuffix("."), fileName.count >= 3 else { return }
         guard seen.insert(cleaned).inserted else { return }
         let displayLabel = (label?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? fileName
-        results.append(RemoteFileReference(path: cleaned, label: displayLabel))
+        results.append(RemoteFileReference(path: cleaned, label: displayLabel, explicit: explicit))
     }
 
     let nsText = text as NSString
     let fullRange = NSRange(location: 0, length: nsText.length)
 
     // 1. Markdown file:// links: [report.pdf](file:///path/to/report.pdf#L1-L20)
-    if let regex = try? NSRegularExpression(pattern: #"\[([^\]]{1,120})\]\((file://[^\s)]+)\)"#) {
+    if let regex = try? NSRegularExpression(pattern: #"\[([^\]]{1,120})\]\((file://[^)\n]+)\)"#) {
         for match in regex.matches(in: text, range: fullRange) {
             let label = nsText.substring(with: match.range(at: 1))
             let urlStr = nsText.substring(with: match.range(at: 2))
-            appendIfValid(rawPath: urlStr, label: label)
+            appendIfValid(rawPath: urlStr, label: label, explicit: true)
         }
     }
 
@@ -5420,7 +5425,7 @@ private func extractRemoteFileReferences(from text: String) -> [RemoteFileRefere
     if let regex = try? NSRegularExpression(pattern: #"\[(?:文件|file|附件已保存到电脑)[:：]\s*([^\]]+)\]"#, options: .caseInsensitive) {
         for match in regex.matches(in: text, range: fullRange) {
             let raw = nsText.substring(with: match.range(at: 1))
-            appendIfValid(rawPath: raw, label: nil)
+            appendIfValid(rawPath: raw, label: nil, explicit: true)
         }
     }
 
@@ -5432,7 +5437,7 @@ private func extractRemoteFileReferences(from text: String) -> [RemoteFileRefere
     ) {
         for match in regex.matches(in: text, range: fullRange) {
             let raw = nsText.substring(with: match.range(at: 1))
-            appendIfValid(rawPath: raw, label: nil)
+            appendIfValid(rawPath: raw, label: nil, explicit: false)
         }
     }
 
@@ -5460,15 +5465,30 @@ private struct RemoteFileCard: View {
     let client: HostClient
     let onPreview: (RemoteDownloadedFile) -> Void
 
-    @State private var metadata: RemoteFileMetadata?
-    @State private var probeFinished = false
+    @State private var probeResult: RemoteFileProbeResult?
     @State private var downloading = false
     @State private var progress: Double = 0
     @State private var errorText: String?
 
+    private var effectiveProbe: RemoteFileProbeResult? {
+        probeResult ?? client.cachedRemoteFileProbe(path: reference.path)
+    }
+
+    private var metadata: RemoteFileMetadata? {
+        if case .found(let meta) = effectiveProbe {
+            return meta
+        }
+        return nil
+    }
+
+    private var displayName: String {
+        metadata?.name ?? (reference.path as NSString).lastPathComponent
+    }
+
     private var fileExtension: String {
-        let name = metadata?.name ?? reference.label
-        return (name as NSString).pathExtension.lowercased()
+        let ext = (displayName as NSString).pathExtension.lowercased()
+        if !ext.isEmpty { return ext }
+        return (reference.label as NSString).pathExtension.lowercased()
     }
 
     private var iconStyle: (symbol: String, color: Color) {
@@ -5500,83 +5520,97 @@ private struct RemoteFileCard: View {
     }
 
     var body: some View {
-        Group {
-            if let metadata {
-                VStack(alignment: .leading, spacing: 4) {
-                    Button {
-                        openPreview()
-                    } label: {
-                        HStack(spacing: 12) {
-                            ZStack {
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(iconStyle.color.opacity(0.14))
-                                    .frame(width: 38, height: 38)
-                                Image(systemName: iconStyle.symbol)
-                                    .font(.system(size: 16, weight: .semibold))
-                                    .foregroundStyle(iconStyle.color)
-                            }
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(metadata.name)
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                HStack(spacing: 6) {
-                                    if !fileExtension.isEmpty {
-                                        Text(fileExtension.uppercased())
-                                    }
-                                    if !formattedSize.isEmpty {
-                                        Text("· \(formattedSize)")
-                                    }
-                                    if downloading {
-                                        Text("· \(Int(progress * 100))%")
-                                            .foregroundStyle(Color.blue)
-                                    } else {
-                                        Text("· 点击预览")
-                                    }
-                                }
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                            }
-                            Spacer(minLength: 4)
-                            if downloading {
-                                ProgressView(value: progress)
-                                    .progressViewStyle(.circular)
-                                    .controlSize(.small)
-                            } else {
-                                Image(systemName: "eye")
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
-                        .background(Color(uiColor: .systemBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(downloading || !client.ready)
-
-                    if let errorText {
-                        Text(errorText)
-                            .font(.caption2)
-                            .foregroundStyle(.red)
-                            .padding(.leading, 6)
-                    }
-                }
-            } else if !probeFinished {
+        ZStack(alignment: .leading) {
+            switch effectiveProbe {
+            case .found:
+                cardContent
+            case .missing:
                 EmptyView()
+            case nil, .unavailable:
+                if reference.explicit {
+                    cardContent
+                } else {
+                    // Keep a concrete zero-impact node so SwiftUI reliably fires .task.
+                    Color.clear
+                        .frame(width: 1, height: 1)
+                        .accessibilityHidden(true)
+                }
             }
         }
         .task(id: "\(reference.path):\(client.ready)") {
-            guard client.ready, metadata == nil else { return }
-            let result = await client.statRemoteFile(path: reference.path)
-            metadata = result
-            probeFinished = true
+            guard client.ready else { return }
+            if case .found = effectiveProbe { return }
+            if case .missing = effectiveProbe { return }
+            probeResult = await client.probeRemoteFile(path: reference.path)
+        }
+    }
+
+    private var cardContent: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Button {
+                openPreview()
+            } label: {
+                HStack(spacing: 12) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(iconStyle.color.opacity(0.14))
+                            .frame(width: 38, height: 38)
+                        Image(systemName: iconStyle.symbol)
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(iconStyle.color)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(displayName)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        HStack(spacing: 6) {
+                            if !fileExtension.isEmpty {
+                                Text(fileExtension.uppercased())
+                            }
+                            if !formattedSize.isEmpty {
+                                Text("· \(formattedSize)")
+                            }
+                            if downloading {
+                                Text("· \(Int(progress * 100))%")
+                                    .foregroundStyle(Color.blue)
+                            } else {
+                                Text("· 点击预览")
+                            }
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    if downloading {
+                        ProgressView(value: progress)
+                            .progressViewStyle(.circular)
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: "eye")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(downloading || !client.ready)
+
+            if let errorText {
+                Text(errorText)
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+                    .padding(.leading, 6)
+            }
         }
     }
 
