@@ -105,6 +105,22 @@ class CoreParityTest {
     }
 
     @Test
+    fun hostCapabilitiesParsesTopLevelBooleanFlagsAndCapabilitiesArray() {
+        val raw = JsonValue.obj(
+            "protocol" to JsonValue.of(2),
+            "sessionCommands" to JsonValue.of(true),
+            "capabilities" to JsonValue.Arr(listOf(JsonValue.of("file-search"))),
+            "commands" to JsonValue.Arr(listOf(JsonValue.of("/usage"))),
+        )
+        val caps = HostCapabilities.parse(raw)
+        assertEquals(2, caps.protocolVersion)
+        assertTrue(caps.supports("sessionCommands"))
+        assertTrue(caps.supportsFileSearch)
+        assertTrue(caps.supportsCommands)
+        assertEquals("/usage", caps.commands.single().name)
+    }
+
+    @Test
     fun lanUploadFiltersVirtualBridgeAddressesAndClampsChunkSize() {
         val candidates = LanUpload.selectCandidates(
             listOf(

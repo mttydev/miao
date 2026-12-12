@@ -15,16 +15,16 @@ data class HostCapabilities(
     fun supports(feature: String): Boolean = features.contains(feature)
 
     val supportsAttachments: Boolean
-        get() = supports("attachments") || (maxAttachmentBytes ?: 0) > 0 || (maxUploadBytes ?: 0L) > 0L
+        get() = supports("attachments") || supports("prompt.attachments") || (maxAttachmentBytes ?: 0) > 0 || (maxUploadBytes ?: 0L) > 0L
 
     val supportsCommands: Boolean
         get() = supports("commands") || commands.isNotEmpty()
 
     val supportsFileSearch: Boolean
-        get() = supports("fs.list") || supports("fileSearch")
+        get() = supports("fs.list") || supports("fileSearch") || supports("file-search") || supports("file.search")
 
     val supportsSessionActivity: Boolean
-        get() = supports("sessionActivity")
+        get() = supports("sessionActivity") || supports("session-activity") || supports("session.activity")
 
     companion object {
         val LEGACY = HostCapabilities(
@@ -38,14 +38,25 @@ data class HostCapabilities(
 
         fun parse(value: JsonValue): HostCapabilities {
             val obj = value.objectMap ?: return LEGACY
-            val version = obj["protocolVersion"]?.long?.toInt() ?: 1
-            val features = (obj["features"]?.array ?: emptyList()).mapNotNull { it.string }.toSet()
-            val commands = (obj["commands"]?.array ?: emptyList()).mapNotNull { entry ->
-                val name = entry["name"]?.string?.trim().orEmpty()
-                if (name.isEmpty()) null else Command(name, entry["description"]?.string?.trim().orEmpty())
+            val version = (obj["protocol"]?.long ?: obj["protocolVersion"]?.long)?.toInt() ?: 1
+            val features = buildSet {
+                (obj["features"]?.array ?: emptyList()).mapNotNull { it.string }.forEach { add(it) }
+                (obj["capabilities"]?.array ?: emptyList()).mapNotNull { it.string }.forEach { add(it) }
+                for ((key, entry) in obj) {
+                    if (entry.bool == true) add(key)
+                }
             }
-            val promptLimit = (obj["maxPromptCharacters"]?.long ?: obj["maxPrompt"]?.long)?.toInt()?.takeIf { it > 0 }
-            val attachmentLimit = obj["maxAttachmentBytes"]?.long?.toInt()?.takeIf { it > 0 }
+            val commands = (obj["commands"]?.array ?: emptyList()).mapNotNull { entry ->
+                val rawString = entry.string?.trim()
+                if (!rawString.isNullOrEmpty()) {
+                    Command(rawString, "")
+                } else {
+                    val name = entry["name"]?.string?.trim().orEmpty()
+                    if (name.isEmpty()) null else Command(name, entry["description"]?.string?.trim().orEmpty())
+                }
+            }
+            val promptLimit = (obj["maxPromptCharacters"]?.long ?: obj["promptMaxCharacters"]?.long ?: obj["maxPrompt"]?.long)?.toInt()?.takeIf { it > 0 }
+            val attachmentLimit = (obj["maxAttachmentBytes"]?.long ?: obj["attachmentMaxBytes"]?.long)?.toInt()?.takeIf { it > 0 }
             val uploadLimit = obj["maxUploadBytes"]?.long?.takeIf { it > 0L }
             return HostCapabilities(
                 protocolVersion = version,
