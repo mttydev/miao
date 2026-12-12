@@ -1522,6 +1522,7 @@ final class RemoteSession {
     var loading = true
     private(set) var loadingEarlier = false
     private(set) var hasEarlierHistory = false
+    @ObservationIgnored var isUserDragging = false
     var diff: JSONValue?
     var outbox: [OutboxPrompt] = []
     /// Accepted-but-still-queued prompts, newest last. Cleared when the
@@ -1590,6 +1591,7 @@ final class RemoteSession {
         backfill?.cancel()
         backfill = nil
         loadingEarlier = false
+        isUserDragging = false
         install(timeline, live: nil)
     }
     func drain() async {
@@ -1611,12 +1613,14 @@ final class RemoteSession {
                 streamingIDs.insert(id)
             }
         }
+        let changed = value != timeline || nextDisplayed != displayed
         timeline = value
         live = projection
-        displayed = nextDisplayed
         reconcileAcceptedOutbox(in: value.messages)
-        revision += 1
         reconcileQueued()
+        guard changed else { return }
+        displayed = nextDisplayed
+        revision += 1
     }
 
     private func totalUserCount(in messages: [JSONValue]) -> Int {
@@ -1805,6 +1809,11 @@ final class RemoteSession {
                         try value.prependEarlier(page, sessionID: sessionID)
                         return value
                     }
+                    guard self.epoch == generation else { return }
+                    while self.isUserDragging, !Task.isCancelled, self.epoch == generation {
+                        try await Task.sleep(for: .milliseconds(120))
+                    }
+                    try Task.checkCancellation()
                     guard self.epoch == generation else { return }
                     // Re-apply onto the freshest timeline if live polling advanced while off-main.
                     var finalTimeline = self.timeline

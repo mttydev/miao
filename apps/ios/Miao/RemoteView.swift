@@ -1439,6 +1439,8 @@ struct SessionView: View {
     @State private var title = ""
     @State private var queue = false
     @State private var followsLatest = true
+    @State private var userDragging = false
+    @State private var didInitialPin = false
     @State private var viewport: CGFloat = 0
     @State private var searchPresented = false
     @State private var jumpTarget: String?
@@ -1568,10 +1570,10 @@ struct SessionView: View {
                         .background(GeometryReader { geo in
                             Color.clear.onChange(of: geo.frame(in: .named("session")).minY) { _, y in
                                 guard viewport > 0 else { return }
-                                // Do not lose bottom pinning while initial restore or reverse backfill
-                                // shifts layout height above the viewport.
-                                if !session.loading && !session.loadingEarlier {
-                                    followsLatest = y <= viewport + 48
+                                // Allow active user drags to update pinning immediately (even during backfill),
+                                // while ignoring layout height shifts caused solely by loading/backfill.
+                                if userDragging || (!session.loading && !session.loadingEarlier) {
+                                    followsLatest = y <= viewport + 24
                                 }
                             }
                         })
@@ -1580,7 +1582,27 @@ struct SessionView: View {
             .coordinateSpace(name: "session")
             .scrollDismissesKeyboard(.interactively)
             .simultaneousGesture(TapGesture().onEnded { if composing { composing = false } })
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 6)
+                    .onChanged { value in
+                        userDragging = true
+                        session.isUserDragging = true
+                        if value.translation.height > 10 {
+                            followsLatest = false
+                        }
+                    }
+                    .onEnded { _ in
+                        userDragging = false
+                        session.isUserDragging = false
+                    }
+            )
             .refreshable { await session.refresh() }
+            .onChange(of: session.summary.id) { _, _ in
+                didInitialPin = false
+                followsLatest = true
+                userDragging = false
+                session.isUserDragging = false
+            }
             .onChange(of: composing) { _, active in
                 if active {
                     followsLatest = true
@@ -1589,11 +1611,14 @@ struct SessionView: View {
             }
             .onChange(of: session.loading) { wasLoading, isLoading in
                 if wasLoading && !isLoading {
+                    let shouldPin = !didInitialPin || followsLatest
+                    didInitialPin = true
+                    guard shouldPin, !userDragging else { return }
                     followsLatest = true
                     pin(proxy)
                     Task { @MainActor in
                         try? await Task.sleep(for: .milliseconds(120))
-                        if followsLatest { pin(proxy) }
+                        if followsLatest && !userDragging { pin(proxy) }
                     }
                 }
             }
@@ -2134,7 +2159,7 @@ struct SessionView: View {
     }
 
     private func pin(_ proxy: ScrollViewProxy) {
-        guard followsLatest else { return }
+        guard followsLatest, !userDragging else { return }
         proxy.scrollTo(bottomID, anchor: .bottom)
     }
 
