@@ -1,5 +1,6 @@
 package dev.miao.app
 
+import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -52,6 +53,8 @@ class RemoteSession(
     var live by mutableStateOf<LiveSessionProjection?>(null)
     var pending by mutableStateOf<JsonValue>(JsonValue.Obj(emptyMap()))
     var diff by mutableStateOf<JsonValue?>(null)
+    var diffLoading by mutableStateOf(false)
+    var diffError by mutableStateOf<String?>(null)
     var draft by mutableStateOf("")
     var loading by mutableStateOf(false)
     var loadingEarlier by mutableStateOf(false)
@@ -162,68 +165,88 @@ class RemoteSession(
                     startBackfillEarlier(generation, captured)
                 }
                 loading = true
+                error = null
+                var transientFailures = 0
                 while (generation == epoch && client.ready) {
-                    val requestingTail = timeline.cursor == 0L
-                    val reqFields = linkedMapOf<String, JsonValue>(
-                        "after" to JsonValue.of(timeline.cursor),
-                        "limit" to JsonValue.of(100),
-                        "waitMs" to JsonValue.of(if (loading && !requestingTail) 0 else 10_000),
-                    )
-                    if (requestingTail) {
-                        reqFields["tail"] = JsonValue.of(true)
-                    }
-                    val page = client.request(
-                        RemoteMethod.SessionEvents,
-                        sessionID = summary.id,
-                        payload = JsonValue.Obj(reqFields),
-                        timeoutMs = 35_000L,
-                    )
-                    if (generation != epoch) return@launch
-                    val projection = LiveSessionProjection(page["live"])
-                    val base = timeline
-                    val next = withContext(Dispatchers.Default) {
-                        base.apply(page, summary.id)
-                    }
-                    if (generation != epoch) return@launch
-                    val moreForward = page["hasMore"]?.bool == true
-                    if (!initialHistoryLoaded && moreForward) {
-                        // Legacy hosts that ignore `tail: true` replay forward from seq 1.
-                        // Accumulate catch-up pages before installing so the user lands
-                        // straight on the latest messages instead of watching oldest pages flash by.
-                        timeline = next
-                        loading = true
-                        continue
-                    }
-                    val cursorAdvanced = next.cursor != base.cursor
-                    install(next, projection)
-                    if (cursorAdvanced) {
-                        reconcileQueued()
-                        reconcileAcceptedOutbox()
-                    }
-                    loading = moreForward
-                    if (!loading) initialHistoryLoaded = true
-                    if (requestingTail) {
-                        val oldest = page["oldestSeq"]?.long
-                        if (page["hasEarlier"]?.bool == true && oldest != null && oldest > 1L) {
-                            earliestSeq = oldest
-                            hasEarlierHistory = true
-                            startBackfillEarlier(generation, captured)
-                        } else {
-                            earliestSeq = null
-                            hasEarlierHistory = false
+                    try {
+                        val requestingTail = timeline.cursor == 0L
+                        val reqFields = linkedMapOf<String, JsonValue>(
+                            "after" to JsonValue.of(timeline.cursor),
+                            "limit" to JsonValue.of(100),
+                            "waitMs" to JsonValue.of(if (loading && !requestingTail) 0 else 10_000),
+                        )
+                        if (requestingTail) {
+                            reqFields["tail"] = JsonValue.of(true)
                         }
-                    }
-                    if (cursorAdvanced) {
-                        client.store.save(
-                            SessionCheckpoint(captured, CanonicalJson.encodeBytes(next.toJson()), next.cursor, System.currentTimeMillis()),
-                            allowReset = summary.isTerminal,
+                        val page = client.request(
+                            RemoteMethod.SessionEvents,
+                            sessionID = summary.id,
+                            payload = JsonValue.Obj(reqFields),
+                            timeoutMs = 35_000L,
                         )
                         if (generation != epoch) return@launch
-                    }
-                    if (!loading) {
-                        val value = client.request(RemoteMethod.SessionPending, sessionID = summary.id)
+                        transientFailures = 0
+                        error = null
+                        val projection = LiveSessionProjection(page["live"])
+                        val base = timeline
+                        val next = withContext(Dispatchers.Default) {
+                            base.apply(page, summary.id)
+                        }
                         if (generation != epoch) return@launch
-                        pending = value
+                        val moreForward = page["hasMore"]?.bool == true
+                        if (!initialHistoryLoaded && moreForward) {
+                            // Legacy hosts that ignore `tail: true` replay forward from seq 1.
+                            // Accumulate catch-up pages before installing so the user lands
+                            // straight on the latest messages instead of watching oldest pages flash by.
+                            timeline = next
+                            loading = true
+                            continue
+                        }
+                        val cursorAdvanced = next.cursor != base.cursor
+                        install(next, projection)
+                        if (cursorAdvanced) {
+                            reconcileQueued()
+                            reconcileAcceptedOutbox()
+                        }
+                        loading = moreForward
+                        if (!loading) initialHistoryLoaded = true
+                        if (requestingTail) {
+                            val oldest = page["oldestSeq"]?.long
+                            if (page["hasEarlier"]?.bool == true && oldest != null && oldest > 1L) {
+                                earliestSeq = oldest
+                                hasEarlierHistory = true
+                                startBackfillEarlier(generation, captured)
+                            } else {
+                                earliestSeq = null
+                                hasEarlierHistory = false
+                            }
+                        }
+                        if (cursorAdvanced) {
+                            client.store.save(
+                                SessionCheckpoint(captured, CanonicalJson.encodeBytes(next.toJson()), next.cursor, System.currentTimeMillis()),
+                                allowReset = summary.isTerminal,
+                            )
+                            if (generation != epoch) return@launch
+                        }
+                        if (!loading) {
+                            val value = client.request(RemoteMethod.SessionPending, sessionID = summary.id)
+                            if (generation != epoch) return@launch
+                            pending = value
+                        }
+                    } catch (cancel: CancellationException) {
+                        throw cancel
+                    } catch (failure: Throwable) {
+                        if (generation != epoch) return@launch
+                        Log.w("MiaoRemote", "session poll failed (${summary.id}): ${failure::class.simpleName}: ${failure.message}")
+                        val retryable = failure is RemoteRPCException.Timeout ||
+                            failure is RemoteRPCException.Overloaded ||
+                            (failure is RemoteRPCException.Disconnected && client.ready)
+                        if (retryable && transientFailures < 3) {
+                            transientFailures += 1
+                            delay(transientFailures * 1_000L)
+                            continue
+                        }
+                        throw failure
                     }
                 }
             } catch (_: CancellationException) {
@@ -238,6 +261,12 @@ class RemoteSession(
                 if (generation != epoch && viewers > 0 && client.ready) resume()
             }
         }
+    }
+
+    fun retrySync() {
+        error = null
+        pause()
+        if (viewers > 0 && client.ready) resume()
     }
 
     /**
@@ -308,6 +337,15 @@ class RemoteSession(
     }
 
     fun runInspection(command: String, title: String = if (command.trim() == "/usage") "智能体使用限额" else command) {
+        if (!client.capabilities.supports("sessionCommands")) {
+            inspection = CommandInspectionState(
+                command = command,
+                title = title,
+                loading = false,
+                errorMessage = "此电脑端 miao-remote 尚未更新，暂不支持 $command 查询，请更新电脑端后重试。",
+            )
+            return
+        }
         val state = CommandInspectionState(command = command, title = title, loading = true)
         inspection = state
         client.scope.launch {
@@ -317,6 +355,7 @@ class RemoteSession(
                     inspection = state.copy(loading = false, result = result, title = result.title)
                 }
             } catch (failure: Throwable) {
+                Log.w("MiaoRemote", "inspection failed ($command): ${failure::class.simpleName}: ${failure.message}")
                 if (inspection?.id == state.id) {
                     inspection = state.copy(loading = false, errorMessage = userMessage(failure))
                 }
@@ -598,7 +637,7 @@ class RemoteSession(
         reply(
             RemoteMethod.PermissionReply,
             OperationKind.PermissionReply,
-            JsonValue.obj("permissionID" to JsonValue.of(permissionID), "reply" to JsonValue.of(decision)),
+            JsonValue.obj("requestID" to JsonValue.of(permissionID), "reply" to JsonValue.of(decision)),
         )
 
     suspend fun replyQuestion(requestID: String, answers: List<List<String>>, rejected: Boolean): Boolean {
@@ -655,10 +694,15 @@ class RemoteSession(
     }
 
     suspend fun loadDiff() {
+        diffLoading = true
+        diffError = null
         try {
-            diff = client.request(RemoteMethod.SessionDiff, sessionID = summary.id)
+            diff = client.request(RemoteMethod.SessionDiff, sessionID = summary.id, timeoutMs = 25_000L)
         } catch (failure: Throwable) {
-            error = userMessage(failure)
+            Log.w("MiaoRemote", "loadDiff failed (${summary.id}): ${failure::class.simpleName}: ${failure.message}")
+            diffError = userMessage(failure)
+        } finally {
+            diffLoading = false
         }
     }
 

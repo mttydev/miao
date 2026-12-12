@@ -130,11 +130,12 @@ fun MiaoRoot(model: AppModel) {
         }
     }
 
-    BackHandler(enabled = showGuide || showSettings || drawerState.isOpen) {
+    BackHandler(enabled = showGuide || showSettings || drawerState.isOpen || openSession != null) {
         when {
             showGuide -> showGuide = false
             showSettings -> showSettings = false
             drawerState.isOpen -> scope.launch { drawerState.close() }
+            openSession != null -> scope.launch { drawerState.open() }
         }
     }
 
@@ -225,7 +226,8 @@ fun MiaoRoot(model: AppModel) {
             ) {
                 Column(Modifier.fillMaxSize().background(palette.canvas)) {
                     val bannerActivity = context as? ComponentActivity
-                    if (showKeepAlive && bannerActivity != null && KeepAlive.shouldRemind(context)) {
+                    val keepAliveVisible = showKeepAlive && bannerActivity != null && KeepAlive.shouldRemind(context)
+                    if (keepAliveVisible && bannerActivity != null) {
                         KeepAliveBanner(bannerActivity, onDismiss = { showKeepAlive = false })
                     }
                     Box(Modifier.weight(1f)) {
@@ -237,6 +239,7 @@ fun MiaoRoot(model: AppModel) {
                                 onBack = { scope.launch { drawerState.open() } },
                                 onNewTerminal = { folderPickerHost = active.first },
                                 onClosed = { openSession = null },
+                                applyStatusBarPadding = !keepAliveVisible,
                             )
                         } else {
                             LocalScreen(
@@ -246,6 +249,7 @@ fun MiaoRoot(model: AppModel) {
                                 onOpenAppearance = { showAppearance = true },
                                 onOpenConfigExternal = showLocalConfig,
                                 onConfigClosed = { showLocalConfig = false },
+                                applyStatusBarPadding = !keepAliveVisible,
                             )
                         }
                     }

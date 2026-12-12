@@ -575,8 +575,9 @@ internal fun PendingCard(remote: RemoteSession, onOpenQuestion: (InteractiveQues
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         for (item in permissions) {
-            val id = item["permissionID"]?.string ?: item["id"]?.string ?: continue
-            val desc = item["permission"]?.string ?: item["title"]?.string ?: "等待权限确认"
+            val id = item["id"]?.string ?: item["permissionID"]?.string ?: continue
+            val desc = item["action"]?.string ?: item["permission"]?.string ?: item["title"]?.string ?: "等待权限确认"
+            val resources = (item["resources"]?.array ?: emptyList()).mapNotNull { it.string }.joinToString("\n")
             Surface(
                 shape = RoundedCornerShape(16.dp),
                 color = MiaoOrange.copy(alpha = 0.12f),
@@ -585,6 +586,9 @@ internal fun PendingCard(remote: RemoteSession, onOpenQuestion: (InteractiveQues
             ) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(desc, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = palette.primaryText)
+                    if (resources.isNotBlank()) {
+                        Text(resources, fontSize = 12.sp, color = palette.secondaryText, maxLines = 4, overflow = TextOverflow.Ellipsis)
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         BlueDoneButton("允许一次", modifier = Modifier.weight(1f)) {
                             scope.launch { remote.replyPermission(id, "once") }

@@ -110,6 +110,7 @@ fun LocalScreen(
     onOpenAppearance: () -> Unit,
     onOpenConfigExternal: Boolean = false,
     onConfigClosed: () -> Unit = {},
+    applyStatusBarPadding: Boolean = true,
 ) {
     val palette = LocalMiaoPalette.current
     val context = LocalContext.current
@@ -159,7 +160,11 @@ fun LocalScreen(
     Scaffold(
         containerColor = palette.canvas,
         topBar = {
-            FloatingChatTopBar(title = title, onOpenDrawer = onOpenDrawer) {
+            FloatingChatTopBar(
+                title = title,
+                onOpenDrawer = onOpenDrawer,
+                applyStatusBarPadding = applyStatusBarPadding,
+            ) {
                 TopBarPillIcon(
                     icon = Icons.Rounded.EditNote,
                     contentDescription = "新对话",

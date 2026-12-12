@@ -497,6 +497,7 @@ class HostClient(
         val response = request(
             method = RemoteMethod.SessionCommand,
             sessionID = sessionID,
+            operationID = UUID.randomUUID(),
             payload = JsonValue.obj("command" to JsonValue.of(command)),
             timeoutMs = 45_000L,
         )

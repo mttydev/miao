@@ -82,6 +82,7 @@ import kotlinx.coroutines.delay
 fun FloatingChatTopBar(
     title: String,
     onOpenDrawer: () -> Unit,
+    applyStatusBarPadding: Boolean = true,
     trailingActions: @Composable RowScope.() -> Unit,
 ) {
     val palette = LocalMiaoPalette.current
@@ -92,7 +93,7 @@ fun FloatingChatTopBar(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .statusBarsPadding()
+                .let { if (applyStatusBarPadding) it.statusBarsPadding() else it }
                 .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
