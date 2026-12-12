@@ -5,6 +5,7 @@ import CryptoKit
 import MiaoCore
 import UIKit
 import AuthenticationServices
+import UniformTypeIdentifiers
 import UserNotifications
 
 @MainActor @Observable
@@ -888,6 +889,7 @@ final class HostClient {
     private var activeSends = 0
     private var fileStatCache: [String: RemoteFileMetadata?] = [:]
     private var filePrefetchCache: [String: RemoteDownloadedFile] = [:]
+    private var inFlightDownloads: [String: Task<RemoteDownloadedFile, Error>] = [:]
     private var lanUnreachableUntil: Date?
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     private var coordinator: ConnectionCoordinator!
@@ -1231,24 +1233,114 @@ final class HostClient {
         return cached.map(RemoteFileProbeResult.found) ?? .missing
     }
 
+    private func isImmutableUploadPath(_ path: String) -> Bool {
+        let normalized = path.replacingOccurrences(of: "\\", with: "/").lowercased()
+        return normalized.contains("/uploads/up_") || normalized.contains("/uploads/msg_remote_")
+    }
+
+    private var persistentPreviewRoot: URL {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return base.appendingPathComponent("miao-remote-files", isDirectory: true)
+    }
+
+    private func immutableUploadDestination(remotePath: String, name: String) throws -> URL {
+        let key = "\(record.host.target.hostID)|\(remotePath)"
+        let digest = SHA256.hash(data: Data(key.utf8))
+            .prefix(16)
+            .map { String(format: "%02x", $0) }
+            .joined()
+        let cacheDir = persistentPreviewRoot
+            .appendingPathComponent("uploads", isDirectory: true)
+            .appendingPathComponent(digest, isDirectory: true)
+        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        let safeName = name.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: ":", with: "_")
+        return cacheDir.appendingPathComponent(safeName.isEmpty ? "file.bin" : safeName)
+    }
+
+    func seedUploadedFileCache(remotePath: String, name: String, mimeType: String, data: Data, fileURL: URL?) {
+        let trimmed = remotePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let maxCacheBytes: Int64 = 25 * 1024 * 1024
+        guard let destination = try? immutableUploadDestination(remotePath: trimmed, name: name) else { return }
+        let byteCount: Int64
+        if !data.isEmpty {
+            guard Int64(data.count) <= maxCacheBytes else { return }
+            do {
+                try data.write(to: destination, options: .atomic)
+                byteCount = Int64(data.count)
+            } catch {
+                return
+            }
+        } else if let fileURL {
+            let scoped = fileURL.startAccessingSecurityScopedResource()
+            defer { if scoped { fileURL.stopAccessingSecurityScopedResource() } }
+            let size = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
+            guard size > 0, size <= maxCacheBytes else { return }
+            do {
+                if FileManager.default.fileExists(atPath: destination.path) {
+                    try FileManager.default.removeItem(at: destination)
+                }
+                try FileManager.default.copyItem(at: fileURL, to: destination)
+                byteCount = size
+            } catch {
+                return
+            }
+        } else {
+            return
+        }
+        let downloaded = RemoteDownloadedFile(
+            remotePath: trimmed,
+            localURL: destination,
+            name: name,
+            size: byteCount,
+            mimeType: mimeType
+        )
+        filePrefetchCache[trimmed] = downloaded
+    }
+
     func cachedDownloadedFile(path: String) -> RemoteDownloadedFile? {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let cached = filePrefetchCache[trimmed] else { return nil }
-        guard FileManager.default.fileExists(atPath: cached.localURL.path) else {
+        guard !trimmed.isEmpty else { return nil }
+        if let cached = filePrefetchCache[trimmed] {
+            if FileManager.default.fileExists(atPath: cached.localURL.path) {
+                return cached
+            }
             filePrefetchCache.removeValue(forKey: trimmed)
-            return nil
         }
-        return cached
+        if isImmutableUploadPath(trimmed) {
+            let fileName = (trimmed as NSString).lastPathComponent
+            if let destination = try? immutableUploadDestination(remotePath: trimmed, name: fileName),
+               let attrs = try? FileManager.default.attributesOfItem(atPath: destination.path),
+               let size = attrs[.size] as? Int64,
+               size > 0 {
+                let ext = (fileName as NSString).pathExtension
+                let mime = UTType(filenameExtension: ext)?.preferredMIMEType ?? "application/octet-stream"
+                let hydrated = RemoteDownloadedFile(
+                    remotePath: trimmed,
+                    localURL: destination,
+                    name: fileName.isEmpty ? "file.bin" : fileName,
+                    size: size,
+                    mimeType: mime
+                )
+                filePrefetchCache[trimmed] = hydrated
+                return hydrated
+            }
+        }
+        return nil
     }
 
     private func previewTempDestination(resolvedPath: String, size: Int64, mtimeMs: Int64?, name: String) throws -> URL {
+        if isImmutableUploadPath(resolvedPath) {
+            return try immutableUploadDestination(remotePath: resolvedPath, name: name)
+        }
         let key = "\(record.host.target.hostID)|\(resolvedPath)|\(size)|\(mtimeMs ?? 0)"
         let digest = SHA256.hash(data: Data(key.utf8))
             .prefix(12)
             .map { String(format: "%02x", $0) }
             .joined()
-        let cacheDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("miao-preview", isDirectory: true)
+        let cacheDir = persistentPreviewRoot
+            .appendingPathComponent("files", isDirectory: true)
             .appendingPathComponent(digest, isDirectory: true)
         try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
         let safeName = name.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: ":", with: "_")
@@ -1313,6 +1405,28 @@ final class HostClient {
         path: String,
         onProgress: @MainActor @escaping (Double) -> Void
     ) async throws -> RemoteDownloadedFile {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let cached = cachedDownloadedFile(path: trimmed) {
+            onProgress(1.0)
+            return cached
+        }
+        if let existing = inFlightDownloads[trimmed] {
+            let result = try await existing.value
+            onProgress(1.0)
+            return result
+        }
+        let task = Task<RemoteDownloadedFile, Error> { @MainActor in
+            try await performDownloadRemoteFile(path: trimmed, onProgress: onProgress)
+        }
+        inFlightDownloads[trimmed] = task
+        defer { inFlightDownloads.removeValue(forKey: trimmed) }
+        return try await task.value
+    }
+
+    private func performDownloadRemoteFile(
+        path: String,
+        onProgress: @MainActor @escaping (Double) -> Void
+    ) async throws -> RemoteDownloadedFile {
         if let cached = cachedDownloadedFile(path: path) {
             onProgress(1.0)
             return cached
@@ -1367,9 +1481,10 @@ final class HostClient {
             return downloaded
         }
 
-        // Fast path for larger files (> 256 KiB): stream directly over LAN HTTP when reachable.
+        // Fast path for larger files (> 512 KiB): stream directly over LAN HTTP when reachable.
+        // Smaller files finish in 1 pipelined relay RTT, avoiding a 400ms off-LAN probe delay.
         let lanAllowed = (lanUnreachableUntil ?? .distantPast) <= Date()
-        if size > 256 * 1024,
+        if size > 512 * 1024,
            lanAllowed,
            let direct = initRes["direct"]?.object,
            let token = direct["token"]?.string,
@@ -1404,7 +1519,7 @@ final class HostClient {
             }
         }
 
-        // Fallback path: end-to-end encrypted chunked RPC via hub.mtty.dev.
+        // Fallback path: end-to-end encrypted chunked RPC via hub.mtty.dev, pipelined 6 chunks concurrently.
         let tempPart = cacheDir.appendingPathComponent(".\(UUID().uuidString).part")
         FileManager.default.createFile(atPath: tempPart.path, contents: nil)
         let handle = try FileHandle(forWritingTo: tempPart)
@@ -1412,27 +1527,48 @@ final class HostClient {
             try? handle.close()
             try? FileManager.default.removeItem(at: tempPart)
         }
-        var offset: Int64 = 0
         if size == 0 {
             onProgress(1.0)
         } else {
-            while offset < size {
-                try Task.checkCancellation()
-                let chunkRes = try await request(.fsDownload, payload: .object([
-                    "action": .string("chunk"),
-                    "path": .string(resolvedPath),
-                    "offset": .number(Double(offset)),
-                    "length": .number(Double(chunkBytes)),
-                ]))
-                let b64 = chunkRes["data"]?.string ?? ""
-                let bytes = Data(base64Encoded: b64) ?? Data()
-                if !bytes.isEmpty {
-                    try handle.write(contentsOf: bytes)
-                    offset += Int64(bytes.count)
-                    onProgress(min(1.0, Double(offset) / Double(size)))
-                }
-                if chunkRes["eof"]?.bool == true || bytes.isEmpty {
-                    break
+            var ranges: [(offset: Int64, length: Int)] = []
+            var cursor: Int64 = 0
+            while cursor < size {
+                let len = Int(min(Int64(chunkBytes), size - cursor))
+                ranges.append((cursor, len))
+                cursor += Int64(len)
+            }
+            let maxConcurrent = 6
+            var completedBytes: Int64 = 0
+            try await withThrowingTaskGroup(of: (Int64, Data).self) { group in
+                var nextIndex = 0
+                var inFlight = 0
+                while nextIndex < ranges.count || inFlight > 0 {
+                    while inFlight < maxConcurrent && nextIndex < ranges.count {
+                        let slice = ranges[nextIndex]
+                        nextIndex += 1
+                        inFlight += 1
+                        group.addTask { @MainActor in
+                            try Task.checkCancellation()
+                            let chunkRes = try await self.request(.fsDownload, payload: .object([
+                                "action": .string("chunk"),
+                                "path": .string(resolvedPath),
+                                "offset": .number(Double(slice.offset)),
+                                "length": .number(Double(slice.length)),
+                            ]))
+                            let b64 = chunkRes["data"]?.string ?? ""
+                            let bytes = Data(base64Encoded: b64) ?? Data()
+                            return (slice.offset, bytes)
+                        }
+                    }
+                    if let (chunkOffset, bytes) = try await group.next() {
+                        inFlight -= 1
+                        if !bytes.isEmpty {
+                            try handle.seek(toOffset: UInt64(chunkOffset))
+                            try handle.write(contentsOf: bytes)
+                            completedBytes += Int64(bytes.count)
+                            onProgress(min(1.0, Double(completedBytes) / Double(size)))
+                        }
+                    }
                 }
             }
         }
@@ -2478,6 +2614,13 @@ final class RemoteSession {
                         var savedPaths: [String] = []
                         for attachment in item.attachments {
                             let path = try await uploadChunked(attachment, client: client, outboxID: item.id)
+                            client.seedUploadedFileCache(
+                                remotePath: path,
+                                name: attachment.name,
+                                mimeType: attachment.mimeType,
+                                data: attachment.data,
+                                fileURL: attachment.fileURL
+                            )
                             savedPaths.append(path)
                         }
                         if let index = outbox.firstIndex(where: { $0.id == item.id }) {
