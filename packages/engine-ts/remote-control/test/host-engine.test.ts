@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { mkdtemp, readFile, rm } from "node:fs/promises"
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { ControlAgent } from "../src/agent"
@@ -1494,5 +1494,99 @@ describe("ControlHostEngine writes", () => {
     expect(hasEarlier).toBe(false)
     expect(seenReplies).toContain("reply-1")
     expect(seenReplies.length).toBe(12)
+  })
+
+  test("fs.download supports stat, E2EE chunk reads, and Bearer-protected LAN direct downloads", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "miao-download-test-"))
+    const filePath = path.join(dir, "demo report.txt")
+    const payloadBytes = Buffer.from("Hello remote preview! ".repeat(400), "utf8")
+    await writeFile(filePath, payloadBytes)
+
+    const methods = ControlHostEngine.methods(
+      {
+        request: async () => ({}),
+        command: async () => [],
+        admit: async () => ({}),
+      },
+      { directUploadHost: "127.0.0.1" },
+    )
+
+    try {
+      // 1. stat normalizes file:// URLs and #L ranges
+      const encodedUrl = `file://${encodeURI(filePath)}#L1-L10`
+      const statRes = (await methods["fs.download"]!(
+        request({ action: "stat", path: encodedUrl }, { method: "fs.download" }),
+        context,
+      )) as { exists: boolean; isFile?: boolean; name?: string; size?: number; mimeType?: string; path?: string }
+      expect(statRes.exists).toBe(true)
+      expect(statRes.isFile).toBe(true)
+      expect(statRes.name).toBe("demo report.txt")
+      expect(statRes.size).toBe(payloadBytes.length)
+      expect(statRes.mimeType).toBe("text/plain; charset=utf-8")
+      expect(statRes.path).toBe(filePath)
+
+      // 2. stat on directory returns isFile: false; stat on missing path returns exists: false
+      const dirStat = (await methods["fs.download"]!(
+        request({ action: "stat", path: dir }, { method: "fs.download" }),
+        context,
+      )) as { exists: boolean; isFile?: boolean }
+      expect(dirStat.exists).toBe(true)
+      expect(dirStat.isFile).toBe(false)
+
+      const missingStat = (await methods["fs.download"]!(
+        request({ action: "stat", path: path.join(dir, "nope.pdf") }, { method: "fs.download" }),
+        context,
+      )) as { exists: boolean }
+      expect(missingStat.exists).toBe(false)
+
+      // 3. chunk reads the full file across multiple small chunks cleanly
+      const collected: Buffer[] = []
+      let offset = 0
+      let eof = false
+      while (!eof) {
+        const chunkRes = (await methods["fs.download"]!(
+          request({ action: "chunk", path: filePath, offset, length: 1024 }, { method: "fs.download" }),
+          context,
+        )) as { data: string; bytesRead: number; eof: boolean }
+        const buf = Buffer.from(chunkRes.data, "base64")
+        expect(buf.length).toBe(chunkRes.bytesRead)
+        collected.push(buf)
+        offset += chunkRes.bytesRead
+        eof = chunkRes.eof
+      }
+      expect(Buffer.concat(collected).equals(payloadBytes)).toBe(true)
+
+      // 4. init returns metadata and a LAN direct download ticket when available
+      const initRes = (await methods["fs.download"]!(
+        request({ action: "init", path: filePath }, { method: "fs.download" }),
+        context,
+      )) as {
+        path: string
+        name: string
+        size: number
+        mimeType: string
+        chunkBytes: number
+        direct?: { urls: string[]; token: string; expiresAt: number }
+      }
+      expect(initRes.path).toBe(filePath)
+      expect(initRes.size).toBe(payloadBytes.length)
+      expect(initRes.chunkBytes).toBeGreaterThanOrEqual(4096)
+      if (initRes.direct && initRes.direct.urls.length > 0) {
+        const targetUrl = initRes.direct.urls[0]!
+        const badRes = await fetch(targetUrl, {
+          headers: { Authorization: "Bearer wrong-token" },
+        })
+        expect(badRes.status).toBe(401)
+
+        const okRes = await fetch(targetUrl, {
+          headers: { Authorization: `Bearer ${initRes.direct.token}` },
+        })
+        expect(okRes.status).toBe(200)
+        const downloaded = Buffer.from(await okRes.arrayBuffer())
+        expect(downloaded.equals(payloadBytes)).toBe(true)
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 })

@@ -188,12 +188,26 @@ export function methods(engine: Engine, options: Options = {}) {
       inFlight?: boolean
     }
   >()
+  const directDownloads = new Map<
+    string,
+    {
+      token: Buffer
+      filePath: string
+      safeName: string
+      mimeType: string
+      size: number
+      expiresAt: number
+    }
+  >()
   let directServer: ReturnType<typeof Bun.serve> | undefined
 
   function sweepDirectTickets() {
     const now = Date.now()
     for (const [id, ticket] of directTickets) {
       if (ticket.expiresAt <= now) directTickets.delete(id)
+    }
+    for (const [id, ticket] of directDownloads) {
+      if (ticket.expiresAt <= now) directDownloads.delete(id)
     }
   }
 
@@ -210,6 +224,26 @@ export function methods(engine: Engine, options: Options = {}) {
           const url = new URL(req.url)
           if (req.method === "GET" && url.pathname === "/health") {
             return new Response("ok", { status: 200, headers: { "cache-control": "no-store" } })
+          }
+          if (req.method === "GET" && url.pathname.startsWith("/download/")) {
+            sweepDirectTickets()
+            const id = url.pathname.slice("/download/".length)
+            const ticket = directDownloads.get(id)
+            if (!ticket) return new Response("Not found", { status: 404 })
+            const auth = req.headers.get("authorization") ?? ""
+            const supplied = auth.startsWith("Bearer ") ? Buffer.from(auth.slice(7).trim(), "utf8") : Buffer.alloc(0)
+            if (supplied.byteLength !== ticket.token.byteLength || !timingSafeEqual(supplied, ticket.token)) {
+              return new Response("Unauthorized", { status: 401 })
+            }
+            return new Response(Bun.file(ticket.filePath), {
+              status: 200,
+              headers: {
+                "content-type": ticket.mimeType,
+                "content-length": String(ticket.size),
+                "content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(ticket.safeName)}`,
+                "cache-control": "no-store",
+              },
+            })
           }
           if (req.method === "PUT" && url.pathname.startsWith("/upload/")) {
             sweepDirectTickets()
@@ -301,6 +335,7 @@ export function methods(engine: Engine, options: Options = {}) {
         terminalCreate: Boolean(options.mtty?.createPane),
         terminalClose: Boolean(options.mtty?.closePane),
         fsBrowse: true,
+        fsDownload: true,
       }
     },
     "fs.list": (request: ControlAgent.Request, _context: ControlAgent.Context) =>
@@ -366,6 +401,133 @@ export function methods(engine: Engine, options: Options = {}) {
           isRoot: false,
           entries,
         }
+      }),
+    "fs.download": (request: ControlAgent.Request, _context: ControlAgent.Context) =>
+      guard(false, async () => {
+        const payload = record(request.payload) ?? {}
+        const action = text(payload.action)?.trim() ?? "stat"
+        const rawPath = text(payload.path)?.trim() ?? ""
+        if (!rawPath) throw new ControlAgent.RequestError("invalid_request")
+        const resolved = normalizeDownloadPath(rawPath)
+        const fileStat = await stat(resolved).catch(() => undefined)
+        const fileName = path.basename(resolved)
+        const mimeType = inferMimeType(resolved)
+
+        if (action === "stat") {
+          if (!fileStat) {
+            return {
+              status: "completed",
+              exists: false,
+              isFile: false,
+              path: resolved,
+              name: fileName,
+              size: 0,
+              mimeType,
+            }
+          }
+          return {
+            status: "completed",
+            exists: true,
+            isFile: fileStat.isFile(),
+            path: resolved,
+            name: fileName,
+            size: fileStat.isFile() ? fileStat.size : 0,
+            mimeType,
+          }
+        }
+
+        if (!fileStat || !fileStat.isFile()) {
+          throw new ControlAgent.RequestError("not_found")
+        }
+        if (fileStat.size > MAX_UPLOAD_BYTES) {
+          throw new ControlAgent.RequestError("invalid_request")
+        }
+
+        if (action === "init") {
+          const downloadID = `dl_${randomBytes(12).toString("hex")}`
+          const port = ensureDirectServer()
+          let direct: { urls: string[]; token: string; expiresAt: number } | undefined
+          if (port !== undefined) {
+            sweepDirectTickets()
+            const tokenStr = randomBytes(24).toString("base64url")
+            const expiresAt = Date.now() + 5 * 60 * 1000
+            const urls = options.directUploadHost
+              ? [`http://${options.directUploadHost}:${port}/download/${downloadID}`]
+              : selectLanDownloadURLs(os.networkInterfaces(), port, downloadID)
+            if (urls.length > 0) {
+              directDownloads.set(downloadID, {
+                token: Buffer.from(tokenStr, "utf8"),
+                filePath: resolved,
+                safeName: sanitizeUploadName(fileName),
+                mimeType,
+                size: fileStat.size,
+                expiresAt,
+              })
+              direct = { urls, token: tokenStr, expiresAt }
+            }
+          }
+          return {
+            status: "completed",
+            downloadID,
+            path: resolved,
+            name: fileName,
+            size: fileStat.size,
+            mimeType,
+            chunkBytes: ADVERTISED_UPLOAD_CHUNK_BYTES,
+            ...(direct ? { direct } : {}),
+          }
+        }
+
+        if (action === "chunk") {
+          const requestedOffset = Math.max(0, Math.floor(number(payload.offset) ?? 0))
+          const requestedLength = Math.min(
+            Math.max(1, Math.floor(number(payload.length) ?? ADVERTISED_UPLOAD_CHUNK_BYTES)),
+            ADVERTISED_UPLOAD_CHUNK_BYTES,
+          )
+          if (requestedOffset >= fileStat.size) {
+            return {
+              status: "completed",
+              path: resolved,
+              name: fileName,
+              size: fileStat.size,
+              mimeType,
+              offset: requestedOffset,
+              bytesRead: 0,
+              data: "",
+              eof: true,
+            }
+          }
+          const toRead = Math.min(requestedLength, fileStat.size - requestedOffset)
+          const buf = Buffer.allocUnsafe(toRead)
+          const handle = await open(resolved, "r").catch((error) => {
+            const code = record(error)?.code
+            if (code === "EACCES" || code === "EPERM") {
+              throw new ControlAgent.RequestError("forbidden")
+            }
+            throw new ControlAgent.RequestError("not_found")
+          })
+          let bytesRead = 0
+          try {
+            const res = await handle.read(buf, 0, toRead, requestedOffset)
+            bytesRead = res.bytesRead
+          } finally {
+            await handle.close().catch(() => {})
+          }
+          const slice = bytesRead === toRead ? buf : buf.subarray(0, bytesRead)
+          return {
+            status: "completed",
+            path: resolved,
+            name: fileName,
+            size: fileStat.size,
+            mimeType,
+            offset: requestedOffset,
+            bytesRead,
+            data: slice.toString("base64"),
+            eof: requestedOffset + bytesRead >= fileStat.size,
+          }
+        }
+
+        throw new ControlAgent.RequestError("invalid_request")
       }),
     "session.command": (request: ControlAgent.Request, _context: ControlAgent.Context) =>
       guard(true, async () => {
@@ -1728,6 +1890,78 @@ export function selectLanUploadURLs(
 
 function lanUploadURLs(port: number, uploadID: string): string[] {
   return selectLanUploadURLs(os.networkInterfaces(), port, uploadID)
+}
+
+function selectLanDownloadURLs(
+  interfaces: NodeJS.Dict<os.NetworkInterfaceInfo[]>,
+  port: number,
+  downloadID: string,
+): string[] {
+  return selectLanUploadURLs(interfaces, port, downloadID).map((url) =>
+    url.replace(`/upload/${downloadID}`, `/download/${downloadID}`),
+  )
+}
+
+function normalizeDownloadPath(raw: string): string {
+  let cleaned = raw.trim()
+  if (cleaned.startsWith("file://")) {
+    try {
+      const parsed = new URL(cleaned)
+      cleaned = decodeURIComponent(parsed.pathname)
+      if (process.platform === "win32" && /^\/[A-Za-z]:/.test(cleaned)) {
+        cleaned = cleaned.slice(1)
+      }
+    } catch {
+      cleaned = cleaned.replace(/^file:\/\//i, "")
+    }
+  }
+  cleaned = cleaned.replace(/#L\d+(?:-L?\d+)?$/i, "")
+  return resolveBrowsePath(cleaned)
+}
+
+const MIME_BY_EXT: Readonly<Record<string, string>> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".heic": "image/heic",
+  ".svg": "image/svg+xml",
+  ".pdf": "application/pdf",
+  ".mp4": "video/mp4",
+  ".mov": "video/quicktime",
+  ".webm": "video/webm",
+  ".mp3": "audio/mpeg",
+  ".m4a": "audio/mp4",
+  ".wav": "audio/wav",
+  ".zip": "application/zip",
+  ".gz": "application/gzip",
+  ".tar": "application/x-tar",
+  ".json": "application/json",
+  ".md": "text/markdown; charset=utf-8",
+  ".txt": "text/plain; charset=utf-8",
+  ".log": "text/plain; charset=utf-8",
+  ".csv": "text/csv; charset=utf-8",
+  ".html": "text/html; charset=utf-8",
+  ".htm": "text/html; charset=utf-8",
+  ".xml": "application/xml; charset=utf-8",
+  ".yaml": "text/yaml; charset=utf-8",
+  ".yml": "text/yaml; charset=utf-8",
+  ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  ".ts": "text/plain; charset=utf-8",
+  ".tsx": "text/plain; charset=utf-8",
+  ".js": "text/plain; charset=utf-8",
+  ".py": "text/plain; charset=utf-8",
+  ".swift": "text/plain; charset=utf-8",
+  ".rs": "text/plain; charset=utf-8",
+  ".go": "text/plain; charset=utf-8",
+}
+
+function inferMimeType(filePath: string): string {
+  const ext = path.extname(filePath).toLowerCase()
+  return MIME_BY_EXT[ext] ?? "application/octet-stream"
 }
 
 function matchMiaoSessionID(
