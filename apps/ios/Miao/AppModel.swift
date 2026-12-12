@@ -819,6 +819,12 @@ struct RemoteFileMetadata: Sendable, Equatable {
     let mimeType: String
 }
 
+enum RemoteFileProbeResult: Sendable, Equatable {
+    case found(RemoteFileMetadata)
+    case missing
+    case unavailable
+}
+
 struct RemoteDownloadedFile: Identifiable, Sendable, Equatable {
     let id = UUID()
     let remotePath: String
@@ -1216,13 +1222,19 @@ final class HostClient {
         }
     }
 
-    func statRemoteFile(path: String) async -> RemoteFileMetadata? {
+    func cachedRemoteFileProbe(path: String) -> RemoteFileProbeResult? {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        if let cached = fileStatCache[trimmed] {
+        guard !trimmed.isEmpty, let cached = fileStatCache[trimmed] else { return nil }
+        return cached.map(RemoteFileProbeResult.found) ?? .missing
+    }
+
+    func probeRemoteFile(path: String) async -> RemoteFileProbeResult {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .missing }
+        if let cached = cachedRemoteFileProbe(path: trimmed) {
             return cached
         }
-        guard ready, record.grant.permissions.contains(.prompt) else { return nil }
+        guard ready, record.grant.permissions.contains(.prompt) else { return .unavailable }
         do {
             let result = try await request(.fsDownload, payload: .object([
                 "action": .string("stat"),
@@ -1233,16 +1245,23 @@ final class HostClient {
                   let resolvedPath = result["path"]?.string,
                   let name = result["name"]?.string else {
                 fileStatCache[trimmed] = .some(nil)
-                return nil
+                return .missing
             }
             let size = Int64(result["size"]?.number ?? 0)
             let mimeType = result["mimeType"]?.string ?? "application/octet-stream"
             let meta = RemoteFileMetadata(path: resolvedPath, name: name, size: max(0, size), mimeType: mimeType)
             fileStatCache[trimmed] = meta
-            return meta
+            return .found(meta)
         } catch {
-            return nil
+            return .unavailable
         }
+    }
+
+    func statRemoteFile(path: String) async -> RemoteFileMetadata? {
+        if case .found(let meta) = await probeRemoteFile(path: path) {
+            return meta
+        }
+        return nil
     }
 
     func downloadRemoteFileToTemp(
