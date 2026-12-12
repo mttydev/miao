@@ -1589,4 +1589,120 @@ describe("ControlHostEngine writes", () => {
       await rm(dir, { recursive: true, force: true })
     }
   })
+
+  test("mtty transcript events stay strictly monotonic when live activity precedes user or assistant turns", async () => {
+    let transcript: MttyBridge.TranscriptSnapshot = {
+      id: "conv-monotonic",
+      title: "Resume Memory Check",
+      turns: [
+        { step: 0, role: "user", text: "hi", timestamp: 1_700_000_000_000 },
+        { step: 1, role: "assistant", text: "hello", timestamp: 1_700_000_001_000 },
+        { step: 2, role: "user", text: "check page", timestamp: 1_700_000_002_000 },
+      ],
+    }
+    const mtty: MttyBridge.Client = {
+      listPanes: async () => [{ sessionID: "mtty:pane5", paneID: "pane5", title: "[终端] Resume Memory Check" }],
+      readScreen: async () => ({ text: "", truncated: false }),
+      readTranscript: async () => transcript,
+      sendPrompt: async () => {},
+      interrupt: async () => {},
+    }
+    const { engine } = fixture({ session_catalog: () => rows })
+    const methods = ControlHostEngine.methods(engine, { mtty, runtimeID: "runtime-test-mono" })
+
+    const seenIDs = new Set<string>()
+    let cursor = 0
+    const collect = async (tail = false) => {
+      const page = (await methods["session.events"]!(
+        request(
+          tail ? { after: 0, tail: true, limit: 100 } : { after: cursor, limit: 100, waitMs: 20 },
+          { method: "session.events", sessionID: "mtty:pane5" },
+        ),
+        context,
+      )) as {
+        data: Array<{ type: string; durable: { seq: number }; data: Record<string, unknown> }>
+        cursor: number
+        live?: { messageID: string; parts: Array<{ text: string }> }
+      }
+      for (const event of page.data) {
+        expect(event.durable.seq).toBeGreaterThan(cursor)
+        cursor = event.durable.seq
+        if (event.type === "session.next.prompted" || event.type === "session.next.step.started") {
+          const id = String(event.data.messageID ?? event.data.assistantMessageID ?? "")
+          expect(seenIDs.has(id)).toBe(false)
+          seenIDs.add(id)
+        }
+      }
+      return page
+    }
+
+    // 1. Initial tail sync
+    const initial = await collect(true)
+    expect(initial.data.some((e) => e.data.messageID === "agy_u_2")).toBe(true)
+
+    // 2. Submit prompt -> submit grace opens live bubble BEFORE step 9 user turn is written
+    await methods["session.prompt"]!(
+      request({ text: "你好 我在测试" }, { method: "session.prompt", sessionID: "mtty:pane5" }),
+      context,
+    )
+    const grace = await collect()
+    expect(grace.live?.parts[0]?.text).toBe("已收到，正在处理…")
+
+    // 3. agy writes user step 9 and begins thinking on step 10 (same step as upcoming reply!)
+    transcript = {
+      ...transcript,
+      turns: [...transcript.turns, { step: 9, role: "user", text: "你好 我在测试", timestamp: 1_700_000_010_000 }],
+      activity: "正在思考分析…",
+      activityStep: 10,
+    }
+    const thinking = await collect()
+    expect(thinking.data.some((e) => e.type === "session.next.prompted" && e.data.messageID === "agy_u_9")).toBe(true)
+    expect(thinking.live?.messageID).toBe("agy_live_10")
+
+    // 4. Step 10 assistant reply finishes -> MUST still arrive after agy_live_10!
+    transcript = {
+      ...transcript,
+      turns: [
+        ...transcript.turns,
+        { step: 10, role: "assistant", text: "你好！收到，一切正常", timestamp: 1_700_000_012_000 },
+      ],
+      activity: undefined,
+      activityStep: undefined,
+    }
+    const replied = await collect()
+    expect(replied.live).toBeUndefined()
+    const endedText = replied.data.find(
+      (e) => e.type === "session.next.text.ended" && e.data.assistantMessageID === "agy_a_10",
+    )
+    expect(endedText?.data.text).toBe("你好！收到，一切正常")
+    const closedLive = replied.data.find(
+      (e) => e.type === "session.next.step.ended" && e.data.assistantMessageID === "agy_live_10",
+    )
+    expect(closedLive?.data.finish).toBe("cancelled")
+    // Live close precedes assistant reply so every step group stays contiguous.
+    expect(closedLive!.durable.seq).toBeLessThan(endedText!.durable.seq)
+
+    // 5. Follow-up turn starting at step 11 where grace uses step 11 before user step 11 arrives
+    await methods["session.prompt"]!(
+      request({ text: "第二条" }, { method: "session.prompt", sessionID: "mtty:pane5" }),
+      context,
+    )
+    await collect()
+    transcript = {
+      ...transcript,
+      turns: [
+        ...transcript.turns,
+        { step: 11, role: "user", text: "第二条", timestamp: 1_700_000_020_000 },
+        { step: 12, role: "assistant", text: "第二条回复", timestamp: 1_700_000_021_000 },
+      ],
+      activity: undefined,
+      activityStep: undefined,
+    }
+    const second = await collect()
+    expect(second.data.some((e) => e.type === "session.next.prompted" && e.data.messageID === "agy_u_11")).toBe(true)
+    expect(
+      second.data.find((e) => e.type === "session.next.text.ended" && e.data.assistantMessageID === "agy_a_12")?.data
+        .text,
+    ).toBe("第二条回复")
+  })
 })
