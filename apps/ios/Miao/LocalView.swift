@@ -1,6 +1,7 @@
 import Combine
 import MiaoCore
 import PhotosUI
+import SafariServices
 import SwiftUI
 import UIKit
 
@@ -1388,7 +1389,7 @@ private struct LocalConfigView: View {
         case .githubCopilotOAuth, .openaiOAuth:
             return "浏览器输入验证码即可完成授权"
         case .googleOAuth:
-            return "登录个人 Google 账号后粘贴回调链接"
+            return "应用内打开 Google 账号登录并自动授权"
         case .commandCodeOAuth:
             return "浏览器登录 Command Code 后粘贴授权密钥"
         case .apiKey, nil:
@@ -2674,6 +2675,8 @@ private struct ProviderEditor: View {
     @State private var oauthLoading = false
     @State private var oauthPrompt: LocalOAuthDevicePrompt?
     @State private var googlePrompt: LocalGoogleOAuthPrompt?
+    @State private var googleSafariURL: OAuthSafariTarget?
+    @State private var googleLoopback = LocalOAuthLoopbackServer()
     @State private var googleCallbackInput = ""
     @State private var commandCodeKeyInput = ""
     @State private var oauthError: String?
@@ -2735,6 +2738,8 @@ private struct ProviderEditor: View {
     private func cancelOAuth() {
         oauthTask?.cancel()
         oauthTask = nil
+        googleLoopback.stop()
+        googleSafariURL = nil
         oauthLoading = false
         oauthPrompt = nil
         googlePrompt = nil
@@ -2806,7 +2811,18 @@ private struct ProviderEditor: View {
                 guard !Task.isCancelled else { return }
                 oauthLoading = false
                 googlePrompt = prompt
-                openURL(prompt.authorizeURL)
+                let startedLoopback = googleLoopback.start(port: 51121, callbackPath: "/oauth-callback") { callbackURL in
+                    Task { @MainActor in
+                        googleSafariURL = nil
+                        googleCallbackInput = callbackURL
+                        completeGoogleOAuth(using: callbackURL)
+                    }
+                }
+                if startedLoopback {
+                    googleSafariURL = OAuthSafariTarget(url: prompt.authorizeURL)
+                } else {
+                    openURL(prompt.authorizeURL)
+                }
             } catch is CancellationError {
                 oauthLoading = false
             } catch {
@@ -2816,13 +2832,15 @@ private struct ProviderEditor: View {
         }
     }
 
-    private func completeGoogleOAuth() {
+    private func completeGoogleOAuth(using explicitURL: String? = nil) {
         guard let prompt = googlePrompt else { return }
-        let pasted = googleCallbackInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pasted = (explicitURL ?? googleCallbackInput).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !pasted.isEmpty else {
             oauthError = "请先粘贴浏览器地址栏中完整的 localhost 回调链接"
             return
         }
+        googleLoopback.stop()
+        googleSafariURL = nil
         oauthLoading = true
         oauthError = nil
         oauthSuccessMessage = nil
@@ -2983,6 +3001,10 @@ private struct ProviderEditor: View {
             }
             .onDisappear { cancelOAuth() }
             .task { await agent.refreshModelCatalog() }
+            .sheet(item: $googleSafariURL) { target in
+                OAuthSafariSheet(url: target.url)
+                    .ignoresSafeArea()
+            }
         }
     }
 
@@ -2991,7 +3013,7 @@ private struct ProviderEditor: View {
         case .githubCopilotOAuth, .openaiOAuth:
             return "该服务商支持手机浏览器 OAuth 设备码授权，无需手动找 API Key。"
         case .googleOAuth:
-            return "使用个人 Google 账号登录；浏览器跳转至 localhost 无法打开属正常现象，复制地址栏完整链接粘贴回来即可完成授权。"
+            return "点击后将在应用内 Safari 打开 Google 账号登录，同意授权后自动回调并拉取 Gemini 模型。"
         case .commandCodeOAuth:
             return "打开 Command Code 浏览器授权页登录后，复制生成的授权密钥粘贴回来即可自动拉取可用模型。"
         case .apiKey, nil:
@@ -3096,54 +3118,57 @@ private struct ProviderEditor: View {
         }
         if let prompt = googlePrompt {
             VStack(alignment: .leading, spacing: 12) {
-                Text("第一步：在浏览器中登录 Google 并同意授权，跳转后的页面会显示无法连接 localhost（属正常现象），请复制地址栏中的完整链接。")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-
-                Button {
-                    openURL(prompt.authorizeURL)
-                } label: {
-                    Label("重新打开 Google 授权页", systemImage: "safari.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.blue)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 40)
-                        .background(Color.blue.opacity(0.10), in: Capsule())
-                }
-                .buttonStyle(.plain)
-
-                TextField("第二步：粘贴 localhost 回调链接", text: $googleCallbackInput)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .keyboardType(.URL)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
-                    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                Button {
-                    completeGoogleOAuth()
-                } label: {
-                    HStack {
-                        if oauthLoading {
-                            ProgressView().controlSize(.small)
-                            Text("正在验证并拉取模型…")
-                        } else {
-                            Label("完成 Google 授权", systemImage: "checkmark.seal.fill")
-                        }
+                if oauthLoading {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("正在交换 Google 授权并拉取可用 Gemini 模型…")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
                     }
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 42)
-                    .background(Color.blue, in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .disabled(oauthLoading || googleCallbackInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                } else {
+                    Text("请在应用内打开的 Google 授权页登录并同意权限，完成后会自动返回。如未自动返回，也可将浏览器地址栏中的 localhost 回调链接粘贴到下方。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
 
-                Button("取消授权", role: .destructive) {
-                    cancelOAuth()
+                    Button {
+                        googleSafariURL = OAuthSafariTarget(url: prompt.authorizeURL)
+                    } label: {
+                        Label("重新打开应用内 Google 授权页", systemImage: "safari.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.blue)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 40)
+                            .background(Color.blue.opacity(0.10), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    TextField("备用：粘贴 localhost 回调链接", text: $googleCallbackInput)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                    if !googleCallbackInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button {
+                            completeGoogleOAuth()
+                        } label: {
+                            Label("用粘贴链接完成授权", systemImage: "checkmark.seal.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 42)
+                                .background(Color.blue, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Button("取消授权", role: .destructive) {
+                        cancelOAuth()
+                    }
+                    .font(.caption)
                 }
-                .font(.caption)
             }
             .padding(.vertical, 4)
         } else {
@@ -3224,6 +3249,25 @@ private struct ProviderEditor: View {
         }
         .padding(.vertical, 4)
     }
+}
+
+private struct OAuthSafariTarget: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+private struct OAuthSafariSheet: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeUIViewController(context: Context) -> SFSafariViewController {
+        let config = SFSafariViewController.Configuration()
+        config.entersReaderIfAvailable = false
+        let vc = SFSafariViewController(url: url, configuration: config)
+        vc.dismissButtonStyle = .cancel
+        return vc
+    }
+
+    func updateUIViewController(_ uiViewController: SFSafariViewController, context: Context) {}
 }
 
 private struct GuideCopyCommandRow: View {
