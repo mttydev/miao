@@ -533,15 +533,18 @@ fun launchOAuthTab(context: Context, url: String): Boolean {
         "org.mozilla.firefox",
         "com.brave.browser",
     )
-    val customTabsPkg = CustomTabsClient.getPackageName(context, preferred, false)
-        ?: CustomTabsClient.getPackageName(context, null)
-    val launched = runCatching {
-        val intent = CustomTabsIntent.Builder().setShowTitle(true).build()
-        if (!customTabsPkg.isNullOrBlank()) {
+    // Only use Custom Tabs for known-good browsers; OEM browsers like Huawei Browser
+    // advertise CustomTabsService but render a blank page for OAuth redirects.
+    val customTabsPkg = CustomTabsClient.getPackageName(context, preferred, true)
+    val launched = if (!customTabsPkg.isNullOrBlank()) {
+        runCatching {
+            val intent = CustomTabsIntent.Builder().setShowTitle(true).build()
             intent.intent.setPackage(customTabsPkg)
-        }
-        intent.launchUrl(context, uri)
-    }.isSuccess
+            intent.launchUrl(context, uri)
+        }.isSuccess
+    } else {
+        false
+    }
     if (launched) return true
     return runCatching {
         context.startActivity(Intent(Intent.ACTION_VIEW, uri))
