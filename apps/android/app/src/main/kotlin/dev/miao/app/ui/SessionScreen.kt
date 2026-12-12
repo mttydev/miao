@@ -64,6 +64,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -147,25 +148,79 @@ fun SessionScreen(
     }
     val execution = remote.pending["execution"]?.takeIf { it["type"]?.string == "running" }
     val running = execution != null
-    var didInitialScroll by remember(remote.summary.id) { mutableStateOf(false) }
+
+    val showSyncingTop = remote.loading && displayedMessages.isNotEmpty()
+    val showEarlierIndicator = remote.loadingEarlier
+    val showEmptyState = displayedMessages.isEmpty() && remote.outbox.isEmpty() && !running && !remote.awaitingReply
+    val showTypingDots = (running || remote.awaitingReply) && displayedMessages.lastOrNull()?.isLiveOnly != true
+    val headerItemsCount = (if (remote.error != null) 1 else 0) +
+        (if (showSyncingTop) 1 else 0) +
+        (if (showEarlierIndicator) 1 else 0)
+    val bottomAnchorIndex = headerItemsCount +
+        displayedMessages.size +
+        (if (showEmptyState) 1 else 0) +
+        remote.outbox.size +
+        (if (showTypingDots) 1 else 0) +
+        1
+
+    var followsLatest by remember(remote.summary.id) { mutableStateOf(true) }
+    var previousHeadKey by remember(remote.summary.id) { mutableStateOf<String?>(null) }
+    var previousCount by remember(remote.summary.id) { mutableStateOf(0) }
+    var wasLoading by remember(remote.summary.id) { mutableStateOf(remote.loading) }
+
+    // Update bottom pinning only from explicit user scrolling (never from backfill height shifts).
+    LaunchedEffect(listState, remote.summary.id) {
+        snapshotFlow {
+            val info = listState.layoutInfo
+            val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: 0
+            Triple(listState.isScrollInProgress, lastVisible, info.totalItemsCount)
+        }.collect { (scrolling, lastVisible, total) ->
+            if (scrolling && !remote.loading && !remote.loadingEarlier && total > 0) {
+                followsLatest = lastVisible >= total - 3
+            }
+        }
+    }
 
     // Clear awaitingReply once a new assistant response arrives or execution completes
-    LaunchedEffect(messages.size, displayedMessages.size, running) {
+    LaunchedEffect(messages.size, running) {
         if (remote.awaitingReply && (messages.size > remote.awaitingBaselineCount || running)) {
             val lastType = messages.lastOrNull()?.let { SessionMessageDisplay.messageType(it) }
             if (lastType == "assistant" && !running) {
                 remote.awaitingReply = false
             }
         }
-        if (displayedMessages.isNotEmpty()) {
-            val targetIndex = (if (remote.error != null) 1 else 0) + displayedMessages.lastIndex
-            if (!didInitialScroll) {
-                listState.scrollToItem(targetIndex)
-                didInitialScroll = true
-            } else {
-                listState.animateScrollToItem(targetIndex)
+    }
+
+    // Keep latest content pinned on initial restore and during reverse backfill;
+    // preserve reading position if the user intentionally scrolled up.
+    LaunchedEffect(remote.historyRevision, displayedMessages.size, remote.outbox.size, running, bottomAnchorIndex) {
+        val headKey = displayedMessages.firstOrNull()?.let { "${it.id}:${it.type}:${it.text.take(24)}" }
+        val countDelta = displayedMessages.size - previousCount
+        val prepended = countDelta > 0 && previousHeadKey != null && headKey != previousHeadKey
+        previousHeadKey = headKey
+        previousCount = displayedMessages.size
+
+        if (followsLatest) {
+            listState.scrollToItem(bottomAnchorIndex)
+        } else if (prepended) {
+            listState.scrollToItem(
+                index = (listState.firstVisibleItemIndex + countDelta).coerceAtLeast(0),
+                scrollOffset = listState.firstVisibleItemScrollOffset,
+            )
+        }
+    }
+
+    // Re-pin cleanly once initial sync settles (matching iOS PR #3617) so tall markdown blocks show their bottom.
+    LaunchedEffect(remote.loading) {
+        if (wasLoading && !remote.loading) {
+            followsLatest = true
+            listState.scrollToItem(bottomAnchorIndex)
+            delay(120)
+            if (followsLatest) {
+                listState.scrollToItem(bottomAnchorIndex)
             }
         }
+        wasLoading = remote.loading
     }
 
     // Immediate runtime banner sync when messages update (matching iOS PR #3616)
@@ -289,6 +344,7 @@ fun SessionScreen(
                 onSend = { queue, immediate ->
                     val toSend = attachments
                     attachments = emptyList()
+                    followsLatest = true
                     scope.launch { remote.send(queue = queue, immediate = immediate, attachments = toSend) }
                 },
             )
@@ -312,6 +368,42 @@ fun SessionScreen(
                 }
             }
 
+            if (showSyncingTop) {
+                item("syncing-latest") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        CircularProgressIndicator(
+                            strokeWidth = 2.dp,
+                            color = palette.accent,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Spacer(Modifier.size(8.dp))
+                        Text("正在同步最新会话…", fontSize = 12.sp, color = palette.secondaryText)
+                    }
+                }
+            }
+
+            if (showEarlierIndicator) {
+                item("loading-earlier") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        CircularProgressIndicator(
+                            strokeWidth = 2.dp,
+                            color = palette.secondaryText,
+                            modifier = Modifier.size(13.dp),
+                        )
+                        Spacer(Modifier.size(8.dp))
+                        Text("正在由近及远加载更早记录…", fontSize = 12.sp, color = palette.secondaryText)
+                    }
+                }
+            }
+
             itemsIndexed(
                 items = displayedMessages,
                 key = { idx, item -> "${item.id}:$idx" },
@@ -322,7 +414,7 @@ fun SessionScreen(
                 )
             }
 
-            if (displayedMessages.isEmpty() && remote.outbox.isEmpty() && !running && !remote.awaitingReply) {
+            if (showEmptyState) {
                 item("empty-state") {
                     Column(
                         modifier = Modifier.fillMaxWidth().padding(vertical = 48.dp),
@@ -335,7 +427,7 @@ fun SessionScreen(
                                 color = palette.accent,
                                 modifier = Modifier.size(22.dp),
                             )
-                            Text("正在同步会话消息…", fontSize = 13.5.sp, color = palette.secondaryText)
+                            Text("正在同步最新会话…", fontSize = 13.5.sp, color = palette.secondaryText)
                         } else {
                             Text(
                                 text = if (remote.summary.isTerminal) "当前终端暂无输出，可在下方直接输入指令" else "暂无消息记录",
@@ -355,7 +447,7 @@ fun SessionScreen(
                 )
             }
 
-            if ((running || remote.awaitingReply) && displayedMessages.lastOrNull()?.isLiveOnly != true) {
+            if (showTypingDots) {
                 item("typing-dots") {
                     TypingDotsBubble(
                         label = if (running) null else "正在等待响应…",
@@ -382,7 +474,8 @@ fun SessionScreen(
             messages = displayedMessages,
             onJump = { index ->
                 showSearch = false
-                val targetIndex = (if (remote.error != null) 1 else 0) + index
+                followsLatest = false
+                val targetIndex = headerItemsCount + index
                 scope.launch { listState.animateScrollToItem(targetIndex) }
             },
             onDismiss = { showSearch = false },

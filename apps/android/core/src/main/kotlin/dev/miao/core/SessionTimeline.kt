@@ -38,6 +38,26 @@ data class SessionTimeline(
         return next
     }
 
+    /**
+     * Prepends an earlier reverse-paginated slice (`before` query) ahead of
+     * existing messages while keeping `cursor` pinned to the latest sequence.
+     */
+    fun prependEarlier(page: JsonValue, sessionID: String): SessionTimeline {
+        val earlier = SessionTimeline().apply(page, sessionID)
+        if (earlier.messages.isEmpty()) return this
+        val existingIDs = messages.mapNotNull { it["id"]?.string }.toHashSet()
+        val fresh = earlier.messages.filter { msg ->
+            val id = msg["id"]?.string
+            id == null || existingIDs.add(id)
+        }
+        if (fresh.isEmpty()) return this
+        if (messages.size + fresh.size > 10_000) throw ClientStateException(ClientStateException.Reason.LIMIT_EXCEEDED)
+        return copy(
+            messages = fresh + messages,
+            title = title.ifEmpty { earlier.title },
+        )
+    }
+
     private fun update(type: String, data: Map<String, JsonValue>, metadata: JsonValue?): SessionTimeline {
         val timestamp = data["timestamp"] ?: JsonValue.of(0)
         fun required(key: String): String =
