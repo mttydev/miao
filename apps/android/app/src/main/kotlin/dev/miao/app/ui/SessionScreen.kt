@@ -21,8 +21,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -140,12 +140,25 @@ fun SessionScreen(
 
     DisposableEffect(remote) {
         remote.appear()
-        onDispose { remote.disappear() }
+        onDispose {
+            remote.userScrolling = false
+            remote.disappear()
+        }
     }
 
     val messages = remote.visibleMessages
     val displayedMessages = remember(messages) {
         messages.mapNotNull { SessionMessageDisplay.parse(it) }
+    }
+    val displayedEntries = remember(displayedMessages) {
+        val counts = HashMap<String, Int>(displayedMessages.size)
+        displayedMessages.mapIndexed { idx, item ->
+            val base = item.id.ifEmpty { "msg-anon-$idx" }
+            val seen = counts[base] ?: 0
+            counts[base] = seen + 1
+            val stableKey = if (seen == 0) base else "$base#$seen"
+            stableKey to item
+        }
     }
     val execution = remote.pending["execution"]?.takeIf { it["type"]?.string == "running" }
     val running = execution != null
@@ -165,19 +178,24 @@ fun SessionScreen(
         1
 
     var followsLatest by remember(remote.summary.id) { mutableStateOf(true) }
+    var didInitialPin by remember(remote.summary.id) { mutableStateOf(false) }
     var previousHeadKey by remember(remote.summary.id) { mutableStateOf<String?>(null) }
     var previousCount by remember(remote.summary.id) { mutableStateOf(0) }
     var wasLoading by remember(remote.summary.id) { mutableStateOf(remote.loading) }
 
-    // Update bottom pinning only from explicit user scrolling (never from backfill height shifts).
+    // Track explicit user scrolling immediately (even while loadingEarlier is active)
+    // using pixel-accurate bottom detection rather than a coarse item-index margin.
     LaunchedEffect(listState, remote.summary.id) {
         snapshotFlow {
-            val info = listState.layoutInfo
-            val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: 0
-            Triple(listState.isScrollInProgress, lastVisible, info.totalItemsCount)
-        }.collect { (scrolling, lastVisible, total) ->
-            if (scrolling && !remote.loading && !remote.loadingEarlier && total > 0) {
-                followsLatest = lastVisible >= total - 3
+            Triple(
+                listState.isScrollInProgress,
+                listState.isAtBottom(),
+                listState.layoutInfo.totalItemsCount,
+            )
+        }.collect { (scrolling, atBottom, total) ->
+            remote.userScrolling = scrolling
+            if (scrolling && total > 0) {
+                followsLatest = atBottom
             }
         }
     }
@@ -192,8 +210,9 @@ fun SessionScreen(
         }
     }
 
-    // Keep latest content pinned on initial restore and during reverse backfill;
-    // preserve reading position if the user intentionally scrolled up.
+    // Keep latest content pinned only when following bottom and not actively dragging/flinging.
+    // Because message items use stable index-independent keys, Compose natively preserves
+    // scroll position when earlier turns are prepended above the viewport.
     LaunchedEffect(remote.historyRevision, displayedMessages.size, remote.outbox.size, running, bottomAnchorIndex) {
         val headKey = displayedMessages.firstOrNull()?.let { "${it.id}:${it.type}:${it.text.take(24)}" }
         val countDelta = displayedMessages.size - previousCount
@@ -201,12 +220,17 @@ fun SessionScreen(
         previousHeadKey = headKey
         previousCount = displayedMessages.size
 
+        if (listState.isScrollInProgress) return@LaunchedEffect
+
         if (followsLatest) {
-            listState.scrollToItem(bottomAnchorIndex)
-        } else if (prepended) {
+            if (displayedMessages.isNotEmpty() || remote.outbox.isNotEmpty() || showTypingDots) {
+                listState.scrollToItem(bottomAnchorIndex)
+            }
+        } else if (prepended && listState.firstVisibleItemIndex < headerItemsCount) {
+            // User was anchored on a header item at the very top; jump to the previous first message.
             listState.scrollToItem(
-                index = (listState.firstVisibleItemIndex + countDelta).coerceAtLeast(0),
-                scrollOffset = listState.firstVisibleItemScrollOffset,
+                index = (headerItemsCount + countDelta).coerceAtLeast(0),
+                scrollOffset = 0,
             )
         }
     }
@@ -214,11 +238,15 @@ fun SessionScreen(
     // Re-pin cleanly once initial sync settles (matching iOS PR #3617) so tall markdown blocks show their bottom.
     LaunchedEffect(remote.loading) {
         if (wasLoading && !remote.loading) {
-            followsLatest = true
-            listState.scrollToItem(bottomAnchorIndex)
-            delay(120)
-            if (followsLatest) {
+            val shouldPin = !didInitialPin || followsLatest
+            didInitialPin = true
+            if (shouldPin && !listState.isScrollInProgress) {
+                followsLatest = true
                 listState.scrollToItem(bottomAnchorIndex)
+                delay(120)
+                if (followsLatest && !listState.isScrollInProgress) {
+                    listState.scrollToItem(bottomAnchorIndex)
+                }
             }
         }
         wasLoading = remote.loading
@@ -415,10 +443,10 @@ fun SessionScreen(
                 }
             }
 
-            itemsIndexed(
-                items = displayedMessages,
-                key = { idx, item -> "${item.id}:$idx" },
-            ) { _, item ->
+            items(
+                items = displayedEntries,
+                key = { (stableKey, _) -> stableKey },
+            ) { (_, item) ->
                 RemoteMessageBubble(
                     item = item,
                     onOpenSelectSheet = { selectModalText = it },
@@ -859,4 +887,13 @@ private fun renderDiff(context: Context, value: JsonValue): String {
         val patch = file["patch"]?.string ?: file["after"]?.string?.take(400) ?: ""
         "=== $path (+$additions / -$deletions) ===\n$patch"
     }
+}
+
+private fun LazyListState.isAtBottom(tolerancePx: Int = 96): Boolean {
+    if (!canScrollForward) return true
+    val info = layoutInfo
+    val last = info.visibleItemsInfo.lastOrNull() ?: return true
+    val total = info.totalItemsCount
+    if (total <= 0 || last.index < total - 2) return false
+    return (last.offset + last.size) <= info.viewportEndOffset + tolerancePx
 }

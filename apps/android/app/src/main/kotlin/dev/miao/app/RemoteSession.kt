@@ -60,6 +60,7 @@ class RemoteSession(
     var loadingEarlier by mutableStateOf(false)
     var hasEarlierHistory by mutableStateOf(false)
     var historyRevision by mutableStateOf(0)
+    @Volatile var userScrolling: Boolean = false
     var error by mutableStateOf<String?>(null)
     var queuedPrompts by mutableStateOf<List<QueuedPrompt>>(emptyList())
     var outbox by mutableStateOf<List<OutboxPrompt>>(emptyList())
@@ -82,10 +83,14 @@ class RemoteSession(
         get() = live?.displaying(displayedTimeline.messages) ?: displayedTimeline.messages
 
     private fun install(nextTimeline: SessionTimeline, nextLive: LiveSessionProjection?) {
+        val prevVisible = visibleMessages
+        val timelineChanged = nextTimeline != timeline || nextTimeline != displayedTimeline
         timeline = nextTimeline
         displayedTimeline = nextTimeline
         live = nextLive
-        historyRevision += 1
+        if (timelineChanged || visibleMessages != prevVisible) {
+            historyRevision += 1
+        }
     }
 
     fun isRevealComplete(messageID: String): Boolean = revealedIDs.contains(messageID)
@@ -124,6 +129,7 @@ class RemoteSession(
         backfill?.cancel()
         backfill = null
         loadingEarlier = false
+        userScrolling = false
         live = null
     }
 
@@ -294,6 +300,10 @@ class RemoteSession(
                     val current = timeline
                     val updated = withContext(Dispatchers.Default) {
                         current.prependEarlier(page, summary.id)
+                    }
+                    if (generation != epoch) return@launch
+                    while (userScrolling && generation == epoch && client.ready) {
+                        delay(120)
                     }
                     if (generation != epoch) return@launch
                     val finalTimeline = if (timeline.cursor != current.cursor || timeline.messages.size != current.messages.size) {
