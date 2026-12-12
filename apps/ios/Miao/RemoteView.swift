@@ -3045,6 +3045,24 @@ private struct MessageView: View, Equatable {
                                 InlineSelectableTextView(text: plainText)
                             } else {
                                 content
+                                    .environment(\.openURL, OpenURLAction { url in
+                                        guard url.scheme?.lowercased() == "file",
+                                              let client, let onPreviewFile else {
+                                            return .systemAction
+                                        }
+                                        let remotePath = url.path
+                                        guard !remotePath.isEmpty else { return .handled }
+                                        if let cached = client.cachedDownloadedFile(path: remotePath) {
+                                            onPreviewFile(cached)
+                                            return .handled
+                                        }
+                                        Task {
+                                            if let downloaded = try? await client.downloadRemoteFileToTemp(path: remotePath, onProgress: { _ in }) {
+                                                onPreviewFile(downloaded)
+                                            }
+                                        }
+                                        return .handled
+                                    })
                                     .contentShape(Rectangle())
                                     .onTapGesture(count: 2) {
                                         if !isRunning && !plainText.isEmpty {
@@ -5378,21 +5396,44 @@ private struct RemoteFileReference: Identifiable, Hashable, Sendable {
     var id: String { path }
 }
 
+private let remoteCardDeliverableExtensions: Set<String> = [
+    "pdf", "png", "jpg", "jpeg", "webp", "gif", "heic", "svg",
+    "mp4", "mov", "webm", "mp3", "m4a", "wav",
+    "zip", "tar", "gz", "tgz",
+    "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv",
+    "md", "markdown", "txt", "html", "htm", "epub",
+]
+
 private func extractRemoteFileReferences(from text: String) -> [RemoteFileReference] {
     guard !text.isEmpty else { return [] }
     var seen = Set<String>()
     var results: [RemoteFileReference] = []
 
-    func appendIfValid(rawPath: String, label: String?, explicit: Bool) {
+    func isStandaloneMatch(_ matchRange: NSRange, in nsText: NSString) -> Bool {
+        let lineRange = nsText.lineRange(for: matchRange)
+        let line = nsText.substring(with: lineRange)
+        let matched = nsText.substring(with: matchRange)
+        let stripped = line
+            .replacingOccurrences(of: matched, with: "")
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "-*•·:：()（）`")))
+        return stripped.isEmpty
+    }
+
+    func appendIfValid(rawPath: String, label: String?, explicit: Bool, standaloneLine: Bool, allowSourceCode: Bool) {
         guard results.count < 8 else { return }
         var cleaned = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "`\"'()<>[]，。；、"))
+        let hasLineAnchor = cleaned.range(of: #"#L\d+(?:-L?\d+)?$"#, options: .regularExpression) != nil
+        if hasLineAnchor && !allowSourceCode {
+            // Code line-range citations like file:///foo.swift#L10-L20 stay clickable inline links without card clutter.
+            return
+        }
         if cleaned.hasPrefix("file://") {
             if let url = URL(string: cleaned) {
                 cleaned = url.path
             } else {
-                cleaned = String(cleaned.dropFirst("file://".count))
-                    .removingPercentEncoding ?? String(cleaned.dropFirst("file://".count))
+                let raw = String(cleaned.dropFirst("file://".count))
+                cleaned = raw.removingPercentEncoding ?? raw
             }
         }
         if let hashRange = cleaned.range(of: #"#L\d+(?:-L?\d+)?$"#, options: .regularExpression) {
@@ -5404,6 +5445,12 @@ private func extractRemoteFileReferences(from text: String) -> [RemoteFileRefere
         }
         let fileName = (cleaned as NSString).lastPathComponent
         guard fileName.contains("."), !fileName.hasSuffix("."), fileName.count >= 3 else { return }
+        let ext = (fileName as NSString).pathExtension.lowercased()
+        let isDeliverable = remoteCardDeliverableExtensions.contains(ext)
+        if !allowSourceCode && !isDeliverable && !standaloneLine {
+            // Inline source-code citations in prose (e.g. "改动点（RemoteView.swift、AppModel.swift）") stay clean inline links.
+            return
+        }
         guard seen.insert(cleaned).inserted else { return }
         let displayLabel = (label?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? fileName
         results.append(RemoteFileReference(path: cleaned, label: displayLabel, explicit: explicit))
@@ -5412,12 +5459,13 @@ private func extractRemoteFileReferences(from text: String) -> [RemoteFileRefere
     let nsText = text as NSString
     let fullRange = NSRange(location: 0, length: nsText.length)
 
-    // 1. Markdown file:// links: [report.pdf](file:///path/to/report.pdf#L1-L20)
+    // 1. Markdown file:// links: [report.pdf](file:///path/to/report.pdf)
     if let regex = try? NSRegularExpression(pattern: #"\[([^\]]{1,120})\]\((file://[^)\n]+)\)"#) {
         for match in regex.matches(in: text, range: fullRange) {
             let label = nsText.substring(with: match.range(at: 1))
             let urlStr = nsText.substring(with: match.range(at: 2))
-            appendIfValid(rawPath: urlStr, label: label, explicit: true)
+            let standalone = isStandaloneMatch(match.range, in: nsText)
+            appendIfValid(rawPath: urlStr, label: label, explicit: true, standaloneLine: standalone, allowSourceCode: false)
         }
     }
 
@@ -5425,19 +5473,20 @@ private func extractRemoteFileReferences(from text: String) -> [RemoteFileRefere
     if let regex = try? NSRegularExpression(pattern: #"\[(?:文件|file|附件已保存到电脑)[:：]\s*([^\]]+)\]"#, options: .caseInsensitive) {
         for match in regex.matches(in: text, range: fullRange) {
             let raw = nsText.substring(with: match.range(at: 1))
-            appendIfValid(rawPath: raw, label: nil, explicit: true)
+            appendIfValid(rawPath: raw, label: nil, explicit: true, standaloneLine: true, allowSourceCode: true)
         }
     }
 
-    // 3. Standalone absolute paths with recognizable file extensions.
-    let extPattern = #"pdf|png|jpe?g|webp|gif|heic|svg|mp4|mov|webm|mp3|m4a|wav|zip|tar|gz|tgz|docx?|xlsx?|pptx?|csv|json|md|txt|html?|xml|ya?ml|log|swift|tsx?|jsx?|py|rs|go|sh|sql"#
+    // 3. Standalone absolute paths for deliverable file types.
+    let extPattern = #"pdf|png|jpe?g|webp|gif|heic|svg|mp4|mov|webm|mp3|m4a|wav|zip|tar|gz|tgz|docx?|xlsx?|pptx?|csv|md|markdown|txt|html?|epub"#
     if let regex = try? NSRegularExpression(
         pattern: #"(?:^|[\s`('":：])((?:/(?:Users|home|tmp|var|opt|mnt|Volumes|etc)/|~/|[A-Za-z]:\\)[^\s`'")\]<>]+?\.(?:\#(extPattern)))(?=$|[\s`'")\]<>,，。；;])"#,
         options: .caseInsensitive
     ) {
         for match in regex.matches(in: text, range: fullRange) {
             let raw = nsText.substring(with: match.range(at: 1))
-            appendIfValid(rawPath: raw, label: nil, explicit: false)
+            let standalone = isStandaloneMatch(match.range(at: 1), in: nsText)
+            appendIfValid(rawPath: raw, label: nil, explicit: false, standaloneLine: standalone, allowSourceCode: false)
         }
     }
 
@@ -5616,12 +5665,17 @@ private struct RemoteFileCard: View {
 
     private func openPreview() {
         guard !downloading else { return }
+        let targetPath = metadata?.path ?? reference.path
+        if let cached = client.cachedDownloadedFile(path: targetPath) ?? client.cachedDownloadedFile(path: reference.path) {
+            onPreview(cached)
+            return
+        }
         downloading = true
         progress = 0.02
         errorText = nil
         Task {
             do {
-                let downloaded = try await client.downloadRemoteFileToTemp(path: metadata?.path ?? reference.path) { pct in
+                let downloaded = try await client.downloadRemoteFileToTemp(path: targetPath) { pct in
                     progress = pct
                 }
                 downloading = false
@@ -5641,6 +5695,36 @@ private struct RemoteFilePreviewSheet: View {
     @State private var exporting = false
     @State private var savingToPhotos = false
     @State private var statusBanner: (text: String, isError: Bool)?
+    @State private var showRawMarkdown = false
+    @State private var copiedText = false
+
+    private var fileExtension: String {
+        (file.name as NSString).pathExtension.lowercased()
+    }
+
+    private var isMarkdownFile: Bool {
+        fileExtension == "md" || fileExtension == "markdown"
+    }
+
+    private var isPlainTextOrCodeFile: Bool {
+        let exts: Set<String> = [
+            "txt", "json", "swift", "ts", "tsx", "js", "jsx", "py", "rs", "go",
+            "sh", "yaml", "yml", "xml", "csv", "log", "html", "htm", "css", "sql",
+            "toml", "ini", "conf", "env", "c", "h", "cpp", "hpp", "java", "kt",
+        ]
+        return exts.contains(fileExtension) || file.mimeType.lowercased().hasPrefix("text/")
+    }
+
+    private var inlineTextContent: String? {
+        guard file.size <= 1024 * 1024, (isMarkdownFile || isPlainTextOrCodeFile) else { return nil }
+        guard let data = try? Data(contentsOf: file.localURL) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    private var inlineImage: UIImage? {
+        guard file.isImage, file.size <= 25 * 1024 * 1024 else { return nil }
+        return UIImage(contentsOfFile: file.localURL.path)
+    }
 
     private var sizeLabel: String {
         ByteCountFormatter.string(fromByteCount: file.size, countStyle: .file)
@@ -5649,7 +5733,7 @@ private struct RemoteFilePreviewSheet: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                QuickLookPreviewView(url: file.localURL)
+                previewBody
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(Color(uiColor: .systemGroupedBackground))
 
@@ -5691,6 +5775,25 @@ private struct RemoteFilePreviewSheet: View {
                             }
                             .buttonStyle(.plain)
                             .disabled(savingToPhotos)
+                        } else if let textContent = inlineTextContent {
+                            Button {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                UIPasteboard.general.string = textContent
+                                copiedText = true
+                                statusBanner = ("已复制全文到剪贴板", false)
+                                Task {
+                                    try? await Task.sleep(for: .seconds(1.5))
+                                    copiedText = false
+                                }
+                            } label: {
+                                Label(copiedText ? "已复制" : "复制全文", systemImage: copiedText ? "checkmark" : "doc.on.doc")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(Color.blue)
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 44)
+                                    .background(Color.blue.opacity(0.12), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
                         }
                     }
 
@@ -5712,9 +5815,16 @@ private struct RemoteFilePreviewSheet: View {
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     HStack(spacing: 12) {
-                        Text(sizeLabel)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        if isMarkdownFile && inlineTextContent != nil {
+                            Button(showRawMarkdown ? "渲染" : "源码") {
+                                showRawMarkdown.toggle()
+                            }
+                            .font(.caption.weight(.medium))
+                        } else {
+                            Text(sizeLabel)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                         ShareLink(item: file.localURL) {
                             Image(systemName: "square.and.arrow.up")
                         }
@@ -5729,6 +5839,33 @@ private struct RemoteFilePreviewSheet: View {
                     }
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private var previewBody: some View {
+        if let textContent = inlineTextContent {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    if isMarkdownFile && !showRawMarkdown {
+                        LocalMarkdown(text: textContent)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        Text(textContent)
+                            .font(.system(.footnote, design: .monospaced))
+                            .foregroundStyle(.primary)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .padding(18)
+                .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .padding(14)
+            }
+        } else if let image = inlineImage {
+            ZoomableImagePreview(image: image)
+        } else {
+            QuickLookPreviewView(url: file.localURL)
         }
     }
 
@@ -5759,6 +5896,44 @@ private struct RemoteFilePreviewSheet: View {
                 savingToPhotos = false
                 statusBanner = ("保存到相册失败，请改用“下载到文件”", true)
             }
+        }
+    }
+}
+
+@MainActor
+private struct ZoomableImagePreview: View {
+    let image: UIImage
+    @State private var scale: CGFloat = 1
+    @State private var steadyScale: CGFloat = 1
+
+    var body: some View {
+        ScrollView([.horizontal, .vertical], showsIndicators: false) {
+            Image(uiImage: image)
+                .resizable()
+                .scaledToFit()
+                .scaleEffect(scale)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(12)
+                .gesture(
+                    MagnificationGesture()
+                        .onChanged { value in
+                            scale = max(1, min(5, steadyScale * value))
+                        }
+                        .onEnded { _ in
+                            steadyScale = scale
+                        }
+                )
+                .onTapGesture(count: 2) {
+                    withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                        if scale > 1.05 {
+                            scale = 1
+                            steadyScale = 1
+                        } else {
+                            scale = 2.2
+                            steadyScale = 2.2
+                        }
+                    }
+                }
         }
     }
 }

@@ -1512,18 +1512,29 @@ describe("ControlHostEngine writes", () => {
     )
 
     try {
-      // 1. stat normalizes file:// URLs and #L ranges
+      // 1. stat normalizes file:// URLs and #L ranges and inlines small files (<= 32 KiB)
       const encodedUrl = `file://${encodeURI(filePath)}#L1-L10`
       const statRes = (await methods["fs.download"]!(
         request({ action: "stat", path: encodedUrl }, { method: "fs.download" }),
         context,
-      )) as { exists: boolean; isFile?: boolean; name?: string; size?: number; mimeType?: string; path?: string }
+      )) as {
+        exists: boolean
+        isFile?: boolean
+        name?: string
+        size?: number
+        mtimeMs?: number
+        mimeType?: string
+        path?: string
+        inlineData?: string
+      }
       expect(statRes.exists).toBe(true)
       expect(statRes.isFile).toBe(true)
       expect(statRes.name).toBe("demo report.txt")
       expect(statRes.size).toBe(payloadBytes.length)
+      expect(statRes.mtimeMs).toBeGreaterThan(0)
       expect(statRes.mimeType).toBe("text/plain; charset=utf-8")
       expect(statRes.path).toBe(filePath)
+      expect(Buffer.from(statRes.inlineData ?? "", "base64").equals(payloadBytes)).toBe(true)
 
       // 2. stat on directory returns isFile: false; stat on missing path returns exists: false
       const dirStat = (await methods["fs.download"]!(

@@ -817,6 +817,7 @@ struct RemoteFileMetadata: Sendable, Equatable {
     let name: String
     let size: Int64
     let mimeType: String
+    var mtimeMs: Int64? = nil
 }
 
 enum RemoteFileProbeResult: Sendable, Equatable {
@@ -886,6 +887,8 @@ final class HostClient {
     private var writes = 0
     private var activeSends = 0
     private var fileStatCache: [String: RemoteFileMetadata?] = [:]
+    private var filePrefetchCache: [String: RemoteDownloadedFile] = [:]
+    private var lanUnreachableUntil: Date?
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     private var coordinator: ConnectionCoordinator!
     var ready: Bool { state == .ready && !record.expired && !closed }
@@ -1228,6 +1231,30 @@ final class HostClient {
         return cached.map(RemoteFileProbeResult.found) ?? .missing
     }
 
+    func cachedDownloadedFile(path: String) -> RemoteDownloadedFile? {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let cached = filePrefetchCache[trimmed] else { return nil }
+        guard FileManager.default.fileExists(atPath: cached.localURL.path) else {
+            filePrefetchCache.removeValue(forKey: trimmed)
+            return nil
+        }
+        return cached
+    }
+
+    private func previewTempDestination(resolvedPath: String, size: Int64, mtimeMs: Int64?, name: String) throws -> URL {
+        let key = "\(record.host.target.hostID)|\(resolvedPath)|\(size)|\(mtimeMs ?? 0)"
+        let digest = SHA256.hash(data: Data(key.utf8))
+            .prefix(12)
+            .map { String(format: "%02x", $0) }
+            .joined()
+        let cacheDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("miao-preview", isDirectory: true)
+            .appendingPathComponent(digest, isDirectory: true)
+        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        let safeName = name.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: ":", with: "_")
+        return cacheDir.appendingPathComponent(safeName.isEmpty ? "file.bin" : safeName)
+    }
+
     func probeRemoteFile(path: String) async -> RemoteFileProbeResult {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .missing }
@@ -1247,10 +1274,28 @@ final class HostClient {
                 fileStatCache[trimmed] = .some(nil)
                 return .missing
             }
-            let size = Int64(result["size"]?.number ?? 0)
+            let size = max(0, Int64(result["size"]?.number ?? 0))
+            let mtimeMs = result["mtimeMs"]?.number.map { Int64($0) }
             let mimeType = result["mimeType"]?.string ?? "application/octet-stream"
-            let meta = RemoteFileMetadata(path: resolvedPath, name: name, size: max(0, size), mimeType: mimeType)
+            let meta = RemoteFileMetadata(path: resolvedPath, name: name, size: size, mimeType: mimeType, mtimeMs: mtimeMs)
             fileStatCache[trimmed] = meta
+            fileStatCache[resolvedPath] = meta
+
+            // Tiny files (<= 32 KiB) come inline with stat so tapping Preview opens in 0ms.
+            if let inlineB64 = result["inlineData"]?.string,
+               let bytes = Data(base64Encoded: inlineB64),
+               let destination = try? previewTempDestination(resolvedPath: resolvedPath, size: size, mtimeMs: mtimeMs, name: name) {
+                try? bytes.write(to: destination, options: .atomic)
+                let downloaded = RemoteDownloadedFile(
+                    remotePath: resolvedPath,
+                    localURL: destination,
+                    name: name,
+                    size: Int64(bytes.count),
+                    mimeType: mimeType
+                )
+                filePrefetchCache[trimmed] = downloaded
+                filePrefetchCache[resolvedPath] = downloaded
+            }
             return .found(meta)
         } catch {
             return .unavailable
@@ -1268,6 +1313,10 @@ final class HostClient {
         path: String,
         onProgress: @MainActor @escaping (Double) -> Void
     ) async throws -> RemoteDownloadedFile {
+        if let cached = cachedDownloadedFile(path: path) {
+            onProgress(1.0)
+            return cached
+        }
         guard ready else { throw RemoteRPCError.disconnected }
         let initRes = try await request(.fsDownload, payload: .object([
             "action": .string("init"),
@@ -1278,58 +1327,80 @@ final class HostClient {
             throw RemoteRPCError.malformed
         }
         let size = max(0, Int64(initRes["size"]?.number ?? 0))
+        let mtimeMs = initRes["mtimeMs"]?.number.map { Int64($0) }
         let mimeType = initRes["mimeType"]?.string ?? "application/octet-stream"
-        let chunkBytes = max(4096, min(65_536, Int(initRes["chunkBytes"]?.number ?? 65_536)))
+        let chunkBytes = max(4096, min(92 * 1024, Int(initRes["chunkBytes"]?.number ?? Double(92 * 1024))))
 
-        let digest = SHA256.hash(data: Data("\(record.host.target.hostID)|\(resolvedPath)|\(size)".utf8))
-            .prefix(12)
-            .map { String(format: "%02x", $0) }
-            .joined()
-        let cacheDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("miao-preview", isDirectory: true)
-            .appendingPathComponent(digest, isDirectory: true)
-        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
-        let safeName = name.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: ":", with: "_")
-        let destination = cacheDir.appendingPathComponent(safeName.isEmpty ? "file.bin" : safeName)
+        let destination = try previewTempDestination(resolvedPath: resolvedPath, size: size, mtimeMs: mtimeMs, name: name)
+        let cacheDir = destination.deletingLastPathComponent()
+
+        // Fastest path: host returned small file (<= 64 KiB) inline in init response (1 single RPC, no LAN probe).
+        if let inlineB64 = initRes["inlineData"]?.string,
+           let bytes = Data(base64Encoded: inlineB64) {
+            try bytes.write(to: destination, options: .atomic)
+            let downloaded = RemoteDownloadedFile(
+                remotePath: resolvedPath,
+                localURL: destination,
+                name: name,
+                size: Int64(bytes.count),
+                mimeType: mimeType
+            )
+            filePrefetchCache[path.trimmingCharacters(in: .whitespacesAndNewlines)] = downloaded
+            filePrefetchCache[resolvedPath] = downloaded
+            onProgress(1.0)
+            return downloaded
+        }
 
         if let attrs = try? FileManager.default.attributesOfItem(atPath: destination.path),
            let existingSize = attrs[.size] as? Int64,
            existingSize == size {
-            onProgress(1.0)
-            return RemoteDownloadedFile(
+            let downloaded = RemoteDownloadedFile(
                 remotePath: resolvedPath,
                 localURL: destination,
                 name: name,
                 size: size,
                 mimeType: mimeType
             )
+            filePrefetchCache[path.trimmingCharacters(in: .whitespacesAndNewlines)] = downloaded
+            filePrefetchCache[resolvedPath] = downloaded
+            onProgress(1.0)
+            return downloaded
         }
 
-        // Fast path: stream directly over LAN HTTP when phone and computer share Wi-Fi.
-        if let direct = initRes["direct"]?.object,
+        // Fast path for larger files (> 256 KiB): stream directly over LAN HTTP when reachable.
+        let lanAllowed = (lanUnreachableUntil ?? .distantPast) <= Date()
+        if size > 256 * 1024,
+           lanAllowed,
+           let direct = initRes["direct"]?.object,
            let token = direct["token"]?.string,
            !token.isEmpty,
            let urls = direct["urls"]?.array?.compactMap(\.string),
-           !urls.isEmpty,
-           let lanURL = await probeLANEndpoint(urls) {
-            do {
-                try await streamDirectDownload(
-                    from: lanURL,
-                    token: token,
-                    to: destination,
-                    expectedSize: size,
-                    onProgress: onProgress
-                )
-                onProgress(1.0)
-                return RemoteDownloadedFile(
-                    remotePath: resolvedPath,
-                    localURL: destination,
-                    name: name,
-                    size: size,
-                    mimeType: mimeType
-                )
-            } catch {
-                try? FileManager.default.removeItem(at: destination)
+           !urls.isEmpty {
+            if let lanURL = await probeLANEndpoint(urls) {
+                do {
+                    try await streamDirectDownload(
+                        from: lanURL,
+                        token: token,
+                        to: destination,
+                        expectedSize: size,
+                        onProgress: onProgress
+                    )
+                    let downloaded = RemoteDownloadedFile(
+                        remotePath: resolvedPath,
+                        localURL: destination,
+                        name: name,
+                        size: size,
+                        mimeType: mimeType
+                    )
+                    filePrefetchCache[path.trimmingCharacters(in: .whitespacesAndNewlines)] = downloaded
+                    filePrefetchCache[resolvedPath] = downloaded
+                    onProgress(1.0)
+                    return downloaded
+                } catch {
+                    try? FileManager.default.removeItem(at: destination)
+                }
+            } else {
+                lanUnreachableUntil = Date().addingTimeInterval(60)
             }
         }
 
@@ -1370,14 +1441,23 @@ final class HostClient {
             try FileManager.default.removeItem(at: destination)
         }
         try FileManager.default.moveItem(at: tempPart, to: destination)
-        onProgress(1.0)
-        return RemoteDownloadedFile(
+        let downloaded = RemoteDownloadedFile(
             remotePath: resolvedPath,
             localURL: destination,
             name: name,
             size: size,
             mimeType: mimeType
         )
+        filePrefetchCache[path.trimmingCharacters(in: .whitespacesAndNewlines)] = downloaded
+        filePrefetchCache[resolvedPath] = downloaded
+        onProgress(1.0)
+        return downloaded
+    }
+
+    private enum LANProbeRace: Sendable {
+        case found(URL)
+        case miss
+        case deadline
     }
 
     private func probeLANEndpoint(_ rawURLs: [String]) async -> URL? {
@@ -1391,26 +1471,36 @@ final class HostClient {
         }
         guard !candidates.isEmpty else { return nil }
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 0.8
-        config.timeoutIntervalForResource = 1.0
+        config.timeoutIntervalForRequest = 0.4
+        config.timeoutIntervalForResource = 0.45
         config.waitsForConnectivity = false
         let probeSession = URLSession(configuration: config)
         defer { probeSession.invalidateAndCancel() }
-        return await withTaskGroup(of: URL?.self) { group in
+        return await withTaskGroup(of: LANProbeRace.self) { group in
+            group.addTask {
+                try? await Task.sleep(for: .milliseconds(400))
+                return .deadline
+            }
             for pair in candidates {
                 group.addTask {
                     var req = URLRequest(url: pair.health)
-                    req.timeoutInterval = 0.8
+                    req.timeoutInterval = 0.4
                     guard let (_, response) = try? await probeSession.data(for: req),
                           let http = response as? HTTPURLResponse,
-                          http.statusCode == 200 else { return nil }
-                    return pair.target
+                          http.statusCode == 200 else { return .miss }
+                    return .found(pair.target)
                 }
             }
-            for await found in group {
-                if let url = found {
+            for await outcome in group {
+                switch outcome {
+                case .found(let url):
                     group.cancelAll()
                     return url
+                case .deadline:
+                    group.cancelAll()
+                    return nil
+                case .miss:
+                    continue
                 }
             }
             return nil

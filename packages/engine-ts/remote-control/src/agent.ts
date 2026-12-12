@@ -497,10 +497,11 @@ export function connect(options: Options) {
         })
       }
     }
-    if (request.method === "session.events") {
-      // session.events long-polls up to waitMs (10s). Running it off the serial
-      // frame queue after in-order decryption prevents it from stalling uploads,
-      // prompts, and interrupts while still enforcing peer.queue bounds.
+    if (request.method === "session.events" || request.method === "fs.download") {
+      // session.events long-polls up to waitMs (10s), and fs.download is a
+      // read-only file probe/chunk transfer. Running both off the serial frame
+      // queue after in-order decryption prevents slow reads from blocking
+      // prompts, uploads, or file previews while still enforcing peer.queue bounds.
       peer.queue.count++
       peer.queue.bytes += encoded.length
       void runRequest()
