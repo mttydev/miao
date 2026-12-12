@@ -1177,6 +1177,9 @@ private struct LocalConfigView: View {
             if !m.isEmpty, seen.insert(m).inserted {
                 models.append(m)
             }
+            for liveModel in item.availableModels where !liveModel.isEmpty && seen.insert(liveModel).inserted {
+                models.append(liveModel)
+            }
         }
         if let preset = LocalPresets.all.first(where: { $0.baseURL.caseInsensitiveCompare(group.baseURL) == .orderedSame }) {
             for m in preset.models where seen.insert(m).inserted {
@@ -1210,6 +1213,7 @@ private struct LocalConfigView: View {
             ScrollView {
                 VStack(spacing: 14) {
                     quickConfigCard
+                    oauthQuickConnectCard
                     savedProvidersCard
                     mcpCard
                 }
@@ -1334,6 +1338,79 @@ private struct LocalConfigView: View {
         .padding(.vertical, 15)
     }
 
+    private var oauthQuickConnectCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("OAuth 账号登录（免填 API Key）")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 6)
+
+            VStack(spacing: 0) {
+                ForEach(Array(LocalPresets.oauthPresets.enumerated()), id: \.element.id) { index, preset in
+                    let existing = agent.providers.first {
+                        $0.authKind == preset.oauthKind && !$0.apiKey.isEmpty
+                    }
+                    HStack(spacing: 12) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(Color.blue.opacity(0.12))
+                                .frame(width: 34, height: 34)
+                            Image(systemName: preset.oauthKind == .githubCopilotOAuth ? "chevron.left.forwardslash.chevron.right" : "sparkles")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(Color.blue)
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(preset.name.replacingOccurrences(of: "（OAuth）", with: ""))
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.primary)
+                            Text(existing != nil ? "已授权 · \(existing?.model ?? preset.defaultModel)" : "浏览器输入验证码即可完成授权")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 4)
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            if let existing {
+                                editing = existing
+                            } else {
+                                editing = LocalProvider(
+                                    name: preset.name,
+                                    baseURL: preset.baseURL,
+                                    model: preset.defaultModel,
+                                    authKind: preset.oauthKind ?? .apiKey,
+                                    availableModels: preset.models
+                                )
+                            }
+                        } label: {
+                            Text(existing != nil ? "管理" : "OAuth 登录")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(existing != nil ? Color.green : .white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(
+                                    existing != nil ? Color.green.opacity(0.12) : Color.blue,
+                                    in: Capsule()
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+
+                    if index < LocalPresets.oauthPresets.count - 1 {
+                        Divider().opacity(0.45).padding(.leading, 62)
+                    }
+                }
+            }
+            .background(cardBackground, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.75)
+            )
+        }
+    }
+
     private var savedProvidersCard: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("已配置的服务商与密钥")
@@ -1362,9 +1439,19 @@ private struct LocalConfigView: View {
                                         .font(.system(size: 18))
                                         .foregroundStyle(isSelected ? Color.blue : Color.secondary.opacity(0.4))
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text(displayName(for: item))
-                                            .font(.subheadline.weight(.medium))
-                                            .foregroundStyle(.primary)
+                                        HStack(spacing: 6) {
+                                            Text(displayName(for: item).replacingOccurrences(of: "（OAuth）", with: ""))
+                                                .font(.subheadline.weight(.medium))
+                                                .foregroundStyle(.primary)
+                                            if item.isOAuth {
+                                                Text("OAuth")
+                                                    .font(.caption2.weight(.semibold))
+                                                    .foregroundStyle(Color.blue)
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 2)
+                                                    .background(Color.blue.opacity(0.12), in: Capsule())
+                                            }
+                                        }
                                         Text(item.model.isEmpty ? "未选择模型" : item.model)
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
@@ -2511,23 +2598,112 @@ private extension Optional where Wrapped == String {
 private struct ProviderEditor: View {
     @Bindable var agent: LocalAgent
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
     @State private var draft: LocalProvider
     @State private var preset: String
+    @State private var oauthLoading = false
+    @State private var oauthPrompt: LocalOAuthDevicePrompt?
+    @State private var oauthError: String?
+    @State private var oauthSuccessMessage: String?
+    @State private var oauthCodeCopied = false
+    @State private var oauthTask: Task<Void, Never>?
 
     init(agent: LocalAgent, item: LocalProvider) {
         self.agent = agent
         _draft = State(initialValue: item)
-        let known = LocalPresets.all.first { $0.baseURL == item.baseURL }?.id
+        let known = LocalPresets.all.first {
+            ($0.oauthKind != nil && $0.oauthKind == item.authKind)
+                || ($0.oauthKind == nil && item.authKind == .apiKey && $0.baseURL == item.baseURL)
+        }?.id
         _preset = State(initialValue: known ?? (item.baseURL.isEmpty ? "" : "custom"))
     }
 
     private var chosen: LocalPreset? { LocalPresets.named(preset) }
 
+    private var activeOAuthKind: LocalProvider.AuthKind? {
+        chosen?.oauthKind ?? (draft.isOAuth ? draft.authKind : nil)
+    }
+
+    private var selectableModels: [String] {
+        var seen = Set<String>()
+        var list: [String] = []
+        if !draft.model.isEmpty, seen.insert(draft.model).inserted {
+            list.append(draft.model)
+        }
+        for m in draft.availableModels where !m.isEmpty && seen.insert(m).inserted {
+            list.append(m)
+        }
+        for m in chosen?.models ?? [] where !m.isEmpty && seen.insert(m).inserted {
+            list.append(m)
+        }
+        return list
+    }
+
     private func apply(_ id: String) {
-        guard let item = LocalPresets.named(id) else { return }
+        cancelOAuth()
+        guard let item = LocalPresets.named(id) else {
+            if id == "custom" {
+                draft.authKind = .apiKey
+            }
+            return
+        }
         draft.name = item.name
         draft.baseURL = item.baseURL
         draft.model = item.defaultModel
+        draft.authKind = item.oauthKind ?? .apiKey
+        if item.oauthKind != nil {
+            draft.availableModels = item.models
+        }
+    }
+
+    private func cancelOAuth() {
+        oauthTask?.cancel()
+        oauthTask = nil
+        oauthLoading = false
+        oauthPrompt = nil
+        oauthError = nil
+        oauthCodeCopied = false
+    }
+
+    private func startOAuth(kind: LocalProvider.AuthKind) {
+        cancelOAuth()
+        oauthLoading = true
+        oauthError = nil
+        oauthSuccessMessage = nil
+        oauthTask = Task {
+            do {
+                let prompt = try await LocalOAuthClient.startDeviceAuth(kind: kind)
+                guard !Task.isCancelled else { return }
+                oauthLoading = false
+                oauthPrompt = prompt
+                UIPasteboard.general.string = prompt.userCode
+                oauthCodeCopied = true
+
+                let result = try await LocalOAuthClient.pollDeviceAuth(prompt)
+                guard !Task.isCancelled else { return }
+                draft.authKind = kind
+                draft.apiKey = result.accessToken
+                draft.oauthRefreshToken = result.refreshToken
+                draft.oauthExpiresAt = result.expiresAt
+                draft.oauthAccountID = result.accountID
+                if !result.models.isEmpty {
+                    draft.availableModels = result.models
+                    if draft.model.isEmpty || !result.models.contains(draft.model) {
+                        draft.model = result.models[0]
+                    }
+                }
+                oauthPrompt = nil
+                oauthSuccessMessage = "OAuth 授权成功，点右上角「保存」即可使用"
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            } catch is CancellationError {
+                oauthLoading = false
+                oauthPrompt = nil
+            } catch {
+                oauthLoading = false
+                oauthPrompt = nil
+                oauthError = error.localizedDescription
+            }
+        }
     }
 
     var body: some View {
@@ -2542,25 +2718,135 @@ private struct ProviderEditor: View {
                     .onChange(of: preset) { _, value in apply(value) }
                     .accessibilityIdentifier("localPreset")
                 } footer: {
-                    Text("选好服务商后通常只需填 API Key。")
+                    Text(activeOAuthKind != nil
+                         ? "该服务商支持手机浏览器 OAuth 设备码授权，无需手动找 API Key。"
+                         : "选好服务商后通常只需填 API Key；上方带（OAuth）的服务商可直接账号登录。")
                 }
-                Section {
-                    SecureField("API Key", text: $draft.apiKey)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled()
-                        .accessibilityIdentifier("localAPIKey")
-                    if let items = chosen?.models, !items.isEmpty {
-                        Picker("模型", selection: $draft.model) {
-                            ForEach(items, id: \.self) { item in Text(item).tag(item) }
+
+                if let oauthKind = activeOAuthKind {
+                    Section {
+                        if let prompt = oauthPrompt {
+                            VStack(alignment: .leading, spacing: 12) {
+                                Text("第一步：复制下方授权码，在浏览器中粘贴并确认登录")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                                HStack {
+                                    Text(prompt.userCode)
+                                        .font(.system(.title2, design: .monospaced).weight(.bold))
+                                        .textSelection(.enabled)
+                                    Spacer()
+                                    Button(oauthCodeCopied ? "已复制" : "复制") {
+                                        UIPasteboard.general.string = prompt.userCode
+                                        oauthCodeCopied = true
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                }
+                                .padding(.vertical, 6)
+                                .padding(.horizontal, 12)
+                                .background(Color.blue.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                                Button {
+                                    UIPasteboard.general.string = prompt.userCode
+                                    oauthCodeCopied = true
+                                    openURL(prompt.verificationURL)
+                                } label: {
+                                    Label("复制授权码并打开浏览器", systemImage: "safari.fill")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.white)
+                                        .frame(maxWidth: .infinity)
+                                        .frame(height: 42)
+                                        .background(Color.blue, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+
+                                HStack(spacing: 8) {
+                                    ProgressView().controlSize(.small)
+                                    Text("正在等待浏览器完成授权，完成后将自动返回结果…")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+
+                                Button("取消授权", role: .destructive) {
+                                    cancelOAuth()
+                                }
+                                .font(.caption)
+                            }
+                            .padding(.vertical, 4)
+                        } else {
+                            if !draft.apiKey.isEmpty {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundStyle(.green)
+                                    Text("已通过 OAuth 完成账号授权")
+                                        .font(.subheadline.weight(.medium))
+                                    Spacer()
+                                }
+                            }
+                            Button {
+                                startOAuth(kind: oauthKind)
+                            } label: {
+                                HStack {
+                                    if oauthLoading {
+                                        ProgressView().controlSize(.small)
+                                        Text("正在获取授权码…")
+                                    } else {
+                                        Label(draft.apiKey.isEmpty ? "使用浏览器 OAuth 登录" : "重新 OAuth 授权",
+                                              systemImage: "person.badge.key.fill")
+                                    }
+                                }
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 42)
+                                .background(Color.blue, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(oauthLoading)
+                            .padding(.vertical, 4)
                         }
-                    } else {
-                        TextField("模型名称", text: $draft.model)
-                            .textInputAutocapitalization(.never).autocorrectionDisabled()
-                            .accessibilityIdentifier("localModel")
+
+                        if let oauthSuccessMessage {
+                            Text(oauthSuccessMessage)
+                                .font(.caption)
+                                .foregroundStyle(.green)
+                        }
+                        if let oauthError {
+                            Text(oauthError)
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                        }
+
+                        if !selectableModels.isEmpty {
+                            Picker("模型", selection: $draft.model) {
+                                ForEach(selectableModels, id: \.self) { item in Text(item).tag(item) }
+                            }
+                        } else {
+                            TextField("模型名称", text: $draft.model)
+                                .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        }
+                    } header: {
+                        Text(chosen?.name ?? "OAuth 授权")
                     }
-                } header: {
-                    Text(chosen?.name ?? "连接")
+                } else {
+                    Section {
+                        SecureField("API Key", text: $draft.apiKey)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                            .accessibilityIdentifier("localAPIKey")
+                        if let items = chosen?.models, !items.isEmpty {
+                            Picker("模型", selection: $draft.model) {
+                                ForEach(items, id: \.self) { item in Text(item).tag(item) }
+                            }
+                        } else {
+                            TextField("模型名称", text: $draft.model)
+                                .textInputAutocapitalization(.never).autocorrectionDisabled()
+                                .accessibilityIdentifier("localModel")
+                        }
+                    } header: {
+                        Text(chosen?.name ?? "连接")
+                    }
                 }
-                if chosen == nil {
+                if chosen == nil && !draft.isOAuth {
                     Section {
                         TextField("名称", text: $draft.name)
                         TextField("接口地址", text: $draft.baseURL)
@@ -2585,9 +2871,15 @@ private struct ProviderEditor: View {
             .navigationTitle(draft.model.isEmpty ? "新的服务商" : "编辑服务商")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") {
+                        cancelOAuth()
+                        dismiss()
+                    }
+                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
+                        cancelOAuth()
                         var next = draft
                         if next.name.isEmpty { next.name = next.model }
                         agent.save(next)
@@ -2598,6 +2890,7 @@ private struct ProviderEditor: View {
                     .accessibilityIdentifier("localSave")
                 }
             }
+            .onDisappear { cancelOAuth() }
         }
     }
 }

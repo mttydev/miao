@@ -7,11 +7,67 @@ import Observation
 /// and runs its tools against the app's own sandbox. Nothing here needs a
 /// computer, an account, or the relay.
 struct LocalProvider: Codable, Sendable, Equatable, Identifiable {
+    enum AuthKind: String, Codable, Sendable, Hashable {
+        case apiKey
+        case githubCopilotOAuth
+        case openaiOAuth
+    }
+
     var id = UUID()
     var name: String = ""
     var baseURL: String = ""
     var apiKey: String = ""
     var model: String = ""
+    var authKind: AuthKind = .apiKey
+    var oauthRefreshToken: String = ""
+    var oauthExpiresAt: Double = 0
+    var oauthAccountID: String = ""
+    var availableModels: [String] = []
+
+    var isOAuth: Bool { authKind != .apiKey }
+
+    init(
+        id: UUID = UUID(),
+        name: String = "",
+        baseURL: String = "",
+        apiKey: String = "",
+        model: String = "",
+        authKind: AuthKind = .apiKey,
+        oauthRefreshToken: String = "",
+        oauthExpiresAt: Double = 0,
+        oauthAccountID: String = "",
+        availableModels: [String] = []
+    ) {
+        self.id = id
+        self.name = name
+        self.baseURL = baseURL
+        self.apiKey = apiKey
+        self.model = model
+        self.authKind = authKind
+        self.oauthRefreshToken = oauthRefreshToken
+        self.oauthExpiresAt = oauthExpiresAt
+        self.oauthAccountID = oauthAccountID
+        self.availableModels = availableModels
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, baseURL, apiKey, model, authKind
+        case oauthRefreshToken, oauthExpiresAt, oauthAccountID, availableModels
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        baseURL = try c.decodeIfPresent(String.self, forKey: .baseURL) ?? ""
+        apiKey = try c.decodeIfPresent(String.self, forKey: .apiKey) ?? ""
+        model = try c.decodeIfPresent(String.self, forKey: .model) ?? ""
+        authKind = try c.decodeIfPresent(AuthKind.self, forKey: .authKind) ?? .apiKey
+        oauthRefreshToken = try c.decodeIfPresent(String.self, forKey: .oauthRefreshToken) ?? ""
+        oauthExpiresAt = try c.decodeIfPresent(Double.self, forKey: .oauthExpiresAt) ?? 0
+        oauthAccountID = try c.decodeIfPresent(String.self, forKey: .oauthAccountID) ?? ""
+        availableModels = try c.decodeIfPresent([String].self, forKey: .availableModels) ?? []
+    }
 }
 
 struct LocalMessage: Codable, Sendable, Equatable, Identifiable {
@@ -651,16 +707,39 @@ final class LocalAgent {
     private struct Reply { let text: String; let tools: [ToolCall]; let streamed: Bool }
 
     /// Streams the provider response so text appears as it arrives, and folds
-    /// indexed tool-call deltas back into ordered calls. `stream: true` is the
-    /// only change to the request body; the wire format stays OpenAI's chat completions.
+    /// indexed tool-call deltas back into ordered calls. Supports standard
+    /// OpenAI `/chat/completions`, GitHub Copilot OAuth, and ChatGPT OAuth Responses API.
     private func complete() async throws -> Reply {
-        var request = URLRequest(url: try endpoint())
+        var active = provider
+        if active.authKind == .openaiOAuth {
+            if !active.oauthRefreshToken.isEmpty,
+               active.oauthExpiresAt > 0,
+               Date().timeIntervalSince1970 + 120 >= active.oauthExpiresAt {
+                let refreshed = try await LocalOAuthClient.refreshOpenAIToken(
+                    refreshToken: active.oauthRefreshToken,
+                    existingAccountID: active.oauthAccountID
+                )
+                active.apiKey = refreshed.accessToken
+                if !refreshed.refreshToken.isEmpty { active.oauthRefreshToken = refreshed.refreshToken }
+                active.oauthExpiresAt = refreshed.expiresAt
+                if !refreshed.accountID.isEmpty { active.oauthAccountID = refreshed.accountID }
+                save(active)
+            }
+            return try await completeOpenAIResponses(active)
+        }
+
+        var request = URLRequest(url: try endpoint(for: active))
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "content-type")
-        request.setValue("Bearer \(provider.apiKey)", forHTTPHeaderField: "authorization")
+        request.setValue("Bearer \(active.apiKey)", forHTTPHeaderField: "authorization")
+        if active.authKind == .githubCopilotOAuth {
+            request.setValue("2026-06-01", forHTTPHeaderField: "X-GitHub-Api-Version")
+            request.setValue("miao/ios", forHTTPHeaderField: "User-Agent")
+            request.setValue("conversation-edits", forHTTPHeaderField: "Openai-Intent")
+        }
         request.timeoutInterval = 120
         request.httpBody = try JSONSerialization.data(withJSONObject: [
-            "model": provider.model,
+            "model": active.model,
             "messages": wireMessages(),
             "tools": toolDefinitions(),
             "stream": true,
@@ -729,6 +808,166 @@ final class LocalAgent {
         return Reply(text: text.isEmpty ? "（模型没有返回内容）" : text, tools: [], streamed: streamed)
     }
 
+    private func completeOpenAIResponses(_ active: LocalProvider) async throws -> Reply {
+        let base = active.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetString = base.hasSuffix("/responses")
+            ? base
+            : (base.isEmpty ? "https://chatgpt.com/backend-api/codex/responses" : "\(base.trimmingCharacters(in: CharacterSet(charactersIn: "/")))/responses")
+        guard let url = URL(string: targetString) else { throw LocalAgentError.badEndpoint }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "content-type")
+        request.setValue("Bearer \(active.apiKey)", forHTTPHeaderField: "authorization")
+        request.setValue("miao", forHTTPHeaderField: "originator")
+        request.setValue("miao/ios", forHTTPHeaderField: "User-Agent")
+        if !active.oauthAccountID.isEmpty {
+            request.setValue(active.oauthAccountID, forHTTPHeaderField: "ChatGPT-Account-Id")
+        }
+        request.timeoutInterval = 120
+
+        let responsesTools: [[String: Any]] = toolDefinitions().compactMap { item in
+            guard let fn = item["function"] as? [String: Any],
+                  let name = fn["name"] as? String else { return nil }
+            return [
+                "type": "function",
+                "name": name,
+                "description": fn["description"] as? String ?? "",
+                "parameters": fn["parameters"] ?? ["type": "object", "properties": [:]],
+            ]
+        }
+
+        let inputItems: [[String: Any]] = messages.map { msg in
+            switch msg.role {
+            case .user:
+                if msg.images.isEmpty {
+                    return ["role": "user", "content": [["type": "input_text", "text": msg.text]]]
+                }
+                var content: [[String: Any]] = [["type": "input_text", "text": msg.text]]
+                for image in msg.images {
+                    content.append(["type": "input_image", "image_url": "data:image/jpeg;base64,\(image)"])
+                }
+                return ["role": "user", "content": content]
+            case .assistant:
+                return ["role": "assistant", "content": [["type": "output_text", "text": msg.text]]]
+            case .tool:
+                return ["role": "user", "content": [["type": "input_text", "text": "[\(msg.toolName ?? "tool")] \(msg.text)"]]]
+            }
+        }
+
+        request.httpBody = try JSONSerialization.data(withJSONObject: [
+            "model": active.model,
+            "instructions": systemPromptText(),
+            "input": inputItems,
+            "tools": responsesTools,
+            "store": false,
+            "stream": true,
+        ])
+
+        let (bytes, response) = try await URLSession.shared.bytes(for: request)
+        guard let status = (response as? HTTPURLResponse)?.statusCode else { throw LocalAgentError.badResponse }
+        guard (200..<300).contains(status) else {
+            let body = try await bytes.reduce(into: Data()) { $0.append($1) }
+            throw LocalAgentError.provider(status, String(decoding: body.prefix(400), as: UTF8.self))
+        }
+
+        var text = ""
+        var streamed = false
+        var callOrder: [String] = []
+        var callsByItemID: [String: (callID: String, name: String, arguments: String)] = [:]
+
+        for try await line in bytes.lines {
+            guard line.hasPrefix("data:") else { continue }
+            let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+            if payload == "[DONE]" { break }
+            guard let event = try? JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any],
+                  let eventType = event["type"] as? String else { continue }
+
+            switch eventType {
+            case "response.output_text.delta":
+                if let delta = event["delta"] as? String, !delta.isEmpty {
+                    text += delta
+                    if streamed { messages[messages.count - 1].text = text }
+                    else { messages.append(LocalMessage(role: .assistant, text: text)); streamed = true }
+                }
+            case "response.output_item.added":
+                if let item = event["item"] as? [String: Any],
+                   item["type"] as? String == "function_call" {
+                    let itemID = (item["id"] as? String) ?? (item["call_id"] as? String) ?? UUID().uuidString
+                    let callID = (item["call_id"] as? String) ?? itemID
+                    let name = item["name"] as? String ?? ""
+                    let args = item["arguments"] as? String ?? ""
+                    if callsByItemID[itemID] == nil { callOrder.append(itemID) }
+                    callsByItemID[itemID] = (callID: callID, name: name, arguments: args)
+                }
+            case "response.function_call_arguments.delta":
+                if let itemID = event["item_id"] as? String,
+                   let delta = event["delta"] as? String {
+                    var entry = callsByItemID[itemID] ?? (callID: itemID, name: "", arguments: "")
+                    if callsByItemID[itemID] == nil { callOrder.append(itemID) }
+                    entry.arguments += delta
+                    callsByItemID[itemID] = entry
+                }
+            case "response.output_item.done":
+                if let item = event["item"] as? [String: Any],
+                   item["type"] as? String == "function_call" {
+                    let itemID = (item["id"] as? String) ?? (item["call_id"] as? String) ?? UUID().uuidString
+                    let callID = (item["call_id"] as? String) ?? itemID
+                    let name = item["name"] as? String ?? callsByItemID[itemID]?.name ?? ""
+                    let args = item["arguments"] as? String ?? callsByItemID[itemID]?.arguments ?? "{}"
+                    if callsByItemID[itemID] == nil { callOrder.append(itemID) }
+                    callsByItemID[itemID] = (callID: callID, name: name, arguments: args)
+                }
+            default:
+                break
+            }
+            if Task.isCancelled { break }
+        }
+
+        let tools: [ToolCall] = callOrder.compactMap { itemID in
+            guard let entry = callsByItemID[itemID], !entry.name.isEmpty else { return nil }
+            let trimmedArgs = entry.arguments.trimmingCharacters(in: .whitespacesAndNewlines)
+            return ToolCall(id: entry.callID, name: entry.name, arguments: trimmedArgs.isEmpty ? "{}" : trimmedArgs)
+        }
+        if !tools.isEmpty, text.isEmpty, streamed {
+            messages.removeLast()
+            streamed = false
+        }
+        if !tools.isEmpty {
+            return Reply(text: text, tools: tools, streamed: streamed)
+        }
+        return Reply(text: text.isEmpty ? "（模型没有返回内容）" : text, tools: [], streamed: streamed)
+    }
+
+    private func endpoint(for active: LocalProvider) throws -> URL {
+        let trimmed = active.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard var url = URL(string: trimmed) else { throw LocalAgentError.badEndpoint }
+        if !url.path.hasSuffix("/chat/completions") { url.appendPathComponent("chat/completions") }
+        return url
+    }
+
+    private func systemPromptText() -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "yyyy-MM-dd HH:mm (EEEE)"
+        let now = "\(formatter.string(from: Date())) [\(TimeZone.current.identifier)]"
+        return """
+        You are miao running inside the user's phone. Current local time: \(now). \
+        You can search the internet with web_search for news and real-time information, fetch a \
+        specific webpage with fetch_url, read/list/write text files in your workspace, generate \
+        real binary Office and PDF files directly on the phone with create_pptx (.pptx PowerPoint \
+        slides), create_docx (.docx Word documents), create_xlsx (.xlsx Excel spreadsheets), and \
+        create_pdf (.pdf documents), and call ask_question when you want the user to pick among \
+        options or clarify requirements via an interactive popup card. Paths are relative to the \
+        workspace (for example `slides.pptx`, `report.docx`, `budget.xlsx`, `summary.pdf`, or \
+        `hello.md`). Whenever the user asks for a PPT / PowerPoint, Word, Excel, PDF, or any \
+        downloadable file, ALWAYS call the corresponding creation tool directly (NEVER write \
+        Python scripts to generate Office files) so the app immediately shows a native preview \
+        and download card below your reply. Be concise. When you create or change a file, say \
+        which file you created or changed.
+        """
+    }
+
     /// Phone photos are far larger than a model needs; shrink once, then keep
     /// the small copy so a Session file stays reasonable.
     static func jpeg(_ image: UIImage) -> String? {
@@ -747,35 +986,10 @@ final class LocalAgent {
         return small.jpegData(compressionQuality: 0.7)?.base64EncodedString()
     }
 
-    private func endpoint() throws -> URL {
-        let trimmed = provider.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard var url = URL(string: trimmed) else { throw LocalAgentError.badEndpoint }
-        if !url.path.hasSuffix("/chat/completions") { url.appendPathComponent("chat/completions") }
-        return url
-    }
-
     private func wireMessages() -> [[String: Any]] {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "zh_CN")
-        formatter.dateFormat = "yyyy-MM-dd HH:mm (EEEE)"
-        let now = "\(formatter.string(from: Date())) [\(TimeZone.current.identifier)]"
         var wire: [[String: Any]] = [[
             "role": "system",
-            "content": """
-            You are miao running inside the user's phone. Current local time: \(now). \
-            You can search the internet with web_search for news and real-time information, fetch a \
-            specific webpage with fetch_url, read/list/write text files in your workspace, generate \
-            real binary Office and PDF files directly on the phone with create_pptx (.pptx PowerPoint \
-            slides), create_docx (.docx Word documents), create_xlsx (.xlsx Excel spreadsheets), and \
-            create_pdf (.pdf documents), and call ask_question when you want the user to pick among \
-            options or clarify requirements via an interactive popup card. Paths are relative to the \
-            workspace (for example `slides.pptx`, `report.docx`, `budget.xlsx`, `summary.pdf`, or \
-            `hello.md`). Whenever the user asks for a PPT / PowerPoint, Word, Excel, PDF, or any \
-            downloadable file, ALWAYS call the corresponding creation tool directly (NEVER write \
-            Python scripts to generate Office files) so the app immediately shows a native preview \
-            and download card below your reply. Be concise. When you create or change a file, say \
-            which file you created or changed.
-            """,
+            "content": systemPromptText(),
         ]]
         for message in messages {
             switch message.role {
@@ -2481,5 +2695,319 @@ enum LocalDocumentBuilder {
                 }
             }
         }
+    }
+}
+
+// MARK: - On-Device Provider OAuth (GitHub Copilot & OpenAI ChatGPT Device Flow)
+
+struct LocalOAuthDevicePrompt: Sendable, Equatable {
+    let kind: LocalProvider.AuthKind
+    let verificationURL: URL
+    let userCode: String
+    let deviceCode: String
+    let intervalSeconds: Double
+}
+
+struct LocalOAuthResult: Sendable, Equatable {
+    let accessToken: String
+    let refreshToken: String
+    let expiresAt: Double
+    let accountID: String
+    let models: [String]
+}
+
+enum LocalOAuthError: LocalizedError {
+    case unsupported
+    case requestFailed(String)
+    case denied(String)
+    case expired
+
+    var errorDescription: String? {
+        switch self {
+        case .unsupported: return "该服务商暂不支持 OAuth 登录"
+        case .requestFailed(let msg): return "OAuth 请求失败：\(msg)"
+        case .denied(let msg): return "授权未通过：\(msg)"
+        case .expired: return "授权码已过期，请重新获取"
+        }
+    }
+}
+
+enum LocalOAuthClient {
+    private static let githubClientID = "Ov23li8tweQw6odWQebz"
+    private static let openaiClientID = "app_EMoamEEZ73f0CkXaXp7hrann"
+    private static let openaiIssuer = "https://auth.openai.com"
+
+    static func startDeviceAuth(kind: LocalProvider.AuthKind) async throws -> LocalOAuthDevicePrompt {
+        switch kind {
+        case .githubCopilotOAuth:
+            var req = URLRequest(url: URL(string: "https://github.com/login/device/code")!)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("miao/ios", forHTTPHeaderField: "User-Agent")
+            req.timeoutInterval = 20
+            req.httpBody = try JSONSerialization.data(withJSONObject: [
+                "client_id": githubClientID,
+                "scope": "read:user",
+            ])
+            let (data, response) = try await URLSession.shared.data(for: req)
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let verificationStr = obj["verification_uri"] as? String,
+                  let verificationURL = URL(string: verificationStr),
+                  let userCode = obj["user_code"] as? String,
+                  let deviceCode = obj["device_code"] as? String else {
+                throw LocalOAuthError.requestFailed("无法从 GitHub 获取设备授权码，请检查网络")
+            }
+            let interval = (obj["interval"] as? Double) ?? Double((obj["interval"] as? Int) ?? 5)
+            return LocalOAuthDevicePrompt(
+                kind: .githubCopilotOAuth,
+                verificationURL: verificationURL,
+                userCode: userCode,
+                deviceCode: deviceCode,
+                intervalSeconds: max(5, interval)
+            )
+
+        case .openaiOAuth:
+            var req = URLRequest(url: URL(string: "\(openaiIssuer)/api/accounts/deviceauth/usercode")!)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("miao/ios", forHTTPHeaderField: "User-Agent")
+            req.timeoutInterval = 20
+            req.httpBody = try JSONSerialization.data(withJSONObject: [
+                "client_id": openaiClientID,
+            ])
+            let (data, response) = try await URLSession.shared.data(for: req)
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let deviceAuthID = obj["device_auth_id"] as? String,
+                  let userCode = obj["user_code"] as? String else {
+                throw LocalOAuthError.requestFailed("无法从 OpenAI 获取设备授权码，请检查网络")
+            }
+            let rawInterval: Double
+            if let s = obj["interval"] as? String, let parsed = Double(s) {
+                rawInterval = parsed
+            } else if let n = obj["interval"] as? Double {
+                rawInterval = n
+            } else if let i = obj["interval"] as? Int {
+                rawInterval = Double(i)
+            } else {
+                rawInterval = 5
+            }
+            return LocalOAuthDevicePrompt(
+                kind: .openaiOAuth,
+                verificationURL: URL(string: "\(openaiIssuer)/codex/device")!,
+                userCode: userCode,
+                deviceCode: deviceAuthID,
+                intervalSeconds: max(5, rawInterval)
+            )
+
+        case .apiKey:
+            throw LocalOAuthError.unsupported
+        }
+    }
+
+    static func pollDeviceAuth(_ prompt: LocalOAuthDevicePrompt) async throws -> LocalOAuthResult {
+        switch prompt.kind {
+        case .githubCopilotOAuth:
+            var interval = prompt.intervalSeconds
+            let deadline = Date().addingTimeInterval(15 * 60)
+            while Date() < deadline {
+                try Task.checkCancellation()
+                try await Task.sleep(for: .seconds(interval + 2))
+                var req = URLRequest(url: URL(string: "https://github.com/login/oauth/access_token")!)
+                req.httpMethod = "POST"
+                req.setValue("application/json", forHTTPHeaderField: "Accept")
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.setValue("miao/ios", forHTTPHeaderField: "User-Agent")
+                req.timeoutInterval = 20
+                req.httpBody = try JSONSerialization.data(withJSONObject: [
+                    "client_id": githubClientID,
+                    "device_code": prompt.deviceCode,
+                    "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+                ])
+                let (data, response) = try await URLSession.shared.data(for: req)
+                guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    continue
+                }
+                if let access = obj["access_token"] as? String, !access.isEmpty {
+                    let models = await fetchCopilotModels(token: access)
+                    return LocalOAuthResult(
+                        accessToken: access,
+                        refreshToken: access,
+                        expiresAt: 0,
+                        accountID: "",
+                        models: models
+                    )
+                }
+                let err = obj["error"] as? String ?? ""
+                if err == "authorization_pending" { continue }
+                if err == "slow_down" {
+                    let next = (obj["interval"] as? Double) ?? Double((obj["interval"] as? Int) ?? 0)
+                    interval = max(interval + 5, next)
+                    continue
+                }
+                if err == "expired_token" { throw LocalOAuthError.expired }
+                if !err.isEmpty { throw LocalOAuthError.denied(err) }
+            }
+            throw LocalOAuthError.expired
+
+        case .openaiOAuth:
+            let interval = prompt.intervalSeconds
+            let deadline = Date().addingTimeInterval(15 * 60)
+            while Date() < deadline {
+                try Task.checkCancellation()
+                try await Task.sleep(for: .seconds(interval + 2))
+                var req = URLRequest(url: URL(string: "\(openaiIssuer)/api/accounts/deviceauth/token")!)
+                req.httpMethod = "POST"
+                req.setValue("application/json", forHTTPHeaderField: "Accept")
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.setValue("miao/ios", forHTTPHeaderField: "User-Agent")
+                req.timeoutInterval = 20
+                req.httpBody = try JSONSerialization.data(withJSONObject: [
+                    "device_auth_id": prompt.deviceCode,
+                    "user_code": prompt.userCode,
+                ])
+                let (data, response) = try await URLSession.shared.data(for: req)
+                guard let http = response as? HTTPURLResponse else { continue }
+                if http.statusCode == 403 || http.statusCode == 404 {
+                    continue
+                }
+                guard (200..<300).contains(http.statusCode),
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let authCode = obj["authorization_code"] as? String,
+                      let verifier = obj["code_verifier"] as? String else {
+                    throw LocalOAuthError.denied("HTTP \(http.statusCode)")
+                }
+                return try await exchangeOpenAICode(code: authCode, verifier: verifier)
+            }
+            throw LocalOAuthError.expired
+
+        case .apiKey:
+            throw LocalOAuthError.unsupported
+        }
+    }
+
+    private static func exchangeOpenAICode(code: String, verifier: String) async throws -> LocalOAuthResult {
+        var req = URLRequest(url: URL(string: "\(openaiIssuer)/oauth/token")!)
+        req.httpMethod = "POST"
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        req.setValue("miao/ios", forHTTPHeaderField: "User-Agent")
+        req.timeoutInterval = 20
+        req.httpBody = formEncoded([
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("redirect_uri", "\(openaiIssuer)/deviceauth/callback"),
+            ("client_id", openaiClientID),
+            ("code_verifier", verifier),
+        ])
+        let (data, response) = try await URLSession.shared.data(for: req)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let access = obj["access_token"] as? String, !access.isEmpty else {
+            throw LocalOAuthError.requestFailed("交换 OpenAI Token 失败")
+        }
+        let refresh = obj["refresh_token"] as? String ?? ""
+        let expiresIn = (obj["expires_in"] as? Double) ?? Double((obj["expires_in"] as? Int) ?? 3600)
+        let idToken = obj["id_token"] as? String ?? ""
+        let accountID = extractOpenAIAccountID(fromJWT: idToken) ?? extractOpenAIAccountID(fromJWT: access) ?? ""
+        return LocalOAuthResult(
+            accessToken: access,
+            refreshToken: refresh,
+            expiresAt: Date().timeIntervalSince1970 + expiresIn,
+            accountID: accountID,
+            models: LocalPresets.named("openai-oauth")?.models ?? ["gpt-5.4", "gpt-5.3-codex", "gpt-5.1-codex-mini"]
+        )
+    }
+
+    static func refreshOpenAIToken(refreshToken: String, existingAccountID: String) async throws -> LocalOAuthResult {
+        var req = URLRequest(url: URL(string: "\(openaiIssuer)/oauth/token")!)
+        req.httpMethod = "POST"
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        req.setValue("miao/ios", forHTTPHeaderField: "User-Agent")
+        req.timeoutInterval = 20
+        req.httpBody = formEncoded([
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refreshToken),
+            ("client_id", openaiClientID),
+        ])
+        let (data, response) = try await URLSession.shared.data(for: req)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let access = obj["access_token"] as? String, !access.isEmpty else {
+            throw LocalOAuthError.requestFailed("OpenAI 授权已失效，请在「本机配置」重新 OAuth 登录")
+        }
+        let refresh = obj["refresh_token"] as? String ?? refreshToken
+        let expiresIn = (obj["expires_in"] as? Double) ?? Double((obj["expires_in"] as? Int) ?? 3600)
+        let idToken = obj["id_token"] as? String ?? ""
+        let accountID = extractOpenAIAccountID(fromJWT: idToken)
+            ?? extractOpenAIAccountID(fromJWT: access)
+            ?? existingAccountID
+        return LocalOAuthResult(
+            accessToken: access,
+            refreshToken: refresh,
+            expiresAt: Date().timeIntervalSince1970 + expiresIn,
+            accountID: accountID,
+            models: []
+        )
+    }
+
+    static func fetchCopilotModels(token: String) async -> [String] {
+        var req = URLRequest(url: URL(string: "https://api.githubcopilot.com/models")!)
+        req.httpMethod = "GET"
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.setValue("2026-06-01", forHTTPHeaderField: "X-GitHub-Api-Version")
+        req.setValue("miao/ios", forHTTPHeaderField: "User-Agent")
+        req.timeoutInterval = 15
+        guard let (data, response) = try? await URLSession.shared.data(for: req),
+              let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let list = obj["data"] as? [[String: Any]] else {
+            return LocalPresets.named("github-copilot")?.models ?? ["gpt-4.1", "gpt-4o"]
+        }
+        var seen = Set<String>()
+        var picked: [String] = []
+        for item in list {
+            guard item["model_picker_enabled"] as? Bool == true,
+                  let id = item["id"] as? String, !id.isEmpty else { continue }
+            if let endpoints = item["supported_endpoints"] as? [String],
+               !endpoints.isEmpty,
+               !endpoints.contains("/chat/completions") {
+                continue
+            }
+            if seen.insert(id).inserted { picked.append(id) }
+        }
+        return picked.isEmpty ? (LocalPresets.named("github-copilot")?.models ?? ["gpt-4.1", "gpt-4o"]) : picked
+    }
+
+    private static func formEncoded(_ pairs: [(String, String)]) -> Data {
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "&+=?")
+        let str = pairs.map { k, v in
+            let ek = k.addingPercentEncoding(withAllowedCharacters: allowed) ?? k
+            let ev = v.addingPercentEncoding(withAllowedCharacters: allowed) ?? v
+            return "\(ek)=\(ev)"
+        }.joined(separator: "&")
+        return Data(str.utf8)
+    }
+
+    private static func extractOpenAIAccountID(fromJWT jwt: String) -> String? {
+        let parts = jwt.split(separator: ".")
+        guard parts.count >= 2 else { return nil }
+        var b64 = String(parts[1])
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let pad = (4 - b64.count % 4) % 4
+        if pad > 0 { b64 += String(repeating: "=", count: pad) }
+        guard let data = Data(base64Encoded: b64),
+              let claims = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        if let direct = claims["chatgpt_account_id"] as? String, !direct.isEmpty { return direct }
+        if let auth = claims["https://api.openai.com/auth"] as? [String: Any],
+           let nested = auth["chatgpt_account_id"] as? String, !nested.isEmpty { return nested }
+        if let orgs = claims["organizations"] as? [[String: Any]],
+           let first = orgs.first?["id"] as? String, !first.isEmpty { return first }
+        return nil
     }
 }
