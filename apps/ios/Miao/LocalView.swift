@@ -37,6 +37,7 @@ struct LocalView: View {
     @State private var creatingGroupForCurrent = false
     @State private var newGroupDraft = ""
     @State private var viewing: String?
+    @State private var previewingLocalFile: RemoteDownloadedFile?
     @State private var selectingMessageText: String?
     @State private var inlineSelectingID: UUID? = nil
     @State private var activeLocalQuestion: QuestionPromptRequest?
@@ -160,6 +161,9 @@ struct LocalView: View {
                     }
                 }
                 .onTapGesture { viewing = nil }
+            }
+            .sheet(item: $previewingLocalFile) { file in
+                RemoteFilePreviewSheet(file: file)
             }
             .sheet(isPresented: Binding(
                 get: { selectingMessageText != nil },
@@ -744,6 +748,15 @@ struct LocalView: View {
                                     }
                                 }
                             )
+                            .environment(\.openURL, OpenURLAction { url in
+                                guard url.scheme?.lowercased() == "file" else {
+                                    return .systemAction
+                                }
+                                if let local = agent.localDownloadedFile(for: url.path) {
+                                    previewingLocalFile = local
+                                }
+                                return .handled
+                            })
                             .contentShape(Rectangle())
                             .onTapGesture(count: 2) {
                                 if !message.text.isEmpty && !liveAssistantIDs.contains(message.id) {
@@ -761,6 +774,18 @@ struct LocalView: View {
                             .stroke(inlineSelectingID == message.id ? Color.blue.opacity(0.4) : Color.clear, lineWidth: 1)
                     )
                     Spacer(minLength: 40)
+                }
+                if !liveAssistantIDs.contains(message.id) {
+                    let generatedFiles = agent.generatedFiles(for: message)
+                    if !generatedFiles.isEmpty {
+                        HStack(alignment: .top, spacing: 0) {
+                            LocalFileCardList(files: generatedFiles) { file in
+                                previewingLocalFile = file
+                            }
+                            .padding(.leading, 8)
+                            Spacer(minLength: 40)
+                        }
+                    }
                 }
                 if !message.text.isEmpty && !liveAssistantIDs.contains(message.id) {
                     HStack(spacing: 14) {
@@ -2808,5 +2833,86 @@ struct UserGuideView: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.vertical, 1)
+    }
+}
+
+@MainActor
+private struct LocalFileCardList: View {
+    let files: [RemoteDownloadedFile]
+    let onPreview: (RemoteDownloadedFile) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(files, id: \.localURL) { file in
+                LocalFileCard(file: file, onPreview: onPreview)
+            }
+        }
+    }
+}
+
+@MainActor
+private struct LocalFileCard: View {
+    let file: RemoteDownloadedFile
+    let onPreview: (RemoteDownloadedFile) -> Void
+
+    private var fileExtension: String {
+        (file.name as NSString).pathExtension.lowercased()
+    }
+
+    private var iconStyle: (symbol: String, color: Color) {
+        fileCardIconStyle(forExtension: fileExtension)
+    }
+
+    private var formattedSize: String {
+        ByteCountFormatter.string(fromByteCount: file.size, countStyle: .file)
+    }
+
+    var body: some View {
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            onPreview(file)
+        } label: {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(iconStyle.color.opacity(0.14))
+                        .frame(width: 38, height: 38)
+                    Image(systemName: iconStyle.symbol)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(iconStyle.color)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(file.name)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    HStack(spacing: 6) {
+                        if !fileExtension.isEmpty {
+                            Text(fileExtension.uppercased())
+                        }
+                        if !formattedSize.isEmpty {
+                            Text("· \(formattedSize)")
+                        }
+                        Text("· 点击预览")
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Image(systemName: "eye")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
+            )
+        }
+        .buttonStyle(.plain)
     }
 }

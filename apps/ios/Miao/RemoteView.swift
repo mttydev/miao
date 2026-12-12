@@ -5688,8 +5688,31 @@ private struct RemoteFileCard: View {
     }
 }
 
+func fileCardIconStyle(forExtension fileExtension: String) -> (symbol: String, color: Color) {
+    switch fileExtension.lowercased() {
+    case "pdf":
+        return ("doc.richtext.fill", .red)
+    case "png", "jpg", "jpeg", "gif", "webp", "heic", "svg":
+        return ("photo.fill", .blue)
+    case "mp4", "mov", "webm":
+        return ("film.fill", .purple)
+    case "mp3", "m4a", "wav":
+        return ("waveform", .pink)
+    case "zip", "tar", "gz", "tgz":
+        return ("doc.zipper", .orange)
+    case "xls", "xlsx", "csv":
+        return ("tablecells.fill", .green)
+    case "ppt", "pptx":
+        return ("rectangle.fill.on.rectangle.fill", .orange)
+    case "swift", "ts", "tsx", "js", "jsx", "py", "rs", "go", "json", "yaml", "yml", "sh", "sql", "html", "xml":
+        return ("chevron.left.forwardslash.chevron.right", .indigo)
+    default:
+        return ("doc.text.fill", .blue)
+    }
+}
+
 @MainActor
-private struct RemoteFilePreviewSheet: View {
+struct RemoteFilePreviewSheet: View {
     let file: RemoteDownloadedFile
     @Environment(\.dismiss) private var dismiss
     @State private var exporting = false
