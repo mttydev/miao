@@ -151,7 +151,7 @@ class RemoteSession(
                     if (timeline.cursor == 0L) {
                         val restored = SessionTimeline.fromJson(CanonicalJson.parse(saved.state))
                         if (restored.messages.isNotEmpty() || restored.cursor > 0L) {
-                            install(restored, live = null)
+                            install(restored, nextLive = null)
                         }
                     }
                 }
