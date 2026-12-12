@@ -88,6 +88,9 @@ final class LocalAgent {
     private(set) var groups: [LocalSessionGroup] = []
     private(set) var sessions: [LocalSession] = []
     private(set) var currentID: UUID?
+    /// Target group for an unsaved blank draft (`currentID == nil`); promoted into
+    /// `sessions` only when the user actually sends the first message.
+    private(set) var draftGroupID: UUID?
 
     var currentSession: LocalSession? {
         sessions.first { $0.id == currentID }
@@ -283,7 +286,7 @@ final class LocalAgent {
     /// iOS app prewarming once protected data becomes available.
     func reloadProtectedDataIfNeeded() {
         guard configLoadBlocked || groupsLoadBlocked || historyLoadBlocked else { return }
-        let pendingNonEmpty = sessions.filter { !$0.messages.isEmpty || !$0.title.isEmpty }
+        let pendingNonEmpty = sessions.filter { !$0.messages.isEmpty }
         load()
         if !historyLoadBlocked, !pendingNonEmpty.isEmpty {
             let existingIDs = Set(sessions.map(\.id))
@@ -359,20 +362,26 @@ final class LocalAgent {
             }
         }
 
-        // Never overwrite sessions.json during startup: keep an in-memory empty
-        // draft session until the user explicitly sends a message or edits it.
-        if sessions.isEmpty {
-            let draftSession = LocalSession()
-            sessions = [draftSession]
-            currentID = draftSession.id
-        } else if currentID == nil || !sessions.contains(where: { $0.id == currentID }) {
-            currentID = sessions.first?.id
+        let hadEmptySessions = sessions.contains { $0.messages.isEmpty }
+        if hadEmptySessions {
+            sessions.removeAll { $0.messages.isEmpty }
+            if !historyLoadBlocked {
+                persist()
+            }
+        }
+
+        // Start on a clean unsaved draft (`currentID == nil`) without adding an
+        // empty conversation into `sessions` or `sessions.json`. An empty chat
+        // only becomes a saved conversation once the user sends its first message.
+        if let activeID = currentID, !sessions.contains(where: { $0.id == activeID }) {
+            currentID = nil
         }
     }
 
     private func persist() {
         guard !historyLoadBlocked else { return }
-        guard let data = try? JSONEncoder().encode(sessions) else { return }
+        let nonEmpty = sessions.filter { !$0.messages.isEmpty }
+        guard let data = try? JSONEncoder().encode(nonEmpty) else { return }
         let directory = historyURL.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         if let existing = try? Data(contentsOf: historyURL), !existing.isEmpty, existing != data,
@@ -393,18 +402,15 @@ final class LocalAgent {
 
     func newSession(in groupID: UUID? = nil) {
         stop()
-        let resolvedGroup = groupID.flatMap { id in groups.contains(where: { $0.id == id }) ? id : nil }
-        let session = LocalSession(groupID: resolvedGroup)
-        sessions.insert(session, at: 0)
-        currentID = session.id
-        persist()
+        draftGroupID = groupID.flatMap { id in groups.contains(where: { $0.id == id }) ? id : nil }
+        currentID = nil
     }
 
     func selectSession(_ id: UUID) {
         guard sessions.contains(where: { $0.id == id }) else { return }
         stop()
+        draftGroupID = nil
         currentID = id
-        persist()
     }
 
     func renameSession(_ id: UUID, title: String) {
@@ -415,8 +421,10 @@ final class LocalAgent {
 
     func deleteSession(_ id: UUID) {
         sessions.removeAll { $0.id == id }
-        if currentID == id { currentID = sessions.first?.id }
-        if sessions.isEmpty { newSession() }
+        if currentID == id {
+            currentID = sessions.first?.id
+            draftGroupID = nil
+        }
         persist()
     }
 
@@ -442,6 +450,7 @@ final class LocalAgent {
 
     func deleteGroup(_ id: UUID) {
         groups.removeAll { $0.id == id }
+        if draftGroupID == id { draftGroupID = nil }
         for index in sessions.indices where sessions[index].groupID == id {
             sessions[index].groupID = nil
         }
@@ -458,9 +467,12 @@ final class LocalAgent {
 
     func clear() {
         stop()
-        messages = []
-        if let index = sessions.firstIndex(where: { $0.id == currentID }) { sessions[index].title = "" }
-        persist()
+        if let index = sessions.firstIndex(where: { $0.id == currentID }) {
+            draftGroupID = sessions[index].groupID
+            sessions.remove(at: index)
+            currentID = nil
+            persist()
+        }
     }
 
     // MARK: turn
@@ -471,7 +483,23 @@ final class LocalAgent {
         error = nil
         let encoded = images.prefix(4).compactMap(Self.jpeg)
         let title = prompt.isEmpty ? "（图片）" : prompt
-        messages.append(LocalMessage(role: .user, text: prompt.isEmpty ? title : prompt, images: encoded))
+        let userMessage = LocalMessage(role: .user, text: prompt.isEmpty ? title : prompt, images: encoded)
+        if let index = sessions.firstIndex(where: { $0.id == currentID }) {
+            sessions[index].messages.append(userMessage)
+            sessions[index].updated = Date()
+            if sessions[index].title.isEmpty {
+                sessions[index].title = String(title.prefix(30))
+            }
+        } else {
+            let session = LocalSession(
+                title: String(title.prefix(30)),
+                groupID: draftGroupID,
+                messages: [userMessage]
+            )
+            sessions.insert(session, at: 0)
+            currentID = session.id
+            draftGroupID = nil
+        }
         persist()
         busy = true
         task = Task { [weak self] in
@@ -505,6 +533,11 @@ final class LocalAgent {
         else { return nil }
         let text = sessions[index].messages[position].text
         sessions[index].messages.removeSubrange(position...)
+        if sessions[index].messages.isEmpty {
+            draftGroupID = sessions[index].groupID
+            sessions.remove(at: index)
+            currentID = nil
+        }
         persist()
         return text
     }
@@ -731,12 +764,17 @@ final class LocalAgent {
             "content": """
             You are miao running inside the user's phone. Current local time: \(now). \
             You can search the internet with web_search for news and real-time information, fetch a \
-            specific webpage with fetch_url, read, list and write files in your workspace, and call \
-            ask_question when you want the user to pick among options or clarify requirements via an \
-            interactive popup card. Paths are relative to the workspace (for example `hello.md` or \
-            `notes/summary.md`). Whenever the user asks you to create, write, or export a file, \
-            ALWAYS call write_file so the app can render a preview and download card below your reply. \
-            Be concise. When you change a file, say which file you changed.
+            specific webpage with fetch_url, read/list/write text files in your workspace, generate \
+            real binary Office and PDF files directly on the phone with create_pptx (.pptx PowerPoint \
+            slides), create_docx (.docx Word documents), create_xlsx (.xlsx Excel spreadsheets), and \
+            create_pdf (.pdf documents), and call ask_question when you want the user to pick among \
+            options or clarify requirements via an interactive popup card. Paths are relative to the \
+            workspace (for example `slides.pptx`, `report.docx`, `budget.xlsx`, `summary.pdf`, or \
+            `hello.md`). Whenever the user asks for a PPT / PowerPoint, Word, Excel, PDF, or any \
+            downloadable file, ALWAYS call the corresponding creation tool directly (NEVER write \
+            Python scripts to generate Office files) so the app immediately shows a native preview \
+            and download card below your reply. Be concise. When you create or change a file, say \
+            which file you created or changed.
             """,
         ]]
         for message in messages {
@@ -768,6 +806,133 @@ final class LocalAgent {
         tool("list_files", "List files under a workspace directory", ["path": "string"]),
         tool("read_file", "Read a UTF-8 text file from the workspace", ["path": "string"]),
         tool("write_file", "Write a UTF-8 text file in the workspace", ["path": "string", "content": "string"]),
+        [
+            "type": "function",
+            "function": [
+                "name": "create_pptx",
+                "description": "Create a real, natively editable 16:9 PowerPoint (.pptx) presentation file in the workspace so the user can preview and download it directly on their phone.",
+                "parameters": [
+                    "type": "object",
+                    "properties": [
+                        "path": ["type": "string", "description": "Output filename ending in .pptx, e.g. presentation.pptx"],
+                        "title": ["type": "string", "description": "Presentation title"],
+                        "theme": ["type": "string", "description": "Color theme: blue (default), dark, green, or warm"],
+                        "slides": [
+                            "type": "array",
+                            "description": "Ordered slides to include in the deck",
+                            "items": [
+                                "type": "object",
+                                "properties": [
+                                    "title": ["type": "string", "description": "Slide heading"],
+                                    "subtitle": ["type": "string", "description": "Optional subtitle (great for cover/section slides)"],
+                                    "bullets": [
+                                        "type": "array",
+                                        "items": ["type": "string"],
+                                        "description": "Optional bullet points",
+                                    ],
+                                    "body": ["type": "string", "description": "Optional body text paragraph"],
+                                    "table": [
+                                        "type": "array",
+                                        "items": [
+                                            "type": "array",
+                                            "items": ["type": "string"],
+                                        ],
+                                        "description": "Optional 2D table rows (first row is header)",
+                                    ],
+                                ],
+                                "required": ["title"],
+                            ],
+                        ],
+                    ],
+                    "required": ["path", "slides"],
+                ],
+            ],
+        ],
+        [
+            "type": "function",
+            "function": [
+                "name": "create_docx",
+                "description": "Create a real, natively editable Microsoft Word (.docx) document file in the workspace so the user can preview and download it directly on their phone.",
+                "parameters": [
+                    "type": "object",
+                    "properties": [
+                        "path": ["type": "string", "description": "Output filename ending in .docx, e.g. report.docx"],
+                        "title": ["type": "string", "description": "Optional document title at the top"],
+                        "content": ["type": "string", "description": "Optional Markdown content (# headings, - bullets, > quotes, | tables, paragraphs). Use this or blocks."],
+                        "blocks": [
+                            "type": "array",
+                            "description": "Optional structured document blocks",
+                            "items": [
+                                "type": "object",
+                                "properties": [
+                                    "type": ["type": "string", "description": "heading, paragraph, bullets, quote, or table"],
+                                    "level": ["type": "integer", "description": "Heading level 1-3"],
+                                    "text": ["type": "string", "description": "Text for heading/paragraph/quote"],
+                                    "items": ["type": "array", "items": ["type": "string"], "description": "Items for bullets"],
+                                    "rows": [
+                                        "type": "array",
+                                        "items": ["type": "array", "items": ["type": "string"]],
+                                        "description": "2D rows for table (first row is header)",
+                                    ],
+                                ],
+                            ],
+                        ],
+                    ],
+                    "required": ["path"],
+                ],
+            ],
+        ],
+        [
+            "type": "function",
+            "function": [
+                "name": "create_xlsx",
+                "description": "Create a real, natively editable Microsoft Excel (.xlsx) workbook in the workspace so the user can preview and download it directly on their phone.",
+                "parameters": [
+                    "type": "object",
+                    "properties": [
+                        "path": ["type": "string", "description": "Output filename ending in .xlsx, e.g. budget.xlsx"],
+                        "sheets": [
+                            "type": "array",
+                            "description": "Worksheets in the workbook",
+                            "items": [
+                                "type": "object",
+                                "properties": [
+                                    "name": ["type": "string", "description": "Worksheet tab name"],
+                                    "rows": [
+                                        "type": "array",
+                                        "items": ["type": "array", "items": ["type": "string"]],
+                                        "description": "2D rows (first row styled as header; numeric strings become numbers; strings starting with = become Excel formulas)",
+                                    ],
+                                ],
+                                "required": ["name", "rows"],
+                            ],
+                        ],
+                        "rows": [
+                            "type": "array",
+                            "items": ["type": "array", "items": ["type": "string"]],
+                            "description": "Shortcut 2D rows for a single Sheet1 if sheets is omitted",
+                        ],
+                    ],
+                    "required": ["path"],
+                ],
+            ],
+        ],
+        [
+            "type": "function",
+            "function": [
+                "name": "create_pdf",
+                "description": "Create a clean, paginated A4 PDF (.pdf) file in the workspace so the user can preview and download it directly on their phone.",
+                "parameters": [
+                    "type": "object",
+                    "properties": [
+                        "path": ["type": "string", "description": "Output filename ending in .pdf, e.g. summary.pdf"],
+                        "title": ["type": "string", "description": "Optional document title"],
+                        "content": ["type": "string", "description": "Plain text or Markdown content (# headings, - bullets, paragraphs)"],
+                    ],
+                    "required": ["path", "content"],
+                ],
+            ],
+        ],
         [
             "type": "function",
             "function": [
@@ -852,6 +1017,9 @@ final class LocalAgent {
             summary = "调用 fetch_url：\(url)"
         } else if call.name == "write_file", let path = arguments["path"] as? String, !path.isEmpty {
             summary = "写入文件：\(path)"
+        } else if ["create_pptx", "create_docx", "create_xlsx", "create_pdf"].contains(call.name),
+                  let path = arguments["path"] as? String, !path.isEmpty {
+            summary = "生成文档：\(path)"
         } else if call.name == "ask_question" {
             summary = "等待你回答提问"
         } else {
@@ -878,6 +1046,22 @@ final class LocalAgent {
                 case "write_file":
                     let outcome = try write(arguments["path"] as? String ?? "",
                                             arguments["content"] as? String ?? "")
+                    result = outcome.summary
+                    writtenPath = outcome.relativePath
+                case "create_pptx":
+                    let outcome = try createPPTX(arguments)
+                    result = outcome.summary
+                    writtenPath = outcome.relativePath
+                case "create_docx":
+                    let outcome = try createDOCX(arguments)
+                    result = outcome.summary
+                    writtenPath = outcome.relativePath
+                case "create_xlsx":
+                    let outcome = try createXLSX(arguments)
+                    result = outcome.summary
+                    writtenPath = outcome.relativePath
+                case "create_pdf":
+                    let outcome = try createPDF(arguments)
                     result = outcome.summary
                     writtenPath = outcome.relativePath
                 case "fetch_url": result = try await fetch(arguments["url"] as? String ?? "")
@@ -1004,6 +1188,137 @@ final class LocalAgent {
         )
     }
 
+    private func writeBinary(_ path: String, requiredExtension: String, data: Data) throws -> (summary: String, relativePath: String) {
+        var relative = normalizedRelativePath(path)
+        guard !relative.isEmpty else { throw LocalAgentError.outsideWorkspace }
+        if !relative.lowercased().hasSuffix(".\(requiredExtension.lowercased())") {
+            relative += ".\(requiredExtension.lowercased())"
+        }
+        let url = try resolve(relative)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try data.write(to: url, options: Self.writeOptions)
+        let base = workspace.standardizedFileURL.path
+        let resolvedRelative: String
+        if url.path.hasPrefix(base + "/") {
+            resolvedRelative = String(url.path.dropFirst(base.count + 1))
+        } else {
+            resolvedRelative = url.lastPathComponent
+        }
+        return (
+            summary: "已生成 \(resolvedRelative)（\(data.count) 字节）",
+            relativePath: resolvedRelative
+        )
+    }
+
+    private func createPPTX(_ arguments: [String: Any]) throws -> (summary: String, relativePath: String) {
+        let path = arguments["path"] as? String ?? "presentation.pptx"
+        let title = arguments["title"] as? String
+        let theme = arguments["theme"] as? String ?? "blue"
+        let rawSlides = (arguments["slides"] as? [[String: Any]]) ?? []
+        var slides: [LocalDocumentBuilder.SlideSpec] = rawSlides.map { item in
+            let slideTitle = (item["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let subtitle = (item["subtitle"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let bullets = (item["bullets"] as? [Any])?.map { Self.stringifyCell($0) }.filter { !$0.isEmpty } ?? []
+            let body = (item["body"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let table: [[String]] = ((item["table"] as? [[Any]]) ?? []).map { row in
+                row.map { Self.stringifyCell($0) }
+            }
+            return LocalDocumentBuilder.SlideSpec(
+                title: slideTitle.isEmpty ? (title ?? "幻灯片") : slideTitle,
+                subtitle: subtitle?.isEmpty == true ? nil : subtitle,
+                bullets: bullets,
+                body: body?.isEmpty == true ? nil : body,
+                table: table
+            )
+        }
+        if slides.isEmpty {
+            slides = [LocalDocumentBuilder.SlideSpec(title: title ?? "演示文稿", subtitle: "由 Miao 生成", bullets: [], body: nil, table: [])]
+        }
+        let data = LocalDocumentBuilder.buildPPTX(title: title ?? slides[0].title, theme: theme, slides: slides)
+        return try writeBinary(path, requiredExtension: "pptx", data: data)
+    }
+
+    private func createDOCX(_ arguments: [String: Any]) throws -> (summary: String, relativePath: String) {
+        let path = arguments["path"] as? String ?? "document.docx"
+        let title = (arguments["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        var blocks: [LocalDocumentBuilder.DocBlock] = []
+        if let rawBlocks = arguments["blocks"] as? [[String: Any]], !rawBlocks.isEmpty {
+            for item in rawBlocks {
+                let kind = (item["type"] as? String ?? "paragraph").lowercased()
+                switch kind {
+                case "heading":
+                    let level = max(1, min(3, (item["level"] as? Int) ?? 1))
+                    let text = (item["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !text.isEmpty { blocks.append(.heading(level: level, text: text)) }
+                case "bullets", "list":
+                    let items = (item["items"] as? [Any])?.map { Self.stringifyCell($0) }.filter { !$0.isEmpty } ?? []
+                    if !items.isEmpty { blocks.append(.bullets(items)) }
+                case "quote":
+                    let text = (item["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !text.isEmpty { blocks.append(.quote(text)) }
+                case "table":
+                    let rows: [[String]] = ((item["rows"] as? [[Any]]) ?? []).map { row in
+                        row.map { Self.stringifyCell($0) }
+                    }
+                    if !rows.isEmpty { blocks.append(.table(rows)) }
+                default:
+                    let text = (item["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !text.isEmpty { blocks.append(.paragraph(text)) }
+                }
+            }
+        }
+        if blocks.isEmpty, let content = arguments["content"] as? String, !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            blocks = LocalDocumentBuilder.parseMarkdownBlocks(content)
+        }
+        if blocks.isEmpty {
+            blocks = [.paragraph(title ?? "（空文档）")]
+        }
+        let data = LocalDocumentBuilder.buildDOCX(title: title?.isEmpty == true ? nil : title, blocks: blocks)
+        return try writeBinary(path, requiredExtension: "docx", data: data)
+    }
+
+    private func createXLSX(_ arguments: [String: Any]) throws -> (summary: String, relativePath: String) {
+        let path = arguments["path"] as? String ?? "spreadsheet.xlsx"
+        var sheets: [LocalDocumentBuilder.SheetSpec] = []
+        if let rawSheets = arguments["sheets"] as? [[String: Any]], !rawSheets.isEmpty {
+            for (index, item) in rawSheets.enumerated() {
+                let name = (item["name"] as? String ?? "Sheet\(index + 1)").trimmingCharacters(in: .whitespacesAndNewlines)
+                let rows: [[String]] = ((item["rows"] as? [[Any]]) ?? []).map { row in
+                    row.map { Self.stringifyCell($0) }
+                }
+                sheets.append(LocalDocumentBuilder.SheetSpec(name: name.isEmpty ? "Sheet\(index + 1)" : name, rows: rows))
+            }
+        } else if let rawRows = arguments["rows"] as? [[Any]], !rawRows.isEmpty {
+            let rows = rawRows.map { row in row.map { Self.stringifyCell($0) } }
+            sheets = [LocalDocumentBuilder.SheetSpec(name: "Sheet1", rows: rows)]
+        }
+        if sheets.isEmpty {
+            sheets = [LocalDocumentBuilder.SheetSpec(name: "Sheet1", rows: [["内容"], [""]])]
+        }
+        let data = LocalDocumentBuilder.buildXLSX(sheets: sheets)
+        return try writeBinary(path, requiredExtension: "xlsx", data: data)
+    }
+
+    private func createPDF(_ arguments: [String: Any]) throws -> (summary: String, relativePath: String) {
+        let path = arguments["path"] as? String ?? "document.pdf"
+        let title = (arguments["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let content = arguments["content"] as? String ?? ""
+        let data = LocalDocumentBuilder.buildPDF(title: title?.isEmpty == true ? nil : title, content: content)
+        return try writeBinary(path, requiredExtension: "pdf", data: data)
+    }
+
+    private static func stringifyCell(_ value: Any) -> String {
+        if let s = value as? String { return s }
+        if let n = value as? NSNumber {
+            if CFGetTypeID(n) == CFBooleanGetTypeID() {
+                return n.boolValue ? "TRUE" : "FALSE"
+            }
+            return n.stringValue
+        }
+        return String(describing: value)
+    }
+
     func localDownloadedFile(for relativePath: String) -> RemoteDownloadedFile? {
         guard let url = try? resolve(relativePath) else { return nil }
         var isDir: ObjCBool = false
@@ -1032,13 +1347,15 @@ final class LocalAgent {
             while idx >= 0 {
                 let prev = messages[idx]
                 if prev.role == .user { break }
-                if prev.role == .tool, prev.toolName == "write_file" {
-                    if prev.text.hasPrefix("已写入 "),
-                       let endRange = prev.text.range(of: "（") {
-                        let name = String(prev.text[prev.text.index(prev.text.startIndex, offsetBy: 4)..<endRange.lowerBound])
-                            .trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !name.isEmpty, !legacyPaths.contains(name) {
-                            legacyPaths.insert(name, at: 0)
+                if prev.role == .tool, ["write_file", "create_pptx", "create_docx", "create_xlsx", "create_pdf"].contains(prev.toolName ?? "") {
+                    for prefix in ["已写入 ", "已生成 "] {
+                        if prev.text.hasPrefix(prefix),
+                           let endRange = prev.text.range(of: "（") {
+                            let name = String(prev.text[prev.text.index(prev.text.startIndex, offsetBy: prefix.count)..<endRange.lowerBound])
+                                .trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !name.isEmpty, !legacyPaths.contains(name) {
+                                legacyPaths.insert(name, at: 0)
+                            }
                         }
                     }
                 }
@@ -1066,6 +1383,12 @@ final class LocalAgent {
         case "xml": return "application/xml; charset=utf-8"
         case "yaml", "yml": return "text/yaml; charset=utf-8"
         case "pdf": return "application/pdf"
+        case "pptx": return "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        case "ppt": return "application/vnd.ms-powerpoint"
+        case "docx": return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        case "doc": return "application/msword"
+        case "xlsx": return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        case "xls": return "application/vnd.ms-excel"
         case "png": return "image/png"
         case "jpg", "jpeg": return "image/jpeg"
         case "webp": return "image/webp"
@@ -1077,7 +1400,7 @@ final class LocalAgent {
         case "mp3": return "audio/mpeg"
         case "wav": return "audio/wav"
         case "zip": return "application/zip"
-        default: return "text/plain; charset=utf-8"
+        default: return "application/octet-stream"
         }
     }
 
@@ -1260,6 +1583,903 @@ enum LocalAgentError: Error {
         case .badResponse: return "模型返回了无法解析的内容"
         case .outsideWorkspace: return "路径超出了本机工作区"
         case .provider(let status, let body): return "服务商返回 \(status)：\(body)"
+        }
+    }
+}
+
+/// Zero-dependency native OOXML (`.pptx`, `.docx`, `.xlsx`) and `.pdf` builder for on-device Miao.
+enum LocalDocumentBuilder {
+    struct SlideSpec: Sendable {
+        let title: String
+        let subtitle: String?
+        let bullets: [String]
+        let body: String?
+        let table: [[String]]
+    }
+
+    enum DocBlock: Sendable {
+        case heading(level: Int, text: String)
+        case paragraph(String)
+        case bullets([String])
+        case quote(String)
+        case table([[String]])
+    }
+
+    struct SheetSpec: Sendable {
+        let name: String
+        let rows: [[String]]
+    }
+
+    // MARK: - Minimal PKZIP (STORE + CRC32 + UTF-8 filenames)
+
+    private struct ZipEntry {
+        let path: String
+        let data: Data
+    }
+
+    private static let crc32Table: [UInt32] = (0..<256).map { i in
+        var c = UInt32(i)
+        for _ in 0..<8 {
+            c = (c & 1) != 0 ? (0xEDB88320 ^ (c >> 1)) : (c >> 1)
+        }
+        return c
+    }
+
+    private static func crc32(_ data: Data) -> UInt32 {
+        var crc: UInt32 = 0xFFFFFFFF
+        for byte in data {
+            let idx = Int((crc ^ UInt32(byte)) & 0xFF)
+            crc = crc32Table[idx] ^ (crc >> 8)
+        }
+        return crc ^ 0xFFFFFFFF
+    }
+
+    private static func appendLE16(_ buf: inout Data, _ v: UInt16) {
+        var le = v.littleEndian
+        withUnsafeBytes(of: &le) { buf.append(contentsOf: $0) }
+    }
+
+    private static func appendLE32(_ buf: inout Data, _ v: UInt32) {
+        var le = v.littleEndian
+        withUnsafeBytes(of: &le) { buf.append(contentsOf: $0) }
+    }
+
+    private static func buildZip(_ entries: [ZipEntry]) -> Data {
+        var out = Data()
+        var central = Data()
+        let dosTime: UInt16 = 0x0000
+        let dosDate: UInt16 = 0x5421 // 2022-01-01
+        let utf8Flag: UInt16 = 0x0800
+
+        for entry in entries {
+            let nameData = Data(entry.path.utf8)
+            let checksum = crc32(entry.data)
+            let size = UInt32(entry.data.count)
+            let offset = UInt32(out.count)
+
+            // Local file header
+            appendLE32(&out, 0x04034B50)
+            appendLE16(&out, 20)
+            appendLE16(&out, utf8Flag)
+            appendLE16(&out, 0) // STORE
+            appendLE16(&out, dosTime)
+            appendLE16(&out, dosDate)
+            appendLE32(&out, checksum)
+            appendLE32(&out, size)
+            appendLE32(&out, size)
+            appendLE16(&out, UInt16(nameData.count))
+            appendLE16(&out, 0)
+            out.append(nameData)
+            out.append(entry.data)
+
+            // Central directory header
+            appendLE32(&central, 0x02014B50)
+            appendLE16(&central, 20)
+            appendLE16(&central, 20)
+            appendLE16(&central, utf8Flag)
+            appendLE16(&central, 0)
+            appendLE16(&central, dosTime)
+            appendLE16(&central, dosDate)
+            appendLE32(&central, checksum)
+            appendLE32(&central, size)
+            appendLE32(&central, size)
+            appendLE16(&central, UInt16(nameData.count))
+            appendLE16(&central, 0)
+            appendLE16(&central, 0)
+            appendLE16(&central, 0)
+            appendLE16(&central, 0)
+            appendLE32(&central, 0)
+            appendLE32(&central, offset)
+            central.append(nameData)
+        }
+
+        let cdOffset = UInt32(out.count)
+        let cdSize = UInt32(central.count)
+        out.append(central)
+
+        // End of central directory
+        appendLE32(&out, 0x06054B50)
+        appendLE16(&out, 0)
+        appendLE16(&out, 0)
+        appendLE16(&out, UInt16(entries.count))
+        appendLE16(&out, UInt16(entries.count))
+        appendLE32(&out, cdSize)
+        appendLE32(&out, cdOffset)
+        appendLE16(&out, 0)
+        return out
+    }
+
+    private static func xmlEscape(_ raw: String) -> String {
+        var out = ""
+        out.reserveCapacity(raw.count)
+        for scalar in raw.unicodeScalars {
+            switch scalar.value {
+            case 0x26: out += "&amp;"
+            case 0x3C: out += "&lt;"
+            case 0x3E: out += "&gt;"
+            case 0x22: out += "&quot;"
+            case 0x27: out += "&apos;"
+            case 0x09, 0x0A, 0x0D: out.unicodeScalars.append(scalar)
+            case 0x00...0x1F: continue
+            default: out.unicodeScalars.append(scalar)
+            }
+        }
+        return out
+    }
+
+    // MARK: - PPTX Builder (16:9 PresentationML)
+
+    private struct PPTXThemePalette {
+        let bg: String
+        let accent: String
+        let title: String
+        let body: String
+        let muted: String
+        let tableHeaderBg: String
+        let tableHeaderText: String
+        let tableAltBg: String
+        let border: String
+    }
+
+    private static func palette(for name: String) -> PPTXThemePalette {
+        switch name.lowercased() {
+        case "dark":
+            return PPTXThemePalette(
+                bg: "0F172A", accent: "38BDF8", title: "F8FAFC", body: "E2E8F0", muted: "94A3B8",
+                tableHeaderBg: "1E3A8A", tableHeaderText: "FFFFFF", tableAltBg: "1E293B", border: "334155"
+            )
+        case "green":
+            return PPTXThemePalette(
+                bg: "F8FAFC", accent: "059669", title: "064E3B", body: "1F2937", muted: "64748B",
+                tableHeaderBg: "059669", tableHeaderText: "FFFFFF", tableAltBg: "ECFDF5", border: "CBD5E1"
+            )
+        case "warm":
+            return PPTXThemePalette(
+                bg: "FFFBEB", accent: "D97706", title: "78350F", body: "292524", muted: "78716C",
+                tableHeaderBg: "D97706", tableHeaderText: "FFFFFF", tableAltBg: "FEF3C7", border: "E7E5E4"
+            )
+        default:
+            return PPTXThemePalette(
+                bg: "F8FAFC", accent: "2563EB", title: "0F172A", body: "1E293B", muted: "64748B",
+                tableHeaderBg: "2563EB", tableHeaderText: "FFFFFF", tableAltBg: "EFF6FF", border: "CBD5E1"
+            )
+        }
+    }
+
+    static func buildPPTX(title: String, theme: String, slides: [SlideSpec]) -> Data {
+        let pal = palette(for: theme)
+        var entries: [ZipEntry] = []
+
+        var contentTypes = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+          <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+          <Default Extension="xml" ContentType="application/xml"/>
+          <Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>
+          <Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/>
+          <Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>
+          <Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>
+        """
+        for i in 1...slides.count {
+            contentTypes += "\n  <Override PartName=\"/ppt/slides/slide\(i).xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slide+xml\"/>"
+        }
+        contentTypes += "\n</Types>"
+        entries.append(ZipEntry(path: "[Content_Types].xml", data: Data(contentTypes.utf8)))
+
+        let rootRels = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+          <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>
+        </Relationships>
+        """
+        entries.append(ZipEntry(path: "_rels/.rels", data: Data(rootRels.utf8)))
+
+        var slideIDList = ""
+        var presRels = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+          <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="slideMasters/slideMaster1.xml"/>
+        """
+        for i in 1...slides.count {
+            let rid = "rId\(i + 1)"
+            slideIDList += "    <p:sldId id=\"\(255 + i)\" r:id=\"\(rid)\"/>\n"
+            presRels += "\n  <Relationship Id=\"\(rid)\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide\" Target=\"slides/slide\(i).xml\"/>"
+        }
+        presRels += "\n</Relationships>"
+
+        let presentationXML = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+          <p:sldMasterIdLst>
+            <p:sldMasterId id="2147483648" r:id="rId1"/>
+          </p:sldMasterIdLst>
+          <p:sldIdLst>
+        \(slideIDList)  </p:sldIdLst>
+          <p:sldSz cx="12192000" cy="6858000" type="screen16x9"/>
+          <p:notesSz cx="6858000" cy="9144000"/>
+        </p:presentation>
+        """
+        entries.append(ZipEntry(path: "ppt/presentation.xml", data: Data(presentationXML.utf8)))
+        entries.append(ZipEntry(path: "ppt/_rels/presentation.xml.rels", data: Data(presRels.utf8)))
+
+        let themeXML = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="MiaoTheme">
+          <a:themeElements>
+            <a:clrScheme name="Miao">
+              <a:dk1><a:srgbClr val="0F172A"/></a:dk1>
+              <a:lt1><a:srgbClr val="FFFFFF"/></a:lt1>
+              <a:dk2><a:srgbClr val="1E293B"/></a:dk2>
+              <a:lt2><a:srgbClr val="F8FAFC"/></a:lt2>
+              <a:accent1><a:srgbClr val="\(pal.accent)"/></a:accent1>
+              <a:accent2><a:srgbClr val="0EA5E9"/></a:accent2>
+              <a:accent3><a:srgbClr val="10B981"/></a:accent3>
+              <a:accent4><a:srgbClr val="F59E0B"/></a:accent4>
+              <a:accent5><a:srgbClr val="8B5CF6"/></a:accent5>
+              <a:accent6><a:srgbClr val="EC4899"/></a:accent6>
+              <a:hlink><a:srgbClr val="2563EB"/></a:hlink>
+              <a:folHlink><a:srgbClr val="7C3AED"/></a:folHlink>
+            </a:clrScheme>
+            <a:fontScheme name="Miao">
+              <a:majorFont><a:latin typeface="Helvetica Neue"/><a:ea typeface="PingFang SC"/><a:cs typeface="Helvetica Neue"/></a:majorFont>
+              <a:minorFont><a:latin typeface="Helvetica Neue"/><a:ea typeface="PingFang SC"/><a:cs typeface="Helvetica Neue"/></a:minorFont>
+            </a:fontScheme>
+            <a:fmtScheme name="Miao">
+              <a:fillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:fillStyleLst>
+              <a:lnStyleLst><a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln><a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln><a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln></a:lnStyleLst>
+              <a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst>
+              <a:bgFillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:bgFillStyleLst>
+            </a:fmtScheme>
+          </a:themeElements>
+        </a:theme>
+        """
+        entries.append(ZipEntry(path: "ppt/theme/theme1.xml", data: Data(themeXML.utf8)))
+
+        let slideMasterXML = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+          <p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld>
+          <p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>
+          <p:sldLayoutIdLst><p:sldLayoutId id="2147483649" r:id="rId1"/></p:sldLayoutIdLst>
+        </p:sldMaster>
+        """
+        let slideMasterRels = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+          <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+          <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/>
+        </Relationships>
+        """
+        entries.append(ZipEntry(path: "ppt/slideMasters/slideMaster1.xml", data: Data(slideMasterXML.utf8)))
+        entries.append(ZipEntry(path: "ppt/slideMasters/_rels/slideMaster1.xml.rels", data: Data(slideMasterRels.utf8)))
+
+        let slideLayoutXML = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" type="blank">
+          <p:cSld name="Blank"><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld>
+        </p:sldLayout>
+        """
+        let slideLayoutRels = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+          <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/>
+        </Relationships>
+        """
+        entries.append(ZipEntry(path: "ppt/slideLayouts/slideLayout1.xml", data: Data(slideLayoutXML.utf8)))
+        entries.append(ZipEntry(path: "ppt/slideLayouts/_rels/slideLayout1.xml.rels", data: Data(slideLayoutRels.utf8)))
+
+        let slideRels = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+          <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+        </Relationships>
+        """
+
+        for (idx, slide) in slides.enumerated() {
+            let xml = renderSlideXML(slide: slide, index: idx, total: slides.count, deckTitle: title, palette: pal)
+            entries.append(ZipEntry(path: "ppt/slides/slide\(idx + 1).xml", data: Data(xml.utf8)))
+            entries.append(ZipEntry(path: "ppt/slides/_rels/slide\(idx + 1).xml.rels", data: Data(slideRels.utf8)))
+        }
+
+        return buildZip(entries)
+    }
+
+    private static func pptxTextBox(
+        id: Int, name: String, x: Int, y: Int, cx: Int, cy: Int, paragraphsXML: String
+    ) -> String {
+        """
+        <p:sp>
+          <p:nvSpPr><p:cNvPr id="\(id)" name="\(xmlEscape(name))"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>
+          <p:spPr>
+            <a:xfrm><a:off x="\(x)" y="\(y)"/><a:ext cx="\(cx)" cy="\(cy)"/></a:xfrm>
+            <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+            <a:noFill/>
+          </p:spPr>
+          <p:txBody>
+            <a:bodyPr wrap="square" lIns="91440" tIns="45720" rIns="91440" bIns="45720"/>
+            <a:lstStyle/>
+            \(paragraphsXML)
+          </p:txBody>
+        </p:sp>
+        """
+    }
+
+    private static func pptxRect(id: Int, name: String, x: Int, y: Int, cx: Int, cy: Int, fillHex: String) -> String {
+        """
+        <p:sp>
+          <p:nvSpPr><p:cNvPr id="\(id)" name="\(xmlEscape(name))"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+          <p:spPr>
+            <a:xfrm><a:off x="\(x)" y="\(y)"/><a:ext cx="\(cx)" cy="\(cy)"/></a:xfrm>
+            <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+            <a:solidFill><a:srgbClr val="\(fillHex)"/></a:solidFill>
+            <a:ln><a:noFill/></a:ln>
+          </p:spPr>
+        </p:sp>
+        """
+    }
+
+    private static func renderSlideXML(
+        slide: SlideSpec, index: Int, total: Int, deckTitle: String, palette pal: PPTXThemePalette
+    ) -> String {
+        let isCover = (index == 0 && slide.bullets.isEmpty && slide.table.isEmpty && slide.body == nil)
+        var shapes = ""
+        var nextID = 2
+
+        if isCover {
+            // Left vertical accent stripe
+            shapes += pptxRect(id: nextID, name: "AccentBar", x: 0, y: 0, cx: 280000, cy: 6858000, fillHex: pal.accent)
+            nextID += 1
+            let titlePara = """
+            <a:p><a:pPr algn="l"/><a:r><a:rPr lang="zh-CN" sz="4400" b="1"><a:solidFill><a:srgbClr val="\(pal.title)"/></a:solidFill><a:latin typeface="Helvetica Neue"/><a:ea typeface="PingFang SC"/></a:rPr><a:t>\(xmlEscape(slide.title))</a:t></a:r></a:p>
+            """
+            shapes += pptxTextBox(id: nextID, name: "Title", x: 960000, y: 2100000, cx: 10200000, cy: 1600000, paragraphsXML: titlePara)
+            nextID += 1
+            if let subtitle = slide.subtitle, !subtitle.isEmpty {
+                let subPara = """
+                <a:p><a:pPr algn="l"/><a:r><a:rPr lang="zh-CN" sz="2200"><a:solidFill><a:srgbClr val="\(pal.muted)"/></a:solidFill><a:latin typeface="Helvetica Neue"/><a:ea typeface="PingFang SC"/></a:rPr><a:t>\(xmlEscape(subtitle))</a:t></a:r></a:p>
+                """
+                shapes += pptxTextBox(id: nextID, name: "Subtitle", x: 960000, y: 3800000, cx: 10200000, cy: 1100000, paragraphsXML: subPara)
+                nextID += 1
+            }
+        } else {
+            // Top accent bar
+            shapes += pptxRect(id: nextID, name: "TopBar", x: 0, y: 0, cx: 12192000, cy: 110000, fillHex: pal.accent)
+            nextID += 1
+            // Slide title
+            let titlePara = """
+            <a:p><a:pPr algn="l"/><a:r><a:rPr lang="zh-CN" sz="3000" b="1"><a:solidFill><a:srgbClr val="\(pal.title)"/></a:solidFill><a:latin typeface="Helvetica Neue"/><a:ea typeface="PingFang SC"/></a:rPr><a:t>\(xmlEscape(slide.title))</a:t></a:r></a:p>
+            """
+            shapes += pptxTextBox(id: nextID, name: "Title", x: 720000, y: 380000, cx: 10750000, cy: 860000, paragraphsXML: titlePara)
+            nextID += 1
+
+            var contentY = 1380000
+            if let subtitle = slide.subtitle, !subtitle.isEmpty {
+                let subPara = """
+                <a:p><a:pPr algn="l"/><a:r><a:rPr lang="zh-CN" sz="1800"><a:solidFill><a:srgbClr val="\(pal.muted)"/></a:solidFill><a:latin typeface="Helvetica Neue"/><a:ea typeface="PingFang SC"/></a:rPr><a:t>\(xmlEscape(subtitle))</a:t></a:r></a:p>
+                """
+                shapes += pptxTextBox(id: nextID, name: "Subtitle", x: 720000, y: contentY, cx: 10750000, cy: 520000, paragraphsXML: subPara)
+                nextID += 1
+                contentY += 560000
+            }
+
+            let hasTable = !slide.table.isEmpty
+            let textHeight = hasTable ? 1900000 : (6200000 - contentY)
+            var bodyParas = ""
+            if let body = slide.body, !body.isEmpty {
+                for line in body.components(separatedBy: .newlines) where !line.trimmingCharacters(in: .whitespaces).isEmpty {
+                    bodyParas += """
+                    <a:p><a:pPr algn="l"><a:spcAft><a:spcPts val="1000"/></a:spcAft></a:pPr><a:r><a:rPr lang="zh-CN" sz="1900"><a:solidFill><a:srgbClr val="\(pal.body)"/></a:solidFill><a:latin typeface="Helvetica Neue"/><a:ea typeface="PingFang SC"/></a:rPr><a:t>\(xmlEscape(line))</a:t></a:r></a:p>
+                    """
+                }
+            }
+            for bullet in slide.bullets {
+                bodyParas += """
+                <a:p><a:pPr marL="342900" indent="-228600"><a:spcAft><a:spcPts val="1200"/></a:spcAft><a:buClr><a:srgbClr val="\(pal.accent)"/></a:buClr><a:buChar char="•"/></a:pPr><a:r><a:rPr lang="zh-CN" sz="2000"><a:solidFill><a:srgbClr val="\(pal.body)"/></a:solidFill><a:latin typeface="Helvetica Neue"/><a:ea typeface="PingFang SC"/></a:rPr><a:t>\(xmlEscape(bullet))</a:t></a:r></a:p>
+                """
+            }
+            if !bodyParas.isEmpty {
+                shapes += pptxTextBox(id: nextID, name: "Body", x: 720000, y: contentY, cx: 10750000, cy: max(900000, textHeight), paragraphsXML: bodyParas)
+                nextID += 1
+                contentY += hasTable ? 1950000 : textHeight
+            }
+
+            if hasTable {
+                let colCount = max(1, slide.table.map(\.count).max() ?? 1)
+                let tableW = 10750000
+                let colW = tableW / colCount
+                let rowH = min(560000, max(360000, (6150000 - contentY) / max(1, slide.table.count)))
+                let tableH = rowH * slide.table.count
+                var gridCols = ""
+                for _ in 0..<colCount { gridCols += "<a:gridCol w=\"\(colW)\"/>" }
+                var rowsXML = ""
+                for (rIdx, row) in slide.table.enumerated() {
+                    let isHeader = rIdx == 0
+                    let fill = isHeader ? pal.tableHeaderBg : (rIdx % 2 == 1 ? pal.bg : pal.tableAltBg)
+                    let txtColor = isHeader ? pal.tableHeaderText : pal.body
+                    var cellsXML = ""
+                    for cIdx in 0..<colCount {
+                        let cellVal = cIdx < row.count ? row[cIdx] : ""
+                        cellsXML += """
+                        <a:tc><a:txBody><a:bodyPr/><a:lstStyle/><a:p><a:pPr algn="l"/><a:r><a:rPr lang="zh-CN" sz="1500"\(isHeader ? " b=\"1\"" : "")><a:solidFill><a:srgbClr val="\(txtColor)"/></a:solidFill><a:latin typeface="Helvetica Neue"/><a:ea typeface="PingFang SC"/></a:rPr><a:t>\(xmlEscape(cellVal))</a:t></a:r></a:p></a:txBody><a:tcPr marL="91440" marR="91440" marT="45720" marB="45720"><a:lnL w="6350"><a:solidFill><a:srgbClr val="\(pal.border)"/></a:solidFill></a:lnL><a:lnR w="6350"><a:solidFill><a:srgbClr val="\(pal.border)"/></a:solidFill></a:lnR><a:lnT w="6350"><a:solidFill><a:srgbClr val="\(pal.border)"/></a:solidFill></a:lnT><a:lnB w="6350"><a:solidFill><a:srgbClr val="\(pal.border)"/></a:solidFill></a:lnB><a:solidFill><a:srgbClr val="\(fill)"/></a:solidFill></a:tcPr></a:tc>
+                        """
+                    }
+                    rowsXML += "<a:tr h=\"\(rowH)\">\(cellsXML)</a:tr>"
+                }
+                shapes += """
+                <p:graphicFrame>
+                  <p:nvGraphicFramePr><p:cNvPr id="\(nextID)" name="Table"/><p:cNvGraphicFramePr><a:graphicFrameLocks noGrp="1"/></p:cNvGraphicFramePr><p:nvPr/></p:nvGraphicFramePr>
+                  <p:xfrm><a:off x="720000" y="\(contentY)"/><a:ext cx="\(tableW)" cy="\(tableH)"/></p:xfrm>
+                  <a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblPr firstRow="1" bandRow="1"/><a:tblGrid>\(gridCols)</a:tblGrid>\(rowsXML)</a:tbl></a:graphicData></a:graphic>
+                </p:graphicFrame>
+                """
+                nextID += 1
+            }
+
+            // Footer
+            let footerText = "\(deckTitle)   ·   \(index + 1) / \(total)"
+            let footerPara = """
+            <a:p><a:pPr algn="r"/><a:r><a:rPr lang="zh-CN" sz="1100"><a:solidFill><a:srgbClr val="\(pal.muted)"/></a:solidFill><a:latin typeface="Helvetica Neue"/><a:ea typeface="PingFang SC"/></a:rPr><a:t>\(xmlEscape(footerText))</a:t></a:r></a:p>
+            """
+            shapes += pptxTextBox(id: nextID, name: "Footer", x: 720000, y: 6340000, cx: 10750000, cy: 360000, paragraphsXML: footerPara)
+        }
+
+        return """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+          <p:cSld>
+            <p:bg><p:bgPr><a:solidFill><a:srgbClr val="\(pal.bg)"/></a:solidFill><a:effectLst/></p:bgPr></p:bg>
+            <p:spTree>
+              <p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+              <p:grpSpPr/>
+              \(shapes)
+            </p:spTree>
+          </p:cSld>
+        </p:sld>
+        """
+    }
+
+    // MARK: - DOCX Builder (WordprocessingML)
+
+    static func parseMarkdownBlocks(_ markdown: String) -> [DocBlock] {
+        var blocks: [DocBlock] = []
+        let lines = markdown.components(separatedBy: .newlines)
+        var i = 0
+        while i < lines.count {
+            let trimmed = lines[i].trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty { i += 1; continue }
+            if trimmed.hasPrefix("### ") {
+                blocks.append(.heading(level: 3, text: String(trimmed.dropFirst(4))))
+                i += 1
+            } else if trimmed.hasPrefix("## ") {
+                blocks.append(.heading(level: 2, text: String(trimmed.dropFirst(3))))
+                i += 1
+            } else if trimmed.hasPrefix("# ") {
+                blocks.append(.heading(level: 1, text: String(trimmed.dropFirst(2))))
+                i += 1
+            } else if trimmed.hasPrefix("> ") {
+                blocks.append(.quote(String(trimmed.dropFirst(2))))
+                i += 1
+            } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("• ") {
+                var items: [String] = []
+                while i < lines.count {
+                    let cur = lines[i].trimmingCharacters(in: .whitespaces)
+                    if cur.hasPrefix("- ") || cur.hasPrefix("* ") || cur.hasPrefix("• ") {
+                        items.append(String(cur.dropFirst(2)).trimmingCharacters(in: .whitespaces))
+                        i += 1
+                    } else { break }
+                }
+                blocks.append(.bullets(items))
+            } else if trimmed.hasPrefix("|") && trimmed.hasSuffix("|") {
+                var rows: [[String]] = []
+                while i < lines.count {
+                    let cur = lines[i].trimmingCharacters(in: .whitespaces)
+                    guard cur.hasPrefix("|") else { break }
+                    let cols = cur.split(separator: "|", omittingEmptySubsequences: false)
+                        .map { $0.trimmingCharacters(in: .whitespaces) }
+                        .filter { !$0.isEmpty }
+                    let isSeparator = !cols.isEmpty && cols.allSatisfy { col in
+                        col.allSatisfy { $0 == "-" || $0 == ":" || $0 == " " }
+                    }
+                    if !isSeparator && !cols.isEmpty { rows.append(cols) }
+                    i += 1
+                }
+                if !rows.isEmpty { blocks.append(.table(rows)) }
+            } else {
+                var paraLines: [String] = []
+                while i < lines.count {
+                    let cur = lines[i].trimmingCharacters(in: .whitespaces)
+                    if cur.isEmpty || cur.hasPrefix("#") || cur.hasPrefix("- ") || cur.hasPrefix("* ") || cur.hasPrefix("> ") || cur.hasPrefix("|") {
+                        break
+                    }
+                    paraLines.append(cur)
+                    i += 1
+                }
+                blocks.append(.paragraph(paraLines.joined(separator: " ")))
+            }
+        }
+        return blocks
+    }
+
+    static func buildDOCX(title: String?, blocks: [DocBlock]) -> Data {
+        let contentTypes = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+          <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+          <Default Extension="xml" ContentType="application/xml"/>
+          <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+          <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+        </Types>
+        """
+        let rootRels = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+          <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+        </Relationships>
+        """
+        let docRels = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+          <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+        </Relationships>
+        """
+        let stylesXML = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+          <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+            <w:name w:val="Normal"/>
+            <w:pPr><w:spacing w:after="140" w:line="320" w:lineRule="auto"/></w:pPr>
+            <w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="PingFang SC"/><w:color w:val="1E293B"/><w:sz w:val="22"/></w:rPr>
+          </w:style>
+          <w:style w:type="paragraph" w:styleId="Title">
+            <w:name w:val="Title"/>
+            <w:pPr><w:spacing w:before="80" w:after="240"/></w:pPr>
+            <w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="PingFang SC"/><w:b/><w:color w:val="0F172A"/><w:sz w:val="44"/></w:rPr>
+          </w:style>
+          <w:style w:type="paragraph" w:styleId="Heading1">
+            <w:name w:val="heading 1"/>
+            <w:pPr><w:spacing w:before="280" w:after="120"/></w:pPr>
+            <w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="PingFang SC"/><w:b/><w:color w:val="1D4ED8"/><w:sz w:val="32"/></w:rPr>
+          </w:style>
+          <w:style w:type="paragraph" w:styleId="Heading2">
+            <w:name w:val="heading 2"/>
+            <w:pPr><w:spacing w:before="220" w:after="100"/></w:pPr>
+            <w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="PingFang SC"/><w:b/><w:color w:val="0F172A"/><w:sz w:val="26"/></w:rPr>
+          </w:style>
+          <w:style w:type="paragraph" w:styleId="Heading3">
+            <w:name w:val="heading 3"/>
+            <w:pPr><w:spacing w:before="180" w:after="80"/></w:pPr>
+            <w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="PingFang SC"/><w:b/><w:color w:val="334155"/><w:sz w:val="24"/></w:rPr>
+          </w:style>
+        </w:styles>
+        """
+
+        var bodyXML = ""
+        if let title, !title.isEmpty {
+            bodyXML += "<w:p><w:pPr><w:pStyle w:val=\"Title\"/></w:pPr><w:r><w:t>\(xmlEscape(title))</w:t></w:r></w:p>\n"
+        }
+        for block in blocks {
+            switch block {
+            case .heading(let level, let text):
+                let style = "Heading\(max(1, min(3, level)))"
+                bodyXML += "<w:p><w:pPr><w:pStyle w:val=\"\(style)\"/></w:pPr><w:r><w:t>\(xmlEscape(text))</w:t></w:r></w:p>\n"
+            case .paragraph(let text):
+                bodyXML += "<w:p><w:r><w:t xml:space=\"preserve\">\(xmlEscape(text))</w:t></w:r></w:p>\n"
+            case .bullets(let items):
+                for item in items {
+                    bodyXML += "<w:p><w:pPr><w:ind w:left=\"420\" w:hanging=\"220\"/><w:spacing w:after=\"100\"/></w:pPr><w:r><w:rPr><w:b/><w:color w:val=\"2563EB\"/></w:rPr><w:t xml:space=\"preserve\">• </w:t></w:r><w:r><w:t xml:space=\"preserve\">\(xmlEscape(item))</w:t></w:r></w:p>\n"
+                }
+            case .quote(let text):
+                bodyXML += "<w:p><w:pPr><w:pBdr><w:left w:val=\"single\" w:sz=\"18\" w:space=\"10\" w:color=\"2563EB\"/></w:pBdr><w:shd w:val=\"clear\" w:fill=\"F1F5F9\"/><w:ind w:left=\"300\"/><w:spacing w:before=\"120\" w:after=\"160\"/></w:pPr><w:r><w:rPr><w:i/><w:color w:val=\"475569\"/></w:rPr><w:t xml:space=\"preserve\">\(xmlEscape(text))</w:t></w:r></w:p>\n"
+            case .table(let rows):
+                let colCount = max(1, rows.map(\.count).max() ?? 1)
+                let colWidth = 9026 / colCount
+                var rowsXML = ""
+                for (rIdx, row) in rows.enumerated() {
+                    let isHeader = rIdx == 0
+                    var cellsXML = ""
+                    for cIdx in 0..<colCount {
+                        let cell = cIdx < row.count ? row[cIdx] : ""
+                        let shd = isHeader ? "<w:shd w:val=\"clear\" w:fill=\"DBEAFE\"/>" : (rIdx % 2 == 0 ? "<w:shd w:val=\"clear\" w:fill=\"F8FAFC\"/>" : "")
+                        let rPr = isHeader ? "<w:rPr><w:b/><w:color w:val=\"1E3A8A\"/></w:rPr>" : ""
+                        cellsXML += "<w:tc><w:tcPr><w:tcW w:w=\"\(colWidth)\" w:type=\"dxa\"/>\(shd)</w:tcPr><w:p><w:pPr><w:spacing w:before=\"60\" w:after=\"60\"/></w:pPr><w:r>\(rPr)<w:t xml:space=\"preserve\">\(xmlEscape(cell))</w:t></w:r></w:p></w:tc>"
+                    }
+                    rowsXML += "<w:tr>\(cellsXML)</w:tr>"
+                }
+                bodyXML += """
+                <w:tbl>
+                  <w:tblPr>
+                    <w:tblW w:w="9026" w:type="dxa"/>
+                    <w:tblBorders>
+                      <w:top w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>
+                      <w:left w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>
+                      <w:bottom w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>
+                      <w:right w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>
+                      <w:insideH w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>
+                      <w:insideV w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>
+                    </w:tblBorders>
+                    <w:tblCellMar><w:top w:w="80" w:type="dxa"/><w:left w:w="120" w:type="dxa"/><w:bottom w:w="80" w:type="dxa"/><w:right w:w="120" w:type="dxa"/></w:tblCellMar>
+                  </w:tblPr>
+                  \(rowsXML)
+                </w:tbl>
+                <w:p/>
+                """
+            }
+        }
+
+        let documentXML = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+          <w:body>
+            \(bodyXML)
+            <w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>
+          </w:body>
+        </w:document>
+        """
+
+        return buildZip([
+            ZipEntry(path: "[Content_Types].xml", data: Data(contentTypes.utf8)),
+            ZipEntry(path: "_rels/.rels", data: Data(rootRels.utf8)),
+            ZipEntry(path: "word/_rels/document.xml.rels", data: Data(docRels.utf8)),
+            ZipEntry(path: "word/styles.xml", data: Data(stylesXML.utf8)),
+            ZipEntry(path: "word/document.xml", data: Data(documentXML.utf8)),
+        ])
+    }
+
+    // MARK: - XLSX Builder (SpreadsheetML)
+
+    private static func excelColumnName(_ zeroBased: Int) -> String {
+        var n = zeroBased + 1
+        var chars: [Character] = []
+        while n > 0 {
+            let rem = (n - 1) % 26
+            chars.append(Character(UnicodeScalar(65 + rem)!))
+            n = (n - 1) / 26
+        }
+        return String(chars.reversed())
+    }
+
+    private static func sanitizeSheetName(_ raw: String, fallback: String) -> String {
+        let forbidden = CharacterSet(charactersIn: "\\/?*[]:")
+        let cleaned = raw.components(separatedBy: forbidden).joined().trimmingCharacters(in: .whitespacesAndNewlines)
+        let limited = String(cleaned.prefix(31))
+        return limited.isEmpty ? fallback : limited
+    }
+
+    static func buildXLSX(sheets: [SheetSpec]) -> Data {
+        var entries: [ZipEntry] = []
+
+        var contentTypes = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+          <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+          <Default Extension="xml" ContentType="application/xml"/>
+          <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+          <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+        """
+        for i in 1...sheets.count {
+            contentTypes += "\n  <Override PartName=\"/xl/worksheets/sheet\(i).xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"
+        }
+        contentTypes += "\n</Types>"
+        entries.append(ZipEntry(path: "[Content_Types].xml", data: Data(contentTypes.utf8)))
+
+        let rootRels = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+          <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+        </Relationships>
+        """
+        entries.append(ZipEntry(path: "_rels/.rels", data: Data(rootRels.utf8)))
+
+        var sheetsTag = ""
+        var wbRels = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+          <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+        """
+        var usedNames = Set<String>()
+        for (idx, sheet) in sheets.enumerated() {
+            var name = sanitizeSheetName(sheet.name, fallback: "Sheet\(idx + 1)")
+            if !usedNames.insert(name.lowercased()).inserted {
+                name = sanitizeSheetName("\(name.prefix(27))_\(idx + 1)", fallback: "Sheet\(idx + 1)")
+            }
+            let rid = "rId\(idx + 2)"
+            sheetsTag += "    <sheet name=\"\(xmlEscape(name))\" sheetId=\"\(idx + 1)\" r:id=\"\(rid)\"/>\n"
+            wbRels += "\n  <Relationship Id=\"\(rid)\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet\(idx + 1).xml\"/>"
+        }
+        wbRels += "\n</Relationships>"
+
+        let workbookXML = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+          <sheets>
+        \(sheetsTag)  </sheets>
+        </workbook>
+        """
+        entries.append(ZipEntry(path: "xl/workbook.xml", data: Data(workbookXML.utf8)))
+        entries.append(ZipEntry(path: "xl/_rels/workbook.xml.rels", data: Data(wbRels.utf8)))
+
+        let stylesXML = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <fonts count="2">
+            <font><sz val="11"/><color rgb="FF1E293B"/><name val="PingFang SC"/></font>
+            <font><b/><sz val="11"/><color rgb="FF1E3A8A"/><name val="PingFang SC"/></font>
+          </fonts>
+          <fills count="3">
+            <fill><patternFill patternType="none"/></fill>
+            <fill><patternFill patternType="gray125"/></fill>
+            <fill><patternFill patternType="solid"><fgColor rgb="FFDBEAFE"/><bgColor indexed="64"/></patternFill></fill>
+          </fills>
+          <borders count="2">
+            <border><left/><right/><top/><bottom/><diagonal/></border>
+            <border>
+              <left style="thin"><color rgb="FFCBD5E1"/></left>
+              <right style="thin"><color rgb="FFCBD5E1"/></right>
+              <top style="thin"><color rgb="FFCBD5E1"/></top>
+              <bottom style="thin"><color rgb="FFCBD5E1"/></bottom>
+              <diagonal/>
+            </border>
+          </borders>
+          <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+          <cellXfs count="3">
+            <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
+            <xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1"/>
+            <xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1"/>
+          </cellXfs>
+        </styleSheet>
+        """
+        entries.append(ZipEntry(path: "xl/styles.xml", data: Data(stylesXML.utf8)))
+
+        for (idx, sheet) in sheets.enumerated() {
+            let maxCols = sheet.rows.map(\.count).max() ?? 0
+            var colWidths = Array(repeating: 10.0, count: maxCols)
+            for row in sheet.rows {
+                for (cIdx, val) in row.enumerated() {
+                    let displayWidth = val.unicodeScalars.reduce(0.0) { $0 + ($1.value > 0x7F ? 2.0 : 1.1) }
+                    colWidths[cIdx] = max(colWidths[cIdx], min(42.0, displayWidth + 4.0))
+                }
+            }
+            var colsXML = ""
+            if maxCols > 0 {
+                colsXML = "<cols>"
+                for (cIdx, width) in colWidths.enumerated() {
+                    colsXML += "<col min=\"\(cIdx + 1)\" max=\"\(cIdx + 1)\" width=\"\(String(format: "%.1f", width))\" customWidth=\"1\"/>"
+                }
+                colsXML += "</cols>"
+            }
+
+            var rowsXML = ""
+            for (rIdx, row) in sheet.rows.enumerated() {
+                let rowNum = rIdx + 1
+                let styleID = rIdx == 0 ? 1 : 2
+                var cellsXML = ""
+                for (cIdx, rawVal) in row.enumerated() {
+                    let ref = "\(excelColumnName(cIdx))\(rowNum)"
+                    let trimmed = rawVal.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if trimmed.hasPrefix("=") && trimmed.count > 1 {
+                        let formula = String(trimmed.dropFirst())
+                        cellsXML += "<c r=\"\(ref)\" s=\"\(styleID)\"><f>\(xmlEscape(formula))</f></c>"
+                    } else if rIdx > 0, let num = Double(trimmed), num.isFinite, !trimmed.isEmpty,
+                              !(trimmed.hasPrefix("0") && trimmed.count > 1 && !trimmed.hasPrefix("0.")) {
+                        cellsXML += "<c r=\"\(ref)\" s=\"\(styleID)\"><v>\(trimmed)</v></c>"
+                    } else {
+                        cellsXML += "<c r=\"\(ref)\" s=\"\(styleID)\" t=\"inlineStr\"><is><t>\(xmlEscape(rawVal))</t></is></c>"
+                    }
+                }
+                rowsXML += "<row r=\"\(rowNum)\">\(cellsXML)</row>\n"
+            }
+
+            let sheetXML = """
+            <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+            <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+              \(colsXML)
+              <sheetData>
+                \(rowsXML)
+              </sheetData>
+            </worksheet>
+            """
+            entries.append(ZipEntry(path: "xl/worksheets/sheet\(idx + 1).xml", data: Data(sheetXML.utf8)))
+        }
+
+        return buildZip(entries)
+    }
+
+    // MARK: - Native Paginated A4 PDF Builder
+
+    @MainActor
+    static func buildPDF(title: String?, content: String) -> Data {
+        let pageRect = CGRect(x: 0, y: 0, width: 595, height: 842) // A4
+        let margin: CGFloat = 52
+        let contentWidth = pageRect.width - margin * 2
+        let footerY = pageRect.height - 34
+        let maxBodyY = pageRect.height - 62
+
+        let renderer = UIGraphicsPDFRenderer(bounds: pageRect)
+        return renderer.pdfData { ctx in
+            var pageNum = 0
+            var cursorY: CGFloat = margin
+
+            func startPage() {
+                ctx.beginPage()
+                pageNum += 1
+                cursorY = margin
+                let footerAttr: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.systemFont(ofSize: 9.5),
+                    .foregroundColor: UIColor.secondaryLabel,
+                ]
+                let label = "第 \(pageNum) 页" as NSString
+                let size = label.size(withAttributes: footerAttr)
+                label.draw(at: CGPoint(x: (pageRect.width - size.width) / 2, y: footerY), withAttributes: footerAttr)
+            }
+
+            func drawText(_ text: String, font: UIFont, color: UIColor, indent: CGFloat = 0, spacingAfter: CGFloat = 8) {
+                let paragraph = NSMutableParagraphStyle()
+                paragraph.lineSpacing = 4
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: font,
+                    .foregroundColor: color,
+                    .paragraphStyle: paragraph,
+                ]
+                let ns = text as NSString
+                let width = max(80, contentWidth - indent)
+                let rect = ns.boundingRect(
+                    with: CGSize(width: width, height: .greatestFiniteMagnitude),
+                    options: [.usesLineFragmentOrigin, .usesFontLeading],
+                    attributes: attrs,
+                    context: nil
+                )
+                let height = ceil(rect.height)
+                if cursorY + height > maxBodyY && cursorY > margin + 20 {
+                    startPage()
+                }
+                ns.draw(in: CGRect(x: margin + indent, y: cursorY, width: width, height: height + 4), withAttributes: attrs)
+                cursorY += height + spacingAfter
+            }
+
+            startPage()
+            if let title, !title.isEmpty {
+                drawText(title, font: .boldSystemFont(ofSize: 22), color: .label, spacingAfter: 16)
+            }
+            for rawLine in content.components(separatedBy: .newlines) {
+                let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+                if trimmed.isEmpty {
+                    cursorY += 6
+                    continue
+                }
+                if trimmed.hasPrefix("### ") {
+                    drawText(String(trimmed.dropFirst(4)), font: .boldSystemFont(ofSize: 13.5), color: .label, spacingAfter: 6)
+                } else if trimmed.hasPrefix("## ") {
+                    cursorY += 4
+                    drawText(String(trimmed.dropFirst(3)), font: .boldSystemFont(ofSize: 15.5), color: .label, spacingAfter: 8)
+                } else if trimmed.hasPrefix("# ") {
+                    cursorY += 6
+                    drawText(String(trimmed.dropFirst(2)), font: .boldSystemFont(ofSize: 18), color: .systemBlue, spacingAfter: 10)
+                } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("• ") {
+                    drawText("•  " + String(trimmed.dropFirst(2)), font: .systemFont(ofSize: 11.5), color: .label, indent: 12, spacingAfter: 5)
+                } else {
+                    drawText(trimmed, font: .systemFont(ofSize: 11.5), color: .label, spacingAfter: 8)
+                }
+            }
         }
     }
 }
