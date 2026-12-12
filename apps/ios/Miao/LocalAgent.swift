@@ -22,6 +22,38 @@ struct LocalMessage: Codable, Sendable, Equatable, Identifiable {
     var toolName: String?
     /// Base64 JPEG, downscaled before it is stored, for multimodal turns.
     var images: [String] = []
+    /// Workspace-relative paths written during this turn (shown as ChatGPT-style preview/download cards).
+    var files: [String] = []
+
+    init(
+        id: UUID = UUID(),
+        role: Role,
+        text: String,
+        toolName: String? = nil,
+        images: [String] = [],
+        files: [String] = []
+    ) {
+        self.id = id
+        self.role = role
+        self.text = text
+        self.toolName = toolName
+        self.images = images
+        self.files = files
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, role, text, toolName, images, files
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        role = try container.decode(Role.self, forKey: .role)
+        text = try container.decode(String.self, forKey: .text)
+        toolName = try container.decodeIfPresent(String.self, forKey: .toolName)
+        images = try container.decodeIfPresent([String].self, forKey: .images) ?? []
+        files = try container.decodeIfPresent([String].self, forKey: .files) ?? []
+    }
 }
 
 struct LocalSessionGroup: Codable, Sendable, Equatable, Identifiable {
@@ -548,6 +580,7 @@ final class LocalAgent {
     private func run() async {
         beginBackgroundRun()
         defer { endBackgroundRun() }
+        var turnWrittenFiles: [String] = []
         // The loop is bounded so a model that keeps asking for tools cannot spin forever.
         for _ in 0..<12 {
             if Task.isCancelled { return }
@@ -556,11 +589,19 @@ final class LocalAgent {
                 if !reply.tools.isEmpty {
                     for call in reply.tools {
                         if Task.isCancelled { return }
-                        try await perform(call)
+                        if let written = try await perform(call), !turnWrittenFiles.contains(written) {
+                            turnWrittenFiles.append(written)
+                        }
                     }
                 } else {
                     // Streaming already grew the bubble; only a quiet reply needs one.
-                    if !reply.streamed { messages.append(LocalMessage(role: .assistant, text: reply.text)) }
+                    if reply.streamed {
+                        if !turnWrittenFiles.isEmpty, let lastIndex = messages.indices.last, messages[lastIndex].role == .assistant {
+                            messages[lastIndex].files = turnWrittenFiles
+                        }
+                    } else {
+                        messages.append(LocalMessage(role: .assistant, text: reply.text, files: turnWrittenFiles))
+                    }
                     persist()
                     return
                 }
@@ -569,7 +610,7 @@ final class LocalAgent {
                 return
             }
         }
-        messages.append(LocalMessage(role: .assistant, text: "（工具调用次数达到上限，先停在这里）"))
+        messages.append(LocalMessage(role: .assistant, text: "（工具调用次数达到上限，先停在这里）", files: turnWrittenFiles))
         persist()
     }
 
@@ -692,8 +733,10 @@ final class LocalAgent {
             You can search the internet with web_search for news and real-time information, fetch a \
             specific webpage with fetch_url, read, list and write files in your workspace, and call \
             ask_question when you want the user to pick among options or clarify requirements via an \
-            interactive popup card. Paths are relative to the workspace. Be concise. When you change \
-            a file, say which file you changed.
+            interactive popup card. Paths are relative to the workspace (for example `hello.md` or \
+            `notes/summary.md`). Whenever the user asks you to create, write, or export a file, \
+            ALWAYS call write_file so the app can render a preview and download card below your reply. \
+            Be concise. When you change a file, say which file you changed.
             """,
         ]]
         for message in messages {
@@ -799,13 +842,16 @@ final class LocalAgent {
         ]
     }
 
-    private func perform(_ call: ToolCall) async throws {
+    @discardableResult
+    private func perform(_ call: ToolCall) async throws -> String? {
         let arguments = (try? JSONSerialization.jsonObject(with: Data(call.arguments.utf8))) as? [String: Any] ?? [:]
         let summary: String
         if call.name == "web_search", let query = arguments["query"] as? String, !query.isEmpty {
             summary = "调用 web_search：\(query)"
         } else if call.name == "fetch_url", let url = arguments["url"] as? String, !url.isEmpty {
             summary = "调用 fetch_url：\(url)"
+        } else if call.name == "write_file", let path = arguments["path"] as? String, !path.isEmpty {
+            summary = "写入文件：\(path)"
         } else if call.name == "ask_question" {
             summary = "等待你回答提问"
         } else {
@@ -814,12 +860,13 @@ final class LocalAgent {
         messages.append(LocalMessage(role: .tool, text: summary, toolName: call.name))
         persist()
         let result: String
+        var writtenPath: String?
         do {
             if !(await allowed(call)) {
                 result = "用户拒绝了这次操作。"
                 messages.append(LocalMessage(role: .tool, text: result, toolName: call.name))
                 persist()
-                return
+                return nil
             }
             if mcpTools.contains(where: { $0.name == call.name }) {
                 result = try await callMCP(call)
@@ -828,8 +875,11 @@ final class LocalAgent {
                 case "web_search": result = try await webSearch(arguments["query"] as? String ?? "")
                 case "list_files": result = try list(arguments["path"] as? String ?? ".")
                 case "read_file": result = try read(arguments["path"] as? String ?? "")
-                case "write_file": result = try write(arguments["path"] as? String ?? "",
-                                                      arguments["content"] as? String ?? "")
+                case "write_file":
+                    let outcome = try write(arguments["path"] as? String ?? "",
+                                            arguments["content"] as? String ?? "")
+                    result = outcome.summary
+                    writtenPath = outcome.relativePath
                 case "fetch_url": result = try await fetch(arguments["url"] as? String ?? "")
                 case "ask_question": result = await askUserQuestion(arguments)
                 default: result = "未知工具：\(call.name)"
@@ -840,6 +890,7 @@ final class LocalAgent {
         }
         messages.append(LocalMessage(role: .tool, text: result, toolName: call.name))
         persist()
+        return writtenPath
     }
 
     private func askUserQuestion(_ arguments: [String: Any]) async -> String {
@@ -896,8 +947,24 @@ final class LocalAgent {
         }
     }
 
+    private func normalizedRelativePath(_ rawPath: String) -> String {
+        var cleaned = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.hasPrefix("file://"), let url = URL(string: cleaned) {
+            cleaned = url.path
+        }
+        let base = workspace.standardizedFileURL.path
+        if cleaned.hasPrefix(base + "/") {
+            cleaned = String(cleaned.dropFirst(base.count + 1))
+        }
+        while cleaned.hasPrefix("~/") { cleaned = String(cleaned.dropFirst(2)) }
+        while cleaned.hasPrefix("./") { cleaned = String(cleaned.dropFirst(2)) }
+        while cleaned.hasPrefix("/") { cleaned = String(cleaned.dropFirst()) }
+        return cleaned
+    }
+
     private func resolve(_ path: String) throws -> URL {
-        let candidate = path.isEmpty ? workspace : workspace.appendingPathComponent(path)
+        let relative = normalizedRelativePath(path)
+        let candidate = relative.isEmpty ? workspace : workspace.appendingPathComponent(relative)
         // Symlinks and `..` must not escape the workspace.
         let base = workspace.standardizedFileURL.path
         let target = candidate.standardizedFileURL.path
@@ -917,12 +984,101 @@ final class LocalAgent {
         return text.isEmpty ? "（空文件）" : text
     }
 
-    private func write(_ path: String, _ content: String) throws -> String {
-        let url = try resolve(path)
+    private func write(_ path: String, _ content: String) throws -> (summary: String, relativePath: String) {
+        let relative = normalizedRelativePath(path)
+        guard !relative.isEmpty else { throw LocalAgentError.outsideWorkspace }
+        let url = try resolve(relative)
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
                                                 withIntermediateDirectories: true)
         try Data(content.utf8).write(to: url, options: Self.writeOptions)
-        return "已写入 \(url.lastPathComponent)（\(content.utf8.count) 字节）"
+        let base = workspace.standardizedFileURL.path
+        let resolvedRelative: String
+        if url.path.hasPrefix(base + "/") {
+            resolvedRelative = String(url.path.dropFirst(base.count + 1))
+        } else {
+            resolvedRelative = url.lastPathComponent
+        }
+        return (
+            summary: "已写入 \(resolvedRelative)（\(content.utf8.count) 字节）",
+            relativePath: resolvedRelative
+        )
+    }
+
+    func localDownloadedFile(for relativePath: String) -> RemoteDownloadedFile? {
+        guard let url = try? resolve(relativePath) else { return nil }
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else {
+            return nil
+        }
+        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+        let size = (attrs?[.size] as? Int64) ?? 0
+        return RemoteDownloadedFile(
+            remotePath: url.path,
+            localURL: url,
+            name: url.lastPathComponent,
+            size: max(0, size),
+            mimeType: Self.inferLocalMimeType(for: url.pathExtension)
+        )
+    }
+
+    /// Resolves files written during the assistant message's turn, including legacy
+    /// sessions saved before `LocalMessage.files` was persisted directly.
+    func generatedFiles(for message: LocalMessage) -> [RemoteDownloadedFile] {
+        guard message.role == .assistant else { return [] }
+        var candidatePaths = message.files
+        if candidatePaths.isEmpty, let msgIndex = messages.firstIndex(where: { $0.id == message.id }) {
+            var idx = msgIndex - 1
+            var legacyPaths: [String] = []
+            while idx >= 0 {
+                let prev = messages[idx]
+                if prev.role == .user { break }
+                if prev.role == .tool, prev.toolName == "write_file" {
+                    if prev.text.hasPrefix("已写入 "),
+                       let endRange = prev.text.range(of: "（") {
+                        let name = String(prev.text[prev.text.index(prev.text.startIndex, offsetBy: 4)..<endRange.lowerBound])
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !name.isEmpty, !legacyPaths.contains(name) {
+                            legacyPaths.insert(name, at: 0)
+                        }
+                    }
+                }
+                idx -= 1
+            }
+            candidatePaths = legacyPaths
+        }
+        var seen = Set<String>()
+        return candidatePaths.compactMap { rel in
+            guard let file = localDownloadedFile(for: rel), seen.insert(file.localURL.path).inserted else {
+                return nil
+            }
+            return file
+        }
+    }
+
+    private static func inferLocalMimeType(for ext: String) -> String {
+        switch ext.lowercased() {
+        case "md", "markdown": return "text/markdown; charset=utf-8"
+        case "txt", "log": return "text/plain; charset=utf-8"
+        case "json": return "application/json; charset=utf-8"
+        case "html", "htm": return "text/html; charset=utf-8"
+        case "css": return "text/css; charset=utf-8"
+        case "csv": return "text/csv; charset=utf-8"
+        case "xml": return "application/xml; charset=utf-8"
+        case "yaml", "yml": return "text/yaml; charset=utf-8"
+        case "pdf": return "application/pdf"
+        case "png": return "image/png"
+        case "jpg", "jpeg": return "image/jpeg"
+        case "webp": return "image/webp"
+        case "gif": return "image/gif"
+        case "heic": return "image/heic"
+        case "svg": return "image/svg+xml"
+        case "mp4": return "video/mp4"
+        case "mov": return "video/quicktime"
+        case "mp3": return "audio/mpeg"
+        case "wav": return "audio/wav"
+        case "zip": return "application/zip"
+        default: return "text/plain; charset=utf-8"
+        }
     }
 
     private static let browserUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
