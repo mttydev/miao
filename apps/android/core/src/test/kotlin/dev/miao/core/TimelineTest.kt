@@ -4,7 +4,9 @@ import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -111,6 +113,67 @@ class SessionTimelineTest {
         )
         val restored = SessionTimeline.fromJson(CanonicalJson.parse(CanonicalJson.encode(timeline.toJson())))
         assertEquals(timeline, restored)
+    }
+
+    @Test
+    fun rendersTimelineUserAssistantToolAndLiveScreenMessages() {
+        val timeline = SessionTimeline().apply(
+            page(
+                listOf(
+                    event("session.next.prompted", 1, listOf("messageID" to JsonValue.of("user-1"), "prompt" to JsonValue.obj("text" to JsonValue.of("查看最新审查")))),
+                    event("session.next.step.started", 2, listOf("assistantMessageID" to JsonValue.of("assistant-1"), "agent" to JsonValue.of("agy"), "model" to JsonValue.of("antigravity"))),
+                    event("session.next.reasoning.started", 3, listOf("assistantMessageID" to JsonValue.of("assistant-1"), "reasoningID" to JsonValue.of("r-1"))),
+                    event("session.next.reasoning.ended", 4, listOf("assistantMessageID" to JsonValue.of("assistant-1"), "reasoningID" to JsonValue.of("r-1"), "text" to JsonValue.of("正在检查 PR 状态"))),
+                    event("session.next.tool.input.started", 5, listOf("assistantMessageID" to JsonValue.of("assistant-1"), "callID" to JsonValue.of("c-1"), "name" to JsonValue.of("bash"))),
+                    event("session.next.tool.called", 6, listOf("assistantMessageID" to JsonValue.of("assistant-1"), "callID" to JsonValue.of("c-1"), "input" to JsonValue.obj("command" to JsonValue.of("git status")))),
+                    event("session.next.tool.success", 7, listOf("assistantMessageID" to JsonValue.of("assistant-1"), "callID" to JsonValue.of("c-1"), "content" to JsonValue.Arr(listOf(JsonValue.obj("text" to JsonValue.of("clean")))))),
+                    event("session.next.text.started", 8, listOf("assistantMessageID" to JsonValue.of("assistant-1"), "textID" to JsonValue.of("t-1"))),
+                    event("session.next.text.ended", 9, listOf("assistantMessageID" to JsonValue.of("assistant-1"), "textID" to JsonValue.of("t-1"), "text" to JsonValue.of("三个 PR 全部通过。"))),
+                    event("session.next.step.ended", 10, listOf("assistantMessageID" to JsonValue.of("assistant-1"), "finish" to JsonValue.of("stop"))),
+                ),
+            ),
+            sessionID,
+        )
+
+        val rendered = timeline.messages.mapNotNull { SessionMessageDisplay.parse(it) }
+        assertEquals(2, rendered.size)
+        assertTrue(rendered[0].isUser)
+        assertEquals("查看最新审查", rendered[0].text)
+        assertFalse(rendered[1].isUser)
+        assertEquals("三个 PR 全部通过。", rendered[1].text)
+        assertEquals(listOf("正在检查 PR 状态"), rendered[1].reasoning)
+        assertEquals(1, rendered[1].tools.size)
+        assertEquals("bash", rendered[1].tools[0].name)
+        assertEquals("clean", rendered[1].tools[0].detail)
+        assertEquals("completed", rendered[1].tools[0].status)
+        assertNull(rendered[1].modelLabel)
+
+        val idleScreen = mapOf(
+            "id" to JsonValue.of("mtty_screen_pane69"),
+            "type" to JsonValue.of("assistant"),
+            "model" to JsonValue.of("terminal"),
+            "time" to JsonValue.obj("created" to JsonValue.of(1)),
+            "content" to JsonValue.Arr(
+                listOf(
+                    JsonValue.obj("id" to JsonValue.of("screen"), "type" to JsonValue.of("text"), "text" to JsonValue.of("")),
+                    JsonValue.obj("id" to JsonValue.of("activity"), "type" to JsonValue.of("reasoning"), "text" to JsonValue.of("")),
+                ),
+            ),
+        )
+        assertNull(SessionMessageDisplay.parse(idleScreen))
+
+        val activeScreen = idleScreen.toMutableMap().apply {
+            this["content"] = JsonValue.Arr(
+                listOf(
+                    JsonValue.obj("id" to JsonValue.of("screen"), "type" to JsonValue.of("text"), "text" to JsonValue.of("")),
+                    JsonValue.obj("id" to JsonValue.of("activity"), "type" to JsonValue.of("reasoning"), "text" to JsonValue.of("Running tests...")),
+                ),
+            )
+        }
+        val activeRendered = SessionMessageDisplay.parse(activeScreen)
+        assertNotNull(activeRendered)
+        assertTrue(activeRendered.isLiveOnly)
+        assertEquals("Running tests...", activeRendered.liveActivity)
     }
 }
 

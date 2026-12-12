@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -43,6 +44,7 @@ import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -81,6 +83,8 @@ import dev.miao.app.InteractiveQuestion
 import dev.miao.app.R
 import dev.miao.app.RemoteSession
 import dev.miao.core.JsonValue
+import dev.miao.core.RenderedSessionMessage
+import dev.miao.core.SessionMessageDisplay
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -138,19 +142,29 @@ fun SessionScreen(
     }
 
     val messages = remote.visibleMessages
+    val displayedMessages = remember(messages) {
+        messages.mapNotNull { SessionMessageDisplay.parse(it) }
+    }
     val execution = remote.pending["execution"]?.takeIf { it["type"]?.string == "running" }
     val running = execution != null
+    var didInitialScroll by remember(remote.summary.id) { mutableStateOf(false) }
 
     // Clear awaitingReply once a new assistant response arrives or execution completes
-    LaunchedEffect(messages.size, running) {
+    LaunchedEffect(messages.size, displayedMessages.size, running) {
         if (remote.awaitingReply && (messages.size > remote.awaitingBaselineCount || running)) {
-            val lastRole = messages.lastOrNull()?.get("role")?.string
-            if (lastRole == "assistant" && !running) {
+            val lastType = messages.lastOrNull()?.let { SessionMessageDisplay.messageType(it) }
+            if (lastType == "assistant" && !running) {
                 remote.awaitingReply = false
             }
         }
-        if (messages.isNotEmpty()) {
-            listState.animateScrollToItem(messages.lastIndex)
+        if (displayedMessages.isNotEmpty()) {
+            val targetIndex = (if (remote.error != null) 1 else 0) + displayedMessages.lastIndex
+            if (!didInitialScroll) {
+                listState.scrollToItem(targetIndex)
+                didInitialScroll = true
+            } else {
+                listState.animateScrollToItem(targetIndex)
+            }
         }
     }
 
@@ -298,11 +312,39 @@ fun SessionScreen(
                 }
             }
 
-            items(messages) { message ->
+            itemsIndexed(
+                items = displayedMessages,
+                key = { idx, item -> "${item.id}:$idx" },
+            ) { _, item ->
                 RemoteMessageBubble(
-                    message = message,
+                    item = item,
                     onOpenSelectSheet = { selectModalText = it },
                 )
+            }
+
+            if (displayedMessages.isEmpty() && remote.outbox.isEmpty() && !running && !remote.awaitingReply) {
+                item("empty-state") {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 48.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        if (remote.loading) {
+                            CircularProgressIndicator(
+                                strokeWidth = 2.5.dp,
+                                color = palette.accent,
+                                modifier = Modifier.size(22.dp),
+                            )
+                            Text("正在同步会话消息…", fontSize = 13.5.sp, color = palette.secondaryText)
+                        } else {
+                            Text(
+                                text = if (remote.summary.isTerminal) "当前终端暂无输出，可在下方直接输入指令" else "暂无消息记录",
+                                fontSize = 13.5.sp,
+                                color = palette.secondaryText,
+                            )
+                        }
+                    }
+                }
             }
 
             items(remote.outbox, key = { it.id }) { item ->
@@ -313,7 +355,7 @@ fun SessionScreen(
                 )
             }
 
-            if (running || remote.awaitingReply) {
+            if ((running || remote.awaitingReply) && displayedMessages.lastOrNull()?.isLiveOnly != true) {
                 item("typing-dots") {
                     TypingDotsBubble(
                         label = if (running) null else "正在等待响应…",
@@ -337,10 +379,11 @@ fun SessionScreen(
 
     if (showSearch) {
         MessageSearchModal(
-            messages = messages,
+            messages = displayedMessages,
             onJump = { index ->
                 showSearch = false
-                scope.launch { listState.animateScrollToItem(index) }
+                val targetIndex = (if (remote.error != null) 1 else 0) + index
+                scope.launch { listState.animateScrollToItem(targetIndex) }
             },
             onDismiss = { showSearch = false },
         )
@@ -512,49 +555,81 @@ private fun RuntimeStatusBanner(remote: RemoteSession, onClick: () -> Unit) {
 
 @Composable
 private fun RemoteMessageBubble(
-    message: Map<String, JsonValue>,
+    item: RenderedSessionMessage,
     onOpenSelectSheet: (String) -> Unit,
 ) {
-    val role = message["role"]?.string ?: "assistant"
-    val isUser = role == "user"
-    val parts = message["parts"]?.array ?: emptyList()
+    val palette = LocalMiaoPalette.current
 
-    val textParts = mutableListOf<String>()
-    val reasoningParts = mutableListOf<String>()
-    val toolParts = mutableListOf<Triple<String, String, String?>>()
-
-    for (part in parts) {
-        when (part["type"]?.string) {
-            "text" -> part["text"]?.string?.takeIf { it.isNotBlank() }?.let { textParts.add(it) }
-            "reasoning" -> part["text"]?.string?.takeIf { it.isNotBlank() }?.let { reasoningParts.add(it) }
-            "tool", "tool-invocation" -> {
-                val toolName = part["tool"]?.string ?: part["name"]?.string ?: "tool"
-                val status = part["state"]?.get("status")?.string ?: part["status"]?.string
-                val output = part["state"]?.get("output")?.string ?: part["output"]?.string ?: ""
-                toolParts.add(Triple(toolName, output, status))
+    if (item.isMetaNotice) {
+        Box(
+            modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = palette.subtleFill,
+            ) {
+                Text(
+                    text = item.text,
+                    fontSize = 12.sp,
+                    color = palette.secondaryText,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                )
             }
         }
+        return
     }
 
-    val combinedText = textParts.joinToString("\n\n").trim()
-    if (combinedText.isEmpty() && reasoningParts.isEmpty() && toolParts.isEmpty()) return
+    if (item.isLiveOnly && item.liveActivity != null) {
+        TypingDotsBubble(label = item.liveActivity)
+        return
+    }
 
-    val modelLabel = message["model"]?.string?.takeIf { it.isNotBlank() && it != "antigravity" }
+    val hasHeader = item.attachments.isNotEmpty() ||
+        (!item.isUser && (item.reasoning.isNotEmpty() || item.tools.isNotEmpty())) ||
+        item.errorText != null
 
     ChatMessageBubble(
-        isUser = isUser,
-        text = combinedText,
-        footerMeta = if (!isUser) modelLabel else null,
-        showActions = !isUser && combinedText.isNotBlank(),
+        isUser = item.isUser,
+        text = item.text,
+        footerMeta = if (!item.isUser) item.modelLabel else null,
+        showActions = !item.isUser && !item.isRunning && item.text.isNotBlank(),
         onOpenSelectSheet = onOpenSelectSheet,
-        headerContent = if (!isUser && (reasoningParts.isNotEmpty() || toolParts.isNotEmpty())) {
+        headerContent = if (hasHeader) {
             {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    for (r in reasoningParts) {
-                        CollapsibleThinkingCard(r)
+                    if (item.attachments.isNotEmpty()) {
+                        for (name in item.attachments) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (item.isUser) Color.White.copy(alpha = 0.18f) else palette.subtleFill,
+                            ) {
+                                Text(
+                                    text = "📎 $name",
+                                    fontSize = 12.sp,
+                                    color = if (item.isUser) Color.White else palette.secondaryText,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                )
+                            }
+                        }
                     }
-                    for ((name, detail, status) in toolParts) {
-                        CollapsibleToolCard(title = name, detail = detail, status = status)
+                    if (!item.isUser) {
+                        for (r in item.reasoning) {
+                            CollapsibleThinkingCard(r)
+                        }
+                        for (tool in item.tools) {
+                            CollapsibleToolCard(title = tool.name, detail = tool.detail, status = tool.status)
+                        }
+                    }
+                    item.errorText?.let { err ->
+                        Text(
+                            text = err,
+                            color = MiaoRed,
+                            fontSize = 13.sp,
+                            lineHeight = 18.sp,
+                        )
                     }
                 }
             }
@@ -564,7 +639,7 @@ private fun RemoteMessageBubble(
 
 @Composable
 private fun MessageSearchModal(
-    messages: List<Map<String, JsonValue>>,
+    messages: List<RenderedSessionMessage>,
     onJump: (Int) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -575,11 +650,9 @@ private fun MessageSearchModal(
         val q = query.trim()
         if (q.isEmpty()) emptyList()
         else messages.mapIndexedNotNull { idx, msg ->
-            val text = (msg["parts"]?.array ?: emptyList())
-                .mapNotNull { it["text"]?.string }
-                .joinToString(" ")
+            val text = msg.searchableText
             if (text.contains(q, ignoreCase = true)) {
-                Triple(idx, msg["role"]?.string ?: "assistant", text)
+                Triple(idx, msg.isUser, text)
             } else null
         }
     }
@@ -616,7 +689,7 @@ private fun MessageSearchModal(
                         contentPadding = PaddingValues(14.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        items(matches) { (index, role, text) ->
+                        items(matches) { (index, isUser, text) ->
                             Surface(
                                 shape = RoundedCornerShape(14.dp),
                                 color = palette.subtleFill,
@@ -624,10 +697,10 @@ private fun MessageSearchModal(
                             ) {
                                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                     Text(
-                                        if (role == "user") "我" else "助手",
+                                        if (isUser) "我" else "助手",
                                         fontSize = 11.5.sp,
                                         fontWeight = FontWeight.SemiBold,
-                                        color = if (role == "user") palette.accent else palette.secondaryText,
+                                        color = if (isUser) palette.accent else palette.secondaryText,
                                     )
                                     Text(
                                         text,
