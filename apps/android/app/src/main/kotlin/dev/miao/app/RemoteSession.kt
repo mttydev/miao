@@ -48,11 +48,15 @@ class RemoteSession(
     val address: SessionAddress get() = SessionAddress(client.record.host.target.hostID, runtimeID, summary.id)
 
     var timeline by mutableStateOf(SessionTimeline())
+    private var displayedTimeline by mutableStateOf(SessionTimeline())
     var live by mutableStateOf<LiveSessionProjection?>(null)
     var pending by mutableStateOf<JsonValue>(JsonValue.Obj(emptyMap()))
     var diff by mutableStateOf<JsonValue?>(null)
     var draft by mutableStateOf("")
     var loading by mutableStateOf(false)
+    var loadingEarlier by mutableStateOf(false)
+    var hasEarlierHistory by mutableStateOf(false)
+    var historyRevision by mutableStateOf(0)
     var error by mutableStateOf<String?>(null)
     var queuedPrompts by mutableStateOf<List<QueuedPrompt>>(emptyList())
     var outbox by mutableStateOf<List<OutboxPrompt>>(emptyList())
@@ -65,18 +69,38 @@ class RemoteSession(
     private var viewers = 0
     private var epoch = 0
     private var draftRevision = 0
+    private var initialHistoryLoaded = false
+    private var earliestSeq: Long? = null
     private var poll: Job? = null
+    private var backfill: Job? = null
     private var draftTail: Job? = null
 
     val visibleMessages: List<Map<String, JsonValue>>
-        get() = live?.displaying(timeline.messages) ?: timeline.messages
+        get() = live?.displaying(displayedTimeline.messages) ?: displayedTimeline.messages
+
+    private fun install(nextTimeline: SessionTimeline, nextLive: LiveSessionProjection?) {
+        timeline = nextTimeline
+        displayedTimeline = nextTimeline
+        live = nextLive
+        historyRevision += 1
+    }
 
     fun isRevealComplete(messageID: String): Boolean = revealedIDs.contains(messageID)
     fun markRevealComplete(messageID: String) { revealedIDs.add(messageID) }
 
     fun updateRuntime(value: String) {
         if (runtimeID == value) return
+        pause()
         runtimeID = value
+        // Reset internal cursor so reconnect fetches latest-first (`tail: true`),
+        // keeping `displayedTimeline` on screen until the fresh tail arrives.
+        timeline = SessionTimeline()
+        initialHistoryLoaded = false
+        earliestSeq = null
+        hasEarlierHistory = false
+        loadingEarlier = false
+        pending = JsonValue.Obj(emptyMap())
+        loading = true
         if (viewers > 0 && client.ready) resume()
     }
 
@@ -94,6 +118,9 @@ class RemoteSession(
         epoch += 1
         poll?.cancel()
         poll = null
+        backfill?.cancel()
+        backfill = null
+        loadingEarlier = false
         live = null
     }
 
@@ -121,38 +148,78 @@ class RemoteSession(
                 val snapshot = client.store.snapshot()
                 if (generation != epoch) return@launch
                 snapshot.sessions.firstOrNull { it.address == captured }?.let { saved ->
-                    if (timeline.cursor == 0L) timeline = SessionTimeline.fromJson(CanonicalJson.parse(saved.state))
+                    if (timeline.cursor == 0L) {
+                        val restored = SessionTimeline.fromJson(CanonicalJson.parse(saved.state))
+                        if (restored.messages.isNotEmpty() || restored.cursor > 0L) {
+                            install(restored, live = null)
+                        }
+                    }
                 }
                 if (draftRevision == revision) {
                     draft = snapshot.drafts.firstOrNull { it.address == captured }?.text ?: ""
                 }
+                if (hasEarlierHistory && (earliestSeq ?: 0L) > 1L && backfill == null) {
+                    startBackfillEarlier(generation, captured)
+                }
                 loading = true
                 while (generation == epoch && client.ready) {
+                    val requestingTail = timeline.cursor == 0L
+                    val reqFields = linkedMapOf<String, JsonValue>(
+                        "after" to JsonValue.of(timeline.cursor),
+                        "limit" to JsonValue.of(100),
+                        "waitMs" to JsonValue.of(if (loading && !requestingTail) 0 else 10_000),
+                    )
+                    if (requestingTail) {
+                        reqFields["tail"] = JsonValue.of(true)
+                    }
                     val page = client.request(
                         RemoteMethod.SessionEvents,
                         sessionID = summary.id,
-                        payload = JsonValue.obj(
-                            "after" to JsonValue.of(timeline.cursor),
-                            "limit" to JsonValue.of(100),
-                            "waitMs" to JsonValue.of(if (loading) 0 else 25_000),
-                        ),
+                        payload = JsonValue.Obj(reqFields),
                         timeoutMs = 35_000L,
                     )
                     if (generation != epoch) return@launch
                     val projection = LiveSessionProjection(page["live"])
-                    val next = timeline.apply(page, summary.id)
-                    if (next.cursor != timeline.cursor) {
+                    val base = timeline
+                    val next = withContext(Dispatchers.Default) {
+                        base.apply(page, summary.id)
+                    }
+                    if (generation != epoch) return@launch
+                    val moreForward = page["hasMore"]?.bool == true
+                    if (!initialHistoryLoaded && moreForward) {
+                        // Legacy hosts that ignore `tail: true` replay forward from seq 1.
+                        // Accumulate catch-up pages before installing so the user lands
+                        // straight on the latest messages instead of watching oldest pages flash by.
+                        timeline = next
+                        loading = true
+                        continue
+                    }
+                    val cursorAdvanced = next.cursor != base.cursor
+                    install(next, projection)
+                    if (cursorAdvanced) {
+                        reconcileQueued()
+                        reconcileAcceptedOutbox()
+                    }
+                    loading = moreForward
+                    if (!loading) initialHistoryLoaded = true
+                    if (requestingTail) {
+                        val oldest = page["oldestSeq"]?.long
+                        if (page["hasEarlier"]?.bool == true && oldest != null && oldest > 1L) {
+                            earliestSeq = oldest
+                            hasEarlierHistory = true
+                            startBackfillEarlier(generation, captured)
+                        } else {
+                            earliestSeq = null
+                            hasEarlierHistory = false
+                        }
+                    }
+                    if (cursorAdvanced) {
                         client.store.save(
                             SessionCheckpoint(captured, CanonicalJson.encodeBytes(next.toJson()), next.cursor, System.currentTimeMillis()),
                             allowReset = summary.isTerminal,
                         )
                         if (generation != epoch) return@launch
-                        timeline = next
-                        reconcileQueued()
-                        reconcileAcceptedOutbox()
                     }
-                    live = projection
-                    loading = page["hasMore"]?.bool == true
                     if (!loading) {
                         val value = client.request(RemoteMethod.SessionPending, sessionID = summary.id)
                         if (generation != epoch) return@launch
@@ -163,11 +230,70 @@ class RemoteSession(
             } catch (failure: Throwable) {
                 if (generation == epoch) {
                     live = null
+                    loading = false
                     this@RemoteSession.error = userMessage(failure)
                 }
             } finally {
                 poll = null
                 if (generation != epoch && viewers > 0 && client.ready) resume()
+            }
+        }
+    }
+
+    /**
+     * Backfills earlier turns from newest to oldest (`before: earliestSeq`)
+     * after the latest tail is already on screen, without interrupting live polling.
+     */
+    private fun startBackfillEarlier(generation: Int, captured: SessionAddress) {
+        backfill?.cancel()
+        backfill = client.scope.launch {
+            loadingEarlier = true
+            try {
+                while (generation == epoch && client.ready && hasEarlierHistory) {
+                    val before = earliestSeq ?: break
+                    if (before <= 1L) break
+                    val page = client.request(
+                        RemoteMethod.SessionEvents,
+                        sessionID = summary.id,
+                        payload = JsonValue.obj(
+                            "before" to JsonValue.of(before),
+                            "limit" to JsonValue.of(100),
+                        ),
+                        timeoutMs = 25_000L,
+                    )
+                    if (generation != epoch) return@launch
+                    val current = timeline
+                    val updated = withContext(Dispatchers.Default) {
+                        current.prependEarlier(page, summary.id)
+                    }
+                    if (generation != epoch) return@launch
+                    val finalTimeline = if (timeline.cursor != current.cursor || timeline.messages.size != current.messages.size) {
+                        timeline.prependEarlier(page, summary.id)
+                    } else {
+                        updated
+                    }
+                    install(finalTimeline, live)
+                    val nextOldest = page["oldestSeq"]?.long
+                    if (page["hasEarlier"]?.bool == true && nextOldest != null && nextOldest < before && nextOldest > 1L) {
+                        earliestSeq = nextOldest
+                        hasEarlierHistory = true
+                    } else {
+                        earliestSeq = null
+                        hasEarlierHistory = false
+                    }
+                    client.store.save(
+                        SessionCheckpoint(captured, CanonicalJson.encodeBytes(finalTimeline.toJson()), finalTimeline.cursor, System.currentTimeMillis()),
+                        allowReset = summary.isTerminal,
+                    )
+                }
+            } catch (_: CancellationException) {
+            } catch (_: Throwable) {
+                // Stop background backfill quietly on transient errors; latest messages stay live.
+            } finally {
+                if (generation == epoch) {
+                    loadingEarlier = false
+                    backfill = null
+                }
             }
         }
     }

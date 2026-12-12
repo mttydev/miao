@@ -175,6 +175,37 @@ class SessionTimelineTest {
         assertTrue(activeRendered.isLiveOnly)
         assertEquals("Running tests...", activeRendered.liveActivity)
     }
+
+    @Test
+    fun prependEarlierKeepsLatestCursorAndDeduplicates() {
+        val tail = SessionTimeline().apply(
+            page(
+                listOf(
+                    event("session.next.prompted", 20, listOf("messageID" to JsonValue.of("user-2"), "prompt" to JsonValue.obj("text" to JsonValue.of("latest question")))),
+                    event("session.next.step.started", 21, listOf("assistantMessageID" to JsonValue.of("assistant-2"))),
+                    event("session.next.text.started", 22, listOf("assistantMessageID" to JsonValue.of("assistant-2"), "textID" to JsonValue.of("t-2"))),
+                    event("session.next.text.ended", 23, listOf("assistantMessageID" to JsonValue.of("assistant-2"), "textID" to JsonValue.of("t-2"), "text" to JsonValue.of("latest answer"))),
+                    event("session.next.step.ended", 24, listOf("assistantMessageID" to JsonValue.of("assistant-2"), "finish" to JsonValue.of("stop"))),
+                ),
+            ),
+            sessionID,
+        )
+        assertEquals(24L, tail.cursor)
+
+        val merged = tail.prependEarlier(
+            page(
+                listOf(
+                    event("session.next.created", 1, listOf("info" to JsonValue.obj("title" to JsonValue.of("Recovered Title")))),
+                    event("session.next.prompted", 2, listOf("messageID" to JsonValue.of("user-1"), "prompt" to JsonValue.obj("text" to JsonValue.of("earlier question")))),
+                    event("session.next.prompted", 20, listOf("messageID" to JsonValue.of("user-2"), "prompt" to JsonValue.obj("text" to JsonValue.of("duplicate")))),
+                ),
+            ),
+            sessionID,
+        )
+        assertEquals(24L, merged.cursor)
+        assertEquals("Recovered Title", merged.title)
+        assertEquals(listOf("user-1", "user-2", "assistant-2"), merged.messages.map { it["id"]?.string })
+    }
 }
 
 class ConnectionCoordinatorTest {
