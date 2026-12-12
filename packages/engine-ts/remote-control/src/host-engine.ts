@@ -1,7 +1,7 @@
 export * as ControlHostEngine from "./host-engine"
 
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto"
-import { type FileHandle, mkdir, open, readdir, stat, writeFile } from "node:fs/promises"
+import { type FileHandle, mkdir, open, readdir, readFile, stat, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { ControlAgent } from "./agent"
@@ -55,6 +55,8 @@ const MAX_UPLOAD_CHUNK_BYTES = 256 * 1024
 // SecureChannel caps each sealed plaintext frame at 128 KiB. A 92 KiB raw chunk
 // base64-encodes to ~122.7 KiB, leaving ~5.3 KiB headroom for the JSON envelope.
 const ADVERTISED_UPLOAD_CHUNK_BYTES = 92 * 1024
+const STAT_INLINE_DOWNLOAD_BYTES = 32 * 1024
+const INIT_INLINE_DOWNLOAD_BYTES = 64 * 1024
 const DIRECT_TICKET_TTL_MS = 30 * 60_000
 const OPEN_UPLOAD_IDLE_MS = 60_000
 
@@ -438,14 +440,24 @@ export function methods(engine: Engine, options: Options = {}) {
               mimeType,
             }
           }
+          const isFile = fileStat.isFile()
+          let inlineData: string | undefined
+          if (isFile && fileStat.size <= STAT_INLINE_DOWNLOAD_BYTES && payload.inline !== false) {
+            const bytes = await readFile(resolved).catch(() => undefined)
+            if (bytes && bytes.byteLength <= STAT_INLINE_DOWNLOAD_BYTES) {
+              inlineData = bytes.toString("base64")
+            }
+          }
           return {
             status: "completed",
             exists: true,
-            isFile: fileStat.isFile(),
+            isFile,
             path: resolved,
             name: fileName,
-            size: fileStat.isFile() ? fileStat.size : 0,
+            size: isFile ? fileStat.size : 0,
+            mtimeMs: Math.floor(fileStat.mtimeMs),
             mimeType,
+            ...(inlineData !== undefined ? { inlineData } : {}),
           }
         }
 
@@ -458,6 +470,13 @@ export function methods(engine: Engine, options: Options = {}) {
 
         if (action === "init") {
           const downloadID = `dl_${randomBytes(12).toString("hex")}`
+          let inlineData: string | undefined
+          if (fileStat.size <= INIT_INLINE_DOWNLOAD_BYTES) {
+            const bytes = await readFile(resolved).catch(() => undefined)
+            if (bytes && bytes.byteLength <= INIT_INLINE_DOWNLOAD_BYTES) {
+              inlineData = bytes.toString("base64")
+            }
+          }
           const port = ensureDirectServer()
           let direct: { urls: string[]; token: string; expiresAt: number } | undefined
           if (port !== undefined) {
@@ -485,8 +504,10 @@ export function methods(engine: Engine, options: Options = {}) {
             path: resolved,
             name: fileName,
             size: fileStat.size,
+            mtimeMs: Math.floor(fileStat.mtimeMs),
             mimeType,
             chunkBytes: ADVERTISED_UPLOAD_CHUNK_BYTES,
+            ...(inlineData !== undefined ? { inlineData } : {}),
             ...(direct ? { direct } : {}),
           }
         }
