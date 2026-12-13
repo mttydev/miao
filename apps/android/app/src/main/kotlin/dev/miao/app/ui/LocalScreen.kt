@@ -93,11 +93,24 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import android.graphics.BitmapFactory
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.material.icons.rounded.Login
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import dev.miao.app.RemoteDownloadedFile
+import dev.miao.app.formatFileSize
 import dev.miao.app.local.LocalAgent
 import dev.miao.app.local.LocalImages
 import dev.miao.app.local.LocalMessage
+import dev.miao.app.local.LocalPreset
 import dev.miao.app.local.LocalPresets
 import dev.miao.app.local.LocalProvider
+import dev.miao.core.BinaryEncoding
 import dev.miao.core.DictationText
 import java.util.Locale
 import kotlinx.coroutines.launch
@@ -124,6 +137,7 @@ fun LocalScreen(
     var showRename by rememberSaveable { mutableStateOf(false) }
     var showMoveGroup by rememberSaveable { mutableStateOf(false) }
     var selectModalText by remember { mutableStateOf<String?>(null) }
+    var previewFile by remember { mutableStateOf<RemoteDownloadedFile?>(null) }
     var speechActive by rememberSaveable { mutableStateOf(false) }
     var speechBackup by remember { mutableStateOf("") }
 
@@ -178,7 +192,10 @@ fun LocalScreen(
                     )
                     DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
                         DropdownMenuItem(
-                            text = { Text(if (agent.provider.model.isBlank()) "配置模型" else "模型：${agent.provider.model}") },
+                            text = {
+                                val label = agent.displayName(agent.provider.model).ifBlank { agent.provider.model }
+                                Text(if (label.isBlank()) "配置模型" else "模型：$label")
+                            },
                             leadingIcon = { Icon(Icons.Rounded.Tune, contentDescription = null) },
                             onClick = { showMenu = false; showConfig = true },
                         )
@@ -299,7 +316,7 @@ fun LocalScreen(
                         MiaoCatMark(size = 54.dp)
                         Text("有什么可以帮你？", fontSize = 19.sp, fontWeight = FontWeight.SemiBold, color = palette.primaryText)
                         Text(
-                            "当前模型：${agent.provider.model.ifBlank { agent.provider.name }}",
+                            "当前模型：${agent.displayName(agent.provider.model).ifBlank { agent.provider.name }}",
                             fontSize = 13.sp,
                             color = palette.secondaryText,
                         )
@@ -320,10 +337,17 @@ fun LocalScreen(
                         }
                     }
                     items(agent.messages, key = { it.id }) { msg ->
-                        LocalMessageRow(msg = msg, onOpenSelectSheet = { selectModalText = it })
+                        LocalMessageRow(
+                            msg = msg,
+                            agent = agent,
+                            onOpenSelectSheet = { selectModalText = it },
+                            onPreviewFile = { previewFile = it },
+                        )
                     }
                     if (agent.busy) {
-                        item("local-typing") { TypingDotsBubble() }
+                        val lastRole = agent.messages.lastOrNull()?.role
+                        val waitingLabel = if (lastRole != LocalMessage.Role.Assistant) "正在等待回复…" else null
+                        item("local-typing") { TypingDotsBubble(label = waitingLabel) }
                     }
                     item("local-spacer") { Spacer(Modifier.height(8.dp)) }
                 }
@@ -361,6 +385,10 @@ fun LocalScreen(
 
     selectModalText?.let { txt ->
         SelectableTextModal(text = txt, onDismiss = { selectModalText = null })
+    }
+
+    previewFile?.let { file ->
+        FilePreviewDialog(file = file, onDismiss = { previewFile = null })
     }
 
     agent.pendingQuestion?.let { q ->
@@ -437,16 +465,113 @@ fun LocalScreen(
 }
 
 @Composable
-private fun LocalMessageRow(msg: LocalMessage, onOpenSelectSheet: (String) -> Unit) {
+private fun LocalMessageRow(
+    msg: LocalMessage,
+    agent: LocalAgent,
+    onOpenSelectSheet: (String) -> Unit,
+    onPreviewFile: (RemoteDownloadedFile) -> Unit,
+) {
+    val palette = LocalMiaoPalette.current
     when (msg.role) {
-        LocalMessage.Role.User -> ChatMessageBubble(isUser = true, text = msg.text)
+        LocalMessage.Role.User -> {
+            val decodedBitmaps = remember(msg.id, msg.images) {
+                msg.images.mapNotNull { b64 ->
+                    val bytes = BinaryEncoding.decodeOrNull(b64, null) ?: return@mapNotNull null
+                    runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() }.getOrNull()
+                }
+            }
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (decodedBitmaps.isNotEmpty()) {
+                    LocalSentImageStrip(bitmaps = decodedBitmaps)
+                }
+                if (msg.text.isNotBlank()) {
+                    ChatMessageBubble(isUser = true, text = msg.text)
+                }
+            }
+        }
         LocalMessage.Role.Tool -> CollapsibleToolCard(title = msg.toolName ?: "工具调用", detail = msg.text)
-        else -> ChatMessageBubble(
-            isUser = false,
-            text = msg.text,
-            showActions = msg.text.isNotBlank(),
-            onOpenSelectSheet = onOpenSelectSheet,
-        )
+        else -> {
+            val generated = remember(msg.id, msg.files, msg.text) { agent.generatedFiles(msg) }
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.Start,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                ChatMessageBubble(
+                    isUser = false,
+                    text = msg.text,
+                    showActions = msg.text.isNotBlank(),
+                    onOpenSelectSheet = onOpenSelectSheet,
+                    onOpenFileLink = { path ->
+                        val rel = path.removePrefix(agent.workspace.absolutePath).trimStart('/', '\\')
+                        agent.localDownloadedFile(rel)?.let(onPreviewFile)
+                    },
+                )
+                if (generated.isNotEmpty()) {
+                    Column(
+                        modifier = Modifier.padding(start = 4.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        for (file in generated) {
+                            val (icon, tint) = fileCardIconStyle(file.extension)
+                            FileActionCard(
+                                name = file.name,
+                                extension = file.extension,
+                                sizeText = formatFileSize(file.size),
+                                icon = icon,
+                                tint = tint,
+                                onClick = { onPreviewFile(file) },
+                                modifier = Modifier.widthIn(max = 320.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LocalSentImageStrip(bitmaps: List<ImageBitmap>) {
+    val palette = LocalMiaoPalette.current
+    if (bitmaps.size == 1) {
+        val img = bitmaps.first()
+        val ratio = (img.width.toFloat() / img.height.coerceAtLeast(1).toFloat()).coerceIn(0.6f, 1.8f)
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            border = BorderStroke(0.75.dp, palette.hairline),
+        ) {
+            Image(
+                bitmap = img,
+                contentDescription = "已发送图片",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.widthIn(min = 120.dp, max = 220.dp).aspectRatio(ratio),
+            )
+        }
+    } else {
+        Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            bitmaps.chunked(2).forEach { rowImgs ->
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    for (img in rowImgs) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(0.75.dp, palette.hairline),
+                        ) {
+                            Image(
+                                bitmap = img,
+                                contentDescription = "已发送图片",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.size(112.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -559,7 +684,7 @@ private fun LocalFloatingComposer(
                         ) {
                             Icon(Icons.Rounded.Memory, contentDescription = null, tint = palette.secondaryText, modifier = Modifier.size(13.dp))
                             Text(
-                                text = agent.provider.model.ifBlank { "配置本地模型" },
+                                text = agent.displayName(agent.provider.model).ifBlank { "配置本地模型" },
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Medium,
                                 color = palette.primaryText.copy(alpha = 0.82f),
@@ -670,8 +795,14 @@ internal fun LocalConfigSheet(agent: LocalAgent, onDismiss: () -> Unit) {
     val palette = LocalMiaoPalette.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var editing by remember { mutableStateOf<LocalProvider?>(null) }
+    var activeOAuthPreset by remember { mutableStateOf<LocalPreset?>(null) }
     var mcpDraft by rememberSaveable { mutableStateOf(agent.mcpURL.orEmpty()) }
     val scope = rememberCoroutineScope()
+
+    LaunchedEffect(Unit) {
+        launch { agent.refreshModelCatalog() }
+        launch { agent.refreshActiveOAuthModels() }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -696,21 +827,127 @@ internal fun LocalConfigSheet(agent: LocalAgent, onDismiss: () -> Unit) {
                 modifier = Modifier.fillMaxWidth(),
             )
 
-            // Quick selection card
+            // Active provider & live model switcher
             if (agent.providers.isNotEmpty()) {
+                val activeProvider = agent.provider
+                val modelOptions = remember(activeProvider, agent.catalogProviders) {
+                    agent.mergedModelOptions(activeProvider)
+                }
                 Surface(
                     shape = RoundedCornerShape(18.dp),
                     color = palette.cardBackground,
                     border = BorderStroke(0.75.dp, palette.hairline),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    ConfigDropdownRow(
-                        label = "当前生效模型",
-                        currentText = agent.provider.model.ifBlank { agent.provider.name.ifBlank { "请选择" } },
-                        options = agent.providers.map { it.id to "${it.name.ifBlank { "未命名" }} · ${it.model}" },
-                        selectedKey = agent.selectedID.orEmpty(),
-                        onSelect = { agent.select(it) },
+                    Column {
+                        ConfigDropdownRow(
+                            label = "当前生效服务商",
+                            currentText = activeProvider.name.ifBlank { "请选择" },
+                            options = agent.providers.map {
+                                it.id to "${it.name.ifBlank { "未命名" }} · ${agent.displayName(it.model, it)}"
+                            },
+                            selectedKey = agent.selectedID.orEmpty(),
+                            onSelect = {
+                                agent.select(it)
+                                scope.launch { agent.refreshActiveOAuthModels() }
+                            },
+                        )
+                        if (modelOptions.isNotEmpty()) {
+                            HorizontalDivider(color = palette.hairline, modifier = Modifier.padding(horizontal = 16.dp))
+                            ConfigDropdownRow(
+                                label = "当前模型",
+                                currentText = agent.displayName(activeProvider.model, activeProvider).ifBlank { activeProvider.model },
+                                options = modelOptions.map { mid -> mid to agent.displayName(mid, activeProvider) },
+                                selectedKey = activeProvider.model,
+                                onSelect = { chosen ->
+                                    agent.save(activeProvider.copy(model = chosen))
+                                },
+                            )
+                        }
+                        HorizontalDivider(color = palette.hairline, modifier = Modifier.padding(horizontal = 16.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    scope.launch {
+                                        agent.refreshModelCatalog(force = true)
+                                        agent.refreshActiveOAuthModels()
+                                    }
+                                }
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (agent.catalogRefreshing) {
+                                CircularProgressIndicator(strokeWidth = 2.dp, color = palette.accent, modifier = Modifier.size(14.dp))
+                            } else {
+                                Icon(Icons.Rounded.Refresh, contentDescription = null, tint = palette.accent, modifier = Modifier.size(16.dp))
+                            }
+                            Text(
+                                text = if (agent.catalogRefreshing) "正在刷新实时模型目录…" else "刷新实时模型目录",
+                                fontSize = 13.sp,
+                                color = palette.accent,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                    }
+                }
+            }
+
+            // OAuth one-tap login providers
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = palette.cardBackground,
+                border = BorderStroke(0.75.dp, palette.hairline),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(Modifier.padding(vertical = 8.dp)) {
+                    Text(
+                        "一键账号登录（OAuth）",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.secondaryText,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
                     )
+                    LocalPresets.oauthPresets.forEachIndexed { idx, preset ->
+                        if (idx > 0) HorizontalDivider(color = palette.hairline, modifier = Modifier.padding(horizontal = 16.dp))
+                        val linked = agent.providers.firstOrNull { it.authKind == preset.oauthKind && it.apiKey.isNotBlank() }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { activeOAuthPreset = preset }
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Icon(
+                                Icons.Rounded.Login,
+                                contentDescription = null,
+                                tint = if (linked != null) MiaoGreen else palette.accent,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Column(Modifier.weight(1f)) {
+                                Text(preset.name, fontSize = 14.5.sp, fontWeight = FontWeight.Medium, color = palette.primaryText)
+                                Text(
+                                    text = if (linked != null) {
+                                        "已登录 · ${agent.displayName(linked.model, linked).ifBlank { linked.model }}"
+                                    } else {
+                                        "免填 API Key，点击使用账号授权登录"
+                                    },
+                                    fontSize = 12.sp,
+                                    color = if (linked != null) MiaoGreen else palette.secondaryText,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Text(
+                                text = if (linked != null) "重新登录" else "登录",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.accent,
+                            )
+                        }
+                    }
                 }
             }
 
@@ -729,7 +966,7 @@ internal fun LocalConfigSheet(agent: LocalAgent, onDismiss: () -> Unit) {
                     ) {
                         Text("已保存的服务商", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.secondaryText)
                         Text(
-                            "+ 添加",
+                            "+ 手动添加",
                             fontSize = 13.5.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = palette.accent,
@@ -738,7 +975,7 @@ internal fun LocalConfigSheet(agent: LocalAgent, onDismiss: () -> Unit) {
                     }
                     if (agent.providers.isEmpty()) {
                         Text(
-                            "暂无服务商，点击下方预设快速创建。",
+                            "暂无服务商，点击上方 OAuth 登录或下方 API Key 预设快速创建。",
                             fontSize = 13.5.sp,
                             color = palette.secondaryText,
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
@@ -749,7 +986,10 @@ internal fun LocalConfigSheet(agent: LocalAgent, onDismiss: () -> Unit) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable { agent.select(item.id) }
+                                    .clickable {
+                                        agent.select(item.id)
+                                        scope.launch { agent.refreshActiveOAuthModels() }
+                                    }
                                     .padding(horizontal = 16.dp, vertical = 12.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -762,7 +1002,13 @@ internal fun LocalConfigSheet(agent: LocalAgent, onDismiss: () -> Unit) {
                                 )
                                 Column(Modifier.weight(1f)) {
                                     Text(item.name.ifBlank { "未命名" }, fontSize = 15.sp, fontWeight = FontWeight.Medium, color = palette.primaryText)
-                                    Text(item.model.ifBlank { item.baseURL }, fontSize = 12.sp, color = palette.secondaryText, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(
+                                        agent.displayName(item.model, item).ifBlank { item.baseURL },
+                                        fontSize = 12.sp,
+                                        color = palette.secondaryText,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
                                 }
                                 if (item.id == agent.selectedID) {
                                     Icon(Icons.Rounded.Check, contentDescription = null, tint = palette.accent, modifier = Modifier.size(18.dp))
@@ -779,7 +1025,7 @@ internal fun LocalConfigSheet(agent: LocalAgent, onDismiss: () -> Unit) {
                 }
             }
 
-            // Built-in presets strip
+            // API Key presets strip
             Surface(
                 shape = RoundedCornerShape(18.dp),
                 color = palette.cardBackground,
@@ -787,9 +1033,9 @@ internal fun LocalConfigSheet(agent: LocalAgent, onDismiss: () -> Unit) {
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("快速添加常用服务商", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.secondaryText)
+                    Text("快速添加 API Key 服务商", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.secondaryText)
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(LocalPresets.all) { preset ->
+                        items(LocalPresets.apiKeyPresets) { preset ->
                             Surface(
                                 shape = RoundedCornerShape(12.dp),
                                 color = palette.subtleFill,
@@ -846,12 +1092,26 @@ internal fun LocalConfigSheet(agent: LocalAgent, onDismiss: () -> Unit) {
         }
     }
 
+    activeOAuthPreset?.let { preset ->
+        when (preset.oauthKind) {
+            LocalProvider.AuthKind.GithubCopilotOAuth,
+            LocalProvider.AuthKind.OpenaiOAuth,
+            -> DeviceOAuthDialog(preset = preset, agent = agent, onDismiss = { activeOAuthPreset = null })
+            LocalProvider.AuthKind.GoogleOAuth ->
+                GoogleOAuthDialog(preset = preset, agent = agent, onDismiss = { activeOAuthPreset = null })
+            LocalProvider.AuthKind.CommandCodeOAuth ->
+                CommandCodeOAuthDialog(preset = preset, agent = agent, onDismiss = { activeOAuthPreset = null })
+            else -> activeOAuthPreset = null
+        }
+    }
+
     editing?.let { provider ->
         var name by remember(provider) { mutableStateOf(provider.name) }
         var baseURL by remember(provider) { mutableStateOf(provider.baseURL) }
         var apiKey by remember(provider) { mutableStateOf(provider.apiKey) }
         var model by remember(provider) { mutableStateOf(provider.model) }
         val exists = agent.providers.any { it.id == provider.id }
+        val suggested = remember(provider, agent.catalogProviders) { agent.mergedModelOptions(provider) }
 
         AlertDialog(
             onDismissRequest = { editing = null },
@@ -859,20 +1119,45 @@ internal fun LocalConfigSheet(agent: LocalAgent, onDismiss: () -> Unit) {
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("名称") }, singleLine = true)
-                    OutlinedTextField(value = baseURL, onValueChange = { baseURL = it }, label = { Text("Base URL") }, singleLine = true)
-                    OutlinedTextField(
-                        value = apiKey,
-                        onValueChange = { apiKey = it },
-                        label = { Text("API Key") },
-                        singleLine = true,
-                        visualTransformation = PasswordVisualTransformation(),
-                    )
+                    if (!provider.isOAuth) {
+                        OutlinedTextField(value = baseURL, onValueChange = { baseURL = it }, label = { Text("Base URL") }, singleLine = true)
+                        OutlinedTextField(
+                            value = apiKey,
+                            onValueChange = { apiKey = it },
+                            label = { Text("API Key") },
+                            singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                        )
+                    }
                     OutlinedTextField(value = model, onValueChange = { model = it }, label = { Text("模型 ID") }, singleLine = true)
+                    if (suggested.isNotEmpty()) {
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(suggested.take(12)) { mid ->
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (mid == model) palette.accent.copy(alpha = 0.16f) else palette.subtleFill,
+                                    modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable { model = mid },
+                                ) {
+                                    Text(
+                                        text = agent.displayName(mid, provider),
+                                        fontSize = 11.5.sp,
+                                        color = if (mid == model) palette.accent else palette.primaryText,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             },
             confirmButton = {
                 BlueDoneButton("保存") {
-                    val saved = provider.copy(name = name.trim(), baseURL = baseURL.trim(), apiKey = apiKey.trim(), model = model.trim())
+                    val saved = provider.copy(
+                        name = name.trim(),
+                        baseURL = baseURL.trim(),
+                        apiKey = apiKey.trim(),
+                        model = model.trim(),
+                    )
                     agent.save(saved)
                     agent.select(saved.id)
                     editing = null
