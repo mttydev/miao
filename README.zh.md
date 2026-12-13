@@ -23,6 +23,8 @@
 
 miao 把重点放在模型周围的工程能力上：**上下文效率、持久化会话、代理协作，以及长任务的执行控制。** 目标是用更少的等待、更少浪费的 token，得到同样有用的结果。
 
+miao 衍生自 [opencode](https://github.com/anomalyco/opencode)，但继承来的运行时已被自研内核取代：引擎、终端界面和 CLI 用 Rust 重写，并新增了桌面端和移动端客户端。具体重写了哪些部分，见[不只是一个 fork](#不只是一个-fork)。
+
 ## 看看实际界面
 
 ![当前 miao 终端界面：行内编辑 diff、回复和上下文遥测](docs/images/miao.png?v=20261203)
@@ -131,7 +133,7 @@ V2 自治循环需要显式开启：待办仍未完成时继续推进，同时�
 
 ## 有数据，也有明确边界的性能优化
 
-miao 包含 Rust 加速模块，以及与本仓库早期 TypeScript 实现的对照基准。以下摘自已有的同机实测记录，采用 release 构建与中位数：
+这些基准记录于 Rust 只在 TypeScript 产品里加速单个操作的阶段；此后引擎、终端界面和 CLI 也改用 Rust 重写（见[不只是一个 fork](#不只是一个-fork)）。以下摘自已有的同机实测记录，采用 release 构建与中位数：
 
 | 独立操作                     | TypeScript 基线 | Rust 原生 | 提速  |
 | ---------------------------- | --------------- | --------- | ----- |
@@ -141,9 +143,29 @@ miao 包含 Rust 加速模块，以及与本仓库早期 TypeScript 实现的对
 
 这些是**组件级基准，不代表整个任务的提速，也不是与当前上游版本的对比**。V2 的 edit／apply_patch 在 addon 已加载时调用原生匹配与派生，正常安装默认启用；`MIAO_NATIVE=0` 可改用 TypeScript 实现。addon 同时用于可选的 OS 沙箱；进程内 Git status 也在同一开关后面。完整数据和可用范围见[组件基准](docs/native-benchmarks.zh.md)。
 
+## 不只是一个 fork
+
+miao 起步于 opencode 的代码。此后，决定智能体如何运行、在哪里运行的部分都已重做：
+
+- **全新的会话内核（V2）。** 继承的 V1 运行时、旧工具和旧路由已删除，V2 用持久化输入、事件记录、Context Epoch、steer／queue 两种投递方式，以及按 Location 限定的工具取而代之。
+- **Rust 实现的产品。** 会话引擎（`crates/miao-engine`）、终端界面（`crates/miao-tui`）和 CLI（`crates/miao-cli`）都用 Rust 编写。自 v0.3.44 起，发布物是单个原生二进制：引擎链接其中，TUI 在同一进程内运行；TypeScript 的 CLI 和 TUI 在该版本退役，其余 TypeScript 产品栈于 v0.3.60 移除。OS 沙箱、凭据刷新和基于 tree-sitter 的代码图谱各自是独立的 Rust crate。
+- **终端之外的客户端。** miao 新增了桌面端，以及 iOS、Android、鸿蒙原生应用。桌面端把同一个二进制作为本机 sidecar 运行；移动端通过 Remote Control 操作电脑上的会话，也能在设备上运行智能体。
+
+| 界面                                       | 位置                                                                     | 实现语言                                   | 状态                           |
+| ------------------------------------------ | ------------------------------------------------------------------------ | ------------------------------------------ | ------------------------------ |
+| 会话引擎：会话、工具、权限、供应商、上下文 | `crates/miao-engine`                                                     | Rust                                       | 随 `miao` 发布                 |
+| 终端界面与 CLI                             | `crates/miao-tui`、`crates/miao-cli`                                     | Rust                                       | 随 `miao` 发布                 |
+| OS 沙箱、凭据守护进程、代码图谱            | `crates/miao-sandbox`、`crates/miao-credential`、`crates/miao-codegraph` | Rust                                       | 链接进引擎                     |
+| 桌面端                                     | `apps/desktop`                                                           | Tauri 2 外壳（Rust），内含共享的网页渲染层 | 开发中，尚未随版本打包发布     |
+| iOS                                        | `apps/ios`                                                               | Swift、SwiftUI                             | 由 `main` 发布 TestFlight 构建 |
+| Android                                    | `apps/android`                                                           | Kotlin、Jetpack Compose                    | 每个版本附带 debug APK         |
+| 鸿蒙                                       | `apps/harmonyos`                                                         | ArkTS                                      | 开发中，CI 运行 core 测试      |
+
+浏览器与桌面端的渲染层，以及共享的 protocol、schema、client 包仍然使用 TypeScript；终端产品已不再由它构成：发布版里的引擎和 TUI 不需要 Node 或 Bun 运行时。
+
 ## 当前状态与架构
 
-miao 处于 pre-1.0。V1 会话运行时及其旧 `/session/*` 路由已删除，所有已发布客户端都运行单一 V2 内核。V2 采用 Effect 服务、按 Location 限定的工具、持久化输入箱、事件记录与 Context Epoch。执行协调目前限于本进程，尚未实现集群执行和崩溃后自动续跑。
+miao 处于 pre-1.0。V1 会话运行时及其旧 `/session/*` 路由已删除，所有已发布客户端都运行单一 V2 内核。V2 采用按 Location 限定的工具、持久化输入箱、事件记录与 Context Epoch，发布二进制中由 Rust 引擎执行（见[不只是一个 fork](#不只是一个-fork)）。执行协调目前限于本进程，尚未实现集群执行和崩溃后自动续跑。
 
 | 能力                                                       | 可用状态                                                       |
 | ---------------------------------------------------------- | -------------------------------------------------------------- |
@@ -198,19 +220,19 @@ miao 与 mtty 是两个独立项目,任意一个都可以单独使用。在 mtty
 - [发布流程](docs/release.zh.md) —— 版本、构建与发布
 - [运行时设计](CONTEXT.md) · [V2 规格](specs/v2) —— 会话、上下文与客户端契约
 
-开发需要 [Bun](https://bun.sh)：
+构建 `miao` 需要 Rust 工具链，网页与桌面端渲染层需要 [Bun](https://bun.sh)：
 
 ```bash
 bun install
 bun run dev
 # 在修改的包目录内执行检查，例如：
-cd packages/miao
+cd packages/app
 bun typecheck
 ```
 
 ## 致谢与许可
 
-miao 衍生自 [opencode](https://github.com/anomalyco/opencode)，项目中相当一部分代码来自其 MIT 授权的实现。感谢 opencode 作者与贡献者提供的基础。miao 作为单独的项目维护，有自己的开发方向与发布版本。
+miao 衍生自 [opencode](https://github.com/anomalyco/opencode)，项目中相当一部分代码来自其 MIT 授权的实现。感谢 opencode 作者与贡献者提供的基础。miao 作为单独的项目维护，有自己的开发方向与发布版本。此后 miao 重建了会话内核，用 Rust 重写了引擎、终端界面和 CLI，并新增了自己的桌面端与移动端客户端，详见[不只是一个 fork](#不只是一个-fork)。
 
 miao 采用 MIT 许可证。[LICENSE](LICENSE) 保留 miao 作者和 opencode 的版权声明，以及 MIT 授权声明。分发软件副本或其中的实质性部分时，请一并保留这些声明。第三方组件继续适用各自的许可证和声明。
 
