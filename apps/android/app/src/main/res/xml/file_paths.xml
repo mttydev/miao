@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <cache-path name="remote_files" path="miao-remote-files/" />
+    <cache-path name="cache_root" path="." />
+    <files-path name="app_files" path="." />
+</paths>

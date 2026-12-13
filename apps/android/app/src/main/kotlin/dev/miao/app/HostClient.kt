@@ -4,6 +4,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import dev.miao.core.BinaryEncoding
 import dev.miao.core.AuthorizationBlockedException
 import dev.miao.core.AuthorizationScope
 import dev.miao.core.AuthorizedHost
@@ -29,19 +30,38 @@ import dev.miao.core.RemotePermission
 import dev.miao.core.RemoteRPCException
 import dev.miao.core.SessionAddress
 import java.io.File
+import java.io.RandomAccessFile
+import java.net.URI
+import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
 
 class HostClient(
     initial: AuthorizedHost,
     private val identity: DeviceIdentity,
     directory: File,
+    private val cacheRoot: File,
     private val account: HubAccount?,
     val scope: CoroutineScope,
 ) {
@@ -73,6 +93,10 @@ class HostClient(
     private var scene: UUID? = null
     private var observer: Job? = null
     private val coordinator = ConnectionCoordinator(scope = scope, connect = { connect() })
+    private val fileStatCache = ConcurrentHashMap<String, RemoteFileProbeResult>()
+    private val filePrefetchCache = ConcurrentHashMap<String, RemoteDownloadedFile>()
+    private val inFlightDownloads = ConcurrentHashMap<String, Deferred<RemoteDownloadedFile>>()
+    @Volatile private var lanUnreachableUntilMs: Long = 0L
 
     init {
         observer = scope.launch {
@@ -503,6 +527,411 @@ class HostClient(
             timeoutMs = 45_000L,
         )
         return CommandInspectionResult.parse(response, fallbackCommand = command)
+    }
+
+    fun cachedRemoteFileProbe(path: String): RemoteFileProbeResult? {
+        val trimmed = path.trim()
+        if (trimmed.isEmpty()) return null
+        return fileStatCache[trimmed]
+    }
+
+    private fun isImmutableUploadPath(path: String): Boolean {
+        val normalized = path.replace('\\', '/').lowercase()
+        return normalized.contains("/uploads/up_") || normalized.contains("/uploads/msg_remote_")
+    }
+
+    private fun sha256Hex(input: String, byteLen: Int): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+        return digest.take(byteLen).joinToString("") { "%02x".format(it) }
+    }
+
+    private fun sanitizeFileName(name: String): String =
+        name.replace('/', '_').replace('\\', '_').replace(':', '_').ifBlank { "file.bin" }
+
+    private fun immutableUploadDestination(remotePath: String, name: String): File {
+        val key = "${record.host.target.hostID}|$remotePath"
+        val dir = File(File(cacheRoot, "uploads"), sha256Hex(key, 16))
+        dir.mkdirs()
+        return File(dir, sanitizeFileName(name))
+    }
+
+    private fun previewCacheDestination(resolvedPath: String, size: Long, mtimeMs: Long?, name: String): File {
+        if (isImmutableUploadPath(resolvedPath)) {
+            return immutableUploadDestination(resolvedPath, name)
+        }
+        val key = "${record.host.target.hostID}|$resolvedPath|$size|${mtimeMs ?: 0L}"
+        val dir = File(File(cacheRoot, "files"), sha256Hex(key, 12))
+        dir.mkdirs()
+        return File(dir, sanitizeFileName(name))
+    }
+
+    fun seedUploadedFileCache(remotePath: String, name: String, mimeType: String, bytes: ByteArray) {
+        val trimmed = remotePath.trim()
+        if (trimmed.isEmpty() || bytes.isEmpty() || bytes.size > 25 * 1024 * 1024) return
+        val dest = runCatching { immutableUploadDestination(trimmed, name) }.getOrNull() ?: return
+        runCatching {
+            val tmp = File(dest.parentFile, ".${UUID.randomUUID()}.tmp")
+            tmp.writeBytes(bytes)
+            if (dest.exists()) dest.delete()
+            if (!tmp.renameTo(dest)) {
+                tmp.copyTo(dest, overwrite = true)
+                tmp.delete()
+            }
+            val downloaded = RemoteDownloadedFile(
+                remotePath = trimmed,
+                localFile = dest,
+                name = name.ifBlank { pathLastComponent(trimmed).ifBlank { "file.bin" } },
+                size = bytes.size.toLong(),
+                mimeType = mimeType.ifBlank { guessMimeType(name) },
+            )
+            filePrefetchCache[trimmed] = downloaded
+        }
+    }
+
+    fun cachedDownloadedFile(path: String): RemoteDownloadedFile? {
+        val trimmed = path.trim()
+        if (trimmed.isEmpty()) return null
+        filePrefetchCache[trimmed]?.let { cached ->
+            if (cached.localFile.exists() && cached.localFile.length() > 0L) return cached
+            filePrefetchCache.remove(trimmed)
+        }
+        if (isImmutableUploadPath(trimmed)) {
+            val fileName = pathLastComponent(trimmed).ifBlank { "file.bin" }
+            val dest = runCatching { immutableUploadDestination(trimmed, fileName) }.getOrNull()
+            if (dest != null && dest.exists() && dest.length() > 0L) {
+                val hydrated = RemoteDownloadedFile(
+                    remotePath = trimmed,
+                    localFile = dest,
+                    name = fileName,
+                    size = dest.length(),
+                    mimeType = guessMimeType(fileName),
+                )
+                filePrefetchCache[trimmed] = hydrated
+                return hydrated
+            }
+        }
+        return null
+    }
+
+    suspend fun probeRemoteFile(path: String): RemoteFileProbeResult {
+        val trimmed = path.trim()
+        if (trimmed.isEmpty()) return RemoteFileProbeResult.Missing
+        cachedRemoteFileProbe(trimmed)?.let { return it }
+        if (!ready || RemotePermission.Prompt !in record.grant.permissions) return RemoteFileProbeResult.Unavailable
+        return try {
+            val result = request(
+                method = RemoteMethod.FsDownload,
+                payload = JsonValue.obj(
+                    "action" to JsonValue.of("stat"),
+                    "path" to JsonValue.of(trimmed),
+                ),
+                timeoutMs = 15_000L,
+            )
+            val exists = result["exists"]?.bool == true
+            val isFile = result["isFile"]?.bool == true
+            val resolvedPath = result["path"]?.string
+            val name = result["name"]?.string
+            if (!exists || !isFile || resolvedPath.isNullOrEmpty() || name.isNullOrEmpty()) {
+                fileStatCache[trimmed] = RemoteFileProbeResult.Missing
+                return RemoteFileProbeResult.Missing
+            }
+            val size = (result["size"]?.long ?: 0L).coerceAtLeast(0L)
+            val mtimeMs = result["mtimeMs"]?.long
+            val mimeType = result["mimeType"]?.string ?: guessMimeType(name)
+            val meta = RemoteFileMetadata(resolvedPath, name, size, mimeType, mtimeMs)
+            val found = RemoteFileProbeResult.Found(meta)
+            fileStatCache[trimmed] = found
+            fileStatCache[resolvedPath] = found
+
+            val inlineB64 = result["inlineData"]?.string
+            if (!inlineB64.isNullOrEmpty()) {
+                withContext(Dispatchers.IO) {
+                    val bytes = BinaryEncoding.decodeOrNull(inlineB64, null)
+                    if (bytes != null) {
+                        val dest = previewCacheDestination(resolvedPath, size, mtimeMs, name)
+                        dest.writeBytes(bytes)
+                        val downloaded = RemoteDownloadedFile(
+                            remotePath = resolvedPath,
+                            localFile = dest,
+                            name = name,
+                            size = bytes.size.toLong(),
+                            mimeType = mimeType,
+                        )
+                        filePrefetchCache[trimmed] = downloaded
+                        filePrefetchCache[resolvedPath] = downloaded
+                    }
+                }
+            }
+            found
+        } catch (_: Throwable) {
+            RemoteFileProbeResult.Unavailable
+        }
+    }
+
+    suspend fun downloadRemoteFileToTemp(
+        path: String,
+        onProgress: (Float) -> Unit = {},
+    ): RemoteDownloadedFile {
+        val trimmed = path.trim()
+        cachedDownloadedFile(trimmed)?.let {
+            onProgress(1f)
+            return it
+        }
+        inFlightDownloads[trimmed]?.let { existing ->
+            val result = existing.await()
+            onProgress(1f)
+            return result
+        }
+        val deferred = CompletableDeferred<RemoteDownloadedFile>()
+        val raced = inFlightDownloads.putIfAbsent(trimmed, deferred)
+        if (raced != null) {
+            val result = raced.await()
+            onProgress(1f)
+            return result
+        }
+        return try {
+            val downloaded = performDownloadRemoteFile(trimmed, onProgress)
+            deferred.complete(downloaded)
+            downloaded
+        } catch (t: Throwable) {
+            deferred.completeExceptionally(t)
+            throw t
+        } finally {
+            inFlightDownloads.remove(trimmed, deferred)
+        }
+    }
+
+    private suspend fun performDownloadRemoteFile(
+        path: String,
+        onProgress: (Float) -> Unit,
+    ): RemoteDownloadedFile {
+        cachedDownloadedFile(path)?.let {
+            onProgress(1f)
+            return it
+        }
+        if (!ready) throw RemoteRPCException.Disconnected()
+        val initRes = request(
+            method = RemoteMethod.FsDownload,
+            payload = JsonValue.obj(
+                "action" to JsonValue.of("init"),
+                "path" to JsonValue.of(path),
+            ),
+            timeoutMs = 20_000L,
+        )
+        val resolvedPath = initRes["path"]?.string ?: throw RemoteRPCException.Malformed()
+        val name = initRes["name"]?.string ?: throw RemoteRPCException.Malformed()
+        val size = (initRes["size"]?.long ?: 0L).coerceAtLeast(0L)
+        val mtimeMs = initRes["mtimeMs"]?.long
+        val mimeType = initRes["mimeType"]?.string ?: guessMimeType(name)
+        val chunkBytes = (initRes["chunkBytes"]?.long?.toInt() ?: (92 * 1024)).coerceIn(4096, 92 * 1024)
+        val dest = withContext(Dispatchers.IO) { previewCacheDestination(resolvedPath, size, mtimeMs, name) }
+
+        val inlineB64 = initRes["inlineData"]?.string
+        if (!inlineB64.isNullOrEmpty()) {
+            val bytes = BinaryEncoding.decodeOrNull(inlineB64, null) ?: throw RemoteRPCException.Malformed()
+            withContext(Dispatchers.IO) { dest.writeBytes(bytes) }
+            val downloaded = RemoteDownloadedFile(resolvedPath, dest, name, bytes.size.toLong(), mimeType)
+            filePrefetchCache[path] = downloaded
+            filePrefetchCache[resolvedPath] = downloaded
+            onProgress(1f)
+            return downloaded
+        }
+
+        if (dest.exists() && dest.length() == size && size > 0L) {
+            val downloaded = RemoteDownloadedFile(resolvedPath, dest, name, size, mimeType)
+            filePrefetchCache[path] = downloaded
+            filePrefetchCache[resolvedPath] = downloaded
+            onProgress(1f)
+            return downloaded
+        }
+
+        val now = System.currentTimeMillis()
+        if (size > 512L * 1024L && now >= lanUnreachableUntilMs) {
+            val direct = initRes["direct"] as? JsonValue.Obj
+            val token = direct?.get("token")?.string.orEmpty()
+            val urls = direct?.get("urls")?.array?.mapNotNull { it.string } ?: emptyList()
+            if (token.isNotEmpty() && urls.isNotEmpty()) {
+                val lanUrl = probeLanDownloadUrl(urls)
+                if (lanUrl != null) {
+                    val ok = runCatching {
+                        streamDirectDownload(lanUrl, token, dest, size, onProgress)
+                    }.isSuccess
+                    if (ok) {
+                        val downloaded = RemoteDownloadedFile(resolvedPath, dest, name, size, mimeType)
+                        filePrefetchCache[path] = downloaded
+                        filePrefetchCache[resolvedPath] = downloaded
+                        onProgress(1f)
+                        return downloaded
+                    } else {
+                        dest.delete()
+                    }
+                } else {
+                    lanUnreachableUntilMs = System.currentTimeMillis() + 60_000L
+                }
+            }
+        }
+
+        // Encrypted relay fallback: 6 concurrent pipelined chunks via hub.mtty.dev
+        val tempPart = File(dest.parentFile, ".${UUID.randomUUID()}.part")
+        try {
+            if (size == 0L) {
+                withContext(Dispatchers.IO) { tempPart.writeBytes(ByteArray(0)) }
+                onProgress(1f)
+            } else {
+                val ranges = mutableListOf<Pair<Long, Int>>()
+                var cursor = 0L
+                while (cursor < size) {
+                    val len = minOf(chunkBytes.toLong(), size - cursor).toInt()
+                    ranges += cursor to len
+                    cursor += len
+                }
+                val semaphore = Semaphore(6)
+                val completed = AtomicLong(0L)
+                val writeLock = Any()
+                withContext(Dispatchers.IO) {
+                    RandomAccessFile(tempPart, "rw").use { raf ->
+                        raf.setLength(size)
+                        coroutineScope {
+                            ranges.map { (offset, length) ->
+                                async(Dispatchers.IO) {
+                                    semaphore.withPermit {
+                                        val chunkRes = request(
+                                            method = RemoteMethod.FsDownload,
+                                            payload = JsonValue.obj(
+                                                "action" to JsonValue.of("chunk"),
+                                                "path" to JsonValue.of(resolvedPath),
+                                                "offset" to JsonValue.of(offset),
+                                                "length" to JsonValue.of(length.toLong()),
+                                            ),
+                                            timeoutMs = 25_000L,
+                                        )
+                                        val b64 = chunkRes["data"]?.string.orEmpty()
+                                        val bytes = if (b64.isEmpty()) ByteArray(0) else {
+                                            BinaryEncoding.decodeOrNull(b64, null) ?: ByteArray(0)
+                                        }
+                                        if (bytes.isNotEmpty()) {
+                                            synchronized(writeLock) {
+                                                raf.seek(offset)
+                                                raf.write(bytes)
+                                            }
+                                            val doneBytes = completed.addAndGet(bytes.size.toLong())
+                                            val pct = (doneBytes.toFloat() / size.toFloat()).coerceIn(0f, 1f)
+                                            withContext(Dispatchers.Main.immediate) { onProgress(pct) }
+                                        }
+                                    }
+                                }
+                            }.awaitAll()
+                        }
+                    }
+                }
+            }
+            withContext(Dispatchers.IO) {
+                if (dest.exists()) dest.delete()
+                if (!tempPart.renameTo(dest)) {
+                    tempPart.copyTo(dest, overwrite = true)
+                    tempPart.delete()
+                }
+            }
+        } finally {
+            if (tempPart.exists()) tempPart.delete()
+        }
+
+        val downloaded = RemoteDownloadedFile(resolvedPath, dest, name, size, mimeType)
+        filePrefetchCache[path] = downloaded
+        filePrefetchCache[resolvedPath] = downloaded
+        onProgress(1f)
+        return downloaded
+    }
+
+    private suspend fun probeLanDownloadUrl(rawUrls: List<String>): String? = withContext(Dispatchers.IO) {
+        val pairs = rawUrls.mapNotNull { raw ->
+            runCatching {
+                val uri = URI(raw)
+                val port = if (uri.port == -1) "" else ":${uri.port}"
+                val health = "${uri.scheme}://${uri.host}$port/health"
+                raw to health
+            }.getOrNull()
+        }
+        if (pairs.isEmpty()) return@withContext null
+        withTimeoutOrNull(450L) {
+            val winner = CompletableDeferred<String?>()
+            coroutineScope {
+                val jobs = pairs.map { (target, health) ->
+                    launch(Dispatchers.IO) {
+                        val ok = runCatching {
+                            val req = Request.Builder().url(health).get().build()
+                            lanProbeHttp.newCall(req).execute().use { it.isSuccessful }
+                        }.getOrDefault(false)
+                        if (ok) winner.complete(target)
+                    }
+                }
+                launch {
+                    jobs.forEach { it.join() }
+                    winner.complete(null)
+                }
+                val result = winner.await()
+                jobs.forEach { it.cancel() }
+                result
+            }
+        }
+    }
+
+    private suspend fun streamDirectDownload(
+        url: String,
+        token: String,
+        dest: File,
+        expectedSize: Long,
+        onProgress: (Float) -> Unit,
+    ) = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url(url)
+            .get()
+            .header("Authorization", "Bearer $token")
+            .build()
+        lanDownloadHttp.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw RemoteRPCException.Disconnected()
+            val body = resp.body ?: throw RemoteRPCException.Disconnected()
+            val total = if (expectedSize > 0L) expectedSize else body.contentLength().coerceAtLeast(1L)
+            val tempPart = File(dest.parentFile, ".${UUID.randomUUID()}.lan")
+            try {
+                body.byteStream().use { input ->
+                    tempPart.outputStream().use { output ->
+                        val buf = ByteArray(64 * 1024)
+                        var received = 0L
+                        while (true) {
+                            val read = input.read(buf)
+                            if (read <= 0) break
+                            output.write(buf, 0, read)
+                            received += read
+                            val pct = (received.toFloat() / total.toFloat()).coerceIn(0f, 0.99f)
+                            withContext(Dispatchers.Main.immediate) { onProgress(pct) }
+                        }
+                    }
+                }
+                if (dest.exists()) dest.delete()
+                if (!tempPart.renameTo(dest)) {
+                    tempPart.copyTo(dest, overwrite = true)
+                    tempPart.delete()
+                }
+            } finally {
+                if (tempPart.exists()) tempPart.delete()
+            }
+        }
+    }
+
+    companion object {
+        private val lanProbeHttp: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(400, TimeUnit.MILLISECONDS)
+                .readTimeout(400, TimeUnit.MILLISECONDS)
+                .build()
+        }
+        private val lanDownloadHttp: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(120, TimeUnit.SECONDS)
+                .build()
+        }
     }
 }
 

@@ -206,6 +206,27 @@ class SessionTimelineTest {
         assertEquals("Recovered Title", merged.title)
         assertEquals(listOf("user-1", "user-2", "assistant-2"), merged.messages.map { it["id"]?.string })
     }
+
+    @Test
+    fun terminalScreenPreservesRawMonospacedTextAndFsDownloadMethodWire() {
+        assertEquals("fs.download", RemoteMethod.FsDownload.wire)
+        val rawSnapshot = "  ┌── mtty ──┐\n  │ # not md │\n  └──────────┘"
+        val screenMessage = mapOf(
+            "id" to JsonValue.of("mtty_screen_pane71"),
+            "type" to JsonValue.of("assistant"),
+            "model" to JsonValue.of("terminal"),
+            "time" to JsonValue.obj("created" to JsonValue.of(1), "completed" to JsonValue.of(2)),
+            "content" to JsonValue.Arr(
+                listOf(
+                    JsonValue.obj("id" to JsonValue.of("screen"), "type" to JsonValue.of("text"), "text" to JsonValue.of(rawSnapshot)),
+                ),
+            ),
+        )
+        val parsed = SessionMessageDisplay.parse(screenMessage)
+        assertNotNull(parsed)
+        assertTrue(parsed.isTerminalScreen)
+        assertEquals(rawSnapshot, parsed.text)
+    }
 }
 
 class ConnectionCoordinatorTest {

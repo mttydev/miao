@@ -19,6 +19,7 @@ data class RenderedSessionMessage(
     val isRunning: Boolean = false,
     val liveActivity: String? = null,
     val isMetaNotice: Boolean = false,
+    val isTerminalScreen: Boolean = false,
 ) {
     val isLiveOnly: Boolean
         get() = isRunning && text.isEmpty() && errorText == null && attachments.isEmpty()
@@ -77,9 +78,18 @@ object SessionMessageDisplay {
         message["text"]?.string?.trim()?.takeIf { it.isNotEmpty() }?.let { textParts.add(it) }
         message["summary"]?.string?.trim()?.takeIf { it.isNotEmpty() }?.let { textParts.add(it) }
 
+        val modelRaw = formatModel(message["model"])
+        val hasScreenPart = parts.any { it["id"]?.string == "screen" }
+        val isTerminalScreen = id.startsWith("mtty_screen_") || hasScreenPart || modelRaw == "terminal"
+
         for (part in parts) {
             when (part["type"]?.string) {
-                "text" -> part["text"]?.string?.trim()?.takeIf { it.isNotEmpty() }?.let { textParts.add(it) }
+                "text" -> {
+                    val rawText = part["text"]?.string
+                    val keepRaw = isTerminalScreen || part["id"]?.string == "screen"
+                    val candidate = if (keepRaw) rawText?.takeIf { it.isNotBlank() } else rawText?.trim()?.takeIf { it.isNotEmpty() }
+                    if (candidate != null) textParts.add(candidate)
+                }
                 "reasoning" -> part["text"]?.string?.trim()?.takeIf { it.isNotEmpty() }?.let { reasoningParts.add(it) }
                 "tool", "tool-invocation" -> {
                     val name = part["name"]?.string ?: part["tool"]?.string ?: "tool"
@@ -91,14 +101,16 @@ object SessionMessageDisplay {
             }
         }
 
-        val combinedText = textParts.joinToString("\n\n").trim()
+        val combinedText = if (isTerminalScreen) {
+            textParts.joinToString("\n")
+        } else {
+            textParts.joinToString("\n\n").trim()
+        }
         val attachments = extractAttachments(message)
         val errorText = extractError(message["error"])
         val running = message["time"]?.get("completed") == null ||
             toolParts.any { it.status == "pending" || it.status == "running" }
 
-        val modelRaw = formatModel(message["model"])
-        val isTerminalScreen = id.startsWith("mtty_screen_") || modelRaw == "terminal"
         val liveActivity = if (running) {
             computeLiveActivity(toolParts, reasoningParts, hasFinalContent = combinedText.isNotEmpty() || errorText != null, isTerminalScreen = isTerminalScreen)
         } else {
@@ -139,6 +151,7 @@ object SessionMessageDisplay {
             modelLabel = modelLabel,
             isRunning = running,
             liveActivity = liveActivity,
+            isTerminalScreen = isTerminalScreen,
         )
     }
 

@@ -80,9 +80,15 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import dev.miao.app.ComposerAttachment
+import dev.miao.app.HostClient
 import dev.miao.app.InteractiveQuestion
 import dev.miao.app.R
+import dev.miao.app.RemoteDownloadedFile
 import dev.miao.app.RemoteSession
+import dev.miao.app.extractRemoteFileReferences
+import dev.miao.app.extractSentAttachmentRefs
+import dev.miao.app.isSentImageFilePath
+import dev.miao.app.stripSentAttachmentTags
 import dev.miao.core.JsonValue
 import dev.miao.core.RenderedSessionMessage
 import dev.miao.core.SessionMessageDisplay
@@ -111,6 +117,7 @@ fun SessionScreen(
     var showSearch by rememberSaveable { mutableStateOf(false) }
     var showCloseConfirm by rememberSaveable { mutableStateOf(false) }
     var selectModalText by remember { mutableStateOf<String?>(null) }
+    var previewFile by remember { mutableStateOf<RemoteDownloadedFile?>(null) }
     var attachments by remember { mutableStateOf<List<ComposerAttachment>>(emptyList()) }
     var activeQuestion by remember { mutableStateOf<InteractiveQuestion?>(null) }
     var dismissedQuestionID by remember { mutableStateOf<String?>(null) }
@@ -449,7 +456,9 @@ fun SessionScreen(
             ) { (_, item) ->
                 RemoteMessageBubble(
                     item = item,
+                    client = remote.clientAccess(),
                     onOpenSelectSheet = { selectModalText = it },
+                    onPreviewFile = { previewFile = it },
                 )
             }
 
@@ -506,6 +515,10 @@ fun SessionScreen(
 
     selectModalText?.let { txt ->
         SelectableTextModal(text = txt, onDismiss = { selectModalText = null })
+    }
+
+    previewFile?.let { file ->
+        FilePreviewDialog(file = file, onDismiss = { previewFile = null })
     }
 
     if (showSearch) {
@@ -714,9 +727,12 @@ private fun RuntimeStatusBanner(remote: RemoteSession, onClick: () -> Unit) {
 @Composable
 private fun RemoteMessageBubble(
     item: RenderedSessionMessage,
+    client: HostClient,
     onOpenSelectSheet: (String) -> Unit,
+    onPreviewFile: (RemoteDownloadedFile) -> Unit,
 ) {
     val palette = LocalMiaoPalette.current
+    val scope = rememberCoroutineScope()
 
     if (item.isMetaNotice) {
         Box(
@@ -743,56 +759,150 @@ private fun RemoteMessageBubble(
         return
     }
 
-    val hasHeader = item.attachments.isNotEmpty() ||
-        (!item.isUser && (item.reasoning.isNotEmpty() || item.tools.isNotEmpty())) ||
-        item.errorText != null
+    if (item.isUser) {
+        val sentRefs = remember(item.text) { extractSentAttachmentRefs(item.text) }
+        val cleanedText = remember(item.text) { stripSentAttachmentTags(item.text) }
+        val imageRefs = remember(sentRefs) { sentRefs.filter { isSentImageFilePath(it.path) } }
+        val otherRefs = remember(sentRefs) { sentRefs.filterNot { isSentImageFilePath(it.path) } }
 
-    ChatMessageBubble(
-        isUser = item.isUser,
-        text = item.text,
-        footerMeta = if (!item.isUser) item.modelLabel else null,
-        showActions = !item.isUser && !item.isRunning && item.text.isNotBlank(),
-        onOpenSelectSheet = onOpenSelectSheet,
-        headerContent = if (hasHeader) {
-            {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (item.attachments.isNotEmpty()) {
-                        for (name in item.attachments) {
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = if (item.isUser) Color.White.copy(alpha = 0.18f) else palette.subtleFill,
-                            ) {
-                                Text(
-                                    text = "📎 $name",
-                                    fontSize = 12.sp,
-                                    color = if (item.isUser) Color.White else palette.secondaryText,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                )
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.End,
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            if (imageRefs.isNotEmpty()) {
+                RemoteSentImageStrip(
+                    references = imageRefs,
+                    client = client,
+                    onPreview = onPreviewFile,
+                )
+            }
+            if (otherRefs.isNotEmpty()) {
+                RemoteFileCardList(
+                    references = otherRefs,
+                    client = client,
+                    onPreview = onPreviewFile,
+                )
+            }
+            if (cleanedText.isNotBlank() || item.attachments.isNotEmpty()) {
+                ChatMessageBubble(
+                    isUser = true,
+                    text = cleanedText,
+                    showActions = false,
+                    onOpenSelectSheet = onOpenSelectSheet,
+                    headerContent = if (item.attachments.isNotEmpty()) {
+                        {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                for (name in item.attachments) {
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = Color.White.copy(alpha = 0.18f),
+                                    ) {
+                                        Text(
+                                            text = "📎 $name",
+                                            fontSize = 12.sp,
+                                            color = Color.White,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                        )
+                                    }
+                                }
                             }
                         }
+                    } else null,
+                )
+            }
+        }
+        return
+    }
+
+    val hasHeader = item.attachments.isNotEmpty() ||
+        item.reasoning.isNotEmpty() ||
+        item.tools.isNotEmpty() ||
+        item.errorText != null
+    val fileRefs = remember(item.text, item.isRunning, item.type) {
+        if (item.type == "assistant" && !item.isRunning) extractRemoteFileReferences(item.text) else emptyList()
+    }
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.Start,
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        ChatMessageBubble(
+            isUser = false,
+            text = item.text,
+            footerMeta = item.modelLabel,
+            showActions = !item.isRunning && item.text.isNotBlank(),
+            isTerminalScreen = item.isTerminalScreen,
+            onOpenSelectSheet = onOpenSelectSheet,
+            onOpenFileLink = { remotePath ->
+                if (remotePath.isBlank()) return@ChatMessageBubble
+                val cached = client.cachedDownloadedFile(remotePath)
+                if (cached != null) {
+                    onPreviewFile(cached)
+                } else {
+                    scope.launch {
+                        runCatching { client.downloadRemoteFileToTemp(remotePath) }
+                            .getOrNull()
+                            ?.let(onPreviewFile)
                     }
-                    if (!item.isUser) {
+                }
+            },
+            headerContent = if (hasHeader) {
+                {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (item.attachments.isNotEmpty()) {
+                            for (name in item.attachments) {
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = palette.subtleFill,
+                                ) {
+                                    Text(
+                                        text = "📎 $name",
+                                        fontSize = 12.sp,
+                                        color = palette.secondaryText,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                    )
+                                }
+                            }
+                        }
                         for (r in item.reasoning) {
                             CollapsibleThinkingCard(r)
                         }
                         for (tool in item.tools) {
                             CollapsibleToolCard(title = tool.name, detail = tool.detail, status = tool.status)
                         }
-                    }
-                    item.errorText?.let { err ->
-                        Text(
-                            text = err,
-                            color = MiaoRed,
-                            fontSize = 13.sp,
-                            lineHeight = 18.sp,
-                        )
+                        item.errorText?.let { err ->
+                            Text(
+                                text = err,
+                                color = MiaoRed,
+                                fontSize = 13.sp,
+                                lineHeight = 18.sp,
+                            )
+                        }
                     }
                 }
-            }
-        } else null,
-    )
+            } else null,
+            footerInsideContent = if (item.isRunning && !item.liveActivity.isNullOrBlank()) {
+                {
+                    TypingDotsBubble(label = item.liveActivity)
+                }
+            } else null,
+        )
+
+        if (fileRefs.isNotEmpty()) {
+            RemoteFileCardList(
+                references = fileRefs,
+                client = client,
+                onPreview = onPreviewFile,
+                modifier = Modifier.padding(start = 4.dp),
+            )
+        }
+    }
 }
 
 @Composable
