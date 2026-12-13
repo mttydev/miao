@@ -438,7 +438,7 @@ fun FileActionCard(
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Surface(
             shape = RoundedCornerShape(14.dp),
-            color = palette.cardSurface,
+            color = palette.cardBackground,
             border = BorderStroke(0.75.dp, palette.hairline),
             modifier = Modifier
                 .fillMaxWidth()
@@ -610,7 +610,7 @@ fun FilePreviewDialog(
                             ) {
                                 Surface(
                                     shape = RoundedCornerShape(16.dp),
-                                    color = palette.cardSurface,
+                                    color = palette.cardBackground,
                                     border = BorderStroke(0.75.dp, palette.hairline),
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
@@ -650,7 +650,7 @@ fun FilePreviewDialog(
                             Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
                                 Surface(
                                     shape = RoundedCornerShape(20.dp),
-                                    color = palette.cardSurface,
+                                    color = palette.cardBackground,
                                     border = BorderStroke(0.75.dp, palette.hairline),
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
