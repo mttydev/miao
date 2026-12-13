@@ -189,7 +189,7 @@ internal fun DeviceOAuthDialog(
                     }
 
                     BlueDoneButton(
-                        text = "复制授权码并打开浏览器",
+                        label = "复制授权码并打开浏览器",
                         modifier = Modifier.fillMaxWidth().height(44.dp),
                     ) {
                         copyToClipboard(context, "oauth_code", activePrompt.userCode)
@@ -296,7 +296,7 @@ internal fun GoogleOAuthDialog(
                             color = palette.secondaryText,
                         )
                         BlueDoneButton(
-                            text = "打开浏览器登录 Google",
+                            label = "打开浏览器登录 Google",
                             modifier = Modifier.fillMaxWidth().height(44.dp),
                         ) {
                             openOAuthBrowser(context, activePrompt.authorizeURL)
