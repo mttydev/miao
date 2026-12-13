@@ -1,7 +1,5 @@
-import CryptoKit
 import Foundation
 import MCP
-import Network
 import UIKit
 import Observation
 
@@ -13,7 +11,6 @@ struct LocalProvider: Codable, Sendable, Equatable, Identifiable {
         case apiKey
         case githubCopilotOAuth
         case openaiOAuth
-        case googleOAuth
         case commandCodeOAuth
     }
 
@@ -73,7 +70,7 @@ struct LocalProvider: Codable, Sendable, Equatable, Identifiable {
         baseURL = try c.decodeIfPresent(String.self, forKey: .baseURL) ?? ""
         apiKey = try c.decodeIfPresent(String.self, forKey: .apiKey) ?? ""
         model = try c.decodeIfPresent(String.self, forKey: .model) ?? ""
-        authKind = try c.decodeIfPresent(AuthKind.self, forKey: .authKind) ?? .apiKey
+        authKind = (try? c.decodeIfPresent(AuthKind.self, forKey: .authKind)) ?? .apiKey
         oauthRefreshToken = try c.decodeIfPresent(String.self, forKey: .oauthRefreshToken) ?? ""
         oauthExpiresAt = try c.decodeIfPresent(Double.self, forKey: .oauthExpiresAt) ?? 0
         oauthAccountID = try c.decodeIfPresent(String.self, forKey: .oauthAccountID) ?? ""
@@ -364,29 +361,6 @@ final class LocalAgent {
             case .githubCopilotOAuth:
                 let fetched = await LocalOAuthClient.fetchCopilotModels(token: active.apiKey)
                 if !fetched.ids.isEmpty {
-                    active.availableModels = fetched.ids
-                    active.modelNames.merge(fetched.names) { _, new in new }
-                    save(active)
-                }
-            case .googleOAuth:
-                if !active.oauthRefreshToken.isEmpty,
-                   active.oauthExpiresAt > 0,
-                   Date().timeIntervalSince1970 + 120 >= active.oauthExpiresAt,
-                   let refreshed = try? await LocalOAuthClient.refreshGoogleToken(refreshToken: active.oauthRefreshToken) {
-                    active.apiKey = refreshed.accessToken
-                    if !refreshed.refreshToken.isEmpty { active.oauthRefreshToken = refreshed.refreshToken }
-                    active.oauthExpiresAt = refreshed.expiresAt
-                }
-                if active.oauthProjectID.isEmpty,
-                   let proj = try? await LocalOAuthClient.fetchGoogleProjectID(accessToken: active.apiKey) {
-                    active.oauthProjectID = proj
-                }
-                if !active.oauthProjectID.isEmpty,
-                   let fetched = try? await LocalOAuthClient.fetchGoogleAvailableModels(
-                       accessToken: active.apiKey,
-                       projectID: active.oauthProjectID
-                   ),
-                   !fetched.ids.isEmpty {
                     active.availableModels = fetched.ids
                     active.modelNames.merge(fetched.names) { _, new in new }
                     save(active)
@@ -891,22 +865,6 @@ final class LocalAgent {
             }
             return try await completeOpenAIResponses(active)
         }
-        if active.authKind == .googleOAuth {
-            if !active.oauthRefreshToken.isEmpty,
-               active.oauthExpiresAt > 0,
-               Date().timeIntervalSince1970 + 120 >= active.oauthExpiresAt {
-                let refreshed = try await LocalOAuthClient.refreshGoogleToken(refreshToken: active.oauthRefreshToken)
-                active.apiKey = refreshed.accessToken
-                if !refreshed.refreshToken.isEmpty { active.oauthRefreshToken = refreshed.refreshToken }
-                active.oauthExpiresAt = refreshed.expiresAt
-                save(active)
-            }
-            if active.oauthProjectID.isEmpty {
-                active.oauthProjectID = try await LocalOAuthClient.fetchGoogleProjectID(accessToken: active.apiKey)
-                save(active)
-            }
-            return try await completeGoogleAccount(active)
-        }
 
         var request = URLRequest(url: try endpoint(for: active))
         request.httpMethod = "POST"
@@ -1119,148 +1077,6 @@ final class LocalAgent {
             return Reply(text: text, tools: tools, streamed: streamed)
         }
         return Reply(text: text.isEmpty ? "（模型没有返回内容）" : text, tools: [], streamed: streamed)
-    }
-
-    private func completeGoogleAccount(_ active: LocalProvider) async throws -> Reply {
-        let base = active.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        let root = base.isEmpty ? LocalOAuthClient.googleCloudCodeBaseURL : base.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard let url = URL(string: "\(root)/v1internal:streamGenerateContent?alt=sse") else {
-            throw LocalAgentError.badEndpoint
-        }
-
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("Bearer \(active.apiKey)", forHTTPHeaderField: "Authorization")
-        request.setValue(LocalOAuthClient.googleUserAgent, forHTTPHeaderField: "User-Agent")
-        request.timeoutInterval = 120
-
-        let contents: [[String: Any]] = messages.map { msg in
-            switch msg.role {
-            case .user:
-                var parts: [[String: Any]] = [["text": msg.text]]
-                for img in msg.images {
-                    parts.append(["inlineData": ["mimeType": "image/jpeg", "data": img]])
-                }
-                return ["role": "user", "parts": parts]
-            case .assistant:
-                return ["role": "model", "parts": [["text": msg.text]]]
-            case .tool:
-                return ["role": "user", "parts": [["text": "[\(msg.toolName ?? "tool")] \(msg.text)"]]]
-            }
-        }
-
-        let functionDeclarations: [[String: Any]] = toolDefinitions().compactMap { item in
-            guard let fn = item["function"] as? [String: Any],
-                  let name = fn["name"] as? String else { return nil }
-            var decl: [String: Any] = ["name": name]
-            if let desc = fn["description"] as? String, !desc.isEmpty {
-                decl["description"] = desc
-            }
-            if let params = fn["parameters"] {
-                decl["parameters"] = Self.sanitizeGeminiSchema(params)
-            }
-            return decl
-        }
-
-        let innerRequest: [String: Any] = [
-            "contents": contents,
-            "systemInstruction": [
-                "role": "user",
-                "parts": [["text": systemPromptText()]],
-            ],
-            "tools": [["functionDeclarations": functionDeclarations]],
-            "generationConfig": [
-                "thinkingConfig": ["includeThoughts": false],
-            ],
-        ]
-
-        let envelope: [String: Any] = [
-            "project": active.oauthProjectID,
-            "model": active.model,
-            "request": innerRequest,
-            "requestType": "agent",
-            "userAgent": "antigravity",
-            "requestId": "agent-\(UUID().uuidString.lowercased())",
-        ]
-        request.httpBody = try JSONSerialization.data(withJSONObject: envelope)
-
-        let (bytes, response) = try await URLSession.shared.bytes(for: request)
-        guard let status = (response as? HTTPURLResponse)?.statusCode else { throw LocalAgentError.badResponse }
-        guard (200..<300).contains(status) else {
-            let body = try await bytes.reduce(into: Data()) { $0.append($1) }
-            throw LocalAgentError.provider(status, String(decoding: body.prefix(400), as: UTF8.self))
-        }
-
-        var text = ""
-        var streamed = false
-        var tools: [ToolCall] = []
-
-        for try await line in bytes.lines {
-            guard line.hasPrefix("data:") else { continue }
-            let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-            if payload.isEmpty || payload == "[DONE]" { continue }
-            guard let raw = try? JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any] else { continue }
-            let frame = (raw["response"] as? [String: Any]) ?? raw
-            guard let candidates = frame["candidates"] as? [[String: Any]],
-                  let first = candidates.first,
-                  let content = first["content"] as? [String: Any],
-                  let parts = content["parts"] as? [[String: Any]] else { continue }
-            for part in parts {
-                if part["thought"] as? Bool == true { continue }
-                if let piece = part["text"] as? String, !piece.isEmpty {
-                    text += piece
-                    if streamed { messages[messages.count - 1].text = text }
-                    else { messages.append(LocalMessage(role: .assistant, text: text)); streamed = true }
-                }
-                if let call = part["functionCall"] as? [String: Any],
-                   let name = call["name"] as? String, !name.isEmpty {
-                    let argsObj = call["args"] ?? [:]
-                    let argsData = (try? JSONSerialization.data(withJSONObject: argsObj)) ?? Data("{}".utf8)
-                    let argsStr = String(decoding: argsData, as: UTF8.self)
-                    let callID = (call["id"] as? String) ?? UUID().uuidString
-                    tools.append(ToolCall(id: callID, name: name, arguments: argsStr))
-                }
-            }
-            if Task.isCancelled { break }
-        }
-
-        if !tools.isEmpty, text.isEmpty, streamed {
-            messages.removeLast()
-            streamed = false
-        }
-        if !tools.isEmpty {
-            return Reply(text: text, tools: tools, streamed: streamed)
-        }
-        return Reply(text: text.isEmpty ? "（模型没有返回内容）" : text, tools: [], streamed: streamed)
-    }
-
-    private static func sanitizeGeminiSchema(_ value: Any) -> Any {
-        guard let dict = value as? [String: Any] else { return value }
-        var out: [String: Any] = [:]
-        if let type = dict["type"] as? String {
-            out["type"] = type.uppercased()
-        }
-        if let description = dict["description"] as? String {
-            out["description"] = description
-        }
-        if let enumValues = dict["enum"] as? [String] {
-            out["enum"] = enumValues
-        }
-        if let required = dict["required"] as? [String] {
-            out["required"] = required
-        }
-        if let props = dict["properties"] as? [String: Any] {
-            var nextProps: [String: Any] = [:]
-            for (k, v) in props {
-                nextProps[k] = sanitizeGeminiSchema(v)
-            }
-            out["properties"] = nextProps
-        }
-        if let items = dict["items"] {
-            out["items"] = sanitizeGeminiSchema(items)
-        }
-        return out
     }
 
     private func endpoint(for active: LocalProvider) throws -> URL {
@@ -3032,14 +2848,6 @@ struct LocalOAuthDevicePrompt: Sendable, Equatable {
     let intervalSeconds: Double
 }
 
-struct LocalGoogleOAuthPrompt: Sendable, Equatable {
-    let authorizeURL: URL
-    let verifier: String
-    let state: String
-    let clientID: String
-    let clientSecret: String
-}
-
 struct LocalOAuthResult: Sendable, Equatable {
     let accessToken: String
     let refreshToken: String
@@ -3088,23 +2896,6 @@ enum LocalOAuthClient {
     private static let githubClientID = "Ov23li8tweQw6odWQebz"
     private static let openaiClientID = "app_EMoamEEZ73f0CkXaXp7hrann"
     private static let openaiIssuer = "https://auth.openai.com"
-
-    static let googleCloudCodeBaseURL = "https://daily-cloudcode-pa.googleapis.com"
-    static let googleUserAgent = "antigravity/hub/2.24.0 (aidev_client; os_type=darwin; arch=arm64; cl=1000335682)"
-    private static let googleAuthorizeURL = "https://accounts.google.com/o/oauth2/v2/auth"
-    private static let googleTokenURL = "https://oauth2.googleapis.com/token"
-    private static let googleRedirectURI = "http://localhost:51121/oauth-callback"
-    private static let googlePinnedConstantsURL =
-        "https://raw.githubusercontent.com/NoeFabris/opencode-antigravity-auth/f212f7eb01aa904b5985895cf93f6d3074c5bc6d/src/constants.ts"
-    private static let googlePinnedConstantsSHA256 =
-        "45672aacd293ff3b06be701865bc724a2bc7a619276ed2b04c13c9cfe4b32a2f"
-    private static let googleScopes = [
-        "https://www.googleapis.com/auth/cloud-platform",
-        "https://www.googleapis.com/auth/userinfo.email",
-        "https://www.googleapis.com/auth/userinfo.profile",
-        "https://www.googleapis.com/auth/cclog",
-        "https://www.googleapis.com/auth/experimentsandconfigs",
-    ]
 
     static let commandCodeStudioAuthURL = URL(string: "https://commandcode.ai/studio/auth/cli")!
     static let commandCodeAPIBase = "https://api.commandcode.ai"
@@ -3221,7 +3012,7 @@ enum LocalOAuthClient {
                 intervalSeconds: max(5, rawInterval)
             )
 
-        case .apiKey, .googleOAuth, .commandCodeOAuth:
+        case .apiKey, .commandCodeOAuth:
             throw LocalOAuthError.unsupported
         }
     }
@@ -3304,7 +3095,7 @@ enum LocalOAuthClient {
             }
             throw LocalOAuthError.expired
 
-        case .apiKey, .googleOAuth, .commandCodeOAuth:
+        case .apiKey, .commandCodeOAuth:
             throw LocalOAuthError.unsupported
         }
     }
@@ -3447,243 +3238,6 @@ enum LocalOAuthClient {
         return (picked.isEmpty ? fallback : picked, names)
     }
 
-    // MARK: Google Personal Account OAuth (PKCE + Callback URL)
-
-    private static func resolveGoogleClientIdentifiers() async throws -> (clientID: String, clientSecret: String) {
-        guard let url = URL(string: googlePinnedConstantsURL) else {
-            throw LocalOAuthError.requestFailed("Google OAuth 配置地址无效")
-        }
-        var req = URLRequest(url: url)
-        req.httpMethod = "GET"
-        req.timeoutInterval = 15
-        let (data, response) = try await URLSession.shared.data(for: req)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw LocalOAuthError.requestFailed("无法获取 Google OAuth 客户端参数，请检查网络")
-        }
-        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        guard digest == googlePinnedConstantsSHA256 else {
-            throw LocalOAuthError.requestFailed("Google OAuth 客户端参数校验失败")
-        }
-        let text = String(decoding: data, as: UTF8.self)
-        func extract(_ key: String) -> String? {
-            let pattern = #"export const \#(key) = "([^"]+)""#
-            guard let regex = try? NSRegularExpression(pattern: pattern),
-                  let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
-                  let range = Range(match.range(at: 1), in: text) else { return nil }
-            return String(text[range])
-        }
-        guard let clientID = extract("ANTIGRAVITY_CLIENT_ID"), !clientID.isEmpty,
-              let clientSecret = extract("ANTIGRAVITY_CLIENT_SECRET"), !clientSecret.isEmpty else {
-            throw LocalOAuthError.requestFailed("无法解析 Google OAuth 客户端参数")
-        }
-        return (clientID, clientSecret)
-    }
-
-    static func startGoogleOAuth() async throws -> LocalGoogleOAuthPrompt {
-        let app = try await resolveGoogleClientIdentifiers()
-        let verifier = randomBase64URL(byteCount: 32)
-        let state = randomBase64URL(byteCount: 32)
-        let challenge = base64URL(Data(SHA256.hash(data: Data(verifier.utf8))))
-        var components = URLComponents(string: googleAuthorizeURL)!
-        components.queryItems = [
-            URLQueryItem(name: "client_id", value: app.clientID),
-            URLQueryItem(name: "redirect_uri", value: googleRedirectURI),
-            URLQueryItem(name: "response_type", value: "code"),
-            URLQueryItem(name: "scope", value: googleScopes.joined(separator: " ")),
-            URLQueryItem(name: "code_challenge", value: challenge),
-            URLQueryItem(name: "code_challenge_method", value: "S256"),
-            URLQueryItem(name: "state", value: state),
-            URLQueryItem(name: "access_type", value: "offline"),
-            URLQueryItem(name: "prompt", value: "consent"),
-        ]
-        guard let authURL = components.url else {
-            throw LocalOAuthError.requestFailed("无法构造 Google 授权链接")
-        }
-        return LocalGoogleOAuthPrompt(
-            authorizeURL: authURL,
-            verifier: verifier,
-            state: state,
-            clientID: app.clientID,
-            clientSecret: app.clientSecret
-        )
-    }
-
-    static func completeGoogleOAuth(prompt: LocalGoogleOAuthPrompt, callbackURLString: String) async throws -> LocalOAuthResult {
-        var normalized = callbackURLString.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !normalized.contains("://"),
-           (normalized.lowercased().hasPrefix("localhost") || normalized.hasPrefix("127.0.0.1")) {
-            normalized = "http://\(normalized)"
-        }
-        guard let callbackURL = URL(string: normalized),
-              let components = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false) else {
-            throw LocalOAuthError.requestFailed("请粘贴浏览器地址栏中完整的 localhost 回调链接")
-        }
-        let items = Dictionary(uniqueKeysWithValues: (components.queryItems ?? []).map { ($0.name, $0.value ?? "") })
-        if let err = items["error"], !err.isEmpty {
-            throw LocalOAuthError.denied(err)
-        }
-        guard items["state"] == prompt.state else {
-            throw LocalOAuthError.denied("回调链接中的 state 不匹配，请重新发起 Google 授权")
-        }
-        guard let code = items["code"], !code.isEmpty else {
-            throw LocalOAuthError.requestFailed("回调链接中缺少授权 code")
-        }
-
-        var req = URLRequest(url: URL(string: googleTokenURL)!)
-        req.httpMethod = "POST"
-        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        req.timeoutInterval = 25
-        req.httpBody = formEncoded([
-            ("grant_type", "authorization_code"),
-            ("code", code),
-            ("code_verifier", prompt.verifier),
-            ("redirect_uri", googleRedirectURI),
-            ("client_id", prompt.clientID),
-            ("client_secret", prompt.clientSecret),
-        ])
-        let (data, response) = try await URLSession.shared.data(for: req)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let access = obj["access_token"] as? String, !access.isEmpty else {
-            throw LocalOAuthError.requestFailed("交换 Google Token 失败")
-        }
-        guard let refresh = obj["refresh_token"] as? String, !refresh.isEmpty else {
-            throw LocalOAuthError.requestFailed("Google 未返回离线刷新令牌，请重新授权并同意权限")
-        }
-        let expiresIn = (obj["expires_in"] as? Double) ?? Double((obj["expires_in"] as? Int) ?? 3600)
-        let projectID = try await fetchGoogleProjectID(accessToken: access)
-        let fetched = try await fetchGoogleAvailableModels(accessToken: access, projectID: projectID)
-        guard !fetched.ids.isEmpty else {
-            throw LocalOAuthError.denied("当前 Google 账号暂无可用的 Gemini 个人模型服务额度")
-        }
-        return LocalOAuthResult(
-            accessToken: access,
-            refreshToken: refresh,
-            expiresAt: Date().timeIntervalSince1970 + expiresIn,
-            accountID: "",
-            projectID: projectID,
-            models: fetched.ids,
-            modelNames: fetched.names
-        )
-    }
-
-    static func refreshGoogleToken(refreshToken: String) async throws -> LocalOAuthResult {
-        let app = try await resolveGoogleClientIdentifiers()
-        var req = URLRequest(url: URL(string: googleTokenURL)!)
-        req.httpMethod = "POST"
-        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        req.timeoutInterval = 25
-        req.httpBody = formEncoded([
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refreshToken),
-            ("client_id", app.clientID),
-            ("client_secret", app.clientSecret),
-        ])
-        let (data, response) = try await URLSession.shared.data(for: req)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let access = obj["access_token"] as? String, !access.isEmpty else {
-            throw LocalOAuthError.requestFailed("Google 授权已失效，请在「本机配置」重新 OAuth 登录")
-        }
-        let nextRefresh = (obj["refresh_token"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? refreshToken
-        let expiresIn = (obj["expires_in"] as? Double) ?? Double((obj["expires_in"] as? Int) ?? 3600)
-        return LocalOAuthResult(
-            accessToken: access,
-            refreshToken: nextRefresh,
-            expiresAt: Date().timeIntervalSince1970 + expiresIn,
-            accountID: "",
-            models: []
-        )
-    }
-
-    private static func googleInternalRequest(accessToken: String, operation: String, bodyData: Data) async throws -> Data {
-        guard let url = URL(string: "\(googleCloudCodeBaseURL)/v1internal:\(operation)") else {
-            throw LocalOAuthError.requestFailed("Google 接口地址无效")
-        }
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue(googleUserAgent, forHTTPHeaderField: "User-Agent")
-        req.timeoutInterval = 25
-        req.httpBody = bodyData
-        let (data, response) = try await URLSession.shared.data(for: req)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-            throw LocalOAuthError.requestFailed("Google \(operation) 失败 (HTTP \(status))")
-        }
-        return data
-    }
-
-    static func fetchGoogleProjectID(accessToken: String) async throws -> String {
-        let metadata: [String: Any] = ["ideType": "ANTIGRAVITY"]
-        let loadBody = try JSONSerialization.data(withJSONObject: ["metadata": metadata])
-        let loadData = try await googleInternalRequest(
-            accessToken: accessToken,
-            operation: "loadCodeAssist",
-            bodyData: loadBody
-        )
-        guard let loaded = try? JSONSerialization.jsonObject(with: loadData) as? [String: Any] else {
-            throw LocalOAuthError.requestFailed("Google loadCodeAssist 返回格式无效")
-        }
-        func extractProject(_ value: Any?) -> String? {
-            if let str = value as? String, !str.isEmpty { return str }
-            if let dict = value as? [String: Any], let id = dict["id"] as? String, !id.isEmpty { return id }
-            return nil
-        }
-        if let existing = extractProject(loaded["cloudaicompanionProject"]) {
-            return existing
-        }
-        guard let tiers = loaded["allowedTiers"] as? [[String: Any]],
-              let defaultTier = tiers.first(where: { $0["isDefault"] as? Bool == true }),
-              let tierID = defaultTier["id"] as? String else {
-            throw LocalOAuthError.denied("该 Google 账号暂未开通个人模型服务权限")
-        }
-        let onboardBody = try JSONSerialization.data(withJSONObject: ["tierId": tierID, "metadata": metadata])
-        for _ in 0..<10 {
-            try Task.checkCancellation()
-            let onboardData = try await googleInternalRequest(
-                accessToken: accessToken,
-                operation: "onboardUser",
-                bodyData: onboardBody
-            )
-            if let onboarded = try? JSONSerialization.jsonObject(with: onboardData) as? [String: Any],
-               onboarded["done"] as? Bool == true,
-               let resp = onboarded["response"] as? [String: Any],
-               let proj = extractProject(resp["cloudaicompanionProject"]) {
-                return proj
-            }
-            try await Task.sleep(for: .seconds(1))
-        }
-        throw LocalOAuthError.requestFailed("Google 账号初始化超时，请稍后重试")
-    }
-
-    static func fetchGoogleAvailableModels(accessToken: String, projectID: String) async throws -> (ids: [String], names: [String: String]) {
-        let bodyData = try JSONSerialization.data(withJSONObject: ["project": projectID])
-        let data = try await googleInternalRequest(
-            accessToken: accessToken,
-            operation: "fetchAvailableModels",
-            bodyData: bodyData
-        )
-        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let modelsMap = obj["models"] as? [String: Any] else { return ([], [:]) }
-        var ids: [String] = []
-        var names: [String: String] = [:]
-        for (modelID, raw) in modelsMap {
-            guard modelID.hasPrefix("gemini-"),
-                  let info = raw as? [String: Any] else { continue }
-            if info["disabled"] as? Bool == true { continue }
-            if let selectable = info["selectable"] as? Bool, !selectable { continue }
-            ids.append(modelID)
-            if let display = ((info["displayName"] as? String) ?? (info["name"] as? String))?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !display.isEmpty {
-                names[modelID] = display
-            }
-        }
-        ids.sort(by: >)
-        return (ids, names)
-    }
-
     // MARK: Command Code Browser Auth
 
     static func completeCommandCodeLogin(apiKey rawKey: String) async throws -> LocalOAuthResult {
@@ -3747,19 +3301,6 @@ enum LocalOAuthClient {
 
     // MARK: Helpers
 
-    private static func randomBase64URL(byteCount: Int) -> String {
-        let key = SymmetricKey(size: .bits256)
-        let data = key.withUnsafeBytes { Data($0.prefix(byteCount)) }
-        return base64URL(data)
-    }
-
-    private static func base64URL(_ data: Data) -> String {
-        data.base64EncodedString()
-            .replacingOccurrences(of: "+", with: "-")
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: "=", with: "")
-    }
-
     private static func formEncoded(_ pairs: [(String, String)]) -> Data {
         var allowed = CharacterSet.urlQueryAllowed
         allowed.remove(charactersIn: "&+=?")
@@ -3787,126 +3328,5 @@ enum LocalOAuthClient {
         if let orgs = claims["organizations"] as? [[String: Any]],
            let first = orgs.first?["id"] as? String, !first.isEmpty { return first }
         return nil
-    }
-}
-
-/// Ephemeral in-app loopback HTTP listener (`127.0.0.1` + `::1`) so in-app Safari
-/// (`SFSafariViewController`) OAuth redirects to `http://localhost:51121/oauth-callback`
-/// succeed automatically with zero copy-pasting.
-final class LocalOAuthLoopbackServer: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "miao.oauth.loopback")
-    private var listeners: [NWListener] = []
-    private var delivered = false
-    private var port: UInt16 = 51121
-    private var callbackPath: String = "/oauth-callback"
-    private var onCallback: (@Sendable (String) -> Void)?
-
-    @discardableResult
-    func start(
-        port: UInt16 = 51121,
-        callbackPath: String = "/oauth-callback",
-        onCallback: @escaping @Sendable (String) -> Void
-    ) -> Bool {
-        stop()
-        guard let nwPort = NWEndpoint.Port(rawValue: port) else { return false }
-        var created: [NWListener] = []
-        for host in [NWEndpoint.Host.ipv4(.loopback), NWEndpoint.Host.ipv6(.loopback)] {
-            let params = NWParameters.tcp
-            params.allowLocalEndpointReuse = true
-            params.requiredLocalEndpoint = NWEndpoint.hostPort(host: host, port: nwPort)
-            if let listener = try? NWListener(using: params) {
-                created.append(listener)
-            }
-        }
-        guard !created.isEmpty else { return false }
-        queue.sync {
-            self.port = port
-            self.callbackPath = callbackPath
-            self.onCallback = onCallback
-            self.delivered = false
-            self.listeners = created
-            for listener in created {
-                listener.newConnectionHandler = { [weak self] connection in
-                    self?.handle(connection)
-                }
-                listener.start(queue: self.queue)
-            }
-        }
-        return true
-    }
-
-    func stop() {
-        queue.sync {
-            let active = self.listeners
-            self.listeners = []
-            self.onCallback = nil
-            for listener in active {
-                listener.cancel()
-            }
-        }
-    }
-
-    deinit {
-        stop()
-    }
-
-    private func handle(_ connection: NWConnection) {
-        connection.start(queue: queue)
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, _, _, _ in
-            guard let self else {
-                connection.cancel()
-                return
-            }
-            guard let data,
-                  let raw = String(data: data, encoding: .utf8),
-                  let firstLine = raw.split(separator: "\r\n", maxSplits: 1, omittingEmptySubsequences: false).first else {
-                connection.cancel()
-                return
-            }
-            let parts = firstLine.split(separator: " ")
-            guard parts.count >= 2 else {
-                connection.cancel()
-                return
-            }
-            let target = String(parts[1])
-            let pathOnly = target.split(separator: "?", maxSplits: 1).first.map(String.init) ?? target
-            guard pathOnly == self.callbackPath else {
-                let notFound = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found"
-                connection.send(content: Data(notFound.utf8), completion: .contentProcessed { _ in
-                    connection.cancel()
-                })
-                return
-            }
-
-            let html = """
-            <!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>授权已收到</title></head>\
-            <body style="font-family:-apple-system,sans-serif;text-align:center;padding:48px 20px;color:#111;">\
-            <h2>授权成功</h2><p style="color:#555;">正在返回 Miao 完成登录…</p></body></html>
-            """
-            let bodyData = Data(html.utf8)
-            let response = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: \(bodyData.count)\r\nConnection: close\r\n\r\n"
-            var payload = Data(response.utf8)
-            payload.append(bodyData)
-
-            let fullURL = "http://localhost:\(self.port)\(target)"
-            let callbackToRun: (@Sendable (String) -> Void)?
-            if !self.delivered {
-                self.delivered = true
-                callbackToRun = self.onCallback
-            } else {
-                callbackToRun = nil
-            }
-
-            connection.send(content: payload, completion: .contentProcessed { [weak self] _ in
-                connection.cancel()
-                if let callbackToRun {
-                    let active = self?.listeners ?? []
-                    self?.listeners = []
-                    self?.onCallback = nil
-                    for listener in active { listener.cancel() }
-                    callbackToRun(fullURL)
-                }
-            })
-        }
     }
 }

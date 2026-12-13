@@ -1097,8 +1097,6 @@ internal fun LocalConfigSheet(agent: LocalAgent, onDismiss: () -> Unit) {
             LocalProvider.AuthKind.GithubCopilotOAuth,
             LocalProvider.AuthKind.OpenaiOAuth,
             -> DeviceOAuthDialog(preset = preset, agent = agent, onDismiss = { activeOAuthPreset = null })
-            LocalProvider.AuthKind.GoogleOAuth ->
-                GoogleOAuthDialog(preset = preset, agent = agent, onDismiss = { activeOAuthPreset = null })
             LocalProvider.AuthKind.CommandCodeOAuth ->
                 CommandCodeOAuthDialog(preset = preset, agent = agent, onDismiss = { activeOAuthPreset = null })
             else -> activeOAuthPreset = null

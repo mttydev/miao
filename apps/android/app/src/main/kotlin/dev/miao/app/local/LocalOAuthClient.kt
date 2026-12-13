@@ -3,18 +3,7 @@ package dev.miao.app.local
 import dev.miao.core.BinaryEncoding
 import dev.miao.core.CanonicalJson
 import dev.miao.core.JsonValue
-import java.io.BufferedReader
-import java.io.InputStreamReader
-import java.net.InetAddress
-import java.net.ServerSocket
-import java.net.Socket
-import java.net.URI
-import java.net.URLDecoder
-import java.net.URLEncoder
-import java.security.MessageDigest
-import java.security.SecureRandom
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -34,14 +23,6 @@ data class LocalOAuthDevicePrompt(
     val intervalSeconds: Long,
 )
 
-data class LocalGoogleOAuthPrompt(
-    val authorizeURL: String,
-    val verifier: String,
-    val state: String,
-    val clientID: String,
-    val clientSecret: String,
-)
-
 data class LocalOAuthResult(
     val accessToken: String,
     val refreshToken: String,
@@ -58,23 +39,6 @@ object LocalOAuthClient {
     private const val GITHUB_CLIENT_ID = "Ov23li8tweQw6odWQebz"
     private const val OPENAI_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
     private const val OPENAI_ISSUER = "https://auth.openai.com"
-
-    const val GOOGLE_CLOUDCODE_BASE_URL = "https://daily-cloudcode-pa.googleapis.com"
-    const val GOOGLE_USER_AGENT = "antigravity/hub/2.24.0 (aidev_client; os_type=android; arch=arm64; cl=1000335682)"
-    private const val GOOGLE_AUTHORIZE_URL = "https://accounts.google.com/o/oauth2/v2/auth"
-    private const val GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
-    private const val GOOGLE_REDIRECT_URI = "http://localhost:51121/oauth-callback"
-    private const val GOOGLE_PINNED_CONSTANTS_URL =
-        "https://raw.githubusercontent.com/NoeFabris/opencode-antigravity-auth/f212f7eb01aa904b5985895cf93f6d3074c5bc6d/src/constants.ts"
-    private const val GOOGLE_PINNED_CONSTANTS_SHA256 =
-        "45672aacd293ff3b06be701865bc724a2bc7a619276ed2b04c13c9cfe4b32a2f"
-    private val GOOGLE_SCOPES = listOf(
-        "https://www.googleapis.com/auth/cloud-platform",
-        "https://www.googleapis.com/auth/userinfo.email",
-        "https://www.googleapis.com/auth/userinfo.profile",
-        "https://www.googleapis.com/auth/cclog",
-        "https://www.googleapis.com/auth/experimentsandconfigs",
-    )
 
     const val COMMAND_CODE_STUDIO_AUTH_URL = "https://commandcode.ai/studio/auth/cli"
     const val COMMAND_CODE_API_BASE = "https://api.commandcode.ai"
@@ -375,178 +339,6 @@ object LocalOAuthClient {
         }
 
     // -------------------------------------------------------------------------
-    // Google Personal Account OAuth (PKCE + localhost:51121 auto-capture)
-    // -------------------------------------------------------------------------
-
-    private suspend fun resolveGoogleClientIdentifiers(): Pair<String, String> = withContext(Dispatchers.IO) {
-        val req = Request.Builder().url(GOOGLE_PINNED_CONSTANTS_URL).get().build()
-        val data = http.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) throw LocalOAuthException("无法获取 Google OAuth 客户端参数，请检查网络")
-            resp.body?.bytes() ?: throw LocalOAuthException("无法获取 Google OAuth 客户端参数")
-        }
-        val digest = MessageDigest.getInstance("SHA-256").digest(data).joinToString("") { "%02x".format(it) }
-        if (digest != GOOGLE_PINNED_CONSTANTS_SHA256) {
-            throw LocalOAuthException("Google OAuth 客户端参数校验失败")
-        }
-        val text = String(data, Charsets.UTF_8)
-        fun extract(key: String): String? =
-            Regex("""export const $key = "([^"]+)"""").find(text)?.groupValues?.get(1)
-        val clientID = extract("ANTIGRAVITY_CLIENT_ID")?.takeIf { it.isNotEmpty() }
-            ?: throw LocalOAuthException("无法解析 Google OAuth 客户端参数")
-        val clientSecret = extract("ANTIGRAVITY_CLIENT_SECRET")?.takeIf { it.isNotEmpty() }
-            ?: throw LocalOAuthException("无法解析 Google OAuth 客户端参数")
-        clientID to clientSecret
-    }
-
-    suspend fun startGoogleOAuth(): LocalGoogleOAuthPrompt {
-        val (clientID, clientSecret) = resolveGoogleClientIdentifiers()
-        val verifier = randomBase64Url(32)
-        val state = randomBase64Url(32)
-        val challenge = base64Url(MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray(Charsets.UTF_8)))
-        val params = listOf(
-            "client_id" to clientID,
-            "redirect_uri" to GOOGLE_REDIRECT_URI,
-            "response_type" to "code",
-            "scope" to GOOGLE_SCOPES.joinToString(" "),
-            "code_challenge" to challenge,
-            "code_challenge_method" to "S256",
-            "state" to state,
-            "access_type" to "offline",
-            "prompt" to "consent",
-        ).joinToString("&") { (k, v) ->
-            "${URLEncoder.encode(k, "UTF-8")}=${URLEncoder.encode(v, "UTF-8")}"
-        }
-        return LocalGoogleOAuthPrompt(
-            authorizeURL = "$GOOGLE_AUTHORIZE_URL?$params",
-            verifier = verifier,
-            state = state,
-            clientID = clientID,
-            clientSecret = clientSecret,
-        )
-    }
-
-    suspend fun completeGoogleOAuth(prompt: LocalGoogleOAuthPrompt, callbackURLString: String): LocalOAuthResult =
-        withContext(Dispatchers.IO) {
-            var normalized = callbackURLString.trim()
-            if (!normalized.contains("://") &&
-                (normalized.lowercase().startsWith("localhost") || normalized.startsWith("127.0.0.1"))
-            ) {
-                normalized = "http://$normalized"
-            }
-            val uri = runCatching { URI(normalized) }.getOrNull()
-                ?: throw LocalOAuthException("请粘贴浏览器地址栏中完整的 localhost 回调链接")
-            val queryItems = parseQuery(uri.rawQuery.orEmpty())
-            val err = queryItems["error"]
-            if (!err.isNullOrEmpty()) throw LocalOAuthException("授权未通过：$err")
-            if (queryItems["state"] != prompt.state) {
-                throw LocalOAuthException("回调链接中的 state 不匹配，请重新发起 Google 授权")
-            }
-            val code = queryItems["code"]?.takeIf { it.isNotEmpty() }
-                ?: throw LocalOAuthException("回调链接中缺少授权 code")
-
-            val form = FormBody.Builder()
-                .add("grant_type", "authorization_code")
-                .add("code", code)
-                .add("code_verifier", prompt.verifier)
-                .add("redirect_uri", GOOGLE_REDIRECT_URI)
-                .add("client_id", prompt.clientID)
-                .add("client_secret", prompt.clientSecret)
-                .build()
-            val req = Request.Builder().url(GOOGLE_TOKEN_URL).post(form).build()
-            val obj = executeJson(req, "交换 Google Token 失败")
-            val access = obj["access_token"]?.string?.takeIf { it.isNotEmpty() }
-                ?: throw LocalOAuthException("交换 Google Token 失败")
-            val refresh = obj["refresh_token"]?.string?.takeIf { it.isNotEmpty() }
-                ?: throw LocalOAuthException("Google 未返回离线刷新令牌，请重新授权并同意权限")
-            val expiresIn = obj["expires_in"]?.long ?: 3600L
-            val projectID = fetchGoogleProjectID(access)
-            val (ids, names) = fetchGoogleAvailableModels(access, projectID)
-            if (ids.isEmpty()) throw LocalOAuthException("当前 Google 账号暂无可用的 Gemini 个人模型服务额度")
-            LocalOAuthResult(
-                accessToken = access,
-                refreshToken = refresh,
-                expiresAt = (System.currentTimeMillis() / 1000L) + expiresIn,
-                accountID = "",
-                projectID = projectID,
-                models = ids,
-                modelNames = names,
-            )
-        }
-
-    suspend fun refreshGoogleToken(refreshToken: String): LocalOAuthResult = withContext(Dispatchers.IO) {
-        val (clientID, clientSecret) = resolveGoogleClientIdentifiers()
-        val form = FormBody.Builder()
-            .add("grant_type", "refresh_token")
-            .add("refresh_token", refreshToken)
-            .add("client_id", clientID)
-            .add("client_secret", clientSecret)
-            .build()
-        val req = Request.Builder().url(GOOGLE_TOKEN_URL).post(form).build()
-        val obj = executeJson(req, "Google 授权已失效，请在「本机配置」重新 OAuth 登录")
-        val access = obj["access_token"]?.string?.takeIf { it.isNotEmpty() }
-            ?: throw LocalOAuthException("Google 授权已失效，请在「本机配置」重新 OAuth 登录")
-        val nextRefresh = obj["refresh_token"]?.string?.takeIf { it.isNotEmpty() } ?: refreshToken
-        val expiresIn = obj["expires_in"]?.long ?: 3600L
-        LocalOAuthResult(
-            accessToken = access,
-            refreshToken = nextRefresh,
-            expiresAt = (System.currentTimeMillis() / 1000L) + expiresIn,
-            accountID = "",
-        )
-    }
-
-    private fun googleInternalRequest(accessToken: String, operation: String, body: JsonValue): JsonValue {
-        val req = Request.Builder()
-            .url("$GOOGLE_CLOUDCODE_BASE_URL/v1internal:$operation")
-            .post(CanonicalJson.encodeBytes(body).toRequestBody(jsonMediaType))
-            .header("Authorization", "Bearer $accessToken")
-            .header("User-Agent", GOOGLE_USER_AGENT)
-            .build()
-        return executeJson(req, "Google $operation 失败")
-    }
-
-    suspend fun fetchGoogleProjectID(accessToken: String): String = withContext(Dispatchers.IO) {
-        val metadata = JsonValue.obj("ideType" to JsonValue.of("ANTIGRAVITY"))
-        val loaded = googleInternalRequest(accessToken, "loadCodeAssist", JsonValue.obj("metadata" to metadata))
-        fun extractProject(v: JsonValue?): String? =
-            v?.string?.takeIf { it.isNotEmpty() } ?: v?.get("id")?.string?.takeIf { it.isNotEmpty() }
-        extractProject(loaded["cloudaicompanionProject"])?.let { return@withContext it }
-        val tiers = loaded["allowedTiers"]?.array ?: emptyList()
-        val defaultTier = tiers.firstOrNull { it["isDefault"]?.bool == true }
-        val tierID = defaultTier?.get("id")?.string
-            ?: throw LocalOAuthException("该 Google 账号暂未开通个人模型服务权限")
-        val onboardBody = JsonValue.obj("tierId" to JsonValue.of(tierID), "metadata" to metadata)
-        repeat(10) {
-            currentCoroutineContext().ensureActive()
-            val onboarded = googleInternalRequest(accessToken, "onboardUser", onboardBody)
-            if (onboarded["done"]?.bool == true) {
-                extractProject(onboarded["response"]?.get("cloudaicompanionProject"))?.let { return@withContext it }
-            }
-            delay(1000L)
-        }
-        throw LocalOAuthException("Google 账号初始化超时，请稍后重试")
-    }
-
-    suspend fun fetchGoogleAvailableModels(accessToken: String, projectID: String): Pair<List<String>, Map<String, String>> =
-        withContext(Dispatchers.IO) {
-            val obj = googleInternalRequest(accessToken, "fetchAvailableModels", JsonValue.obj("project" to JsonValue.of(projectID)))
-            val modelsMap = obj["models"] as? JsonValue.Obj ?: return@withContext emptyList<String>() to emptyMap()
-            val ids = mutableListOf<String>()
-            val names = linkedMapOf<String, String>()
-            for ((modelID, raw) in modelsMap.entries) {
-                if (!modelID.startsWith("gemini-")) continue
-                val info = raw as? JsonValue.Obj ?: continue
-                if (info["disabled"]?.bool == true) continue
-                if (info["selectable"]?.bool == false) continue
-                ids += modelID
-                val display = (info["displayName"]?.string ?: info["name"]?.string)?.trim().orEmpty()
-                if (display.isNotEmpty()) names[modelID] = display
-            }
-            ids.sortDescending()
-            ids to names
-        }
-
-    // -------------------------------------------------------------------------
     // Command Code Browser Auth
     // -------------------------------------------------------------------------
 
@@ -617,31 +409,6 @@ object LocalOAuthClient {
         }
     }
 
-    private fun randomBase64Url(byteCount: Int): String {
-        val bytes = ByteArray(byteCount)
-        SecureRandom().nextBytes(bytes)
-        return base64Url(bytes)
-    }
-
-    private fun base64Url(bytes: ByteArray): String =
-        BinaryEncoding.encode(bytes)
-            .replace('+', '-')
-            .replace('/', '_')
-            .trimEnd('=')
-
-    private fun parseQuery(rawQuery: String): Map<String, String> {
-        if (rawQuery.isEmpty()) return emptyMap()
-        val out = linkedMapOf<String, String>()
-        for (pair in rawQuery.split('&')) {
-            val idx = pair.indexOf('=')
-            if (idx <= 0) continue
-            val k = runCatching { URLDecoder.decode(pair.substring(0, idx), "UTF-8") }.getOrDefault(pair.substring(0, idx))
-            val v = runCatching { URLDecoder.decode(pair.substring(idx + 1), "UTF-8") }.getOrDefault(pair.substring(idx + 1))
-            out[k] = v
-        }
-        return out
-    }
-
     private fun extractOpenAIAccountID(jwt: String): String? {
         val parts = jwt.split('.')
         if (parts.size < 2) return null
@@ -655,82 +422,5 @@ object LocalOAuthClient {
         claims["https://api.openai.com/auth"]?.get("chatgpt_account_id")?.string?.takeIf { it.isNotEmpty() }?.let { return it }
         claims["organizations"]?.array?.firstOrNull()?.get("id")?.string?.takeIf { it.isNotEmpty() }?.let { return it }
         return null
-    }
-}
-
-/**
- * Ephemeral in-app loopback HTTP listener (`127.0.0.1:51121`) so browser OAuth
- * redirects to `http://localhost:51121/oauth-callback` are captured automatically
- * with zero copy-pasting (matching iOS LocalOAuthLoopbackServer).
- */
-class LocalOAuthLoopbackServer {
-    private var socket: ServerSocket? = null
-    private var thread: Thread? = null
-    private val delivered = AtomicBoolean(false)
-
-    fun start(
-        port: Int = 51121,
-        callbackPath: String = "/oauth-callback",
-        onCallback: (String) -> Unit,
-    ): Boolean {
-        stop()
-        val server = runCatching {
-            ServerSocket(port, 8, InetAddress.getByName("127.0.0.1")).apply { reuseAddress = true }
-        }.getOrNull() ?: return false
-        delivered.set(false)
-        socket = server
-        thread = Thread({
-            while (!server.isClosed) {
-                val client = runCatching { server.accept() }.getOrNull() ?: break
-                handleClient(client, port, callbackPath, onCallback, server)
-            }
-        }, "miao-oauth-loopback").apply {
-            isDaemon = true
-            start()
-        }
-        return true
-    }
-
-    fun stop() {
-        runCatching { socket?.close() }
-        socket = null
-        thread = null
-    }
-
-    private fun handleClient(
-        client: Socket,
-        port: Int,
-        callbackPath: String,
-        onCallback: (String) -> Unit,
-        server: ServerSocket,
-    ) {
-        runCatching {
-            client.use { sock ->
-                sock.soTimeout = 5000
-                val reader = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.UTF_8))
-                val firstLine = reader.readLine() ?: return
-                val parts = firstLine.split(' ')
-                if (parts.size < 2) return
-                val target = parts[1]
-                val pathOnly = target.substringBefore('?')
-                val out = sock.getOutputStream()
-                if (pathOnly != callbackPath) {
-                    val notFound = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found"
-                    out.write(notFound.toByteArray(Charsets.UTF_8))
-                    out.flush()
-                    return
-                }
-                val html = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>授权已收到</title></head><body style="font-family:sans-serif;text-align:center;padding:48px 20px;color:#111;"><h2>授权成功</h2><p style="color:#555;">请返回 Miao 应用，正在自动完成登录…</p></body></html>"""
-                val body = html.toByteArray(Charsets.UTF_8)
-                val header = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n"
-                out.write(header.toByteArray(Charsets.UTF_8))
-                out.write(body)
-                out.flush()
-                if (delivered.compareAndSet(false, true)) {
-                    runCatching { server.close() }
-                    onCallback("http://localhost:$port$target")
-                }
-            }
-        }
     }
 }

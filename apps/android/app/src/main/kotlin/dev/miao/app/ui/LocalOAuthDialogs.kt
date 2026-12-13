@@ -44,11 +44,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.miao.app.local.LocalAgent
-import dev.miao.app.local.LocalGoogleOAuthPrompt
 import dev.miao.app.local.LocalOAuthClient
 import dev.miao.app.local.LocalOAuthDevicePrompt
 import dev.miao.app.local.LocalOAuthException
-import dev.miao.app.local.LocalOAuthLoopbackServer
 import dev.miao.app.local.LocalOAuthResult
 import dev.miao.app.local.LocalPreset
 import dev.miao.app.local.LocalProvider
@@ -204,130 +202,6 @@ internal fun DeviceOAuthDialog(
                         CircularProgressIndicator(strokeWidth = 2.dp, color = palette.accent, modifier = Modifier.size(15.dp))
                         Text(statusText, color = palette.secondaryText, fontSize = 12.5.sp)
                     }
-                }
-            }
-        },
-        confirmButton = {},
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
-        },
-    )
-}
-
-@Composable
-internal fun GoogleOAuthDialog(
-    preset: LocalPreset,
-    agent: LocalAgent,
-    onDismiss: () -> Unit,
-) {
-    val palette = LocalMiaoPalette.current
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val loopback = remember { LocalOAuthLoopbackServer() }
-
-    var prompt by remember { mutableStateOf<LocalGoogleOAuthPrompt?>(null) }
-    var loopbackActive by remember { mutableStateOf(false) }
-    var busyText by remember { mutableStateOf<String?>("正在准备 Google 授权参数…") }
-    var errorText by remember { mutableStateOf<String?>(null) }
-    var manualUrl by remember { mutableStateOf("") }
-    var showManual by remember { mutableStateOf(false) }
-
-    fun finishWithCallback(activePrompt: LocalGoogleOAuthPrompt, callbackUrl: String) {
-        scope.launch {
-            busyText = "已收到授权回调，正在换取令牌并发现可用模型…"
-            errorText = null
-            try {
-                val result = LocalOAuthClient.completeGoogleOAuth(activePrompt, callbackUrl)
-                upsertOAuthProvider(agent, preset, result)
-                onDismiss()
-            } catch (err: Throwable) {
-                busyText = null
-                errorText = (err as? LocalOAuthException)?.text ?: err.message ?: "Google 授权失败"
-            }
-        }
-    }
-
-    LaunchedEffect(preset.id) {
-        try {
-            val started = LocalOAuthClient.startGoogleOAuth()
-            prompt = started
-            val startedServer = loopback.start(port = 51121, callbackPath = "/oauth-callback") { callbackUrl ->
-                finishWithCallback(started, callbackUrl)
-            }
-            loopbackActive = startedServer
-            if (!startedServer) showManual = true
-            busyText = null
-        } catch (err: Throwable) {
-            busyText = null
-            errorText = (err as? LocalOAuthException)?.text ?: err.message ?: "无法初始化 Google OAuth"
-        }
-    }
-
-    DisposableEffect(Unit) {
-        onDispose { loopback.stop() }
-    }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(preset.name) },
-        text = {
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                if (busyText != null) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        CircularProgressIndicator(strokeWidth = 2.dp, color = palette.accent, modifier = Modifier.size(18.dp))
-                        Text(busyText.orEmpty(), fontSize = 13.5.sp, color = palette.secondaryText)
-                    }
-                } else {
-                    val activePrompt = prompt
-                    if (activePrompt != null) {
-                        Text(
-                            text = if (loopbackActive) {
-                                "已启动本地自动回调监听（localhost:51121）。点击下方按钮在浏览器完成 Google 登录，授权后将自动回传完成配置。"
-                            } else {
-                                "点击下方按钮在浏览器完成 Google 登录，跳转后复制地址栏中的 localhost 链接粘贴到下方。"
-                            },
-                            fontSize = 13.sp,
-                            color = palette.secondaryText,
-                        )
-                        BlueDoneButton(
-                            label = "打开浏览器登录 Google",
-                            modifier = Modifier.fillMaxWidth().height(44.dp),
-                        ) {
-                            openOAuthBrowser(context, activePrompt.authorizeURL)
-                        }
-                        if (!showManual) {
-                            TextButton(
-                                onClick = { showManual = true },
-                                modifier = Modifier.align(Alignment.End),
-                            ) {
-                                Text("自动回调未触发？手动粘贴链接", fontSize = 12.sp)
-                            }
-                        } else {
-                            OutlinedTextField(
-                                value = manualUrl,
-                                onValueChange = { manualUrl = it },
-                                label = { Text("回调链接 (http://localhost:51121/...)") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            OutlinedButton(
-                                onClick = { finishWithCallback(activePrompt, manualUrl) },
-                                enabled = manualUrl.trim().isNotEmpty(),
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Text("提交回调链接")
-                            }
-                        }
-                    }
-                }
-                errorText?.let { err ->
-                    Text(err, color = MiaoRed, fontSize = 13.sp)
                 }
             }
         },

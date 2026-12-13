@@ -23,7 +23,6 @@ data class LocalProvider(
         ApiKey("apiKey"),
         GithubCopilotOAuth("githubCopilotOAuth"),
         OpenaiOAuth("openaiOAuth"),
-        GoogleOAuth("googleOAuth"),
         CommandCodeOAuth("commandCodeOAuth"),
         ;
 
@@ -225,17 +224,6 @@ object LocalPresets {
             catalogProviderID = "openai",
         ),
         LocalPreset(
-            id = "google-account",
-            name = "Google Gemini（OAuth）",
-            baseURL = "https://daily-cloudcode-pa.googleapis.com",
-            models = listOf(
-                "gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon", "gemini-4-argon",
-                "gemini-3.8-flash",
-            ),
-            oauthKind = LocalProvider.AuthKind.GoogleOAuth,
-            catalogProviderID = "google",
-        ),
-        LocalPreset(
             id = "commandcode",
             name = "Command Code（OAuth）",
             baseURL = "https://api.commandcode.ai/provider/v1",
@@ -323,7 +311,6 @@ object LocalPresets {
         return when (provider.authKind) {
             LocalProvider.AuthKind.GithubCopilotOAuth -> "github-copilot"
             LocalProvider.AuthKind.OpenaiOAuth -> "openai"
-            LocalProvider.AuthKind.GoogleOAuth -> "google"
             LocalProvider.AuthKind.CommandCodeOAuth -> null
             LocalProvider.AuthKind.ApiKey -> null
         }
