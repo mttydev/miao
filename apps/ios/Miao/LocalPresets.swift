@@ -55,17 +55,6 @@ enum LocalPresets {
             catalogProviderID: "openai"
         ),
         LocalPreset(
-            id: "google-account",
-            name: "Google Gemini（OAuth）",
-            baseURL: "https://daily-cloudcode-pa.googleapis.com",
-            models: [
-                "gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon", "gemini-4-argon",
-                "gemini-3.8-flash",
-            ],
-            oauthKind: .googleOAuth,
-            catalogProviderID: "google"
-        ),
-        LocalPreset(
             id: "commandcode",
             name: "Command Code（OAuth）",
             baseURL: "https://api.commandcode.ai/provider/v1",
@@ -155,7 +144,6 @@ enum LocalPresets {
         switch provider.authKind {
         case .githubCopilotOAuth: return "github-copilot"
         case .openaiOAuth: return "openai"
-        case .googleOAuth: return "google"
         case .commandCodeOAuth: return nil
         case .apiKey: return nil
         }

@@ -169,25 +169,6 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                     }
                     LocalOAuthClient.fetchOpenAICodexModels(active.apiKey, active.oauthAccountID)
                 }
-                LocalProvider.AuthKind.GoogleOAuth -> {
-                    var active = current
-                    val nowSec = System.currentTimeMillis() / 1000L
-                    if (active.oauthRefreshToken.isNotBlank() && active.oauthExpiresAt > 0L && nowSec + 120L >= active.oauthExpiresAt) {
-                        val refreshed = LocalOAuthClient.refreshGoogleToken(active.oauthRefreshToken)
-                        active = active.copy(
-                            apiKey = refreshed.accessToken,
-                            oauthRefreshToken = refreshed.refreshToken.ifBlank { active.oauthRefreshToken },
-                            oauthExpiresAt = refreshed.expiresAt,
-                        )
-                        save(active)
-                    }
-                    if (active.oauthProjectID.isBlank()) {
-                        val projectID = LocalOAuthClient.fetchGoogleProjectID(active.apiKey)
-                        active = active.copy(oauthProjectID = projectID)
-                        save(active)
-                    }
-                    LocalOAuthClient.fetchGoogleAvailableModels(active.apiKey, active.oauthProjectID)
-                }
                 LocalProvider.AuthKind.CommandCodeOAuth -> LocalOAuthClient.fetchCommandCodeModels(current.apiKey)
                 LocalProvider.AuthKind.ApiKey -> emptyList<String>() to emptyMap()
             }
@@ -450,23 +431,6 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
             }
             return completeOpenAIResponses(active)
         }
-        if (active.authKind == LocalProvider.AuthKind.GoogleOAuth) {
-            if (active.oauthRefreshToken.isNotBlank() && active.oauthExpiresAt > 0L && nowSec + 120L >= active.oauthExpiresAt) {
-                val refreshed = LocalOAuthClient.refreshGoogleToken(active.oauthRefreshToken)
-                active = active.copy(
-                    apiKey = refreshed.accessToken,
-                    oauthRefreshToken = refreshed.refreshToken.ifBlank { active.oauthRefreshToken },
-                    oauthExpiresAt = refreshed.expiresAt,
-                )
-                save(active)
-            }
-            if (active.oauthProjectID.isBlank()) {
-                val projectID = LocalOAuthClient.fetchGoogleProjectID(active.apiKey)
-                active = active.copy(oauthProjectID = projectID)
-                save(active)
-            }
-            return completeGoogleAccount(active)
-        }
 
         return completeChatCompletions(active)
     }
@@ -720,146 +684,6 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         }
         if (tools.isNotEmpty()) Reply(text, tools, streamed)
         else Reply(text.ifEmpty { context.getString(R.string.local_error_empty_reply) }, emptyList(), streamed)
-    }
-
-    private suspend fun completeGoogleAccount(active: LocalProvider): Reply = withContext(Dispatchers.IO) {
-        val root = active.baseURL.trim().trimEnd('/').ifEmpty { LocalOAuthClient.GOOGLE_CLOUDCODE_BASE_URL }
-        val url = "$root/v1internal:streamGenerateContent?alt=sse"
-        val contents = messages.map { msg ->
-            when (msg.role) {
-                LocalMessage.Role.User -> {
-                    val parts = mutableListOf<JsonValue>(JsonValue.obj("text" to JsonValue.of(msg.text)))
-                    for (img in msg.images) {
-                        parts += JsonValue.obj(
-                            "inlineData" to JsonValue.obj(
-                                "mimeType" to JsonValue.of("image/jpeg"),
-                                "data" to JsonValue.of(img),
-                            ),
-                        )
-                    }
-                    JsonValue.obj("role" to JsonValue.of("user"), "parts" to JsonValue.Arr(parts))
-                }
-                LocalMessage.Role.Assistant -> JsonValue.obj(
-                    "role" to JsonValue.of("model"),
-                    "parts" to JsonValue.Arr(listOf(JsonValue.obj("text" to JsonValue.of(msg.text)))),
-                )
-                LocalMessage.Role.Tool -> JsonValue.obj(
-                    "role" to JsonValue.of("user"),
-                    "parts" to JsonValue.Arr(listOf(JsonValue.obj("text" to JsonValue.of("[${msg.toolName ?: "tool"}] ${msg.text}")))),
-                )
-            }
-        }
-        val decls = toolDefinitions().mapNotNull { item ->
-            val fn = item["function"] ?: return@mapNotNull null
-            val name = fn["name"]?.string ?: return@mapNotNull null
-            val fields = linkedMapOf<String, JsonValue>("name" to JsonValue.of(name))
-            fn["description"]?.string?.takeIf { it.isNotEmpty() }?.let { fields["description"] = JsonValue.of(it) }
-            fn["parameters"]?.let { fields["parameters"] = sanitizeGeminiSchema(it) }
-            JsonValue.Obj(fields)
-        }
-        val innerRequest = JsonValue.obj(
-            "contents" to JsonValue.Arr(contents),
-            "systemInstruction" to JsonValue.obj(
-                "role" to JsonValue.of("user"),
-                "parts" to JsonValue.Arr(listOf(JsonValue.obj("text" to JsonValue.of(systemPromptText())))),
-            ),
-            "tools" to JsonValue.Arr(listOf(JsonValue.obj("functionDeclarations" to JsonValue.Arr(decls)))),
-            "generationConfig" to JsonValue.obj(
-                "thinkingConfig" to JsonValue.obj("includeThoughts" to JsonValue.of(false)),
-            ),
-        )
-        val envelope = JsonValue.obj(
-            "project" to JsonValue.of(active.oauthProjectID),
-            "model" to JsonValue.of(active.model),
-            "request" to innerRequest,
-            "requestType" to JsonValue.of("agent"),
-            "userAgent" to JsonValue.of("antigravity"),
-            "requestId" to JsonValue.of("agent-${UUID.randomUUID().toString().lowercase()}"),
-        )
-        val req = Request.Builder()
-            .url(url)
-            .post(CanonicalJson.encodeBytes(envelope).toRequestBody("application/json".toMediaType()))
-            .header("Content-Type", "application/json")
-            .header("Authorization", "Bearer ${active.apiKey}")
-            .header("User-Agent", LocalOAuthClient.GOOGLE_USER_AGENT)
-            .build()
-        val activeCall = client.newCall(req)
-        call = activeCall
-        var text = ""
-        var streamed = false
-        val tools = mutableListOf<ToolCall>()
-        try {
-            activeCall.execute().use { response ->
-                if (!response.isSuccessful) {
-                    val preview = response.body?.bytes()?.take(400)?.toByteArray()?.toString(Charsets.UTF_8) ?: ""
-                    throw LocalAgentException(context.getString(R.string.local_error_provider_status, response.code, preview))
-                }
-                val source = response.body?.source() ?: throw LocalAgentException(context.getString(R.string.local_error_unparseable_response))
-                while (!source.exhausted()) {
-                    if (!busy) break
-                    val line = source.readUtf8Line() ?: break
-                    if (!line.startsWith("data:")) continue
-                    val payload = line.substring(5).trim()
-                    if (payload.isEmpty() || payload == "[DONE]") continue
-                    val raw = runCatching { CanonicalJson.parse(payload) }.getOrNull() ?: continue
-                    val frame = raw["response"] ?: raw
-                    val parts = frame["candidates"]?.array?.firstOrNull()?.get("content")?.get("parts")?.array ?: continue
-                    for (part in parts) {
-                        if (part["thought"]?.bool == true) continue
-                        val piece = part["text"]?.string
-                        if (!piece.isNullOrEmpty()) {
-                            text += piece
-                            val snapshot = text
-                            val already = streamed
-                            streamed = true
-                            withContext(Dispatchers.Main.immediate) {
-                                if (already) {
-                                    updateMessages { list ->
-                                        if (list.isNotEmpty() && list.last().role == LocalMessage.Role.Assistant) {
-                                            list[list.lastIndex] = list.last().copy(text = snapshot)
-                                        }
-                                    }
-                                } else {
-                                    updateMessages { it.add(LocalMessage(role = LocalMessage.Role.Assistant, text = snapshot)) }
-                                }
-                            }
-                        }
-                        val fc = part["functionCall"]
-                        val fnName = fc?.get("name")?.string
-                        if (!fnName.isNullOrEmpty()) {
-                            val argsObj = fc["args"] ?: JsonValue.obj()
-                            val callID = fc["id"]?.string ?: UUID.randomUUID().toString()
-                            tools += ToolCall(callID, fnName, CanonicalJson.encode(argsObj))
-                        }
-                    }
-                }
-            }
-        } finally {
-            call = null
-        }
-
-        if (tools.isNotEmpty() && text.isEmpty() && streamed) {
-            withContext(Dispatchers.Main.immediate) {
-                updateMessages { if (it.isNotEmpty() && it.last().role == LocalMessage.Role.Assistant) it.removeAt(it.lastIndex) }
-            }
-            streamed = false
-        }
-        if (tools.isNotEmpty()) Reply(text, tools, streamed)
-        else Reply(text.ifEmpty { context.getString(R.string.local_error_empty_reply) }, emptyList(), streamed)
-    }
-
-    private fun sanitizeGeminiSchema(value: JsonValue): JsonValue {
-        val obj = value as? JsonValue.Obj ?: return value
-        val out = linkedMapOf<String, JsonValue>()
-        obj["type"]?.string?.let { out["type"] = JsonValue.of(it.uppercase(Locale.ROOT)) }
-        obj["description"]?.string?.let { out["description"] = JsonValue.of(it) }
-        obj["enum"]?.let { out["enum"] = it }
-        obj["required"]?.let { out["required"] = it }
-        (obj["properties"] as? JsonValue.Obj)?.let { props ->
-            out["properties"] = JsonValue.Obj(props.entries.mapValues { (_, v) -> sanitizeGeminiSchema(v) })
-        }
-        obj["items"]?.let { out["items"] = sanitizeGeminiSchema(it) }
-        return JsonValue.Obj(out)
     }
 
     private class MutableToolBuilder(
