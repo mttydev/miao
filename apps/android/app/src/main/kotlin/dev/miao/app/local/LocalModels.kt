@@ -2,6 +2,7 @@ package dev.miao.app.local
 
 import dev.miao.core.CanonicalJson
 import dev.miao.core.JsonValue
+import java.util.Locale
 import java.util.UUID
 
 data class LocalProvider(
@@ -10,8 +11,32 @@ data class LocalProvider(
     val baseURL: String = "",
     val apiKey: String = "",
     val model: String = "",
+    val authKind: AuthKind = AuthKind.ApiKey,
+    val oauthRefreshToken: String = "",
+    val oauthExpiresAt: Long = 0L,
+    val oauthAccountID: String = "",
+    val oauthProjectID: String = "",
+    val availableModels: List<String> = emptyList(),
+    val modelNames: Map<String, String> = emptyMap(),
 ) {
-    val ready: Boolean get() = baseURL.isNotBlank() && apiKey.isNotBlank() && model.isNotBlank()
+    enum class AuthKind(val wire: String) {
+        ApiKey("apiKey"),
+        GithubCopilotOAuth("githubCopilotOAuth"),
+        OpenaiOAuth("openaiOAuth"),
+        GoogleOAuth("googleOAuth"),
+        CommandCodeOAuth("commandCodeOAuth"),
+        ;
+
+        companion object {
+            fun fromWire(value: String?): AuthKind =
+                entries.firstOrNull { it.wire == value } ?: ApiKey
+        }
+    }
+
+    val isOAuth: Boolean get() = authKind != AuthKind.ApiKey
+
+    val ready: Boolean
+        get() = apiKey.isNotBlank() && model.isNotBlank() && (isOAuth || baseURL.isNotBlank())
 
     fun toJson(): JsonValue = JsonValue.obj(
         "id" to JsonValue.of(id),
@@ -19,16 +44,57 @@ data class LocalProvider(
         "baseURL" to JsonValue.of(baseURL),
         "apiKey" to JsonValue.of(apiKey),
         "model" to JsonValue.of(model),
+        "authKind" to JsonValue.of(authKind.wire),
+        "oauthRefreshToken" to JsonValue.of(oauthRefreshToken),
+        "oauthExpiresAt" to JsonValue.of(oauthExpiresAt),
+        "oauthAccountID" to JsonValue.of(oauthAccountID),
+        "oauthProjectID" to JsonValue.of(oauthProjectID),
+        "availableModels" to JsonValue.Arr(availableModels.map { JsonValue.of(it) }),
+        "modelNames" to JsonValue.Obj(modelNames.mapValues { (_, v) -> JsonValue.of(v) }),
     )
 
     companion object {
-        fun fromJson(value: JsonValue): LocalProvider = LocalProvider(
-            id = value["id"]?.string ?: UUID.randomUUID().toString(),
-            name = value["name"]?.string ?: "",
-            baseURL = value["baseURL"]?.string ?: "",
-            apiKey = value["apiKey"]?.string ?: "",
-            model = value["model"]?.string ?: "",
-        )
+        fun fromJson(value: JsonValue): LocalProvider {
+            val namesMap = (value["modelNames"] as? JsonValue.Obj)?.entries
+                ?.mapNotNull { (k, v) -> v.string?.let { k to it } }
+                ?.toMap()
+                ?: emptyMap()
+            return LocalProvider(
+                id = value["id"]?.string ?: UUID.randomUUID().toString(),
+                name = value["name"]?.string ?: "",
+                baseURL = value["baseURL"]?.string ?: "",
+                apiKey = value["apiKey"]?.string ?: "",
+                model = value["model"]?.string ?: "",
+                authKind = AuthKind.fromWire(value["authKind"]?.string),
+                oauthRefreshToken = value["oauthRefreshToken"]?.string ?: "",
+                oauthExpiresAt = value["oauthExpiresAt"]?.long ?: 0L,
+                oauthAccountID = value["oauthAccountID"]?.string ?: "",
+                oauthProjectID = value["oauthProjectID"]?.string ?: "",
+                availableModels = (value["availableModels"]?.array ?: emptyList()).mapNotNull { it.string },
+                modelNames = namesMap,
+            )
+        }
+    }
+}
+
+data class LocalCatalogModel(
+    val id: String,
+    val name: String,
+    val releaseDate: String,
+) {
+    fun toJson(): JsonValue = JsonValue.obj(
+        "id" to JsonValue.of(id),
+        "name" to JsonValue.of(name),
+        "releaseDate" to JsonValue.of(releaseDate),
+    )
+
+    companion object {
+        fun fromJson(value: JsonValue): LocalCatalogModel? {
+            val id = value["id"]?.string?.takeIf { it.isNotBlank() } ?: return null
+            val name = value["name"]?.string?.takeIf { it.isNotBlank() } ?: LocalPresets.fallbackDisplayName(id)
+            val releaseDate = value["releaseDate"]?.string ?: ""
+            return LocalCatalogModel(id = id, name = name, releaseDate = releaseDate)
+        }
     }
 }
 
@@ -38,6 +104,7 @@ data class LocalMessage(
     val text: String,
     val toolName: String? = null,
     val images: List<String> = emptyList(),
+    val files: List<String> = emptyList(),
 ) {
     enum class Role(val wire: String) {
         User("user"),
@@ -56,6 +123,7 @@ data class LocalMessage(
         "text" to JsonValue.of(text),
         "toolName" to (toolName?.let { JsonValue.of(it) } ?: JsonValue.Null),
         "images" to JsonValue.Arr(images.map { JsonValue.of(it) }),
+        "files" to JsonValue.Arr(files.map { JsonValue.of(it) }),
     )
 
     companion object {
@@ -67,6 +135,7 @@ data class LocalMessage(
                 text = value["text"]?.string ?: "",
                 toolName = value["toolName"]?.string,
                 images = (value["images"]?.array ?: emptyList()).mapNotNull { it.string },
+                files = (value["files"]?.array ?: emptyList()).mapNotNull { it.string },
             )
         }
     }
@@ -109,7 +178,8 @@ data class LocalSession(
                 id = id,
                 title = value["title"]?.string ?: "",
                 messages = (value["messages"]?.array ?: emptyList()).mapNotNull { LocalMessage.fromJson(it) },
-                updated = value["updated"]?.long ?: 0,
+                updated = value["updated"]?.long ?: 0L,
+                groupID = value["groupID"]?.string?.takeIf { it.isNotBlank() },
             )
         }
 
@@ -118,32 +188,237 @@ data class LocalSession(
     }
 }
 
-/** A provider the app already knows how to reach, so adding one is usually just a key. */
-data class LocalPreset(val id: String, val name: String, val baseURL: String, val models: List<String>) {
+data class LocalPreset(
+    val id: String,
+    val name: String,
+    val baseURL: String,
+    val models: List<String>,
+    val oauthKind: LocalProvider.AuthKind? = null,
+    val catalogProviderID: String? = null,
+) {
     val defaultModel: String get() = models.firstOrNull() ?: ""
+    val isOAuth: Boolean get() = oauthKind != null
 }
 
 object LocalPresets {
     val all = listOf(
         LocalPreset(
-            "volcengine",
-            "火山引擎",
-            "https://ark.cn-beijing.volces.com/api/v3",
-            listOf("deepseek-v4-1-flash-261017", "doubao-seed-2-1-pro-260915", "kimi-k3-1-pro-261024"),
+            id = "github-copilot",
+            name = "GitHub Copilot（OAuth）",
+            baseURL = "https://api.githubcopilot.com",
+            models = listOf(
+                "gpt-6.2-astra", "gpt-6.2-sol", "gemini-4-neon", "claude-fable-5.2",
+                "gpt-6.1-terra", "gemini-4-hydrogen", "gpt-5.4", "gpt-4.1",
+            ),
+            oauthKind = LocalProvider.AuthKind.GithubCopilotOAuth,
+            catalogProviderID = "github-copilot",
         ),
-        LocalPreset("zhipu", "智谱 GLM", "https://open.bigmodel.cn/api/paas/v4", listOf("glm-5.3", "glm-5.3-flash", "glm-4.6v")),
-        LocalPreset("deepseek", "DeepSeek", "https://api.deepseek.com/v1", listOf("deepseek-chat", "deepseek-reasoner")),
-        LocalPreset("openai", "OpenAI", "https://api.openai.com/v1", listOf("gpt-5.1", "gpt-5.1-mini")),
-        LocalPreset("moonshot", "月之暗面 Kimi", "https://api.moonshot.cn/v1", listOf("kimi-k2-turbo-preview")),
         LocalPreset(
-            "dashscope",
-            "阿里云百炼",
-            "https://dashscope.aliyuncs.com/compatible-mode/v1",
-            listOf("qwen3-max", "qwen3-coder-plus"),
+            id = "openai-oauth",
+            name = "ChatGPT Plus / Pro（OAuth）",
+            baseURL = "https://chatgpt.com/backend-api/codex",
+            models = listOf(
+                "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra",
+                "gpt-6.1-sol", "gpt-6-sol", "gpt-5.4", "gpt-5.3-codex", "gpt-5.1-codex-mini",
+            ),
+            oauthKind = LocalProvider.AuthKind.OpenaiOAuth,
+            catalogProviderID = "openai",
         ),
-        LocalPreset("siliconflow", "硅基流动", "https://api.siliconflow.cn/v1", listOf("deepseek-ai/DeepSeek-V3.2")),
-        LocalPreset("openrouter", "OpenRouter", "https://openrouter.ai/api/v1", listOf("anthropic/claude-sonnet-4.5")),
+        LocalPreset(
+            id = "google-account",
+            name = "Google Gemini（OAuth）",
+            baseURL = "https://daily-cloudcode-pa.googleapis.com",
+            models = listOf(
+                "gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon", "gemini-4-argon",
+                "gemini-3.8-flash",
+            ),
+            oauthKind = LocalProvider.AuthKind.GoogleOAuth,
+            catalogProviderID = "google",
+        ),
+        LocalPreset(
+            id = "commandcode",
+            name = "Command Code（OAuth）",
+            baseURL = "https://api.commandcode.ai/provider/v1",
+            models = emptyList(),
+            oauthKind = LocalProvider.AuthKind.CommandCodeOAuth,
+            catalogProviderID = null,
+        ),
+        LocalPreset(
+            id = "volcengine",
+            name = "火山引擎",
+            baseURL = "https://ark.cn-beijing.volces.com/api/v3",
+            models = listOf("deepseek-v4-1-flash-261017", "doubao-seed-2-1-pro-260915", "kimi-k3-1-pro-261024"),
+            catalogProviderID = null,
+        ),
+        LocalPreset(
+            id = "zhipu",
+            name = "智谱 GLM",
+            baseURL = "https://open.bigmodel.cn/api/paas/v4",
+            models = listOf("glm-5.4", "glm-5.3", "glm-5.3-flash", "glm-5.3-flashx"),
+            catalogProviderID = "zhipuai",
+        ),
+        LocalPreset(
+            id = "deepseek",
+            name = "DeepSeek",
+            baseURL = "https://api.deepseek.com/v1",
+            models = listOf("deepseek-v4-pro", "deepseek-v4-flash", "deepseek-chat", "deepseek-reasoner"),
+            catalogProviderID = "deepseek",
+        ),
+        LocalPreset(
+            id = "openai",
+            name = "OpenAI（API Key）",
+            baseURL = "https://api.openai.com/v1",
+            models = listOf(
+                "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra",
+                "gpt-6.1-sol", "gpt-6-sol", "gpt-5.4",
+            ),
+            catalogProviderID = "openai",
+        ),
+        LocalPreset(
+            id = "moonshot",
+            name = "月之暗面 Kimi",
+            baseURL = "https://api.moonshot.cn/v1",
+            models = listOf("kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "kimi-k3"),
+            catalogProviderID = "moonshotai",
+        ),
+        LocalPreset(
+            id = "dashscope",
+            name = "阿里云百炼",
+            baseURL = "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            models = listOf("qwen4-max", "qwen4-35b-a3b", "qwen3.8-omni-flash"),
+            catalogProviderID = "alibaba",
+        ),
+        LocalPreset(
+            id = "siliconflow",
+            name = "硅基流动",
+            baseURL = "https://api.siliconflow.cn/v1",
+            models = listOf("deepseek-ai/DeepSeek-V4-Pro-0813", "zai-org/GLM-5.3", "moonshotai/Kimi-K3"),
+            catalogProviderID = "siliconflow",
+        ),
+        LocalPreset(
+            id = "openrouter",
+            name = "OpenRouter",
+            baseURL = "https://openrouter.ai/api/v1",
+            models = listOf("openai/gpt-6.3-astra", "qwen/qwen4-35b-a3b", "minimax/minimax-m4"),
+            catalogProviderID = "openrouter",
+        ),
     )
 
+    val oauthPresets: List<LocalPreset> get() = all.filter { it.isOAuth }
+    val apiKeyPresets: List<LocalPreset> get() = all.filterNot { it.isOAuth }
+
     fun named(id: String): LocalPreset? = all.firstOrNull { it.id == id }
+
+    fun matching(provider: LocalProvider): LocalPreset? {
+        if (provider.authKind != LocalProvider.AuthKind.ApiKey) {
+            all.firstOrNull { it.oauthKind == provider.authKind }?.let { return it }
+        }
+        val url = provider.baseURL.trim()
+        if (url.isEmpty()) return null
+        return all.firstOrNull { it.baseURL.equals(url, ignoreCase = true) }
+    }
+
+    fun catalogProviderID(provider: LocalProvider): String? {
+        matching(provider)?.catalogProviderID?.let { return it }
+        return when (provider.authKind) {
+            LocalProvider.AuthKind.GithubCopilotOAuth -> "github-copilot"
+            LocalProvider.AuthKind.OpenaiOAuth -> "openai"
+            LocalProvider.AuthKind.GoogleOAuth -> "google"
+            LocalProvider.AuthKind.CommandCodeOAuth -> null
+            LocalProvider.AuthKind.ApiKey -> null
+        }
+    }
+
+    val defaultModelNames: Map<String, String> = mapOf(
+        "gpt-6.3-astra" to "GPT-6.3 Astra",
+        "gpt-6.2-astra" to "GPT-6.2 Astra",
+        "gpt-6.2-sol" to "GPT-6.2 Sol",
+        "gpt-6.1-terra" to "GPT-6.1 Terra",
+        "gpt-6.1-sol" to "GPT-6.1 Sol",
+        "gpt-6-sol" to "GPT-6 Sol",
+        "gpt-6-luna" to "GPT-6 Luna",
+        "gpt-6-astra" to "GPT-6 Astra",
+        "gpt-5.6" to "GPT-5.6",
+        "gpt-5.5" to "GPT-5.5",
+        "gpt-5.4" to "GPT-5.4",
+        "gpt-5.3-codex" to "GPT-5.3 Codex",
+        "gpt-5.2" to "GPT-5.2",
+        "gpt-5.1" to "GPT-5.1",
+        "gpt-5.1-codex-mini" to "GPT-5.1 Codex Mini",
+        "gpt-4.1" to "GPT-4.1",
+        "gpt-4o" to "GPT-4o",
+        "gemini-4-neon" to "Gemini 4 Neon",
+        "gemini-4-hydrogen" to "Gemini 4 Hydrogen",
+        "gemini-4-carbon" to "Gemini 4 Carbon",
+        "gemini-4-argon" to "Gemini 4 Argon",
+        "gemini-3.8-flash" to "Gemini 3.8 Flash",
+        "gemini-3.7-flash" to "Gemini 3.7 Flash",
+        "gemini-3.5-flash-lite" to "Gemini 3.5 Flash Lite",
+        "gemini-2.5-pro" to "Gemini 2.5 Pro",
+        "claude-fable-5.2" to "Claude Fable 5.2",
+        "claude-opus-5.5" to "Claude Opus 5.5",
+        "claude-sonnet-5.5" to "Claude Sonnet 5.5",
+        "claude-sonnet-4.5" to "Claude Sonnet 4.5",
+        "mai-code-2" to "MAI Code 2",
+        "mai-code-2-flash" to "MAI Code 2 Flash",
+        "deepseek-v4-pro" to "DeepSeek V4 Pro",
+        "deepseek-v4-flash" to "DeepSeek V4 Flash",
+        "deepseek-v4-flash-vision-exp" to "DeepSeek V4 Flash Vision Exp",
+        "deepseek-chat" to "DeepSeek Chat",
+        "deepseek-reasoner" to "DeepSeek Reasoner",
+        "glm-5.4" to "GLM-5.4",
+        "glm-5.3" to "GLM-5.3",
+        "glm-5.3-flash" to "GLM-5.3-Flash",
+        "glm-5.3-flashx" to "GLM-5.3-FlashX",
+        "kimi-k3.1-pro" to "Kimi K3.1 Pro",
+        "kimi-k3.1-pro-highspeed" to "Kimi K3.1 Pro Highspeed",
+        "kimi-k3" to "Kimi K3",
+        "qwen4-max" to "Qwen4 Max",
+        "qwen4-35b-a3b" to "Qwen4 35B-A3B",
+        "qwen3.8-omni-flash" to "Qwen3.8 Omni Flash",
+        "openai/gpt-6.3-astra" to "GPT-6.3 Astra",
+        "qwen/qwen4-35b-a3b" to "Qwen4 35B-A3B",
+        "minimax/minimax-m4" to "MiniMax-M4",
+        "deepseek-ai/DeepSeek-V4-Pro-0813" to "DeepSeek V4 Pro 0813",
+        "zai-org/GLM-5.3" to "GLM-5.3",
+        "moonshotai/Kimi-K3" to "Kimi K3",
+    )
+
+    fun fallbackDisplayName(modelID: String): String {
+        val trimmed = modelID.trim()
+        if (trimmed.isEmpty()) return ""
+        defaultModelNames[trimmed]?.let { return it }
+        defaultModelNames[trimmed.lowercase(Locale.ROOT)]?.let { return it }
+        val leaf = trimmed.substringAfterLast('/')
+        defaultModelNames[leaf]?.let { return it }
+        defaultModelNames[leaf.lowercase(Locale.ROOT)]?.let { return it }
+        val tokens = leaf.split('-').filter { it.isNotEmpty() }.map { s ->
+            when (s.lowercase(Locale.ROOT)) {
+                "gpt" -> "GPT"
+                "glm" -> "GLM"
+                "mai" -> "MAI"
+                "deepseek" -> "DeepSeek"
+                "qwen" -> "Qwen"
+                "codex" -> "Codex"
+                "pro" -> "Pro"
+                "mini" -> "Mini"
+                "max" -> "Max"
+                "flash" -> "Flash"
+                "lite" -> "Lite"
+                "highspeed" -> "Highspeed"
+                "exp" -> "Exp"
+                else -> if (s.first().isDigit()) s else s.replaceFirstChar { it.uppercase(Locale.ROOT) }
+            }
+        }
+        val result = mutableListOf<String>()
+        for (token in tokens) {
+            val prev = result.lastOrNull()
+            if ((prev == "GPT" || prev == "GLM") && token.firstOrNull()?.isDigit() == true) {
+                result[result.lastIndex] = "$prev-$token"
+            } else {
+                result += token
+            }
+        }
+        return result.joinToString(" ")
+    }
 }
