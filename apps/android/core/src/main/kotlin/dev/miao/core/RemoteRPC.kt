@@ -7,6 +7,7 @@ enum class RemoteMethod(val wire: String) {
     Capabilities("capabilities"),
     ProjectList("project.list"),
     FsList("fs.list"),
+    FsDownload("fs.download"),
     SessionList("session.list"),
     SessionGet("session.get"),
     SessionHistory("session.history"),

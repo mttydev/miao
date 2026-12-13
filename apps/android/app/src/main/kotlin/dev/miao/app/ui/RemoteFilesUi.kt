@@ -1,0 +1,1061 @@
+package dev.miao.app.ui
+
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Color as AndroidColor
+import android.graphics.pdf.PdfRenderer
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.os.ParcelFileDescriptor
+import android.provider.MediaStore
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AudioFile
+import androidx.compose.material.icons.rounded.BrokenImage
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Error
+import androidx.compose.material.icons.rounded.FolderZip
+import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.PictureAsPdf
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Slideshow
+import androidx.compose.material.icons.rounded.TableChart
+import androidx.compose.material.icons.rounded.VideoFile
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.FileProvider
+import dev.miao.app.HostClient
+import dev.miao.app.RemoteDownloadedFile
+import dev.miao.app.RemoteFileMetadata
+import dev.miao.app.RemoteFileProbeResult
+import dev.miao.app.RemoteFileReference
+import dev.miao.app.formatFileSize
+import dev.miao.app.pathLastComponent
+import java.io.File
+import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+object RemoteSentThumbnailCache {
+    private const val CAPACITY = 80
+    private val map = LinkedHashMap<String, ImageBitmap>(CAPACITY, 0.75f, true)
+
+    @Synchronized
+    fun get(key: String): ImageBitmap? = map[key]
+
+    @Synchronized
+    fun put(key: String, bitmap: ImageBitmap) {
+        map[key] = bitmap
+        while (map.size > CAPACITY) {
+            val eldest = map.entries.iterator().next().key
+            map.remove(eldest)
+        }
+    }
+}
+
+private fun decodeSampledBitmap(file: File, maxDim: Int): Bitmap? {
+    if (!file.exists() || file.length() <= 0L) return null
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(file.absolutePath, bounds)
+    val w = bounds.outWidth
+    val h = bounds.outHeight
+    if (w <= 0 || h <= 0) return null
+    var sample = 1
+    while ((w / sample) > maxDim || (h / sample) > maxDim) {
+        sample *= 2
+    }
+    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+    return runCatching { BitmapFactory.decodeFile(file.absolutePath, opts) }.getOrNull()
+}
+
+fun fileCardIconStyle(extension: String): Pair<ImageVector, Color> = when (extension.lowercase(Locale.ROOT)) {
+    "pdf" -> Icons.Rounded.PictureAsPdf to MiaoRed
+    "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "svg" -> Icons.Rounded.Image to MiaoBlue
+    "mp4", "mov", "webm", "m4v", "mkv" -> Icons.Rounded.VideoFile to MiaoPurple
+    "mp3", "m4a", "wav" -> Icons.Rounded.AudioFile to Color(0xFFFF2D55)
+    "zip", "tar", "gz", "tgz" -> Icons.Rounded.FolderZip to MiaoOrange
+    "xls", "xlsx", "csv" -> Icons.Rounded.TableChart to MiaoGreen
+    "ppt", "pptx" -> Icons.Rounded.Slideshow to MiaoOrange
+    "swift", "ts", "tsx", "js", "jsx", "py", "rs", "go", "json", "yaml", "yml", "sh", "sql", "html", "xml", "kt", "java" ->
+        Icons.Rounded.Code to MiaoIndigo
+    else -> Icons.Rounded.Description to MiaoBlue
+}
+
+@Composable
+fun RemoteSentImageStrip(
+    references: List<RemoteFileReference>,
+    client: HostClient,
+    onPreview: (RemoteDownloadedFile) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (references.isEmpty()) return
+    if (references.size == 1) {
+        RemoteSentImageThumbnail(
+            reference = references.first(),
+            client = client,
+            single = true,
+            onPreview = onPreview,
+            modifier = modifier,
+        )
+    } else {
+        Column(
+            modifier = modifier,
+            horizontalAlignment = Alignment.End,
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            references.chunked(2).forEach { rowRefs ->
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    for (ref in rowRefs) {
+                        RemoteSentImageThumbnail(
+                            reference = ref,
+                            client = client,
+                            single = false,
+                            onPreview = onPreview,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RemoteSentImageThumbnail(
+    reference: RemoteFileReference,
+    client: HostClient,
+    single: Boolean,
+    onPreview: (RemoteDownloadedFile) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalMiaoPalette.current
+    val scope = rememberCoroutineScope()
+    var thumbnail by remember(reference.path) { mutableStateOf(RemoteSentThumbnailCache.get(reference.path)) }
+    var downloadedFile by remember(reference.path) { mutableStateOf(client.cachedDownloadedFile(reference.path)) }
+    var loading by remember(reference.path) { mutableStateOf(false) }
+    var failed by remember(reference.path) { mutableStateOf(false) }
+
+    LaunchedEffect(reference.path, client.ready) {
+        val cached = client.cachedDownloadedFile(reference.path)
+        if (cached != null) {
+            downloadedFile = cached
+            if (thumbnail == null) {
+                val decoded = withContext(Dispatchers.IO) {
+                    decodeSampledBitmap(cached.localFile, if (single) 800 else 440)?.asImageBitmap()
+                }
+                if (decoded != null) {
+                    RemoteSentThumbnailCache.put(reference.path, decoded)
+                    thumbnail = decoded
+                }
+            }
+            return@LaunchedEffect
+        }
+        if (!client.ready || loading) return@LaunchedEffect
+        loading = true
+        failed = false
+        try {
+            val file = client.downloadRemoteFileToTemp(reference.path)
+            downloadedFile = file
+            val decoded = withContext(Dispatchers.IO) {
+                decodeSampledBitmap(file.localFile, if (single) 800 else 440)?.asImageBitmap()
+            }
+            if (decoded != null) {
+                RemoteSentThumbnailCache.put(reference.path, decoded)
+                thumbnail = decoded
+            }
+        } catch (_: Throwable) {
+            failed = true
+        } finally {
+            loading = false
+        }
+    }
+
+    val shape = RoundedCornerShape(if (single) 16.dp else 12.dp)
+    Surface(
+        shape = shape,
+        color = palette.subtleFill,
+        border = BorderStroke(0.75.dp, palette.hairline),
+        modifier = modifier
+            .clip(shape)
+            .clickable {
+                val existing = downloadedFile ?: client.cachedDownloadedFile(reference.path)
+                if (existing != null) {
+                    onPreview(existing)
+                    return@clickable
+                }
+                if (!client.ready || loading) return@clickable
+                loading = true
+                failed = false
+                scope.launch {
+                    try {
+                        val file = client.downloadRemoteFileToTemp(reference.path)
+                        downloadedFile = file
+                        val decoded = withContext(Dispatchers.IO) {
+                            decodeSampledBitmap(file.localFile, if (single) 800 else 440)?.asImageBitmap()
+                        }
+                        if (decoded != null) {
+                            RemoteSentThumbnailCache.put(reference.path, decoded)
+                            thumbnail = decoded
+                        }
+                        onPreview(file)
+                    } catch (_: Throwable) {
+                        failed = true
+                    } finally {
+                        loading = false
+                    }
+                }
+            },
+    ) {
+        val img = thumbnail
+        if (img != null) {
+            if (single) {
+                val ratio = (img.width.toFloat() / img.height.coerceAtLeast(1).toFloat()).coerceIn(0.6f, 1.8f)
+                Image(
+                    bitmap = img,
+                    contentDescription = reference.label,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .widthIn(min = 120.dp, max = 220.dp)
+                        .aspectRatio(ratio),
+                )
+            } else {
+                Image(
+                    bitmap = img,
+                    contentDescription = reference.label,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.size(112.dp),
+                )
+            }
+        } else {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier.size(width = if (single) 168.dp else 112.dp, height = if (single) 132.dp else 112.dp),
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.padding(horizontal = 10.dp),
+                ) {
+                    if (loading) {
+                        CircularProgressIndicator(strokeWidth = 2.dp, color = palette.accent, modifier = Modifier.size(20.dp))
+                    } else {
+                        Icon(
+                            imageVector = if (failed) Icons.Rounded.BrokenImage else Icons.Rounded.Image,
+                            contentDescription = null,
+                            tint = palette.secondaryText,
+                            modifier = Modifier.size(24.dp),
+                        )
+                    }
+                    Text(
+                        text = reference.label,
+                        fontSize = 11.sp,
+                        color = palette.secondaryText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun RemoteFileCardList(
+    references: List<RemoteFileReference>,
+    client: HostClient,
+    onPreview: (RemoteDownloadedFile) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        for (ref in references) {
+            RemoteFileCard(reference = ref, client = client, onPreview = onPreview)
+        }
+    }
+}
+
+@Composable
+private fun RemoteFileCard(
+    reference: RemoteFileReference,
+    client: HostClient,
+    onPreview: (RemoteDownloadedFile) -> Unit,
+) {
+    val palette = LocalMiaoPalette.current
+    val scope = rememberCoroutineScope()
+    var probeResult by remember(reference.path) { mutableStateOf(client.cachedRemoteFileProbe(reference.path)) }
+    var downloading by remember(reference.path) { mutableStateOf(false) }
+    var progress by remember(reference.path) { mutableFloatStateOf(0f) }
+    var errorText by remember(reference.path) { mutableStateOf<String?>(null) }
+
+    val effectiveProbe = probeResult ?: client.cachedRemoteFileProbe(reference.path)
+    val metadata: RemoteFileMetadata? = (effectiveProbe as? RemoteFileProbeResult.Found)?.metadata
+
+    LaunchedEffect(reference.path, client.ready) {
+        if (!client.ready) return@LaunchedEffect
+        if (effectiveProbe is RemoteFileProbeResult.Found || effectiveProbe is RemoteFileProbeResult.Missing) return@LaunchedEffect
+        probeResult = client.probeRemoteFile(reference.path)
+    }
+
+    val shouldShow = when (effectiveProbe) {
+        is RemoteFileProbeResult.Found -> true
+        RemoteFileProbeResult.Missing -> false
+        null, RemoteFileProbeResult.Unavailable -> reference.explicit
+    }
+    if (!shouldShow) return
+
+    val displayName = metadata?.name ?: pathLastComponent(reference.path).ifEmpty { reference.label }
+    val ext = displayName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        .ifEmpty { reference.label.substringAfterLast('.', "").lowercase(Locale.ROOT) }
+    val sizeText = metadata?.size?.let { formatFileSize(it) }.orEmpty()
+    val (icon, tint) = fileCardIconStyle(ext)
+
+    FileActionCard(
+        name = displayName,
+        extension = ext,
+        sizeText = sizeText,
+        icon = icon,
+        tint = tint,
+        downloading = downloading,
+        progress = progress,
+        enabled = !downloading && client.ready,
+        errorText = errorText,
+        onClick = {
+            if (downloading) return@FileActionCard
+            val targetPath = metadata?.path ?: reference.path
+            val cached = client.cachedDownloadedFile(targetPath) ?: client.cachedDownloadedFile(reference.path)
+            if (cached != null) {
+                onPreview(cached)
+                return@FileActionCard
+            }
+            downloading = true
+            progress = 0.02f
+            errorText = null
+            scope.launch {
+                try {
+                    val downloaded = client.downloadRemoteFileToTemp(targetPath) { pct -> progress = pct }
+                    downloading = false
+                    onPreview(downloaded)
+                } catch (_: Throwable) {
+                    downloading = false
+                    errorText = "预览加载失败，请重试"
+                }
+            }
+        },
+        modifier = Modifier.widthIn(max = 320.dp),
+    )
+}
+
+@Composable
+fun FileActionCard(
+    name: String,
+    extension: String,
+    sizeText: String,
+    icon: ImageVector,
+    tint: Color,
+    downloading: Boolean = false,
+    progress: Float = 0f,
+    enabled: Boolean = true,
+    errorText: String? = null,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalMiaoPalette.current
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = palette.cardSurface,
+            border = BorderStroke(0.75.dp, palette.hairline),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .clickable(enabled = enabled, onClick = onClick),
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(tint.copy(alpha = 0.14f)),
+                ) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = tint,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = name,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.primaryText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (extension.isNotEmpty()) {
+                            Text(extension.uppercase(Locale.ROOT), fontSize = 11.5.sp, color = palette.secondaryText)
+                        }
+                        if (sizeText.isNotEmpty()) {
+                            Text("· $sizeText", fontSize = 11.5.sp, color = palette.secondaryText)
+                        }
+                        if (downloading) {
+                            Text("· ${(progress * 100).toInt()}%", fontSize = 11.5.sp, color = MiaoBlue)
+                        } else {
+                            Text("· 点击预览", fontSize = 11.5.sp, color = palette.secondaryText)
+                        }
+                    }
+                }
+                if (downloading) {
+                    CircularProgressIndicator(
+                        progress = { progress.coerceIn(0.05f, 1f) },
+                        strokeWidth = 2.2.dp,
+                        color = MiaoBlue,
+                        modifier = Modifier.size(18.dp),
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.Visibility,
+                        contentDescription = "预览",
+                        tint = palette.secondaryText,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+        }
+        if (!errorText.isNullOrBlank()) {
+            Text(
+                text = errorText,
+                fontSize = 11.5.sp,
+                color = MiaoRed,
+                modifier = Modifier.padding(start = 6.dp),
+            )
+        }
+    }
+}
+
+@Composable
+fun FilePreviewDialog(
+    file: RemoteDownloadedFile,
+    onDismiss: () -> Unit,
+) {
+    val palette = LocalMiaoPalette.current
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var showRawMarkdown by remember(file.localFile.absolutePath) { mutableStateOf(false) }
+    var statusBanner by remember(file.localFile.absolutePath) { mutableStateOf<Pair<String, Boolean>?>(null) }
+    var saving by remember { mutableStateOf(false) }
+    var copiedText by remember { mutableStateOf(false) }
+
+    val inlineTextContent = remember(file.localFile.absolutePath, file.size) {
+        if (file.size <= 1024L * 1024L && (file.isMarkdown || file.isPlainTextOrCode)) {
+            runCatching { file.localFile.readText(Charsets.UTF_8) }.getOrNull()
+        } else null
+    }
+
+    var fullImage by remember(file.localFile.absolutePath) { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(file.localFile.absolutePath) {
+        if (file.isImage && file.size <= 25L * 1024L * 1024L) {
+            fullImage = withContext(Dispatchers.IO) {
+                decodeSampledBitmap(file.localFile, 2400)?.asImageBitmap()
+            }
+        }
+    }
+
+    LaunchedEffect(copiedText) {
+        if (copiedText) {
+            delay(1500)
+            copiedText = false
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(color = palette.canvas, modifier = Modifier.fillMaxSize()) {
+            Column(modifier = Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
+                // Header
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = palette.primaryText)
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = file.name,
+                            fontSize = 15.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.primaryText,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = formatFileSize(file.size),
+                            fontSize = 11.5.sp,
+                            color = palette.secondaryText,
+                        )
+                    }
+                    if (file.isMarkdown && inlineTextContent != null) {
+                        TextButton(onClick = { showRawMarkdown = !showRawMarkdown }) {
+                            Text(if (showRawMarkdown) "渲染" else "源码", fontSize = 13.sp, color = MiaoBlue)
+                        }
+                    }
+                    IconButton(onClick = { shareFileWithSystem(context, file) }) {
+                        Icon(Icons.Rounded.Share, contentDescription = "分享文件", tint = palette.accent)
+                    }
+                }
+                HorizontalDivider(color = palette.hairline)
+
+                // Body
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .background(palette.subtleFill),
+                ) {
+                    when {
+                        inlineTextContent != null -> {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(14.dp),
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = palette.cardSurface,
+                                    border = BorderStroke(0.75.dp, palette.hairline),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Box(modifier = Modifier.padding(16.dp)) {
+                                        if (file.isMarkdown && !showRawMarkdown) {
+                                            MarkdownContent(text = inlineTextContent, textColor = palette.primaryText)
+                                        } else {
+                                            SelectionContainer {
+                                                Text(
+                                                    text = inlineTextContent,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontSize = 12.5.sp,
+                                                    lineHeight = 19.sp,
+                                                    color = palette.primaryText,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        file.isImage -> {
+                            val bmp = fullImage
+                            if (bmp != null) {
+                                ZoomableImageViewer(bitmap = bmp, contentDescription = file.name)
+                            } else {
+                                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                    CircularProgressIndicator(color = palette.accent)
+                                }
+                            }
+                        }
+                        file.isPdf -> {
+                            PdfPreviewBody(file = file.localFile)
+                        }
+                        else -> {
+                            val (icon, tint) = fileCardIconStyle(file.extension)
+                            Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                                Surface(
+                                    shape = RoundedCornerShape(20.dp),
+                                    color = palette.cardSurface,
+                                    border = BorderStroke(0.75.dp, palette.hairline),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(24.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                                    ) {
+                                        Box(
+                                            contentAlignment = Alignment.Center,
+                                            modifier = Modifier
+                                                .size(64.dp)
+                                                .clip(RoundedCornerShape(16.dp))
+                                                .background(tint.copy(alpha = 0.14f)),
+                                        ) {
+                                            Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(34.dp))
+                                        }
+                                        Text(
+                                            text = file.name,
+                                            fontSize = 16.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = palette.primaryText,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = "${file.extension.uppercase(Locale.ROOT).ifEmpty { "FILE" }} · ${formatFileSize(file.size)}",
+                                            fontSize = 13.sp,
+                                            color = palette.secondaryText,
+                                        )
+                                        Text(
+                                            text = "点击下方「用其他应用打开」或「保存到下载」查看此文件",
+                                            fontSize = 12.5.sp,
+                                            color = palette.secondaryText,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Bottom action bar
+                HorizontalDivider(color = palette.hairline)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.canvas)
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    statusBanner?.let { (msg, isErr) ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (isErr) Icons.Rounded.Error else Icons.Rounded.CheckCircle,
+                                contentDescription = null,
+                                tint = if (isErr) MiaoRed else MiaoGreen,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = msg,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = if (isErr) MiaoRed else MiaoGreen,
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Button(
+                            onClick = {
+                                if (saving) return@Button
+                                saving = true
+                                scope.launch {
+                                    val savedPath = withContext(Dispatchers.IO) { saveFileToDownloads(context, file) }
+                                    saving = false
+                                    statusBanner = if (savedPath != null) {
+                                        "已保存到下载：$savedPath" to false
+                                    } else {
+                                        "保存失败，请改用右上角分享" to true
+                                    }
+                                }
+                            },
+                            enabled = !saving,
+                            shape = CircleShape,
+                            colors = ButtonDefaults.buttonColors(containerColor = MiaoBlue),
+                            modifier = Modifier.weight(1f).height(44.dp),
+                        ) {
+                            Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("保存到下载", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                        }
+
+                        when {
+                            file.isImage || file.isVideo -> {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = MiaoBlue.copy(alpha = 0.12f),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(44.dp)
+                                        .clip(CircleShape)
+                                        .clickable(enabled = !saving) {
+                                            saving = true
+                                            scope.launch {
+                                                val ok = withContext(Dispatchers.IO) { saveMediaToGallery(context, file) }
+                                                saving = false
+                                                statusBanner = if (ok) {
+                                                    "已保存到系统相册" to false
+                                                } else {
+                                                    "存到相册失败，请改用保存到下载" to true
+                                                }
+                                            }
+                                        },
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.Center,
+                                        modifier = Modifier.fillMaxSize(),
+                                    ) {
+                                        Icon(Icons.Rounded.PhotoLibrary, contentDescription = null, tint = MiaoBlue, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("存到相册", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = MiaoBlue)
+                                    }
+                                }
+                            }
+                            inlineTextContent != null -> {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = MiaoBlue.copy(alpha = 0.12f),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(44.dp)
+                                        .clip(CircleShape)
+                                        .clickable {
+                                            copyToClipboard(context, file.name, inlineTextContent)
+                                            copiedText = true
+                                            statusBanner = "已复制全文到剪贴板" to false
+                                        },
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.Center,
+                                        modifier = Modifier.fillMaxSize(),
+                                    ) {
+                                        Icon(
+                                            imageVector = if (copiedText) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                                            contentDescription = null,
+                                            tint = MiaoBlue,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(
+                                            text = if (copiedText) "已复制" else "复制全文",
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MiaoBlue,
+                                        )
+                                    }
+                                }
+                            }
+                            else -> {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = MiaoBlue.copy(alpha = 0.12f),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(44.dp)
+                                        .clip(CircleShape)
+                                        .clickable {
+                                            val ok = openFileExternally(context, file)
+                                            if (!ok) statusBanner = "未找到可打开此类型的应用，请先保存或分享" to true
+                                        },
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.Center,
+                                        modifier = Modifier.fillMaxSize(),
+                                    ) {
+                                        Icon(Icons.Rounded.OpenInNew, contentDescription = null, tint = MiaoBlue, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("用其他应用打开", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = MiaoBlue)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Text(
+                        text = "当前仅临时预览，点击上方按钮才会保存到手机本地",
+                        fontSize = 11.sp,
+                        color = palette.tertiaryText,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ZoomableImageViewer(bitmap: ImageBitmap, contentDescription: String) {
+    var scale by remember { mutableFloatStateOf(1f) }
+    var offset by remember { mutableStateOf(Offset.Zero) }
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .fillMaxSize()
+            .pointerInput(Unit) {
+                detectTransformGestures { _, pan, zoom, _ ->
+                    val nextScale = (scale * zoom).coerceIn(1f, 5f)
+                    scale = nextScale
+                    offset = if (nextScale <= 1.01f) Offset.Zero else offset + pan
+                }
+            }
+            .pointerInput(Unit) {
+                detectTapGestures(
+                    onDoubleTap = {
+                        if (scale > 1.05f) {
+                            scale = 1f
+                            offset = Offset.Zero
+                        } else {
+                            scale = 2.5f
+                        }
+                    },
+                )
+            },
+    ) {
+        Image(
+            bitmap = bitmap,
+            contentDescription = contentDescription,
+            contentScale = ContentScale.Fit,
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(12.dp)
+                .graphicsLayer(
+                    scaleX = scale,
+                    scaleY = scale,
+                    translationX = offset.x,
+                    translationY = offset.y,
+                ),
+        )
+    }
+}
+
+@Composable
+private fun PdfPreviewBody(file: File) {
+    val palette = LocalMiaoPalette.current
+    var pages by remember(file.absolutePath) { mutableStateOf<List<ImageBitmap>>(emptyList()) }
+    var loading by remember(file.absolutePath) { mutableStateOf(true) }
+    var failed by remember(file.absolutePath) { mutableStateOf(false) }
+
+    LaunchedEffect(file.absolutePath) {
+        loading = true
+        failed = false
+        val rendered = withContext(Dispatchers.IO) {
+            runCatching {
+                val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+                pfd.use { fd ->
+                    PdfRenderer(fd).use { renderer ->
+                        val maxPages = minOf(renderer.pageCount, 30)
+                        List(maxPages) { index ->
+                            renderer.openPage(index).use { page ->
+                                val targetWidth = 1080
+                                val targetHeight = (targetWidth.toFloat() * page.height / page.width.coerceAtLeast(1)).toInt().coerceIn(200, 3000)
+                                val bmp = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888)
+                                bmp.eraseColor(AndroidColor.WHITE)
+                                page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                bmp.asImageBitmap()
+                            }
+                        }
+                    }
+                }
+            }.getOrNull()
+        }
+        loading = false
+        if (rendered == null || rendered.isEmpty()) {
+            failed = true
+        } else {
+            pages = rendered
+        }
+    }
+
+    DisposableEffect(file.absolutePath) {
+        onDispose { pages = emptyList() }
+    }
+
+    when {
+        loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(color = palette.accent)
+        }
+        failed -> Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+            Text("PDF 渲染失败，请点击下方「用其他应用打开」查看", color = palette.secondaryText, fontSize = 13.5.sp)
+        }
+        else -> LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(12.dp),
+        ) {
+            itemsIndexed(pages) { idx, bmp ->
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = Color.White,
+                    shadowElevation = 2.dp,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Image(
+                        bitmap = bmp,
+                        contentDescription = "第 ${idx + 1} 页",
+                        contentScale = ContentScale.FillWidth,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun fileProviderUri(context: Context, file: File): Uri =
+    FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+
+fun shareFileWithSystem(context: Context, file: RemoteDownloadedFile) {
+    runCatching {
+        val uri = fileProviderUri(context, file.localFile)
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = file.mimeType.ifBlank { "*/*" }
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, file.name)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(intent, "分享 ${file.name}"))
+    }
+}
+
+fun openFileExternally(context: Context, file: RemoteDownloadedFile): Boolean = runCatching {
+    val uri = fileProviderUri(context, file.localFile)
+    val intent = Intent(Intent.ACTION_VIEW).apply {
+        setDataAndType(uri, file.mimeType.ifBlank { "*/*" })
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    context.startActivity(Intent.createChooser(intent, "打开 ${file.name}"))
+    true
+}.getOrDefault(false)
+
+fun saveFileToDownloads(context: Context, file: RemoteDownloadedFile): String? = runCatching {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, file.name)
+            put(MediaStore.Downloads.MIME_TYPE, file.mimeType.ifBlank { "application/octet-stream" })
+            put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/miao")
+            put(MediaStore.Downloads.IS_PENDING, 1)
+        }
+        val resolver = context.contentResolver
+        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return@runCatching null
+        resolver.openOutputStream(uri)?.use { out ->
+            file.localFile.inputStream().use { inp -> inp.copyTo(out) }
+        } ?: return@runCatching null
+        values.clear()
+        values.put(MediaStore.Downloads.IS_PENDING, 0)
+        resolver.update(uri, values, null, null)
+        "Downloads/miao/${file.name}"
+    } else {
+        @Suppress("DEPRECATION")
+        val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "miao")
+        dir.mkdirs()
+        val dst = File(dir, file.name)
+        file.localFile.copyTo(dst, overwrite = true)
+        dst.absolutePath
+    }
+}.getOrNull()
+
+fun saveMediaToGallery(context: Context, file: RemoteDownloadedFile): Boolean = runCatching {
+    val isVideo = file.isVideo
+    val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        if (isVideo) MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        else MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+    } else {
+        if (isVideo) MediaStore.Video.Media.EXTERNAL_CONTENT_URI else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+    }
+    val values = ContentValues().apply {
+        put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
+        put(MediaStore.MediaColumns.MIME_TYPE, file.mimeType.ifBlank { if (isVideo) "video/mp4" else "image/png" })
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            put(
+                MediaStore.MediaColumns.RELATIVE_PATH,
+                if (isVideo) "${Environment.DIRECTORY_MOVIES}/miao" else "${Environment.DIRECTORY_PICTURES}/miao",
+            )
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+    }
+    val resolver = context.contentResolver
+    val uri = resolver.insert(collection, values) ?: return@runCatching false
+    resolver.openOutputStream(uri)?.use { out ->
+        file.localFile.inputStream().use { inp -> inp.copyTo(out) }
+    } ?: return@runCatching false
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        values.clear()
+        values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+        resolver.update(uri, values, null, null)
+    }
+    true
+}.getOrDefault(false)

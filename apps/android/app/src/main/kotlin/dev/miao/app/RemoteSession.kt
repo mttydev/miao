@@ -543,6 +543,7 @@ class RemoteSession(
                         )
                     } else {
                         val savedPath = uploadAttachment(att, item.id)
+                        client.seedUploadedFileCache(savedPath, att.name, att.mimeType, att.bytes)
                         uploaded += savedPath
                         updateOutbox(item.id) { it.copy(uploadedPaths = uploaded.toList()) }
                     }

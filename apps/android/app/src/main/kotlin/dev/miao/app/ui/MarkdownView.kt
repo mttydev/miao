@@ -3,6 +3,8 @@ package dev.miao.app.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -64,8 +66,11 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -168,9 +173,12 @@ fun ChatMessageBubble(
     text: String,
     modifier: Modifier = Modifier,
     headerContent: (@Composable () -> Unit)? = null,
+    footerInsideContent: (@Composable () -> Unit)? = null,
     footerMeta: String? = null,
     showActions: Boolean = !isUser && text.isNotBlank(),
+    isTerminalScreen: Boolean = false,
     onOpenSelectSheet: ((String) -> Unit)? = null,
+    onOpenFileLink: ((String) -> Unit)? = null,
 ) {
     val palette = LocalMiaoPalette.current
     val context = LocalContext.current
@@ -190,6 +198,8 @@ fun ChatMessageBubble(
         RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomStart = 6.dp, bottomEnd = 20.dp)
     }
 
+    val isRawTerminalSnapshot = !isUser && isTerminalScreen && !text.startsWith("已进入 mtty 终端")
+
     Column(
         modifier = modifier.fillMaxWidth(),
         horizontalAlignment = if (isUser) Alignment.End else Alignment.Start,
@@ -198,7 +208,10 @@ fun ChatMessageBubble(
             shape = bubbleShape,
             color = if (isUser) palette.userBubble else palette.assistantBubble,
             modifier = Modifier
-                .widthIn(max = if (isUser) 300.dp else 340.dp)
+                .then(
+                    if (isRawTerminalSnapshot) Modifier.fillMaxWidth(0.97f)
+                    else Modifier.widthIn(max = if (isUser) 300.dp else 340.dp),
+                )
                 .pointerInput(text, isUser) {
                     detectTapGestures(
                         onDoubleTap = {
@@ -215,37 +228,72 @@ fun ChatMessageBubble(
             ) {
                 headerContent?.invoke()
                 if (text.isNotBlank()) {
-                    if (isUser) {
-                        Text(
-                            text = text,
-                            color = Color.White,
-                            fontSize = 15.5.sp,
-                            lineHeight = 22.sp,
-                        )
-                    } else if (inlineSelectable) {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            SelectionContainer {
-                                MarkdownContent(text = text, textColor = palette.primaryText)
-                            }
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text("已开启划词选择（双击退出）", fontSize = 11.sp, color = palette.accent)
-                                Text(
-                                    "完成",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = palette.accent,
-                                    modifier = Modifier.clickable { inlineSelectable = false },
-                                )
+                    when {
+                        isUser -> {
+                            Text(
+                                text = text,
+                                color = Color.White,
+                                fontSize = 15.5.sp,
+                                lineHeight = 22.sp,
+                            )
+                        }
+                        isRawTerminalSnapshot -> {
+                            Box(modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                                SelectionContainer {
+                                    Text(
+                                        text = text,
+                                        color = palette.primaryText,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 12.sp,
+                                        lineHeight = 17.sp,
+                                        softWrap = false,
+                                    )
+                                }
                             }
                         }
-                    } else {
-                        MarkdownContent(text = text, textColor = palette.primaryText)
+                        isTerminalScreen -> {
+                            Text(
+                                text = text,
+                                color = palette.primaryText,
+                                fontSize = 14.5.sp,
+                                lineHeight = 21.sp,
+                            )
+                        }
+                        inlineSelectable -> {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                SelectionContainer {
+                                    MarkdownContent(
+                                        text = text,
+                                        textColor = palette.primaryText,
+                                        onOpenFileLink = onOpenFileLink,
+                                    )
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text("已开启划词选择（双击退出）", fontSize = 11.sp, color = palette.accent)
+                                    Text(
+                                        "完成",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.accent,
+                                        modifier = Modifier.clickable { inlineSelectable = false },
+                                    )
+                                }
+                            }
+                        }
+                        else -> {
+                            MarkdownContent(
+                                text = text,
+                                textColor = palette.primaryText,
+                                onOpenFileLink = onOpenFileLink,
+                            )
+                        }
                     }
                 }
+                footerInsideContent?.invoke()
             }
         }
 
@@ -610,7 +658,12 @@ private fun parseMarkdownBlocks(raw: String): List<RichMdBlock> {
     return blocks
 }
 
-private fun parseInlineMarkdown(text: String, codeBg: Color, accent: Color): AnnotatedString = buildAnnotatedString {
+private fun parseInlineMarkdown(
+    text: String,
+    codeBg: Color,
+    accent: Color,
+    onLinkClick: ((String) -> Unit)? = null,
+): AnnotatedString = buildAnnotatedString {
     var i = 0
     val n = text.length
     while (i < n) {
@@ -661,9 +714,23 @@ private fun parseInlineMarkdown(text: String, codeBg: Color, accent: Color): Ann
                 } else -1
                 if (closeParen > closeBracket + 2) {
                     val label = text.substring(i + 1, closeBracket)
-                    pushStyle(SpanStyle(color = accent, textDecoration = TextDecoration.Underline))
-                    append(label)
-                    pop()
+                    val targetUrl = text.substring(closeBracket + 2, closeParen).trim()
+                    val linkStyle = SpanStyle(color = accent, textDecoration = TextDecoration.Underline)
+                    if (onLinkClick != null && targetUrl.isNotEmpty()) {
+                        withLink(
+                            LinkAnnotation.Clickable(
+                                tag = targetUrl,
+                                styles = TextLinkStyles(style = linkStyle),
+                                linkInteractionListener = { onLinkClick(targetUrl) },
+                            ),
+                        ) {
+                            append(label)
+                        }
+                    } else {
+                        pushStyle(linkStyle)
+                        append(label)
+                        pop()
+                    }
                     i = closeParen + 1
                 } else {
                     append('['); i += 1
@@ -689,11 +756,24 @@ private fun parseInlineMarkdown(text: String, codeBg: Color, accent: Color): Ann
 }
 
 @Composable
-fun MarkdownContent(text: String, textColor: Color) {
+fun MarkdownContent(
+    text: String,
+    textColor: Color,
+    onOpenFileLink: ((String) -> Unit)? = null,
+) {
     val palette = LocalMiaoPalette.current
     val context = LocalContext.current
     val blocks = remember(text) { parseMarkdownBlocks(text) }
     val inlineCodeBg = if (palette.isDark) Color(0x28FFFFFF) else Color(0x14000000)
+    val handleLink: (String) -> Unit = { url ->
+        if (url.startsWith("file://", ignoreCase = true)) {
+            onOpenFileLink?.invoke(dev.miao.app.parseFileUrlToRemotePath(url))
+        } else if (url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)) {
+            runCatching {
+                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }
+        }
+    }
 
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         for (block in blocks) {
@@ -705,7 +785,7 @@ fun MarkdownContent(text: String, textColor: Color) {
                         else -> 15.5.sp
                     }
                     Text(
-                        text = parseInlineMarkdown(block.text, inlineCodeBg, palette.accent),
+                        text = parseInlineMarkdown(block.text, inlineCodeBg, palette.accent, handleLink),
                         color = textColor,
                         fontSize = size,
                         fontWeight = FontWeight.Bold,
@@ -787,7 +867,7 @@ fun MarkdownContent(text: String, textColor: Color) {
                     ) {
                         Box(Modifier.width(3.dp).height(18.dp).background(palette.accent, CircleShape))
                         Text(
-                            text = parseInlineMarkdown(block.text, inlineCodeBg, palette.accent),
+                            text = parseInlineMarkdown(block.text, inlineCodeBg, palette.accent, handleLink),
                             color = palette.secondaryText,
                             fontSize = 14.5.sp,
                             lineHeight = 20.sp,
@@ -804,7 +884,7 @@ fun MarkdownContent(text: String, textColor: Color) {
                             lineHeight = 22.sp,
                         )
                         Text(
-                            text = parseInlineMarkdown(block.text, inlineCodeBg, palette.accent),
+                            text = parseInlineMarkdown(block.text, inlineCodeBg, palette.accent, handleLink),
                             color = textColor,
                             fontSize = 15.sp,
                             lineHeight = 22.sp,
@@ -815,7 +895,7 @@ fun MarkdownContent(text: String, textColor: Color) {
                 RichMdBlock.Divider -> HorizontalDivider(color = palette.hairline, modifier = Modifier.padding(vertical = 2.dp))
                 is RichMdBlock.Paragraph -> {
                     Text(
-                        text = parseInlineMarkdown(block.text, inlineCodeBg, palette.accent),
+                        text = parseInlineMarkdown(block.text, inlineCodeBg, palette.accent, handleLink),
                         color = textColor,
                         fontSize = 15.5.sp,
                         lineHeight = 22.5.sp,

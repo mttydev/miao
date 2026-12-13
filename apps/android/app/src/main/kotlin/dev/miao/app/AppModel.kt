@@ -136,7 +136,14 @@ class AppModel(private val context: Context) {
         attempts = snapshot.second
         for (record in visible) {
             if (clients[record.id] != null) continue
-            val client = HostClient(record, identity, File(directory, "checkpoints"), accountFor(record.host.hubURL), scope)
+            val client = HostClient(
+                record,
+                identity,
+                File(directory, "checkpoints"),
+                File(context.cacheDir, "miao-remote-files"),
+                accountFor(record.host.hubURL),
+                scope,
+            )
             clients[record.id] = client
             // A freshly paired host has no account identity until the directory
             // refresh adopts it, so every host gets the scene notification.
