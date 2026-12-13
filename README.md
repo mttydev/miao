@@ -23,6 +23,8 @@ For an integrated workspace, run miao inside [mtty](https://github.com/mttydev/m
 
 miao focuses on the engineering around the model: **context efficiency, durable sessions, collaboration, and control over long-running work.** Its aim is the same useful result with less waiting and fewer wasted tokens.
 
+miao is derived from [opencode](https://github.com/anomalyco/opencode), but it has replaced the inherited runtime with a core of its own, rewritten the engine, terminal UI and CLI in Rust, and added desktop and mobile clients. [More than a fork](#more-than-a-fork) lists what was rebuilt.
+
 ## See it in action
 
 ![Current miao terminal UI: an inline edit diff, response and context telemetry](docs/images/miao.png?v=20261203)
@@ -131,7 +133,7 @@ Open Remote Control on the computer — the current entry is mtty's top-right co
 
 ## Performance work you can inspect
 
-miao includes Rust accelerators and benchmarks against this repository's earlier TypeScript implementation. Selected recorded measurements, on the same machine using release builds and medians:
+These benchmarks date from the stage when Rust only accelerated individual operations inside the TypeScript product; the engine, TUI and CLI were rewritten in Rust afterwards (see [More than a fork](#more-than-a-fork)). Selected recorded measurements, on the same machine using release builds and medians:
 
 | Isolated operation                     | TypeScript baseline | Rust native | Speedup |
 | -------------------------------------- | ------------------- | ----------- | ------- |
@@ -163,9 +165,29 @@ nothing resumes automatically.
 
 Idle RSS and idle CPU still miss the Phase 0 targets; see [specs/architecture.md](specs/architecture.md).
 
+## More than a fork
+
+miao started from opencode's code. Since then it has replaced what decides how the agent runs, and where:
+
+- **A new session core (V2).** The inherited V1 runtime, its tools and its routes were removed. V2 replaced them with durable prompt admission, event-backed history, Context Epochs, steer and queue delivery, and Location-scoped tools.
+- **A Rust product.** The session engine (`crates/miao-engine`), the terminal UI (`crates/miao-tui`) and the CLI (`crates/miao-cli`) are written in Rust. Since v0.3.44 a release is one native binary that links the engine and runs the TUI in the same process; the TypeScript CLI and TUI were retired in that release and the rest of the TypeScript product stack was removed in v0.3.60. Separate Rust crates provide the OS sandbox, credential refresh and a tree-sitter code graph.
+- **Clients beyond the terminal.** miao added a desktop app and native iOS, Android and HarmonyOS apps. The desktop app runs the same binary as a local sidecar; the mobile apps reach a computer's sessions through Remote Control and also run an assistant on the device.
+
+| Surface                                                          | Where                                                                    | Written in                                            | Status                                       |
+| ---------------------------------------------------------------- | ------------------------------------------------------------------------ | ----------------------------------------------------- | -------------------------------------------- |
+| Session engine: sessions, tools, permissions, providers, context | `crates/miao-engine`                                                     | Rust                                                  | Ships in the `miao` release                  |
+| Terminal UI and CLI                                              | `crates/miao-tui`, `crates/miao-cli`                                     | Rust                                                  | Ships in the `miao` release                  |
+| OS sandbox, credential daemon, code graph                        | `crates/miao-sandbox`, `crates/miao-credential`, `crates/miao-codegraph` | Rust                                                  | Linked into the engine                       |
+| Desktop                                                          | `apps/desktop`                                                           | Tauri 2 shell in Rust, around the shared web renderer | In development; not yet packaged in releases |
+| iOS                                                              | `apps/ios`                                                               | Swift, SwiftUI                                        | TestFlight builds from `main`                |
+| Android                                                          | `apps/android`                                                           | Kotlin, Jetpack Compose                               | Debug APK attached to each release           |
+| HarmonyOS                                                        | `apps/harmonyos`                                                         | ArkTS                                                 | In development; core tests run in CI         |
+
+TypeScript is still used for the browser and desktop renderer and for the shared protocol, schema and client packages. It no longer forms the terminal product: the engine and TUI in a release need no Node or Bun runtime.
+
 ## Status and architecture
 
-miao is pre-1.0. The V1 session runtime and its legacy `/session/*` routes have been removed, so every shipped client runs the single V2 core. V2 uses Effect services, Location-scoped tools, durable inboxes, event-backed history, and Context Epochs. Local execution coordination is process-local; clustered execution and automatic crash continuation are not implemented.
+miao is pre-1.0. The V1 session runtime and its legacy `/session/*` routes have been removed, so every shipped client runs the single V2 core. V2 uses Location-scoped tools, durable inboxes, event-backed history, and Context Epochs; the release binary runs it on the Rust engine (see [More than a fork](#more-than-a-fork)). Local execution coordination is process-local; clustered execution and automatic crash continuation are not implemented.
 
 | Capability                                                                     | Availability                                                          |
 | ------------------------------------------------------------------------------ | --------------------------------------------------------------------- |
@@ -223,19 +245,19 @@ miao and mtty are separate projects, and each works without the other. Run miao 
 - [Release workflow](docs/release.en.md) — versions, builds, and publishing
 - [Runtime design](CONTEXT.md) · [V2 specifications](specs/v2) — session, context, and client contracts
 
-Requires [Bun](https://bun.sh) for development:
+Building `miao` needs a Rust toolchain; the web and desktop renderer needs [Bun](https://bun.sh):
 
 ```bash
 bun install
 bun run dev
 # Run checks in the package you changed, for example:
-cd packages/miao
+cd packages/app
 bun typecheck
 ```
 
 ## Acknowledgements and license
 
-miao is derived from [opencode](https://github.com/anomalyco/opencode), whose MIT-licensed code provides a substantial part of this project. We thank the opencode authors and contributors for that foundation. miao is maintained as a separate project, with its own development direction and releases.
+miao is derived from [opencode](https://github.com/anomalyco/opencode), whose MIT-licensed code provides a substantial part of this project. We thank the opencode authors and contributors for that foundation. miao is maintained as a separate project, with its own development direction and releases. Since then miao has rebuilt the session core, rewritten the engine, terminal UI and CLI in Rust, and added its own desktop and mobile clients; [More than a fork](#more-than-a-fork) has the details.
 
 miao is released under the MIT License. [LICENSE](LICENSE) preserves both the miao authors’ and opencode’s copyright notices and the MIT permission notice. Keep these notices with copies or substantial portions of the software. Third-party components retain their respective licenses and notices.
 

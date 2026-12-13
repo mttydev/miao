@@ -23,6 +23,8 @@ Bütünleşik bir çalışma alanı için miao'yu yapay zeka yerel terminal ve d
 
 miao, modelin etrafındaki mühendisliğe odaklanır: **bağlam verimliliği, kalıcı oturumlar, iş birliği ve uzun süren işler üzerinde kontrol.** Amacı, daha az bekleme ve daha az boşa harcanan token ile aynı yararlı sonucu elde etmektir.
 
+miao, [opencode](https://github.com/anomalyco/opencode) projesinden türemiştir; ancak devralınan çalışma zamanını kendi çekirdeğiyle değiştirmiş, motoru, terminal arayüzünü ve CLI'yı Rust ile yeniden yazmış ve masaüstü ile mobil istemciler eklemiştir. Nelerin yeniden kurulduğunu [Yalnızca bir fork değil](#yalnızca-bir-fork-değil) bölümü listeler.
+
 ## Çalışırken görün
 
 ![Güncel miao terminal arayüzü: satır içi düzenleme diff'i, yanıt ve bağlam telemetrisi](docs/images/miao.png?v=20261203)
@@ -131,7 +133,7 @@ Bilgisayarda Remote Control'ü açın — güncel giriş noktası mtty'nin sağ 
 
 ## İnceleyebileceğiniz performans çalışması
 
-miao, bu deponun önceki TypeScript uygulamasına karşı Rust hızlandırıcıları ve kıyaslamalar içerir. Aynı makinede sürüm derlemeleri ve medyanlar kullanılarak kaydedilen seçili ölçümler:
+Bu kıyaslamalar, Rust'ın TypeScript ürün içinde yalnızca tekil işlemleri hızlandırdığı dönemden gelir; motor, TUI ve CLI daha sonra Rust ile yeniden yazıldı (bkz. [Yalnızca bir fork değil](#yalnızca-bir-fork-değil)). Aynı makinede sürüm derlemeleri ve medyanlar kullanılarak kaydedilen seçili ölçümler:
 
 | Yalıtılmış işlem                               | TypeScript temel çizgisi | Rust yerel | Hızlanma |
 | ---------------------------------------------- | ------------------------ | ---------- | -------- |
@@ -157,9 +159,29 @@ Bunlar **bileşen kıyaslamalarıdır; uçtan uca görev hızlanmaları veya bug
 
 Boşta RSS ve boşta CPU hâlâ Faz 0 hedeflerinin gerisinde kalıyor; bkz. [specs/architecture.md](specs/architecture.md).
 
+## Yalnızca bir fork değil
+
+miao, opencode'un kodundan yola çıktı. O günden beri ajanın nasıl ve nerede çalıştığını belirleyen kısımları değiştirdi:
+
+- **Yeni bir oturum çekirdeği (V2).** Devralınan V1 çalışma zamanı, araçları ve rotaları kaldırıldı. V2 bunların yerine kalıcı istem kabulü, olay destekli geçmiş, Bağlam Dönemleri (Context Epochs), steer ve kuyruk teslimi ile Konum kapsamlı araçları getirdi.
+- **Rust ile yazılmış bir ürün.** Oturum motoru (`crates/miao-engine`), terminal arayüzü (`crates/miao-tui`) ve CLI (`crates/miao-cli`) Rust ile yazılmıştır. v0.3.44'ten itibaren bir sürüm, motoru bağlayan ve TUI'ı aynı süreçte çalıştıran tek bir yerel ikili dosyadır; TypeScript CLI ve TUI o sürümde emekliye ayrıldı, TypeScript ürün yığınının geri kalanı ise v0.3.60'ta kaldırıldı. İşletim sistemi korumalı alanı, kimlik bilgisi yenileme ve tree-sitter tabanlı kod grafiği ayrı Rust crate'leri olarak gelir.
+- **Terminalin ötesinde istemciler.** miao bir masaüstü uygulaması ile yerel iOS, Android ve HarmonyOS uygulamaları ekledi. Masaüstü uygulaması aynı ikili dosyayı yerel bir sidecar olarak çalıştırır; mobil uygulamalar Remote Control üzerinden bilgisayardaki oturumlara ulaşır ve cihaz üzerinde de bir asistan çalıştırır.
+
+| Yüzey                                                                         | Konum                                                                    | Yazıldığı dil                                                 | Durum                                                  |
+| ----------------------------------------------------------------------------- | ------------------------------------------------------------------------ | ------------------------------------------------------------- | ------------------------------------------------------ |
+| Oturum motoru: oturumlar, araçlar, izinler, sağlayıcılar, bağlam              | `crates/miao-engine`                                                     | Rust                                                          | `miao` sürümünde yer alır                              |
+| Terminal arayüzü ve CLI                                                       | `crates/miao-tui`, `crates/miao-cli`                                     | Rust                                                          | `miao` sürümünde yer alır                              |
+| İşletim sistemi korumalı alanı, kimlik bilgisi arka plan servisi, kod grafiği | `crates/miao-sandbox`, `crates/miao-credential`, `crates/miao-codegraph` | Rust                                                          | Motora bağlanır                                        |
+| Masaüstü                                                                      | `apps/desktop`                                                           | Rust ile yazılmış Tauri 2 kabuğu, ortak web renderlayıcısıyla | Geliştirme aşamasında; henüz sürümlerde paketlenmiyor  |
+| iOS                                                                           | `apps/ios`                                                               | Swift, SwiftUI                                                | `main` dalından TestFlight derlemeleri                 |
+| Android                                                                       | `apps/android`                                                           | Kotlin, Jetpack Compose                                       | Her sürüme ekli debug APK                              |
+| HarmonyOS                                                                     | `apps/harmonyos`                                                         | ArkTS                                                         | Geliştirme aşamasında; çekirdek testleri CI'da çalışır |
+
+Tarayıcı ve masaüstü renderlayıcısı ile ortak protocol, schema ve client paketleri için TypeScript kullanılmaya devam ediyor. Terminal ürününü artık o oluşturmuyor: bir sürümdeki motor ve TUI için Node veya Bun çalışma zamanı gerekmez.
+
 ## Durum ve mimari
 
-miao 1.0 öncesi aşamadadır. V1 oturum çalışma zamanı ve eski `/session/*` rotaları kaldırılmıştır, bu nedenle gönderilen her istemci tek V2 çekirdeğini çalıştırır. V2; Effect servisleri, Konum kapsamlı araçlar, kalıcı gelen kutuları, olay destekli geçmiş ve Bağlam Dönemleri kullanır. Yerel yürütme koordinasyonu işlem yerelindedir; kümelenmiş yürütme ve otomatik çökme devamı uygulanmamıştır.
+miao 1.0 öncesi aşamadadır. V1 oturum çalışma zamanı ve eski `/session/*` rotaları kaldırılmıştır, bu nedenle gönderilen her istemci tek V2 çekirdeğini çalıştırır. V2; Konum kapsamlı araçlar, kalıcı gelen kutuları, olay destekli geçmiş ve Bağlam Dönemleri kullanır; yayın ikili dosyasında bunları Rust motoru yürütür (bkz. [Yalnızca bir fork değil](#yalnızca-bir-fork-değil)). Yerel yürütme koordinasyonu işlem yerelindedir; kümelenmiş yürütme ve otomatik çökme devamı uygulanmamıştır.
 
 | Yetenek                                                                        | Kullanılabilirlik                                                     |
 | ------------------------------------------------------------------------------ | --------------------------------------------------------------------- |
@@ -217,19 +239,21 @@ miao ve mtty ayrı projelerdir ve her biri diğeri olmadan çalışır. miao'yu 
 - [Sürüm iş akışı](docs/release.en.md) — sürümler, derlemeler ve yayımlama
 - [Çalışma zamanı tasarımı](CONTEXT.md) · [V2 belirtimleri](specs/v2) — oturum, bağlam ve istemci sözleşmeleri
 
-Geliştirme için [Bun](https://bun.sh) gerektirir:
+Geliştirme için [Bun](https://bun.sh) ve bir Rust araç zinciri gerekir. Rust, `miao` ikili dosyasını derler; Bun, web ve masaüstü renderlayıcısı içindir.
 
 ```bash
 bun install
 bun run dev
 # Değiştirdiğiniz pakette kontrolleri çalıştırın, örneğin:
-cd packages/miao
+cd packages/app
 bun typecheck
 ```
 
 ## Teşekkürler ve lisans
 
 miao, MIT lisanslı kodu bu projenin önemli bir bölümünü sağlayan [opencode](https://github.com/anomalyco/opencode) projesinden türetilmiştir. Bu temel için opencode yazarlarına ve katkıda bulunanlarına teşekkür ederiz. miao, kendi geliştirme yönü ve sürümleriyle ayrı bir proje olarak sürdürülmektedir.
+
+O günden beri miao oturum çekirdeğini yeniden kurdu, motoru, terminal arayüzünü ve CLI'yı Rust ile yeniden yazdı ve kendi masaüstü ile mobil istemcilerini ekledi; ayrıntılar için bkz. [Yalnızca bir fork değil](#yalnızca-bir-fork-değil).
 
 miao, MIT Lisansı altında yayımlanmıştır. [LICENSE](LICENSE) hem miao yazarlarının hem de opencode'un telif hakkı bildirimlerini ve MIT izin bildirimini korur. Yazılımın kopyaları veya önemli bölümleriyle birlikte bu bildirimleri koruyun. Üçüncü taraf bileşenler kendi lisanslarını ve bildirimlerini saklı tutar.
 
