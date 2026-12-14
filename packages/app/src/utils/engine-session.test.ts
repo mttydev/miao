@@ -139,6 +139,7 @@ describe("snapshotToState", () => {
       approvals: 0,
       visibleMessages: 0,
       clearedThrough: 0,
+      mode: "build",
     })
   })
 
