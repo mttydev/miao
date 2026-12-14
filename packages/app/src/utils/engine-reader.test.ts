@@ -1,6 +1,11 @@
 import { describe, expect, test } from "bun:test"
 import type { EngineEvent, EngineProgress } from "@miao/client/engine"
-import { createEngineReader, progressDeltaText, type EngineTransport } from "./engine-reader"
+import {
+  createEngineReader,
+  progressDeltaText,
+  progressReasoningDeltaText,
+  type EngineTransport,
+} from "./engine-reader"
 
 // Captured from `session_catalog` on `miao serve` built from this tree.
 const catalog = [
@@ -263,5 +268,67 @@ describe("engine reader events", () => {
       /events/,
     )
     await expect(build({ not: "an array" }).events("ses_b")).rejects.toThrow(/events/)
+  })
+
+  test("extracts reasoning deltas from both bare and provider-wrapped progress frames", () => {
+    expect(progressReasoningDeltaText({ kind: "reasoning.delta", text: "step 1" })).toBe("step 1")
+    expect(
+      progressReasoningDeltaText({
+        kind: "provider.delta",
+        data: { delta: { kind: "reasoning.delta", text: "step 2" } },
+      }),
+    ).toBe("step 2")
+    expect(progressReasoningDeltaText({ kind: "text.delta", text: "answer" })).toBeUndefined()
+  })
+
+  test("dispatches mode, auto_approve, state, vcs, usage, jobs, shell, fork, compact, and question rejection", async () => {
+    const { fake, calls } = transport({
+      mode: { accepted: true, mode: "plan" },
+      auto_approve: { auto_approve: false },
+      state: { todos: null, goal: null, plan: null },
+      vcs_status: { repository: true, branch: "main", files: [] },
+      vcs_diff: { path: "README.md", diff: "+hi", untracked: false },
+      usage: { tokens: 10 },
+      jobs: { jobs: [], subagents: [] },
+      shell: { call_id: "c1", state: "pending" },
+      shell_status: { state: "ended", result: { exit_code: 0, output: "ok" } },
+      fork_session: { session_id: "ses_fork" },
+      request_compact: { accepted: true },
+      reject_question: { accepted: true },
+      approve_persistent: { accepted: true },
+    })
+    const reader = createEngineReader({ url: "http://127.0.0.1:4096", token: "t", transport: fake })
+    try {
+      await reader.setMode("ses_b", "plan")
+      await reader.setAutoApprove(false)
+      await reader.state("ses_b")
+      await reader.vcsStatus("ses_b")
+      await reader.vcsDiff("ses_b", "README.md")
+      await reader.usage("ses_b")
+      await reader.jobs("ses_b")
+      await reader.shell("ses_b", "git status", 5000)
+      await reader.shellStatus("ses_b", "c1")
+      await reader.fork("ses_b", "ses_fork")
+      await reader.compact("ses_b", "keep diff")
+      await reader.rejectQuestion("ses_b", { question_id: "q1", input_hash: "h".repeat(64) })
+      await reader.approvePersistent("ses_b", { request_id: "r1", decision: "allow" })
+      expect(calls.map((call) => call.method)).toEqual([
+        "mode",
+        "auto_approve",
+        "state",
+        "vcs_status",
+        "vcs_diff",
+        "usage",
+        "jobs",
+        "shell",
+        "shell_status",
+        "fork_session",
+        "request_compact",
+        "reject_question",
+        "approve_persistent",
+      ])
+    } finally {
+      await reader.close()
+    }
   })
 })

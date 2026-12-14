@@ -2,6 +2,10 @@
   "$schema": "https://unpkg.com/knip@6/schema.json",
   "workspaces": {
     ".": { "entry": ["script/*.ts"], "project": ["script/**/*.ts"] },
+    "apps/desktop": {
+      "entry": ["src/index.tsx", "src/**/*.test.ts", "scripts/*.ts"],
+      "project": ["src/**/*.{ts,tsx}", "scripts/**/*.ts"]
+    },
     "packages/app": {
       "entry": ["src/**/*.test.ts", "e2e/**/*.test.ts", "e2e/**/*.config.ts", "e2e/reproduction/**/*.{ts,tsx}"],
       "project": ["src/**/*.{ts,tsx}", "e2e/**/*.{ts,tsx}"]

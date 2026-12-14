@@ -132,12 +132,17 @@ fn get_cli_install_path() -> Option<std::path::PathBuf> {
 }
 
 pub fn get_sidecar_path(app: &tauri::AppHandle) -> std::path::PathBuf {
+    let bin_name = if cfg!(windows) {
+        "miao-cli.exe"
+    } else {
+        "miao-cli"
+    };
     // Get binary with symlinks support
     tauri::process::current_binary(&app.env())
         .expect("Failed to get current binary")
         .parent()
         .expect("Failed to get parent dir")
-        .join("miao-cli")
+        .join(bin_name)
 }
 
 fn is_cli_installed() -> bool {
@@ -576,12 +581,50 @@ fn signal_from_status(status: std::process::ExitStatus) -> Option<i32> {
     }
 }
 
+fn workspace_db_filename(workspace: &std::path::Path) -> String {
+    let normalized = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_path_buf())
+        .to_string_lossy()
+        .to_string();
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in normalized.as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("ws_{hash:016x}.db")
+}
+
+pub fn resolve_workspace_and_db(
+    app: &AppHandle,
+    workspace_override: Option<&std::path::Path>,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let data = app
+        .path()
+        .app_local_data_dir()
+        .expect("Failed to resolve app local data dir");
+    let default_workspace = data.join("workspace");
+    let engine_dir = data.join("engine");
+    for directory in [&default_workspace, &engine_dir] {
+        std::fs::create_dir_all(directory).expect("Failed to create the engine data directory");
+    }
+
+    match workspace_override.filter(|path| path.is_dir()) {
+        Some(custom) => {
+            let db = engine_dir.join(workspace_db_filename(custom));
+            (custom.to_path_buf(), db)
+        }
+        None => (default_workspace, engine_dir.join("miao.db")),
+    }
+}
+
 pub fn serve(
     app: &AppHandle,
     _hostname: &str,
     port: u32,
     password: &str,
-) -> (CommandChild, oneshot::Receiver<TerminatedPayload>) {
+    workspace_override: Option<&std::path::Path>,
+) -> (CommandChild, oneshot::Receiver<TerminatedPayload>, std::path::PathBuf) {
     let (exit_tx, exit_rx) = oneshot::channel::<TerminatedPayload>();
 
     tracing::info!(port, "Spawning sidecar");
@@ -590,19 +633,10 @@ pub fn serve(
     // from MIAO_SERVER_PASSWORD; it has no basic-auth username.
     let envs = [("MIAO_SERVER_PASSWORD", password.to_string())];
 
-    // The engine refuses a database that sits inside its workspace, and the
-    // shell starts it with the home directory as cwd. Name both explicitly under
-    // the app's own data directory: the layout is stable across launches and can
-    // never land inside a project the user opened.
-    let data = app
-        .path()
-        .app_local_data_dir()
-        .expect("Failed to resolve app local data dir");
-    let workspace = data.join("workspace");
-    let database = data.join("engine").join("miao.db");
-    for directory in [&workspace, &data.join("engine")] {
-        std::fs::create_dir_all(directory).expect("Failed to create the engine data directory");
-    }
+    // The engine refuses a database that sits inside its workspace. Keep every
+    // workspace's database under the app's own data directory so opening any
+    // user repository stays cleanly isolated from its working tree.
+    let (workspace, database) = resolve_workspace_and_db(app, workspace_override);
 
     let args = vec![
         "serve".to_string(),
@@ -612,9 +646,6 @@ pub fn serve(
         workspace.display().to_string(),
         "--db".to_string(),
         database.display().to_string(),
-        // The desktop has no approval surface: asks the default policy raises
-        // settle through the classifier instead of blocking on a prompt.
-        "--auto-approve".to_string(),
     ];
 
     let (events, child) = spawn_command(app, &args, &envs).expect("Failed to spawn miao");
@@ -651,7 +682,7 @@ pub fn serve(
             .instrument(tracing::info_span!("sidecar")),
     );
 
-    (child, exit_rx)
+    (child, exit_rx, workspace)
 }
 
 pub mod sqlite_migration {

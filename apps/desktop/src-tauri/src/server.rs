@@ -7,7 +7,7 @@ use tokio::task::JoinHandle;
 use crate::{
     cli,
     cli::CommandChild,
-    constants::{DEFAULT_SERVER_URL_KEY, SETTINGS_STORE, WSL_ENABLED_KEY},
+    constants::{DEFAULT_SERVER_URL_KEY, SETTINGS_STORE, WORKSPACE_DIR_KEY, WSL_ENABLED_KEY},
 };
 
 #[derive(Clone, serde::Serialize, serde::Deserialize, specta::Type, Debug, Default)]
@@ -84,13 +84,47 @@ pub fn set_wsl_config(app: AppHandle, config: WslConfig) -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+#[specta::specta]
+pub fn get_workspace_dir(app: AppHandle) -> Result<Option<String>, String> {
+    let store = app
+        .store(SETTINGS_STORE)
+        .map_err(|e| format!("Failed to open settings store: {}", e))?;
+
+    Ok(store
+        .get(WORKSPACE_DIR_KEY)
+        .and_then(|v| v.as_str().map(String::from)))
+}
+
+pub fn save_workspace_dir(app: &AppHandle, path: Option<&str>) -> Result<(), String> {
+    let store = app
+        .store(SETTINGS_STORE)
+        .map_err(|e| format!("Failed to open settings store: {}", e))?;
+
+    match path {
+        Some(p) => {
+            store.set(WORKSPACE_DIR_KEY, serde_json::Value::String(p.to_string()));
+        }
+        None => {
+            store.delete(WORKSPACE_DIR_KEY);
+        }
+    }
+
+    store
+        .save()
+        .map_err(|e| format!("Failed to save settings: {}", e))?;
+
+    Ok(())
+}
+
 pub fn spawn_local_server(
     app: AppHandle,
     hostname: String,
     port: u32,
     password: String,
-) -> (CommandChild, HealthCheck) {
-    let (child, exit) = cli::serve(&app, &hostname, port, &password);
+    workspace_override: Option<&std::path::Path>,
+) -> (CommandChild, HealthCheck, std::path::PathBuf) {
+    let (child, exit, workspace) = cli::serve(&app, &hostname, port, &password, workspace_override);
 
     let health_check = HealthCheck(tokio::spawn(async move {
         let url = format!("http://{hostname}:{port}");
@@ -123,7 +157,7 @@ pub fn spawn_local_server(
         }
     }));
 
-    (child, health_check)
+    (child, health_check, workspace)
 }
 
 pub struct HealthCheck(pub JoinHandle<Result<(), String>>);

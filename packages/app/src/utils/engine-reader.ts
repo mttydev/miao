@@ -43,6 +43,74 @@ export function progressDeltaText(event: EngineProgress): string | undefined {
   return undefined
 }
 
+/**
+ * The streamed reasoning text one progress frame carries, if any.
+ */
+export function progressReasoningDeltaText(event: EngineProgress): string | undefined {
+  if (event.kind === "reasoning.delta" && typeof event.text === "string") return event.text
+  if (event.kind === "provider.delta") {
+    const data = event.data as { delta?: { kind?: string; text?: string } } | undefined
+    const delta = data?.delta
+    if (delta?.kind === "reasoning.delta" && typeof delta.text === "string") return delta.text
+  }
+  return undefined
+}
+
+export type EngineVcsFile = {
+  path: string
+  kind?: string
+  index?: string
+  worktree?: string
+  original?: string
+}
+
+export type EngineVcsStatus = {
+  repository: boolean
+  root?: string
+  branch?: string | null
+  detached?: boolean
+  upstream?: string | null
+  ahead?: number | null
+  behind?: number | null
+  files?: EngineVcsFile[]
+  total?: number
+  truncated?: boolean
+}
+
+export type EngineVcsDiff = {
+  path: string
+  diff: string | null
+  untracked?: boolean
+  truncated?: boolean
+  repository?: boolean
+}
+
+export type EngineTodoItem = {
+  id?: string
+  content: string
+  status: "pending" | "in_progress" | "waiting" | "blocked" | "completed" | "cancelled"
+  priority?: "high" | "medium" | "low"
+  verified?: boolean
+  depends_on?: string[]
+}
+
+export type EngineSessionStateDocument = {
+  todos?: { revision?: number; value?: EngineTodoItem[] } | null
+  goal?: {
+    revision?: number
+    value?: {
+      objective?: string
+      status?: string
+      evidence?: string | null
+      stop_when?: string[]
+    }
+  } | null
+  plan?: {
+    revision?: number
+    value?: Record<string, unknown>
+  } | null
+}
+
 export type EngineTransport = {
   request(method: string, params?: unknown): Promise<unknown>
   subscribe(session: string, after?: number): Promise<void>
@@ -97,6 +165,10 @@ export function createEngineReader(input: {
     async approve(sessionID: string, response: unknown) {
       return transport.request("approve", { session_id: sessionID, response })
     },
+    /** Persist an approval decision for future matching tool requests. */
+    async approvePersistent(sessionID: string, response: unknown) {
+      return transport.request("approve_persistent", { session_id: sessionID, response })
+    },
     /** Rename a Session (the TUI's /rename). */
     async rename(sessionID: string, title: string) {
       return transport.request("rename", { session_id: sessionID, title })
@@ -104,6 +176,73 @@ export function createEngineReader(input: {
     /** Answer one pending question (the TUI's ask flow). */
     async answer(sessionID: string, answer: { question_id: string; input_hash: string; answers: string[][] }) {
       return transport.request("answer_question", { session_id: sessionID, answer })
+    },
+    /** Reject one pending question without cancelling the owning Session. */
+    async rejectQuestion(sessionID: string, rejection: { question_id: string; input_hash: string }) {
+      return transport.request("reject_question", { session_id: sessionID, rejection })
+    },
+    /** Switch collaboration mode between Build and Plan. */
+    async setMode(sessionID: string, mode: "build" | "plan") {
+      return transport.request("mode", { session_id: sessionID, mode })
+    },
+    /** Toggle auto-approve on the running engine process. */
+    async setAutoApprove(autoApprove: boolean) {
+      return transport.request("auto_approve", { auto_approve: autoApprove })
+    },
+    /** Fork an idle Session's history into a new Session id. */
+    async fork(sessionID: string, targetSessionID: string) {
+      return transport.request("fork_session", { session_id: sessionID, target_session_id: targetSessionID })
+    },
+    /** Request context compaction at the next safe assistant boundary. */
+    async compact(sessionID: string, focus?: string) {
+      return transport.request("request_compact", focus ? { session_id: sessionID, focus } : { session_id: sessionID })
+    },
+    /** Read projected Session state (todos, goal, plan). */
+    async state(sessionID: string) {
+      return (await transport.request("state", { session_id: sessionID })) as EngineSessionStateDocument
+    },
+    /** Read workspace Git status for this Session. */
+    async vcsStatus(sessionID: string) {
+      return (await transport.request("vcs_status", { session_id: sessionID })) as EngineVcsStatus
+    },
+    /** Read working-tree unified diff against HEAD for one path. */
+    async vcsDiff(sessionID: string, path: string) {
+      return (await transport.request("vcs_diff", { session_id: sessionID, path })) as EngineVcsDiff
+    },
+    /** Read token & cost usage report for this Session. */
+    async usage(sessionID: string) {
+      return (await transport.request("usage", { session_id: sessionID })) as Record<string, unknown>
+    },
+    /** Read background jobs and subagent children for this Session. */
+    async jobs(sessionID: string) {
+      return (await transport.request("jobs", { session_id: sessionID })) as {
+        jobs?: Array<Record<string, unknown>>
+        subagents?: Array<Record<string, unknown>>
+      }
+    },
+    /** Run one shell command inside the Session's workspace. */
+    async shell(sessionID: string, command: string, timeoutMs?: number) {
+      return transport.request("shell", {
+        session_id: sessionID,
+        command,
+        ...(timeoutMs !== undefined ? { timeout_ms: timeoutMs } : {}),
+      })
+    },
+    /** Poll the status and captured output of an async shell invocation. */
+    async shellStatus(sessionID: string, callID: string) {
+      return (await transport.request("shell_status", {
+        session_id: sessionID,
+        call_id: callID,
+      })) as {
+        state?: string
+        result?: {
+          output?: string
+          exit_code?: number
+          duration_ms?: number
+          reason?: string
+          truncated?: boolean
+        }
+      }
     },
     /** Clear the Session's provider context (the TUI's /clear). */
     async clear(sessionID: string) {

@@ -3,148 +3,123 @@ import {
   type EngineEvent,
   type EngineModelRow,
   type EngineSessionState,
+  type EngineSessionStateDocument,
   type EngineSessionSummary,
+  type EngineVcsDiff,
+  type EngineVcsStatus,
   progressDeltaText,
+  progressReasoningDeltaText,
   useLanguage,
 } from "@miao/app"
 import { Markdown } from "@miao/session-ui/markdown"
+import { useTheme } from "@miao/ui/theme/context"
 import { Icon } from "@miao/ui/v2/icon"
 import { MenuV2 } from "@miao/ui/v2/menu-v2"
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js"
-import { PinIcon, SendIcon, SparklesIcon, StopIcon, TrashIcon } from "./icons"
+import {
+  deriveSessionView,
+  type AttachmentPreview,
+  type PendingApproval,
+  type PendingQuestion,
+  type ToolCallEntry,
+} from "./events"
+import { useDesktopText, type DesktopTextKey } from "./i18n"
+import {
+  AlertCircleIcon,
+  BrainIcon,
+  CheckCircleIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
+  CommandIcon,
+  FileCodeIcon,
+  FolderIcon,
+  ForkIcon,
+  GitBranchIcon,
+  MonitorIcon,
+  MoonIcon,
+  PaperclipIcon,
+  PinIcon,
+  SendIcon,
+  ShieldIcon,
+  SidebarLeftIcon,
+  SidebarRightIcon,
+  SparklesIcon,
+  StopIcon,
+  SunIcon,
+  TerminalIcon,
+  WrenchIcon,
+} from "./icons"
 import { createImeGuard } from "./ime"
+import { InspectorPanel, type InspectorTab, type ShellExecutionResult } from "./inspector"
+import {
+  ApprovalCard,
+  CommandPalette,
+  ImageLightbox,
+  ModelPickerDialog,
+  QuestionCard,
+  type PaletteCommand,
+} from "./overlays"
 
-/**
- * One local engine's Sessions and the conversation on the selected one, with a
- * WorkBuddy-style welcome screen while the Session has no turns yet.
- *
- * This is deliberately not `AppInterface` yet. The shared renderer speaks the
- * HTTP API, while the shipped binary exposes the engine's own control plane;
- * this surface talks that control plane directly through `createEngineReader`
- * and renders the two event kinds a conversation is made of.
- */
-
-type Turn = { role: "user" | "assistant" | "tool"; text: string }
-
-const SUGGESTION_KEYS = [
-  "desktop.surface.suggestion.data",
-  "desktop.surface.suggestion.doc",
-  "desktop.surface.suggestion.research",
-  "desktop.surface.suggestion.report",
-  "desktop.surface.suggestion.code",
-  "desktop.surface.suggestion.plan",
-] as const
-
-// The shell styles the window with an overlay title bar on macOS, so the
-// traffic lights sit on top of the web content and the top-left strip must
-// both clear them and act as the drag handle.
 const isMac = navigator.userAgent.includes("Macintosh")
-const titlebarInset = isMac ? "pt-12" : "pt-3"
+const isWindows = navigator.userAgent.includes("Windows")
+
+const RECENT_WORKSPACES_KEY = "miao.desktop.recentWorkspaces"
+
+const STARTER_KEYS: DesktopTextKey[] = [
+  "starter.review",
+  "starter.tests",
+  "starter.arch",
+  "starter.refactor",
+  "starter.plan",
+  "starter.docs",
+]
+
+const SLASH_COMMANDS = [
+  { name: "/new", descZh: "新建任务会话", descEn: "Create a new task session" },
+  { name: "/clear", descZh: "清空当前会话上下文", descEn: "Clear current session context" },
+  { name: "/compact", descZh: "压缩当前会话历史", descEn: "Compact conversation history" },
+  { name: "/fork", descZh: "派生一个新会话分支", descEn: "Fork this session into a new branch" },
+  { name: "/plan", descZh: "切换到只读规划模式", descEn: "Switch to read-only Plan mode" },
+  { name: "/build", descZh: "切换到构建执行模式", descEn: "Switch to Build mode" },
+] as const
 
 const isToday = (updatedAt: number) => {
   if (updatedAt === 0) return true
-  const then = new Date(updatedAt)
-  const now = new Date()
-  return then.toDateString() === now.toDateString()
+  return new Date(updatedAt).toDateString() === new Date().toDateString()
 }
 
-const dayLabel = (updatedAt: number, justNow: string) =>
+const dayLabel = (updatedAt: number, justNow: string, isZh: boolean) =>
   updatedAt === 0
     ? justNow
-    : new Date(updatedAt).toLocaleDateString("zh-CN", { month: "long", day: "numeric" })
+    : new Date(updatedAt).toLocaleDateString(isZh ? "zh-CN" : "en-US", { month: "short", day: "numeric" })
 
-/** The conversation a viewer reads, derived from the raw event stream. */
-const turns = (events: EngineEvent[]): Turn[] => {
-  const sorted = [...events].sort((a, b) => a.seq - b.seq)
-  const out: Turn[] = []
-  for (const event of sorted) {
-    const data = (event.data ?? {}) as Record<string, unknown>
-    if (event.kind === "input.promoted" && typeof data.prompt === "string") {
-      out.push({ role: "user", text: data.prompt })
-    } else if (event.kind === "message.committed" && data.role === "assistant") {
-      const parts = Array.isArray(data.content) ? data.content : []
-      const text = parts
-        .filter((part) => (part as { type?: string })?.type === "text")
-        .map((part) => String((part as { text?: string }).text ?? ""))
-        .join("")
-      if (text) out.push({ role: "assistant", text })
-    } else if (event.kind === "message.committed" && data.role === "tool") {
-      const parts = Array.isArray(data.content) ? data.content : []
-      const text = parts
-        .map((part) => {
-          const result = (part ?? {}) as { type?: string; content?: unknown }
-          if (result.type !== "tool_result") return ""
-          if (typeof result.content === "string") return result.content
-          if (Array.isArray(result.content))
-            return result.content
-              .filter((inner) => (inner as { type?: string })?.type === "text")
-              .map((inner) => String((inner as { text?: string }).text ?? ""))
-              .join("")
-          return ""
-        })
-        .filter(Boolean)
-        .join("\n")
-      if (text) out.push({ role: "tool" as Turn["role"], text })
-    }
+const basenameOf = (path?: string) => {
+  if (!path) return ""
+  const normalized = path.replace(/[\\/]+$/, "")
+  const parts = normalized.split(/[\\/]/)
+  return parts[parts.length - 1] || normalized
+}
+
+function readRecentWorkspaces(): string[] {
+  try {
+    const raw = localStorage.getItem(RECENT_WORKSPACES_KEY)
+    const parsed = raw ? JSON.parse(raw) : []
+    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string" && item.length > 0) : []
+  } catch {
+    return []
   }
-  return out
 }
 
-/** Which model and agent the last turn answered with. */
-const identity = (events: EngineEvent[]): { model?: string; agent?: string } => {
-  const sorted = [...events].sort((a, b) => a.seq - b.seq)
-  for (let index = sorted.length - 1; index >= 0; index -= 1) {
-    const event = sorted[index]
-    if (event.kind !== "assistant.identity") continue
-    const data = (event.data ?? {}) as {
-      agent?: string
-      provider?: { model?: string }
-    }
-    return { model: data.provider?.model, agent: data.agent }
-  }
-  return {}
+function rememberWorkspace(path: string | undefined): string[] {
+  const current = readRecentWorkspaces()
+  if (!path) return current
+  const next = [path, ...current.filter((item) => item !== path)].slice(0, 8)
+  try {
+    localStorage.setItem(RECENT_WORKSPACES_KEY, JSON.stringify(next))
+  } catch {}
+  return next
 }
 
-/** Runs that ended failed, after the last committed answer. */
-const failures = (events: EngineEvent[]): string[] => {
-  const sorted = [...events].sort((a, b) => a.seq - b.seq)
-  let cut = 0
-  for (const event of sorted)
-    if (event.kind === "message.committed" && (event.data as { role?: string })?.role === "assistant")
-      cut = event.seq
-  return sorted
-    .filter((event) => event.seq > cut && event.kind === "run.finished")
-    .map((event) => String((event.data as { reason?: string })?.reason ?? ""))
-    .filter((reason) => reason !== "" && reason !== "completed")
-}
-
-/** Tool calls this run started, after the last committed answer. */
-const toolRows = (events: EngineEvent[]): Array<{ tool: string; resource: string }> => {
-  const sorted = [...events].sort((a, b) => a.seq - b.seq)
-  let cut = 0
-  for (const event of sorted)
-    if (event.kind === "message.committed" && (event.data as { role?: string })?.role === "assistant")
-      cut = event.seq
-  return sorted
-    .filter((event) => event.seq > cut && event.kind === "tool.started")
-    .map((event) => {
-      const data = (event.data ?? {}) as Record<string, unknown>
-      return { tool: String(data.tool ?? "tool"), resource: String(data.resource ?? "") }
-    })
-}
-
-/** A run is open when the stream's last lifecycle kind started one. */
-const running = (events: EngineEvent[]): boolean => {
-  const sorted = [...events].sort((a, b) => a.seq - b.seq)
-  for (let index = sorted.length - 1; index >= 0; index -= 1) {
-    const kind = sorted[index].kind
-    if (kind === "run.started") return true
-    if (kind === "run.finished" || kind === "stop") return false
-  }
-  return false
-}
-
-/** Copies one message's text; the label flips to a confirmation for a moment. */
 function CopyButton(props: { text: string }) {
   const language = useLanguage()
   const [copied, setCopied] = createSignal(false)
@@ -165,30 +140,248 @@ function CopyButton(props: { text: string }) {
   )
 }
 
-export function SessionSurface(props: { url: string; token: string }) {
+function ThinkingBlock(props: { text: string; live?: boolean }) {
+  const desktop = useDesktopText()
+  const [open, setOpen] = createSignal(props.live === true)
+  return (
+    <div class="rounded-xl border border-v2-border-border-muted bg-v2-background-bg-layer-01/70">
+      <button
+        type="button"
+        class="flex w-full items-center gap-2 px-3 py-2 text-left text-11-medium text-v2-text-text-muted hover:text-v2-text-text-base"
+        onClick={() => setOpen((value) => !value)}
+      >
+        <BrainIcon class={`size-3.5 shrink-0 ${props.live ? "animate-pulse text-v2-background-bg-accent" : ""}`} />
+        <span>{props.live ? desktop.t("timeline.thinkingLive") : desktop.t("timeline.thinking")}</span>
+        <span class="min-w-0 flex-1 truncate text-10-regular text-v2-text-text-faint">
+          {!open() ? props.text.replace(/\s+/g, " ").slice(0, 90) : ""}
+        </span>
+        {open() ? <ChevronDownIcon class="size-3.5 shrink-0" /> : <ChevronRightIcon class="size-3.5 shrink-0" />}
+      </button>
+      <Show when={open()}>
+        <div class="border-t border-v2-border-border-muted px-3 py-2.5 text-12-regular leading-relaxed text-v2-text-text-muted whitespace-pre-wrap">
+          {props.text}
+        </div>
+      </Show>
+    </div>
+  )
+}
+
+function ToolCallRow(props: { call: ToolCallEntry; onInspectPath: (path: string) => void }) {
+  const desktop = useDesktopText()
+  const [expanded, setExpanded] = createSignal(props.call.status === "error" || props.call.kind === "terminal")
+  const [copied, setCopied] = createSignal(false)
+
+  const icon = () => {
+    if (props.call.kind === "terminal") return <TerminalIcon class="size-3.5 shrink-0 text-v2-text-text-muted" />
+    if (props.call.kind === "edit" || props.call.kind === "read") return <FileCodeIcon class="size-3.5 shrink-0 text-v2-text-text-muted" />
+    return <WrenchIcon class="size-3.5 shrink-0 text-v2-text-text-muted" />
+  }
+
+  const hasDetails = () => Boolean(props.call.output || props.call.input !== undefined)
+
+  return (
+    <div class="rounded-lg border border-v2-border-border-muted bg-v2-background-bg-base">
+      <button
+        type="button"
+        class="flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-11-regular transition-colors hover:bg-v2-background-bg-layer-01"
+        onClick={() => hasDetails() && setExpanded((value) => !value)}
+      >
+        {icon()}
+        <span class="shrink-0 font-mono text-11-medium text-v2-text-text-base">{props.call.tool}</span>
+        <Show when={props.call.resource}>
+          <span class="min-w-0 flex-1 truncate font-mono text-11-regular text-v2-text-text-muted">
+            {props.call.resource}
+          </span>
+        </Show>
+        <Show when={props.call.kind === "edit" && props.call.resource}>
+          <span
+            role="button"
+            tabIndex={0}
+            class="shrink-0 rounded border border-v2-border-border-muted px-1.5 py-0.5 text-[10px] text-v2-text-text-muted hover:bg-v2-background-bg-layer-02 hover:text-v2-text-text-base"
+            onClick={(event) => {
+              event.stopPropagation()
+              props.onInspectPath(props.call.resource)
+            }}
+          >
+            Diff
+          </span>
+        </Show>
+        <Show when={props.call.status === "running"}>
+          <span class="size-2 shrink-0 animate-pulse rounded-full bg-v2-background-bg-accent" />
+        </Show>
+        <Show when={props.call.status === "done"}>
+          <CheckCircleIcon class="size-3.5 shrink-0 text-v2-state-fg-success" />
+        </Show>
+        <Show when={props.call.status === "error"}>
+          <AlertCircleIcon class="size-3.5 shrink-0 text-v2-state-fg-danger" />
+        </Show>
+        <Show when={hasDetails()}>
+          {expanded() ? <ChevronDownIcon class="size-3 shrink-0 text-v2-text-text-faint" /> : <ChevronRightIcon class="size-3 shrink-0 text-v2-text-text-faint" />}
+        </Show>
+      </button>
+      <Show when={expanded() && hasDetails()}>
+        <div class="border-t border-v2-border-border-muted bg-v2-background-bg-deep p-2.5">
+          <Show when={props.call.output !== undefined}>
+            <div class="mb-1 flex items-center justify-between text-[10px] text-v2-text-text-faint">
+              <span>{desktop.t("timeline.output")}</span>
+              <Show when={props.call.output}>
+                {(out) => (
+                  <button
+                    type="button"
+                    class="hover:text-v2-text-text-base"
+                    onClick={() => {
+                      void navigator.clipboard.writeText(out()).then(() => {
+                        setCopied(true)
+                        setTimeout(() => setCopied(false), 1200)
+                      })
+                    }}
+                  >
+                    {copied() ? "OK" : "Copy"}
+                  </button>
+                )}
+              </Show>
+            </div>
+            <pre
+              class="max-h-60 overflow-auto whitespace-pre-wrap break-words rounded-md bg-v2-background-bg-layer-01 p-2 font-mono text-[11px] leading-relaxed"
+              classList={{
+                "text-v2-state-fg-danger": props.call.isError,
+                "text-v2-text-text-base": !props.call.isError,
+              }}
+            >
+              {props.call.output || desktop.t("timeline.emptyOutput")}
+            </pre>
+          </Show>
+          <Show when={props.call.output === undefined && props.call.input !== undefined}>
+            <div class="mb-1 text-[10px] text-v2-text-text-faint">{desktop.t("timeline.input")}</div>
+            <pre class="max-h-44 overflow-auto whitespace-pre-wrap break-words rounded-md bg-v2-background-bg-layer-01 p-2 font-mono text-[11px] leading-relaxed text-v2-text-text-muted">
+              {typeof props.call.input === "string" ? props.call.input : JSON.stringify(props.call.input, null, 2)}
+            </pre>
+          </Show>
+        </div>
+      </Show>
+    </div>
+  )
+}
+
+function ToolGroupCard(props: { calls: ToolCallEntry[]; onInspectPath: (path: string) => void }) {
+  const desktop = useDesktopText()
+  const anyRunning = () => props.calls.some((call) => call.status === "running")
+  const anyError = () => props.calls.some((call) => call.status === "error")
+  const [open, setOpen] = createSignal(props.calls.length <= 2 || anyRunning() || anyError())
+  const activeCall = () => props.calls.find((call) => call.status === "running")
+  const summaryTools = () => Array.from(new Set(props.calls.map((call) => call.tool))).slice(0, 3).join(", ")
+
+  return (
+    <div class="rounded-xl border border-v2-border-border-muted bg-v2-background-bg-layer-01/60">
+      <button
+        type="button"
+        class="flex w-full items-center gap-2 px-3 py-2 text-left text-11-medium text-v2-text-text-muted hover:text-v2-text-text-base"
+        onClick={() => setOpen((value) => !value)}
+      >
+        <Show
+          when={anyRunning()}
+          fallback={
+            anyError() ? (
+              <AlertCircleIcon class="size-3.5 shrink-0 text-v2-state-fg-danger" />
+            ) : (
+              <CheckCircleIcon class="size-3.5 shrink-0 text-v2-state-fg-success" />
+            )
+          }
+        >
+          <span class="size-2 shrink-0 animate-pulse rounded-full bg-v2-background-bg-accent" />
+        </Show>
+        <span>
+          {activeCall()
+            ? desktop.t("timeline.runningAction", { tool: activeCall()!.tool })
+            : desktop.t("timeline.actions", { count: props.calls.length })}
+        </span>
+        <span class="min-w-0 flex-1 truncate text-10-regular text-v2-text-text-faint">{summaryTools()}</span>
+        {open() ? <ChevronDownIcon class="size-3.5 shrink-0" /> : <ChevronRightIcon class="size-3.5 shrink-0" />}
+      </button>
+      <Show when={open()}>
+        <div class="flex flex-col gap-1.5 border-t border-v2-border-border-muted p-2">
+          <For each={props.calls}>
+            {(call) => <ToolCallRow call={call} onInspectPath={props.onInspectPath} />}
+          </For>
+        </div>
+      </Show>
+    </div>
+  )
+}
+
+export function SessionSurface(props: {
+  url: string
+  token: string
+  workspace?: string
+  switchingWorkspace?: boolean
+  onPickWorkspace: () => void
+  onSelectWorkspace: (path?: string) => void
+  onOpenPath: (path: string) => void
+  onNotify?: (title: string, body?: string) => void
+}) {
   const reader = createEngineReader({ url: props.url, token: props.token })
+  const language = useLanguage()
+  const desktop = useDesktopText()
+  const theme = useTheme()
+
   const [sessions, setSessions] = createSignal<EngineSessionSummary[]>([])
+  const [sidebarFilter, setSidebarFilter] = createSignal<"all" | "pinned" | "archived">("all")
   const [selected, setSelected] = createSignal<string>()
   const [state, setState] = createSignal<EngineSessionState>()
   const [events, setEvents] = createSignal<EngineEvent[]>([])
-  const [streaming, setStreaming] = createSignal("")
+  const [streamingText, setStreamingText] = createSignal("")
+  const [streamingThinking, setStreamingThinking] = createSignal("")
   const [live, setLive] = createSignal(false)
   const [error, setError] = createSignal<string>()
   const [draft, setDraft] = createSignal("")
   const [attached, setAttached] = createSignal<Array<{ name: string; data: string; mime: string }>>([])
   const [busy, setBusy] = createSignal(false)
+  const [actionBusy, setActionBusy] = createSignal(false)
   const [query, setQuery] = createSignal("")
   const [dialog, setDialog] = createSignal<{ kind: "rename" | "delete"; session: EngineSessionSummary; title: string }>()
   const [catalog, setCatalog] = createSignal<EngineModelRow[]>([])
+  const [mode, setMode] = createSignal<"build" | "plan">("build")
+  const [autoApprove, setAutoApprove] = createSignal(false)
+  const [sidebarOpen, setSidebarOpen] = createSignal(true)
+  const [inspectorOpen, setInspectorOpen] = createSignal(true)
+  const [inspectorTab, setInspectorTab] = createSignal<InspectorTab>("plan")
+  const [paletteOpen, setPaletteOpen] = createSignal(false)
+  const [modelPickerOpen, setModelPickerOpen] = createSignal(false)
+  const [lightbox, setLightbox] = createSignal<AttachmentPreview>()
+  const [dragOver, setDragOver] = createSignal(false)
+  const [recentWorkspaces, setRecentWorkspaces] = createSignal<string[]>(rememberWorkspace(props.workspace))
+
+  // Inspector data backed directly by Rust engine RPCs
+  const [sessionStateDoc, setSessionStateDoc] = createSignal<EngineSessionStateDocument>()
+  const [vcsStatus, setVcsStatus] = createSignal<EngineVcsStatus>()
+  const [vcsLoading, setVcsLoading] = createSignal(false)
+  const [selectedDiffPath, setSelectedDiffPath] = createSignal<string>()
+  const [selectedDiff, setSelectedDiff] = createSignal<EngineVcsDiff>()
+  const [diffLoading, setDiffLoading] = createSignal(false)
+  const [jobsData, setJobsData] = createSignal<{ jobs?: Array<Record<string, unknown>>; subagents?: Array<Record<string, unknown>> }>()
+  const [usageData, setUsageData] = createSignal<Record<string, unknown>>()
+
   const welcomeIme = createImeGuard()
   const composerIme = createImeGuard()
-  const language = useLanguage()
+  let scroller: HTMLDivElement | undefined
+  let composer: HTMLTextAreaElement | undefined
+  let fileInput: HTMLInputElement | undefined
 
-  // Pinned rows float above the time buckets, the same order the TUI sidebar keeps.
-  // The filter runs on title only: that is the one field every row always has.
+  const view = createMemo(() => deriveSessionView(events()))
+  const fail = (cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause))
+
   const groups = createMemo(() => {
     const needle = query().trim().toLowerCase()
-    const rows = sessions().filter((row) => !needle || row.title.toLowerCase().includes(needle))
+    const filter = sidebarFilter()
+    const rows = sessions().filter((row) => {
+      if (filter === "archived") return row.archived && (!needle || row.title.toLowerCase().includes(needle))
+      if (row.archived) return false
+      if (filter === "pinned" && !row.pinned) return false
+      return !needle || row.title.toLowerCase().includes(needle)
+    })
+    if (filter === "archived") {
+      return [{ label: desktop.t("sidebar.archived"), rows }]
+    }
     const pinned = rows.filter((row) => row.pinned)
     const others = rows.filter((row) => !row.pinned)
     return [
@@ -198,49 +391,99 @@ export function SessionSurface(props: { url: string; token: string }) {
     ]
   })
 
-  // Questions this window already answered; the effect below must not
-  // re-answer the same question.requested on every repaint.
-  const answered = new Set<string>()
-
-  // Unattended like the TUI's --auto: a question is answered with the first
-  // option of each asked question instead of blocking the conversation.
-  createEffect(() => {
-    const sessionID = selected()
-    if (!sessionID) return
-    for (const event of events()) {
-      if (event.kind !== "question.requested") continue
-      const data = (event.data ?? {}) as {
-        question_id?: string
-        input_hash?: string
-        input?: { questions?: Array<{ options?: Array<{ label?: string }> }> }
-      }
-      const id = data.question_id
-      if (!id || answered.has(id)) continue
-      answered.add(id)
-      const questions = Array.isArray(data.input?.questions) ? data.input.questions : []
-      const answers = questions.map((question) => {
-        const option = question?.options?.[0]
-        return option?.label ? [String(option.label)] : []
-      })
-      void reader.answer(sessionID, { question_id: id, input_hash: String(data.input_hash ?? ""), answers }).catch(fail)
-    }
+  const slashSuggestions = createMemo(() => {
+    const text = draft()
+    if (!text.startsWith("/") || text.includes(" ") || text.includes("\n")) return []
+    const lower = text.toLowerCase()
+    return SLASH_COMMANDS.filter((cmd) => cmd.name.startsWith(lower))
   })
-  let scroller: HTMLDivElement | undefined
-  let composer: HTMLTextAreaElement | undefined
 
-  // Follow the tail while the reader is already near it; a scrollback the
-  // operator is reading must not be dragged back down by a streamed delta.
+  // Auto-scroll when near bottom
   createEffect(() => {
     events()
+    streamingText()
+    streamingThinking()
     const element = scroller
-    if (element && element.scrollHeight - element.scrollTop - element.clientHeight < 160) {
+    if (element && element.scrollHeight - element.scrollTop - element.clientHeight < 180) {
       queueMicrotask(() => {
         if (scroller) scroller.scrollTop = scroller.scrollHeight
       })
     }
   })
 
-  const fail = (cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause))
+  // Notify user when window is unfocused and an approval, question, or run completion arrives
+  let lastStatus: string | undefined
+  createEffect(() => {
+    const currentStatus = view().status
+    if (lastStatus && lastStatus !== currentStatus && document.hidden) {
+      if (currentStatus === "approval") props.onNotify?.("miao", desktop.t("approval.title"))
+      else if (currentStatus === "question") props.onNotify?.("miao", desktop.t("question.title"))
+      else if (lastStatus === "running" && currentStatus === "idle") {
+        props.onNotify?.("miao", state()?.title ?? desktop.t("status.idle"))
+      }
+    }
+    lastStatus = currentStatus
+  })
+
+  const refreshVcs = async (sessionID = selected()) => {
+    if (!sessionID) return
+    setVcsLoading(true)
+    try {
+      const status = await reader.vcsStatus(sessionID)
+      setVcsStatus(status)
+      const currentPath = selectedDiffPath()
+      const fileList = status.files ?? []
+      if (currentPath && fileList.some((file) => file.path === currentPath)) {
+        await loadDiff(sessionID, currentPath)
+      } else if (fileList[0]) {
+        setSelectedDiffPath(fileList[0].path)
+        await loadDiff(sessionID, fileList[0].path)
+      } else {
+        setSelectedDiffPath(undefined)
+        setSelectedDiff(undefined)
+      }
+    } catch {
+      setVcsStatus(undefined)
+    } finally {
+      setVcsLoading(false)
+    }
+  }
+
+  const loadDiff = async (sessionID: string, path: string) => {
+    setDiffLoading(true)
+    try {
+      setSelectedDiff(await reader.vcsDiff(sessionID, path))
+    } catch {
+      setSelectedDiff(undefined)
+    } finally {
+      setDiffLoading(false)
+    }
+  }
+
+  const refreshInspectorAux = async (sessionID = selected()) => {
+    if (!sessionID) return
+    await Promise.all([
+      reader.state(sessionID).then(setSessionStateDoc).catch(() => {}),
+      reader.usage(sessionID).then(setUsageData).catch(() => {}),
+      reader.jobs(sessionID).then(setJobsData).catch(() => {}),
+    ])
+  }
+
+  // Keep inspector synced whenever the session's state or workspace files change
+  createEffect(() => {
+    const sessionID = selected()
+    const rev = view().stateRevision
+    if (!sessionID || rev === 0) return
+    void reader.state(sessionID).then(setSessionStateDoc).catch(() => {})
+  })
+
+  createEffect(() => {
+    const sessionID = selected()
+    const dirty = view().vcsDirtySignal
+    if (!sessionID || dirty === 0) return
+    void refreshVcs(sessionID)
+    void refreshInspectorAux(sessionID)
+  })
 
   let detach: (() => void) | undefined
   let detachProgress: (() => void) | undefined
@@ -248,39 +491,49 @@ export function SessionSurface(props: { url: string; token: string }) {
   const open = async (session: EngineSessionSummary) => {
     detach?.()
     detach = undefined
+    detachProgress?.()
+    detachProgress = undefined
     setSelected(session.id)
     setState(undefined)
     setEvents([])
+    setStreamingText("")
+    setStreamingThinking("")
     setLive(false)
     setError(undefined)
-    // `/clear` keeps its rows for audit behind an empty-summary checkpoint, and
-    // the snapshot names the cut. Attaching after it is what keeps a reopened
-    // window from replaying the cleared turns; `0` is a Session nobody cleared.
-    const opened = await reader
-      .snapshot(session.id)
-      .catch((cause: unknown) => {
-        fail(cause)
-        return undefined
-      })
-    if (opened) setState(opened)
+    setSessionStateDoc(undefined)
+    setSelectedDiffPath(undefined)
+    setSelectedDiff(undefined)
+
+    const opened = await reader.snapshot(session.id).catch((cause: unknown) => {
+      fail(cause)
+      return undefined
+    })
+    if (opened) {
+      setState(opened)
+      if (opened.mode) setMode(opened.mode)
+    }
     const after = opened?.clearedThrough ?? 0
     const merge = (incoming: EngineEvent[]) =>
       setEvents((current) => {
         const seen = new Set(current.map((event) => event.seq))
         return [...current, ...incoming.filter((event) => !seen.has(event.seq))]
       })
+
     const unsubscribe = await reader
       .subscribe(
         session.id,
         (event) => {
           if (event.seq > after) merge([event])
-          // A committed assistant turn (or a fresh run) retires the deltas
-          // that were streaming into the live bubble.
           if (
             event.kind === "run.started" ||
             (event.kind === "message.committed" && (event.data as { role?: string })?.role === "assistant")
-          )
-            setStreaming("")
+          ) {
+            setStreamingText("")
+            setStreamingThinking("")
+          }
+          if (event.kind === "run.finished") {
+            void refreshSessions().catch(() => {})
+          }
         },
         after,
       )
@@ -289,16 +542,16 @@ export function SessionSurface(props: { url: string; token: string }) {
         return undefined
       })
     detach = unsubscribe
-    detachProgress?.()
     detachProgress = reader.subscribeProgress(session.id, (event) => {
       const delta = progressDeltaText(event)
-      if (delta) setStreaming((current) => current + delta)
+      if (delta) setStreamingText((current) => current + delta)
+      const reasoning = progressReasoningDeltaText(event)
+      if (reasoning) setStreamingThinking((current) => current + reasoning)
     })
-    await reader
-      .events(session.id, after)
-      .then(merge)
-      .catch(fail)
+    await reader.events(session.id, after).then(merge).catch(fail)
     setLive(true)
+    void refreshInspectorAux(session.id)
+    void refreshVcs(session.id)
   }
 
   const closeSelected = () => {
@@ -306,21 +559,28 @@ export function SessionSurface(props: { url: string; token: string }) {
     detach = undefined
     detachProgress?.()
     detachProgress = undefined
-    setStreaming("")
+    setStreamingText("")
+    setStreamingThinking("")
     setSelected(undefined)
     setState(undefined)
     setEvents([])
   }
 
+  const refreshSessions = async () => {
+    const list = await reader.sessions({ includeArchived: true })
+    setSessions(list)
+    return list
+  }
+
   const newSession = async () => {
     const id = `ses_${crypto.randomUUID().replaceAll("-", "").slice(0, 24)}`
-    await reader.initialize(id, "新的任务").catch(fail)
-    const list = await reader.sessions().catch(() => sessions())
-    setSessions(list)
+    const defaultTitle = desktop.isZh() ? "新的任务" : "New Task"
+    await reader.initialize(id, defaultTitle).catch(fail)
+    const list = await refreshSessions().catch(() => sessions())
     await open(
       list.find((session) => session.id === id) ?? {
         id,
-        title: "新的任务",
+        title: defaultTitle,
         updatedAt: 0,
         pinned: false,
         archived: false,
@@ -329,25 +589,33 @@ export function SessionSurface(props: { url: string; token: string }) {
     composer?.focus()
   }
 
+  const forkCurrentSession = async (sourceID = selected()) => {
+    if (!sourceID) return
+    const targetID = `ses_${crypto.randomUUID().replaceAll("-", "").slice(0, 24)}`
+    try {
+      await reader.fork(sourceID, targetID)
+      const list = await refreshSessions()
+      const created = list.find((item) => item.id === targetID)
+      if (created) await open(created)
+    } catch (cause) {
+      fail(cause)
+    }
+  }
+
   const attach = async (files: FileList) => {
     const next: Array<{ name: string; data: string; mime: string }> = []
     for (const file of Array.from(files)) {
-      if (!file.type) continue
+      const mime = file.type || (file.name.endsWith(".md") || file.name.endsWith(".txt") ? "text/plain" : "")
+      if (!mime) continue
       const data = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader()
-        reader.onload = () => resolve(String(reader.result).split(",")[1] ?? "")
-        reader.onerror = () => reject(reader.error)
-        reader.readAsDataURL(file)
+        const fr = new FileReader()
+        fr.onload = () => resolve(String(fr.result).split(",")[1] ?? "")
+        fr.onerror = () => reject(fr.error)
+        fr.readAsDataURL(file)
       })
-      next.push({ name: file.name, data, mime: file.type })
+      next.push({ name: file.name, data, mime })
     }
     if (next.length > 0) setAttached((current) => [...current, ...next])
-  }
-
-  const refreshSessions = async () => {
-    const list = await reader.sessions({ includeArchived: false })
-    setSessions(list)
-    return list
   }
 
   const togglePin = async (session: EngineSessionSummary) => {
@@ -363,7 +631,7 @@ export function SessionSurface(props: { url: string; token: string }) {
     try {
       await reader.archive(session.id, !session.archived)
       await refreshSessions()
-      if (session.id === selected()) closeSelected()
+      if (session.id === selected() && !session.archived) closeSelected()
     } catch (cause) {
       fail(cause)
     }
@@ -405,8 +673,10 @@ export function SessionSurface(props: { url: string; token: string }) {
 
   const pickModelValue = async (value: string) => {
     const [protocol, model, route] = value.split("|")
+    if (!protocol || !model) return
+    if (!selected()) await newSession()
     const sessionID = selected()
-    if (!sessionID || !protocol || !model) return
+    if (!sessionID) return
     try {
       await reader.selectModel(sessionID, { protocol, model, route_id: route || undefined })
       await reader.snapshot(sessionID).then(setState).catch(fail)
@@ -415,18 +685,109 @@ export function SessionSurface(props: { url: string; token: string }) {
     }
   }
 
-  const renameSession = (session: EngineSessionSummary) => {
-    setDialog({ kind: "rename", session, title: session.title })
+  const switchMode = async (next: "build" | "plan") => {
+    setMode(next)
+    const sessionID = selected()
+    if (!sessionID) return
+    try {
+      await reader.setMode(sessionID, next)
+    } catch (cause) {
+      fail(cause)
+    }
+  }
+
+  const toggleAutoApprove = async () => {
+    const next = !autoApprove()
+    try {
+      await reader.setAutoApprove(next)
+      setAutoApprove(next)
+    } catch (cause) {
+      fail(cause)
+    }
+  }
+
+  const decideApproval = async (approval: PendingApproval, decision: "allow" | "allow_always" | "deny") => {
+    const sessionID = selected()
+    if (!sessionID || actionBusy()) return
+    setActionBusy(true)
+    try {
+      const response = {
+        request_id: approval.requestId,
+        input_hash: approval.inputHash,
+        policy_revision: approval.policyRevision,
+        decision: decision === "deny" ? "deny" : "allow",
+        ...(approval.matcher !== undefined ? { matcher: approval.matcher } : {}),
+      }
+      if (decision === "allow_always") await reader.approvePersistent(sessionID, response)
+      else await reader.approve(sessionID, response)
+    } catch (cause) {
+      fail(cause)
+    } finally {
+      setActionBusy(false)
+    }
+  }
+
+  const answerQuestion = async (question: PendingQuestion, answers: string[][]) => {
+    const sessionID = selected()
+    if (!sessionID || actionBusy()) return
+    setActionBusy(true)
+    try {
+      await reader.answer(sessionID, {
+        question_id: question.questionId,
+        input_hash: question.inputHash,
+        answers,
+      })
+    } catch (cause) {
+      fail(cause)
+    } finally {
+      setActionBusy(false)
+    }
+  }
+
+  const dismissQuestion = async (question: PendingQuestion) => {
+    const sessionID = selected()
+    if (!sessionID || actionBusy()) return
+    setActionBusy(true)
+    try {
+      await reader.rejectQuestion(sessionID, {
+        question_id: question.questionId,
+        input_hash: question.inputHash,
+      })
+    } catch (cause) {
+      fail(cause)
+    } finally {
+      setActionBusy(false)
+    }
   }
 
   const submit = async (text: string) => {
     const trimmed = text.trim()
     if ((!trimmed && attached().length === 0) || busy()) return
-    // The two commands a conversation needs on day one, matching the TUI's
-    // spelling. Everything else waits for the full command surface.
     if (trimmed === "/new") {
       setDraft("")
       await newSession()
+      return
+    }
+    if (trimmed === "/plan") {
+      setDraft("")
+      await switchMode("plan")
+      return
+    }
+    if (trimmed === "/build") {
+      setDraft("")
+      await switchMode("build")
+      return
+    }
+    if (trimmed === "/fork") {
+      setDraft("")
+      await forkCurrentSession()
+      return
+    }
+    if (trimmed === "/compact") {
+      const sessionID = selected()
+      if (!sessionID) return
+      setDraft("")
+      await reader.compact(sessionID).catch(fail)
       return
     }
     if (trimmed === "/clear") {
@@ -435,9 +796,6 @@ export function SessionSurface(props: { url: string; token: string }) {
       setDraft("")
       try {
         await reader.clear(sessionID)
-        // The engine checkpoints the history and keeps every row; the next
-        // snapshot carries the cut at which the pane has to attach again, so the
-        // transcript empties now and stays empty when the Session reopens.
         setEvents([])
         await reader.snapshot(sessionID).then(setState).catch(fail)
       } catch (cause) {
@@ -445,16 +803,20 @@ export function SessionSurface(props: { url: string; token: string }) {
       }
       return
     }
+
     if (!selected()) await newSession()
     const sessionID = selected()
     if (!sessionID) return
     setBusy(true)
     try {
-      await reader.admit(sessionID, trimmed, attached().map(({ data, mime }) => ({ data, mime })))
-      // Clear only after the engine has durably admitted the prompt, so a
-      // failed send keeps the text and attachments for a retry.
+      await reader.admit(
+        sessionID,
+        trimmed,
+        attached().map(({ data, mime }) => ({ data, mime })),
+      )
       setDraft("")
       setAttached([])
+      void refreshSessions().catch(() => {})
     } catch (cause) {
       fail(cause)
     } finally {
@@ -462,14 +824,89 @@ export function SessionSurface(props: { url: string; token: string }) {
     }
   }
 
+  const runShell = async (command: string): Promise<ShellExecutionResult> => {
+    if (!selected()) await newSession()
+    const sessionID = selected()
+    if (!sessionID) return { output: "" }
+    const launched = (await reader.shell(sessionID, command, 30_000)) as {
+      call_id?: string
+      state?: string
+      stdout?: string
+      stderr?: string
+      result?: { output?: string; exit_code?: number; duration_ms?: number }
+    }
+    const callID = launched?.call_id
+    if (callID && (launched.state === "pending" || launched.state === "running")) {
+      for (let attempt = 0; attempt < 150; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 150))
+        const status = await reader.shellStatus(sessionID, callID)
+        if (status?.state !== "pending" && status?.state !== "running") {
+          void refreshVcs(sessionID)
+          const res = status?.result
+          return {
+            output: res?.output?.trimEnd() || "(no output)",
+            exitCode: res?.exit_code,
+            durationMs: res?.duration_ms,
+          }
+        }
+      }
+      return { output: "Command is still running in the background…", exitCode: undefined }
+    }
+    void refreshVcs(sessionID)
+    if (launched?.result) {
+      return {
+        output: launched.result.output?.trimEnd() || "(no output)",
+        exitCode: launched.result.exit_code,
+        durationMs: launched.result.duration_ms,
+      }
+    }
+    const combined = [launched?.stdout, launched?.stderr].filter(Boolean).join("\n")
+    return { output: combined || JSON.stringify(launched, null, 2) }
+  }
+
+  const cycleTheme = () => {
+    const order = ["system", "light", "dark"] as const
+    const idx = order.indexOf(theme.colorScheme())
+    theme.setColorScheme(order[(idx + 1) % order.length])
+  }
+
+  const toggleLanguage = () => {
+    language.setLocale(desktop.isZh() ? "en" : "zh")
+  }
+
+  const paletteCommands = createMemo<PaletteCommand[]>(() => [
+    { id: "new", label: desktop.t("sidebar.newTask"), shortcut: "Ctrl+N", run: () => void newSession() },
+    { id: "workspace", label: desktop.t("workspace.open"), hint: props.workspace, run: props.onPickWorkspace },
+    {
+      id: "mode-toggle",
+      label: mode() === "build" ? `${desktop.t("mode.plan")} (${desktop.t("mode.planDesc")})` : `${desktop.t("mode.build")} (${desktop.t("mode.buildDesc")})`,
+      run: () => void switchMode(mode() === "build" ? "plan" : "build"),
+    },
+    {
+      id: "perm-toggle",
+      label: `${desktop.t("perm.auto")} / ${desktop.t("perm.ask")}`,
+      hint: autoApprove() ? desktop.t("perm.auto") : desktop.t("perm.ask"),
+      run: () => void toggleAutoApprove(),
+    },
+    { id: "sidebar", label: "Toggle Sidebar", shortcut: "Ctrl+B", run: () => setSidebarOpen((v) => !v) },
+    { id: "inspector", label: desktop.t("inspector.toggle"), shortcut: "Ctrl+J", run: () => setInspectorOpen((v) => !v) },
+    { id: "fork", label: desktop.t("sidebar.fork"), run: () => void forkCurrentSession() },
+    { id: "compact", label: desktop.t("sidebar.compact"), run: () => selected() && void reader.compact(selected()!).catch(fail) },
+    { id: "clear", label: desktop.t("sidebar.clear"), run: () => void submit("/clear") },
+    { id: "refresh-git", label: desktop.t("inspector.changes"), run: () => void refreshVcs() },
+    { id: "theme", label: `${desktop.t("theme.light")} / ${desktop.t("theme.dark")} / ${desktop.t("theme.system")}`, run: cycleTheme },
+    { id: "lang", label: desktop.isZh() ? "Switch to English" : "切换为中文", run: toggleLanguage },
+  ])
+
   onMount(async () => {
-    const list = await reader.sessions().catch((cause: unknown) => {
+    setRecentWorkspaces(rememberWorkspace(props.workspace))
+    const list = await refreshSessions().catch((cause: unknown) => {
       fail(cause)
       return [] as EngineSessionSummary[]
     })
-    setSessions(list)
     reader.modelCatalog().then(setCatalog).catch(() => setCatalog([]))
-    if (list[0]) await open(list[0])
+    const firstActive = list.find((item) => !item.archived)
+    if (firstActive) await open(firstActive)
   })
 
   onCleanup(() => {
@@ -478,140 +915,786 @@ export function SessionSurface(props: { url: string; token: string }) {
     void reader.close()
   })
 
-  const conversation = () => turns(events())
-  // A Session that was cleared holds no turns but still holds a durable
-  // history, so it keeps the conversation screen instead of falling back to
-  // the first-run welcome — the same screen the TUI leaves after `/clear`.
-  // With no Session at all the window shows the welcome: that is the screen a
-  // first-time operator opens into.
   const welcome = () =>
-    !selected() || (conversation().length === 0 && !running(events()) && !state()?.hasMessages)
+    !selected() ||
+    (view().timeline.length === 0 &&
+      !view().running &&
+      !streamingText() &&
+      !streamingThinking() &&
+      view().pendingApprovals.length === 0 &&
+      view().pendingQuestions.length === 0)
 
   const sendDisabled = () => (!draft().trim() && attached().length === 0) || busy()
+  const activeModelLabel = () =>
+    state()?.modelSelection?.model ?? view().model ?? language.t("desktop.surface.header.pickModel")
+  const dirtyCount = () => vcsStatus()?.files?.length ?? 0
+  const todoCount = () => sessionStateDoc()?.todos?.value?.length ?? 0
+  const workspaceTitle = () => basenameOf(props.workspace) || desktop.t("workspace.default")
+
+  const statusPill = () => {
+    const current = view().status
+    if (current === "approval") return { label: desktop.t("status.approval"), cls: "bg-v2-state-bg-warning text-v2-state-fg-warning" }
+    if (current === "question") return { label: desktop.t("status.question"), cls: "bg-v2-state-bg-info text-v2-state-fg-info" }
+    if (current === "running") return { label: desktop.t("status.running"), cls: "bg-v2-state-bg-info text-v2-state-fg-info" }
+    if (current === "failed") return { label: desktop.t("status.failed"), cls: "bg-v2-state-bg-danger text-v2-state-fg-danger" }
+    return { label: live() ? desktop.t("status.live") : desktop.t("status.idle"), cls: "bg-v2-background-bg-layer-01 text-v2-text-text-muted" }
+  }
+
+  const handleInspectPath = (path: string) => {
+    setInspectorOpen(true)
+    setInspectorTab("changes")
+    setSelectedDiffPath(path)
+    const sessionID = selected()
+    if (sessionID) void loadDiff(sessionID, path)
+  }
 
   return (
     <div
-      class="flex h-dvh bg-v2-background-bg-deep text-v2-text-text-base"
+      class="flex h-dvh flex-col bg-v2-background-bg-deep text-v2-text-text-base select-none"
       onKeyDown={(event) => {
-        if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "n") {
+        const mod = event.metaKey || event.ctrlKey
+        if (mod && event.key.toLowerCase() === "k") {
+          event.preventDefault()
+          setPaletteOpen((v) => !v)
+        } else if (mod && event.key.toLowerCase() === "n") {
           event.preventDefault()
           void newSession()
+        } else if (mod && event.key.toLowerCase() === "b") {
+          event.preventDefault()
+          setSidebarOpen((v) => !v)
+        } else if (mod && event.key.toLowerCase() === "j") {
+          event.preventDefault()
+          setInspectorOpen((v) => !v)
         }
       }}
->
-      <aside class={`flex w-[264px] shrink-0 flex-col border-r border-v2-border-border-weak ${titlebarInset}`}>
-        <div class="flex items-center gap-2.5 px-4 pb-3" data-tauri-drag-region={isMac}>
-          <span class="flex size-7 items-center justify-center rounded-lg bg-v2-background-bg-accent text-v2-text-text-inverse">
-            <SparklesIcon class="size-4" />
-          </span>
-          <span class="flex min-w-0 flex-col">
-            <span class="text-14-medium leading-5">miao</span>
-            <span class="text-10-regular leading-4 text-v2-text-text-faint">local engine</span>
-          </span>
-        </div>
-        <div class="px-3">
+    >
+      {/* Top Studio Header Bar (Windows decorum & macOS traffic-light aware) */}
+      <header
+        class={`flex h-11 shrink-0 items-center justify-between gap-2 border-b border-v2-border-border-muted bg-v2-background-bg-deep px-3 ${isMac ? "pl-20" : ""} ${isWindows ? "pr-36" : ""}`}
+        data-tauri-drag-region
+      >
+        {/* Left: Sidebar toggle + Workspace switcher + Git branch */}
+        <div class="flex min-w-0 items-center gap-1.5">
           <button
             type="button"
-            class="flex w-full items-center gap-2 rounded-lg bg-v2-background-bg-accent px-3 py-2 text-left text-13-medium text-v2-text-text-inverse transition-opacity hover:opacity-90"
-            onClick={() => void newSession()}
+            class="inline-flex size-7 items-center justify-center rounded-md text-v2-text-text-muted transition-colors hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+            title="Toggle Sidebar (Ctrl+B)"
+            onClick={() => setSidebarOpen((v) => !v)}
           >
-            <Icon name="plus" size="small" />
-            {language.t("desktop.surface.sidebar.newSession")}
+            <SidebarLeftIcon class="size-4" />
           </button>
-          <div class="relative mt-2">
-            <span class="absolute left-2.5 top-1/2 -translate-y-1/2 text-v2-icon-icon-muted">
-              <Icon name="magnifying-glass" size="small" />
-            </span>
-            <input
-              type="search"
-              class="w-full rounded-lg border border-v2-border-border-weak bg-v2-background-bg-layer-01 py-1.5 pl-8 pr-2 text-12-regular outline-none placeholder:text-v2-text-text-faint"
-              placeholder={language.t("desktop.surface.sidebar.search")}
-              value={query()}
-              onInput={(event) => setQuery(event.currentTarget.value)}
-            />
-          </div>
-        </div>
-        <div class="min-h-0 flex-1 overflow-y-auto pb-2">
-          <For each={groups()}>
-            {(group) => (
-              <Show when={group.rows.length > 0}>
-                <div class="px-4 pb-1 pt-4 text-10-medium tracking-wide text-v2-text-text-faint">{group.label}</div>
-                <For each={group.rows}>
-                  {(session) => (
-                    <MenuV2.Context>
-                      <MenuV2.Context.Trigger
-                        as="div"
-                        class="contents"
-                      >
-                        <button
-                          type="button"
-                          class="mx-2 flex w-[calc(100%-1rem)] items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors hover:bg-v2-background-bg-layer-01"
-                          classList={{ "bg-v2-background-bg-layer-01": session.id === selected() }}
-                          onClick={() => void open(session)}
-                        >
-                          <span class="flex min-w-0 flex-1 items-center gap-1.5">
-                            <Show when={session.pinned}>
-                              <PinIcon class="size-3 shrink-0 text-v2-icon-icon-muted" />
-                            </Show>
-                            <span class="min-w-0 flex-1 truncate text-12-regular">{session.title}</span>
-                          </span>
-                          <span class="shrink-0 text-10-regular text-v2-text-text-faint">{dayLabel(session.updatedAt, language.t("desktop.surface.group.justNow"))}</span>
-                        </button>
-                      </MenuV2.Context.Trigger>
-                      <MenuV2.Context.Portal>
-                        <MenuV2.Context.Content>
-                          <MenuV2.Item onSelect={() => void togglePin(session)}>
-                            {session.pinned ? language.t("desktop.surface.action.unpin") : language.t("desktop.surface.action.pin")}
-                          </MenuV2.Item>
-                          <MenuV2.Item onSelect={() => renameSession(session)}>
-                            {language.t("desktop.surface.action.rename")}
-                          </MenuV2.Item>
-                          <MenuV2.Item onSelect={() => void toggleArchive(session)}>
-                            {session.archived ? language.t("desktop.surface.action.restore") : language.t("desktop.surface.action.archive")}
-                          </MenuV2.Item>
-                          <MenuV2.Separator />
-                          <MenuV2.Item class="text-v2-state-fg-danger" onSelect={() => setDialog({ kind: "delete", session, title: session.title })}>
-                            {language.t("desktop.surface.action.delete")}
-                          </MenuV2.Item>
-                        </MenuV2.Context.Content>
-                      </MenuV2.Context.Portal>
-                    </MenuV2.Context>
+
+          <MenuV2>
+            <MenuV2.Trigger
+              as="button"
+              class="inline-flex h-7 max-w-[200px] items-center gap-1.5 rounded-md border border-v2-border-border-muted bg-v2-background-bg-layer-01 px-2 text-12-medium text-v2-text-text-base transition-colors hover:bg-v2-background-bg-layer-02"
+              title={props.workspace}
+            >
+              <FolderIcon class="size-3.5 shrink-0 text-v2-text-text-muted" />
+              <span class="truncate">
+                {props.switchingWorkspace ? desktop.t("workspace.switching") : workspaceTitle()}
+              </span>
+              <ChevronDownIcon class="size-3 shrink-0 text-v2-text-text-faint" />
+            </MenuV2.Trigger>
+            <MenuV2.Portal>
+              <MenuV2.Content>
+                <MenuV2.Item onSelect={props.onPickWorkspace}>
+                  {desktop.t("workspace.open")}
+                </MenuV2.Item>
+                <Show when={props.workspace}>
+                  {(dir) => (
+                    <MenuV2.Item onSelect={() => props.onOpenPath(dir())}>
+                      {desktop.t("workspace.openInExplorer")}
+                    </MenuV2.Item>
                   )}
-                </For>
+                </Show>
+                <MenuV2.Item onSelect={() => props.onSelectWorkspace(undefined)}>
+                  {desktop.t("workspace.default")}
+                </MenuV2.Item>
+                <Show when={recentWorkspaces().length > 0}>
+                  <MenuV2.Separator />
+                  <For each={recentWorkspaces()}>
+                    {(dir) => (
+                      <MenuV2.Item onSelect={() => props.onSelectWorkspace(dir)}>
+                        <span class="max-w-[240px] truncate">{basenameOf(dir)} — {dir}</span>
+                      </MenuV2.Item>
+                    )}
+                  </For>
+                </Show>
+              </MenuV2.Content>
+            </MenuV2.Portal>
+          </MenuV2>
+
+          <Show when={vcsStatus()?.repository}>
+            <button
+              type="button"
+              class="hidden h-7 items-center gap-1.5 rounded-md border border-v2-border-border-muted bg-v2-background-bg-layer-01 px-2 text-11-medium text-v2-text-text-muted transition-colors hover:bg-v2-background-bg-layer-02 hover:text-v2-text-text-base sm:inline-flex"
+              onClick={() => {
+                setInspectorOpen(true)
+                setInspectorTab("changes")
+                void refreshVcs()
+              }}
+            >
+              <GitBranchIcon class="size-3 shrink-0" />
+              <span class="max-w-[120px] truncate">{vcsStatus()?.branch ?? "HEAD"}</span>
+              <Show when={dirtyCount() > 0}>
+                <span class="rounded-full bg-v2-state-bg-warning px-1.5 text-[10px] font-semibold text-v2-state-fg-warning">
+                  {dirtyCount()}
+                </span>
               </Show>
-            )}
-          </For>
-          <Show when={groups().every((group) => group.rows.length === 0)}>
-            <p class="px-4 py-3 text-11-regular text-v2-text-text-faint">{query() ? language.t("desktop.surface.sidebar.noMatch") : language.t("desktop.surface.sidebar.empty")}</p>
+            </button>
           </Show>
         </div>
-        <div class="border-t border-v2-border-border-weak px-4 py-3 text-10-regular text-v2-text-text-faint">
-          {language.t("desktop.surface.sidebar.engineNote")}
+
+        {/* Center: Active session title + live status pill (draggable) */}
+        <div class="flex min-w-0 flex-1 items-center justify-center gap-2 px-2" data-tauri-drag-region>
+          <Show when={state()}>
+            {(current) => (
+              <button
+                type="button"
+                class="min-w-0 max-w-md truncate rounded px-1.5 py-0.5 text-12-medium text-v2-text-text-base hover:bg-v2-background-bg-layer-01"
+                onClick={() => {
+                  const found = sessions().find((item) => item.id === current().id)
+                  if (found) setDialog({ kind: "rename", session: found, title: found.title })
+                }}
+              >
+                {current().title}
+              </button>
+            )}
+          </Show>
+          <Show when={selected()}>
+            <span class={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-10-medium ${statusPill().cls}`}>
+              <Show when={view().running}>
+                <span class="size-1.5 animate-pulse rounded-full bg-current" />
+              </Show>
+              {statusPill().label}
+            </span>
+          </Show>
         </div>
-      </aside>
-      <main class="flex min-w-0 flex-1 flex-col">
-        <Show
-          when={!welcome()}
-          fallback={
-            <div class={`flex min-h-0 flex-1 flex-col ${titlebarInset}`}>
-              <div class="flex min-h-0 flex-1 flex-col items-center justify-center px-8 pb-8">
-              <span class="mb-5 flex size-12 items-center justify-center rounded-2xl bg-v2-background-bg-accent text-v2-text-text-inverse shadow-sm">
-                <SparklesIcon class="size-6" />
+
+        {/* Right: Mode + Permissions + Theme + Language + Palette + Inspector */}
+        <div class="flex shrink-0 items-center gap-1.5">
+          <div class="hidden items-center rounded-md border border-v2-border-border-muted bg-v2-background-bg-layer-01 p-0.5 md:flex">
+            <button
+              type="button"
+              class="rounded px-2 py-0.5 text-11-medium transition-colors"
+              classList={{
+                "bg-v2-background-bg-base text-v2-text-text-base shadow-xs": mode() === "build",
+                "text-v2-text-text-muted hover:text-v2-text-text-base": mode() !== "build",
+              }}
+              title={desktop.t("mode.buildDesc")}
+              onClick={() => void switchMode("build")}
+            >
+              {desktop.t("mode.build")}
+            </button>
+            <button
+              type="button"
+              class="rounded px-2 py-0.5 text-11-medium transition-colors"
+              classList={{
+                "bg-v2-background-bg-base text-v2-text-text-base shadow-xs": mode() === "plan",
+                "text-v2-text-text-muted hover:text-v2-text-text-base": mode() !== "plan",
+              }}
+              title={desktop.t("mode.planDesc")}
+              onClick={() => void switchMode("plan")}
+            >
+              {desktop.t("mode.plan")}
+            </button>
+          </div>
+
+          <button
+            type="button"
+            class="hidden h-7 items-center gap-1 rounded-md border border-v2-border-border-muted px-2 text-11-medium transition-colors hover:bg-v2-background-bg-layer-01 lg:inline-flex"
+            classList={{
+              "bg-v2-state-bg-warning text-v2-state-fg-warning border-v2-state-border-warning": autoApprove(),
+              "bg-v2-background-bg-layer-01 text-v2-text-text-muted": !autoApprove(),
+            }}
+            onClick={() => void toggleAutoApprove()}
+          >
+            <ShieldIcon class="size-3.5" />
+            <span>{autoApprove() ? desktop.t("perm.auto") : desktop.t("perm.ask")}</span>
+          </button>
+
+          <button
+            type="button"
+            class="inline-flex size-7 items-center justify-center rounded-md text-v2-text-text-muted transition-colors hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+            title={`${desktop.t("theme.light")} / ${desktop.t("theme.dark")} / ${desktop.t("theme.system")}`}
+            onClick={cycleTheme}
+          >
+            <Show when={theme.colorScheme() === "light"}>
+              <SunIcon class="size-3.5" />
+            </Show>
+            <Show when={theme.colorScheme() === "dark"}>
+              <MoonIcon class="size-3.5" />
+            </Show>
+            <Show when={theme.colorScheme() === "system"}>
+              <MonitorIcon class="size-3.5" />
+            </Show>
+          </button>
+
+          <button
+            type="button"
+            class="inline-flex h-7 items-center justify-center rounded-md px-1.5 text-11-medium text-v2-text-text-muted transition-colors hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+            onClick={toggleLanguage}
+          >
+            {desktop.isZh() ? "EN" : "中"}
+          </button>
+
+          <button
+            type="button"
+            class="inline-flex size-7 items-center justify-center rounded-md text-v2-text-text-muted transition-colors hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+            title={`${desktop.t("sidebar.commands")} (Ctrl+K)`}
+            onClick={() => setPaletteOpen(true)}
+          >
+            <CommandIcon class="size-3.5" />
+          </button>
+
+          <button
+            type="button"
+            class="inline-flex h-7 items-center gap-1 rounded-md px-2 text-11-medium transition-colors"
+            classList={{
+              "bg-v2-background-bg-layer-02 text-v2-text-text-base": inspectorOpen(),
+              "text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base": !inspectorOpen(),
+            }}
+            title={`${desktop.t("inspector.toggle")} (Ctrl+J)`}
+            onClick={() => setInspectorOpen((v) => !v)}
+          >
+            <SidebarRightIcon class="size-4" />
+            <Show when={dirtyCount() + todoCount() > 0}>
+              <span class="rounded-full bg-v2-background-bg-base px-1 text-[10px]">
+                {dirtyCount() + todoCount()}
               </span>
-              <h1 class="text-24-medium">{language.t("desktop.surface.welcome.title")}</h1>
-              <p class="mt-2 text-13-regular text-v2-text-text-muted">{language.t("desktop.surface.welcome.subtitle")}</p>
-              <div class="mt-8 flex w-full max-w-2xl flex-col rounded-2xl border border-v2-border-border-weak bg-v2-background-bg-layer-01 shadow-sm transition-colors focus-within:border-v2-border-border-muted">
+            </Show>
+          </button>
+        </div>
+      </header>
+
+      {/* Main Three-Pane Body */}
+      <div class="flex min-h-0 flex-1 overflow-hidden">
+        {/* Left Sidebar */}
+        <Show when={sidebarOpen()}>
+          <aside class="flex w-[268px] shrink-0 flex-col border-r border-v2-border-border-muted bg-v2-background-bg-deep">
+            <div class="flex flex-col gap-2 p-3">
+              <div class="flex items-center justify-between gap-2">
+                <div class="flex items-center gap-2">
+                  <span class="flex size-6 items-center justify-center rounded-lg bg-v2-background-bg-accent text-v2-text-text-contrast">
+                    <SparklesIcon class="size-3.5" />
+                  </span>
+                  <span class="text-13-medium">miao</span>
+                  <span class="rounded-full bg-v2-background-bg-layer-01 px-1.5 py-0.5 font-mono text-[10px] text-v2-text-text-faint">
+                    Rust
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  class="inline-flex h-7 items-center gap-1 rounded-lg bg-v2-background-bg-accent px-2.5 text-11-medium text-v2-text-text-contrast transition-opacity hover:opacity-90"
+                  onClick={() => void newSession()}
+                >
+                  <Icon name="plus" size="small" />
+                  {desktop.t("sidebar.newTask")}
+                </button>
+              </div>
+
+              <div class="relative">
+                <span class="absolute left-2.5 top-1/2 -translate-y-1/2 text-v2-icon-icon-muted">
+                  <Icon name="magnifying-glass" size="small" />
+                </span>
+                <input
+                  type="search"
+                  class="w-full rounded-lg border border-v2-border-border-muted bg-v2-background-bg-layer-01 py-1.5 pl-8 pr-2 text-12-regular outline-none placeholder:text-v2-text-text-faint focus:border-v2-border-border-strong"
+                  placeholder={language.t("desktop.surface.sidebar.search")}
+                  value={query()}
+                  onInput={(event) => setQuery(event.currentTarget.value)}
+                />
+              </div>
+
+              <div class="grid grid-cols-3 gap-1 rounded-lg bg-v2-background-bg-layer-01 p-0.5 text-11-medium">
+                {(["all", "pinned", "archived"] as const).map((tab) => (
+                  <button
+                    type="button"
+                    class="rounded-md py-1 transition-colors"
+                    classList={{
+                      "bg-v2-background-bg-base text-v2-text-text-base shadow-xs": sidebarFilter() === tab,
+                      "text-v2-text-text-muted hover:text-v2-text-text-base": sidebarFilter() !== tab,
+                    }}
+                    onClick={() => setSidebarFilter(tab)}
+                  >
+                    {desktop.t(`sidebar.${tab}`)}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div class="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
+              <For each={groups()}>
+                {(group) => (
+                  <Show when={group.rows.length > 0}>
+                    <div class="px-2 pb-1 pt-3 text-10-medium uppercase tracking-wide text-v2-text-text-faint">
+                      {group.label}
+                    </div>
+                    <For each={group.rows}>
+                      {(session) => {
+                        const isSelected = () => session.id === selected()
+                        return (
+                          <MenuV2.Context>
+                            <MenuV2.Context.Trigger as="div" class="contents">
+                              <button
+                                type="button"
+                                class="mb-0.5 flex w-full flex-col gap-0.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-v2-background-bg-layer-01"
+                                classList={{ "bg-v2-background-bg-layer-01 ring-1 ring-v2-border-border-base": isSelected() }}
+                                onClick={() => void open(session)}
+                              >
+                                <div class="flex w-full items-center justify-between gap-1.5">
+                                  <span class="flex min-w-0 flex-1 items-center gap-1.5">
+                                    <Show
+                                      when={isSelected() && view().running}
+                                      fallback={
+                                        <Show when={session.pinned}>
+                                          <PinIcon class="size-3 shrink-0 text-v2-icon-icon-muted" />
+                                        </Show>
+                                      }
+                                    >
+                                      <span class="size-2 shrink-0 animate-pulse rounded-full bg-v2-background-bg-accent" />
+                                    </Show>
+                                    <span class="min-w-0 flex-1 truncate text-12-medium text-v2-text-text-base">
+                                      {session.title}
+                                    </span>
+                                  </span>
+                                  <span class="shrink-0 text-10-regular text-v2-text-text-faint">
+                                    {dayLabel(session.updatedAt, language.t("desktop.surface.group.justNow"), desktop.isZh())}
+                                  </span>
+                                </div>
+                                <Show when={session.preview}>
+                                  <p class="truncate text-11-regular text-v2-text-text-faint">{session.preview}</p>
+                                </Show>
+                              </button>
+                            </MenuV2.Context.Trigger>
+                            <MenuV2.Context.Portal>
+                              <MenuV2.Context.Content>
+                                <MenuV2.Item onSelect={() => void togglePin(session)}>
+                                  {session.pinned ? language.t("desktop.surface.action.unpin") : language.t("desktop.surface.action.pin")}
+                                </MenuV2.Item>
+                                <MenuV2.Item onSelect={() => setDialog({ kind: "rename", session, title: session.title })}>
+                                  {language.t("desktop.surface.action.rename")}
+                                </MenuV2.Item>
+                                <MenuV2.Item onSelect={() => void forkCurrentSession(session.id)}>
+                                  {desktop.t("sidebar.fork")}
+                                </MenuV2.Item>
+                                <MenuV2.Item onSelect={() => void toggleArchive(session)}>
+                                  {session.archived ? language.t("desktop.surface.action.restore") : language.t("desktop.surface.action.archive")}
+                                </MenuV2.Item>
+                                <MenuV2.Separator />
+                                <MenuV2.Item
+                                  class="text-v2-state-fg-danger"
+                                  onSelect={() => setDialog({ kind: "delete", session, title: session.title })}
+                                >
+                                  {language.t("desktop.surface.action.delete")}
+                                </MenuV2.Item>
+                              </MenuV2.Context.Content>
+                            </MenuV2.Context.Portal>
+                          </MenuV2.Context>
+                        )
+                      }}
+                    </For>
+                  </Show>
+                )}
+              </For>
+              <Show when={groups().every((group) => group.rows.length === 0)}>
+                <p class="px-3 py-6 text-center text-11-regular text-v2-text-text-faint">
+                  {query() ? language.t("desktop.surface.sidebar.noMatch") : language.t("desktop.surface.sidebar.empty")}
+                </p>
+              </Show>
+            </div>
+
+            <div class="flex items-center justify-between gap-2 border-t border-v2-border-border-muted px-3 py-2 text-10-regular text-v2-text-text-faint">
+              <span class="min-w-0 truncate" title={props.workspace}>
+                {workspaceTitle()}
+              </span>
+              <button
+                type="button"
+                class="shrink-0 rounded border border-v2-border-border-muted px-1.5 py-0.5 font-mono text-[10px] hover:text-v2-text-text-base"
+                onClick={() => setPaletteOpen(true)}
+              >
+                Ctrl+K
+              </button>
+            </div>
+          </aside>
+        </Show>
+
+        {/* Center Conversation Stage */}
+        <main
+          class="relative flex min-w-0 flex-1 flex-col bg-v2-background-bg-base select-text"
+          onDragOver={(event) => {
+            if (event.dataTransfer?.types.includes("Files")) {
+              event.preventDefault()
+              setDragOver(true)
+            }
+          }}
+          onDragLeave={() => setDragOver(false)}
+          onDrop={(event) => {
+            event.preventDefault()
+            setDragOver(false)
+            if (event.dataTransfer?.files.length) void attach(event.dataTransfer.files)
+          }}
+        >
+          <Show when={dragOver()}>
+            <div class="pointer-events-none absolute inset-3 z-30 flex items-center justify-center rounded-2xl border-2 border-dashed border-v2-background-bg-accent bg-v2-background-bg-base/90">
+              <div class="text-14-medium text-v2-text-text-base">{desktop.t("composer.dropHint")}</div>
+            </div>
+          </Show>
+
+          <input
+            ref={fileInput}
+            type="file"
+            multiple
+            accept="image/*,.pdf,.txt,.md,.json,.ts,.tsx,.js,.py,.rs,.go,.css,.html,.yaml,.yml,.toml"
+            class="hidden"
+            onChange={(event) => {
+              if (event.currentTarget.files?.length) void attach(event.currentTarget.files)
+              event.currentTarget.value = ""
+            }}
+          />
+
+          <Show
+            when={!welcome()}
+            fallback={
+              <div class="flex min-h-0 flex-1 flex-col overflow-y-auto">
+                <div class="mx-auto flex min-h-full w-full max-w-3xl flex-col items-center justify-center px-6 py-10">
+                  <div class="mb-4 flex items-center gap-2 rounded-full border border-v2-border-border-muted bg-v2-background-bg-layer-01 px-3 py-1 text-11-medium text-v2-text-text-muted">
+                    <FolderIcon class="size-3.5" />
+                    <span>{workspaceTitle()}</span>
+                    <Show when={vcsStatus()?.branch}>
+                      <span class="text-v2-text-text-faint">·</span>
+                      <GitBranchIcon class="size-3" />
+                      <span>{vcsStatus()?.branch}</span>
+                    </Show>
+                  </div>
+                  <h1 class="text-center text-[26px] font-semibold leading-tight tracking-tight">{desktop.t("composer.welcomeTitle")}</h1>
+                  <p class="mt-2 max-w-xl text-center text-13-regular text-v2-text-text-muted">
+                    {desktop.t("composer.welcomeSubtitle")}
+                  </p>
+
+                  {/* Welcome Composer */}
+                  <div class="mt-7 flex w-full flex-col rounded-2xl border border-v2-border-border-muted bg-v2-background-bg-layer-01 shadow-sm transition-colors focus-within:border-v2-border-border-strong">
+                    <Show when={attached().length > 0}>
+                      <div class="flex flex-wrap gap-2 px-4 pt-3">
+                        <For each={attached()}>
+                          {(item, idx) => (
+                            <div class="flex items-center gap-1.5 rounded-lg border border-v2-border-border-muted bg-v2-background-bg-base px-2 py-1 text-11-regular">
+                              <Show when={item.mime.startsWith("image/")}>
+                                <img
+                                  src={`data:${item.mime};base64,${item.data}`}
+                                  alt={item.name}
+                                  class="size-6 rounded object-cover"
+                                />
+                              </Show>
+                              <span class="max-w-[140px] truncate">{item.name}</span>
+                              <button
+                                type="button"
+                                class="text-v2-text-text-faint hover:text-v2-state-fg-danger"
+                                onClick={() => setAttached((prev) => prev.filter((_, i) => i !== idx()))}
+                              >
+                                ×
+                              </button>
+                            </div>
+                          )}
+                        </For>
+                      </div>
+                    </Show>
+                    <textarea
+                      ref={composer}
+                      class="max-h-48 min-h-24 w-full resize-none bg-transparent px-4 pt-3.5 text-13-regular outline-none placeholder:text-v2-text-text-faint"
+                      placeholder={desktop.t("composer.placeholder")}
+                      value={draft()}
+                      rows={3}
+                      onInput={(event) => setDraft(event.currentTarget.value)}
+                      onCompositionStart={welcomeIme.onCompositionStart}
+                      onCompositionUpdate={welcomeIme.onCompositionUpdate}
+                      onCompositionEnd={welcomeIme.onCompositionEnd}
+                      onBlur={welcomeIme.onBlur}
+                      onPaste={(event) => {
+                        if (event.clipboardData?.files.length) {
+                          event.preventDefault()
+                          void attach(event.clipboardData.files)
+                        }
+                      }}
+                      onKeyDown={(event) => {
+                        if (welcomeIme.isImeComposing(event)) return
+                        if (event.key === "Escape") event.currentTarget.blur()
+                        if (event.key === "Enter" && !event.shiftKey) {
+                          event.preventDefault()
+                          void submit(draft())
+                        }
+                      }}
+                    />
+                    <div class="flex items-center justify-between gap-2 px-3.5 pb-3 pt-1">
+                      <div class="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          class="inline-flex h-7 items-center gap-1 rounded-md px-2 text-11-medium text-v2-text-text-muted hover:bg-v2-background-bg-layer-02 hover:text-v2-text-text-base"
+                          onClick={() => fileInput?.click()}
+                        >
+                          <PaperclipIcon class="size-3.5" />
+                          {desktop.t("composer.attach")}
+                        </button>
+                        <Show when={catalog().length > 0}>
+                          <button
+                            type="button"
+                            class="inline-flex h-7 max-w-[220px] items-center gap-1 rounded-md border border-v2-border-border-muted bg-v2-background-bg-base px-2 text-11-medium text-v2-text-text-muted hover:text-v2-text-text-base"
+                            onClick={() => setModelPickerOpen(true)}
+                          >
+                            <span class="truncate">{activeModelLabel()}</span>
+                            <ChevronDownIcon class="size-3 shrink-0" />
+                          </button>
+                        </Show>
+                      </div>
+                      <button
+                        type="button"
+                        class="flex h-8 items-center gap-1.5 rounded-full bg-v2-background-bg-accent px-4 text-12-medium text-v2-text-text-contrast transition-opacity hover:opacity-90 disabled:opacity-40"
+                        disabled={sendDisabled()}
+                        onClick={() => void submit(draft())}
+                      >
+                        {busy() ? language.t("desktop.surface.action.sending") : language.t("desktop.surface.action.send")}
+                        <SendIcon class="size-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Engineering Starter Grid */}
+                  <div class="mt-6 grid w-full grid-cols-1 gap-2 sm:grid-cols-2">
+                    <For each={STARTER_KEYS}>
+                      {(key) => (
+                        <button
+                          type="button"
+                          class="flex items-start gap-2 rounded-xl border border-v2-border-border-muted bg-v2-background-bg-layer-01/50 px-3.5 py-2.5 text-left text-12-regular text-v2-text-text-muted transition-colors hover:border-v2-border-border-strong hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                          onClick={() => void submit(desktop.t(key))}
+                        >
+                          <SparklesIcon class="mt-0.5 size-3.5 shrink-0 text-v2-text-text-faint" />
+                          <span>{desktop.t(key)}</span>
+                        </button>
+                      )}
+                    </For>
+                  </div>
+                </div>
+              </div>
+            }
+          >
+            {/* Scrollable Execution Timeline */}
+            <div ref={scroller} class="min-h-0 flex-1 overflow-y-auto">
+              <div class="mx-auto flex w-full max-w-3xl flex-col gap-4 px-6 py-6">
+                <For each={view().timeline}>
+                  {(item) => (
+                    <>
+                      <Show when={item.kind === "user" ? item : undefined}>
+                        {(user) => (
+                          <div class="group flex flex-col items-end">
+                            <Show when={user().attachments.length > 0}>
+                              <div class="mb-1.5 flex flex-wrap justify-end gap-2">
+                                <For each={user().attachments}>
+                                  {(att) => (
+                                    <Show
+                                      when={att.mime.startsWith("image/")}
+                                      fallback={
+                                        <div class="inline-flex items-center gap-1.5 rounded-lg border border-v2-border-border-muted bg-v2-background-bg-layer-01 px-2.5 py-1 text-11-regular text-v2-text-text-muted">
+                                          <FileCodeIcon class="size-3.5" />
+                                          <span>{att.name ?? att.mime}</span>
+                                        </div>
+                                      }
+                                    >
+                                      <button
+                                        type="button"
+                                        class="overflow-hidden rounded-xl border border-v2-border-border-muted transition-transform hover:scale-[1.02]"
+                                        onClick={() => setLightbox(att)}
+                                      >
+                                        <img
+                                          src={`data:${att.mime};base64,${att.data}`}
+                                          alt={att.name ?? "attachment"}
+                                          class="max-h-36 max-w-52 object-cover"
+                                        />
+                                      </button>
+                                    </Show>
+                                  )}
+                                </For>
+                              </div>
+                            </Show>
+                            <Show when={user().text}>
+                              <div class="max-w-[82%] whitespace-pre-wrap rounded-2xl rounded-br-md bg-v2-background-bg-layer-02 px-4 py-2.5 text-13-regular leading-relaxed">
+                                {user().text}
+                              </div>
+                              <CopyButton text={user().text} />
+                            </Show>
+                          </div>
+                        )}
+                      </Show>
+
+                      <Show when={item.kind === "thinking" ? item : undefined}>
+                        {(think) => <ThinkingBlock text={think().text} />}
+                      </Show>
+
+                      <Show when={item.kind === "toolGroup" ? item : undefined}>
+                        {(group) => <ToolGroupCard calls={group().calls} onInspectPath={handleInspectPath} />}
+                      </Show>
+
+                      <Show when={item.kind === "assistant" ? item : undefined}>
+                        {(assistant) => (
+                          <div class="group flex gap-3">
+                            <span class="mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-md bg-v2-background-bg-accent text-v2-text-text-contrast">
+                              <SparklesIcon class="size-3.5" />
+                            </span>
+                            <div class="min-w-0 flex-1 text-13-regular leading-relaxed">
+                              <Markdown text={assistant().text} />
+                              <CopyButton text={assistant().text} />
+                            </div>
+                          </div>
+                        )}
+                      </Show>
+
+                      <Show when={item.kind === "failure" ? item : undefined}>
+                        {(failure) => (
+                          <div class="inline-flex items-center gap-2 rounded-xl border border-v2-state-border-danger bg-v2-state-bg-danger px-3 py-2 text-12-regular text-v2-state-fg-danger">
+                            <AlertCircleIcon class="size-4 shrink-0" />
+                            <span>{language.t("desktop.surface.transcript.runFailed", { reason: failure().reason })}</span>
+                          </div>
+                        )}
+                      </Show>
+                    </>
+                  )}
+                </For>
+
+                {/* Live Streaming Thinking */}
+                <Show when={streamingThinking()}>
+                  {(text) => <ThinkingBlock text={text()} live={true} />}
+                </Show>
+
+                {/* Live Streaming Answer */}
+                <Show when={streamingText()}>
+                  {(text) => (
+                    <div class="flex gap-3 py-1">
+                      <span class="mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-md bg-v2-background-bg-accent text-v2-text-text-contrast">
+                        <SparklesIcon class="size-3.5" />
+                      </span>
+                      <div class="min-w-0 flex-1 text-13-regular leading-relaxed">
+                        <Markdown text={text()} streaming={true} />
+                      </div>
+                    </div>
+                  )}
+                </Show>
+
+                {/* Pending Interactive Approvals */}
+                <For each={view().pendingApprovals}>
+                  {(approval) => (
+                    <ApprovalCard
+                      approval={approval}
+                      busy={actionBusy()}
+                      onDecide={(decision) => void decideApproval(approval, decision)}
+                    />
+                  )}
+                </For>
+
+                {/* Pending Interactive Questions */}
+                <For each={view().pendingQuestions}>
+                  {(question) => (
+                    <QuestionCard
+                      question={question}
+                      busy={actionBusy()}
+                      onSubmit={(answers) => void answerQuestion(question, answers)}
+                      onDismiss={() => void dismissQuestion(question)}
+                    />
+                  )}
+                </For>
+
+                {/* Running Pulse Indicator */}
+                <Show when={view().running && !streamingText() && !streamingThinking() && view().pendingApprovals.length === 0 && view().pendingQuestions.length === 0}>
+                  <div class="flex items-center gap-2 py-2 text-12-regular text-v2-text-text-faint">
+                    <span class="size-2 animate-pulse rounded-full bg-v2-background-bg-accent" />
+                    {desktop.t("timeline.thinkingLive")}
+                  </div>
+                </Show>
+              </div>
+            </div>
+
+            {/* Error Banner */}
+            <Show when={error()}>
+              {(message) => (
+                <div class="mx-6 mb-2 flex items-start gap-2 rounded-xl border border-v2-state-border-danger bg-v2-state-bg-danger px-3 py-2 text-11-regular text-v2-state-fg-danger">
+                  <span class="min-w-0 flex-1 break-words" role="alert">
+                    {message()}
+                  </span>
+                  <button
+                    type="button"
+                    class="shrink-0 opacity-70 hover:opacity-100"
+                    aria-label={language.t("desktop.surface.action.close")}
+                    onClick={() => setError(undefined)}
+                  >
+                    <Icon name="xmark-small" size="small" />
+                  </button>
+                </div>
+              )}
+            </Show>
+
+            {/* Bottom Composer Dock */}
+            <div class="shrink-0 px-6 pb-3 pt-1">
+              <div class="relative mx-auto flex w-full max-w-3xl flex-col rounded-2xl border border-v2-border-border-muted bg-v2-background-bg-layer-01 shadow-sm transition-colors focus-within:border-v2-border-border-strong">
+                {/* Slash Command Autocomplete */}
+                <Show when={slashSuggestions().length > 0}>
+                  <div class="absolute bottom-full left-0 right-0 z-20 mb-2 overflow-hidden rounded-xl border border-v2-border-border-muted bg-v2-background-bg-base p-1 shadow-xl">
+                    <For each={slashSuggestions()}>
+                      {(cmd) => (
+                        <button
+                          type="button"
+                          class="flex w-full items-center justify-between rounded-lg px-3 py-1.5 text-left text-12-regular hover:bg-v2-background-bg-layer-01"
+                          onClick={() => {
+                            setDraft(cmd.name)
+                            void submit(cmd.name)
+                          }}
+                        >
+                          <span class="font-mono font-medium text-v2-text-text-base">{cmd.name}</span>
+                          <span class="text-11-regular text-v2-text-text-faint">
+                            {desktop.isZh() ? cmd.descZh : cmd.descEn}
+                          </span>
+                        </button>
+                      )}
+                    </For>
+                  </div>
+                </Show>
+
+                {/* Pending Attachments Strip */}
+                <Show when={attached().length > 0}>
+                  <div class="flex flex-wrap gap-2 px-3.5 pt-2.5">
+                    <For each={attached()}>
+                      {(item, idx) => (
+                        <div class="flex items-center gap-1.5 rounded-lg border border-v2-border-border-muted bg-v2-background-bg-base px-2 py-1 text-11-regular">
+                          <Show when={item.mime.startsWith("image/")}>
+                            <img
+                              src={`data:${item.mime};base64,${item.data}`}
+                              alt={item.name}
+                              class="size-6 rounded object-cover"
+                            />
+                          </Show>
+                          <span class="max-w-[140px] truncate">{item.name}</span>
+                          <button
+                            type="button"
+                            class="text-v2-text-text-faint hover:text-v2-state-fg-danger"
+                            onClick={() => setAttached((prev) => prev.filter((_, i) => i !== idx()))}
+                          >
+                            ×
+                          </button>
+                        </div>
+                      )}
+                    </For>
+                  </div>
+                </Show>
+
                 <textarea
                   ref={composer}
-                  class="max-h-48 min-h-28 w-full resize-none bg-transparent px-4 pt-3.5 text-13-regular outline-none placeholder:text-v2-text-text-faint"
-                  placeholder={language.t("desktop.surface.welcome.placeholder")}
+                  class="max-h-44 min-h-10 w-full resize-none bg-transparent px-3.5 pt-2.5 text-13-regular outline-none placeholder:text-v2-text-text-faint"
+                  placeholder={desktop.t("composer.placeholder")}
                   value={draft()}
-                  rows={4}
+                  rows={1}
                   onInput={(event) => setDraft(event.currentTarget.value)}
-                  onCompositionStart={welcomeIme.onCompositionStart}
-                  onCompositionUpdate={welcomeIme.onCompositionUpdate}
-                  onCompositionEnd={welcomeIme.onCompositionEnd}
-                  onBlur={welcomeIme.onBlur}
+                  onCompositionStart={composerIme.onCompositionStart}
+                  onCompositionUpdate={composerIme.onCompositionUpdate}
+                  onCompositionEnd={composerIme.onCompositionEnd}
+                  onBlur={composerIme.onBlur}
                   onPaste={(event) => {
                     if (event.clipboardData?.files.length) {
                       event.preventDefault()
@@ -619,271 +1702,130 @@ export function SessionSurface(props: { url: string; token: string }) {
                     }
                   }}
                   onKeyDown={(event) => {
-                    if (welcomeIme.isImeComposing(event)) return
-                    if (event.key === "Escape") event.currentTarget.blur()
+                    if (composerIme.isImeComposing(event)) return
+                    if (event.key === "Escape") {
+                      event.preventDefault()
+                      const sessionID = selected()
+                      if (sessionID && view().running) void reader.cancel(sessionID).catch(fail)
+                      return
+                    }
                     if (event.key === "Enter" && !event.shiftKey) {
                       event.preventDefault()
                       void submit(draft())
                     }
                   }}
                 />
-                <div class="flex items-center justify-between px-4 pb-3.5">
-                  <span class="text-11-regular text-v2-text-text-faint">{language.t("desktop.surface.welcome.hint")}</span>
+
+                <div class="flex items-center justify-between gap-2 px-3 pb-2.5 pt-1">
+                  <div class="flex min-w-0 items-center gap-1.5">
+                    <button
+                      type="button"
+                      class="inline-flex h-7 items-center gap-1 rounded-md px-2 text-11-medium text-v2-text-text-muted hover:bg-v2-background-bg-layer-02 hover:text-v2-text-text-base"
+                      onClick={() => fileInput?.click()}
+                    >
+                      <PaperclipIcon class="size-3.5" />
+                      <span class="hidden sm:inline">{desktop.t("composer.attach")}</span>
+                    </button>
+
+                    <Show when={catalog().length > 0}>
+                      <button
+                        type="button"
+                        class="inline-flex h-7 max-w-[220px] items-center gap-1 rounded-md border border-v2-border-border-muted bg-v2-background-bg-base px-2 text-11-medium text-v2-text-text-muted hover:text-v2-text-text-base"
+                        onClick={() => setModelPickerOpen(true)}
+                      >
+                        <span class="truncate">{activeModelLabel()}</span>
+                        <ChevronDownIcon class="size-3 shrink-0" />
+                      </button>
+                    </Show>
+
+                    <button
+                      type="button"
+                      class="hidden h-7 items-center gap-1 rounded-md px-2 text-11-regular text-v2-text-text-faint hover:bg-v2-background-bg-layer-02 hover:text-v2-text-text-base sm:inline-flex"
+                      onClick={() => void forkCurrentSession()}
+                      title={desktop.t("sidebar.fork")}
+                    >
+                      <ForkIcon class="size-3.5" />
+                    </button>
+                  </div>
+
                   <button
                     type="button"
-                    class="flex h-8 items-center gap-1.5 rounded-full bg-v2-background-bg-accent px-4 text-12-medium text-v2-text-text-inverse transition-opacity hover:opacity-90 disabled:opacity-40"
-                    disabled={sendDisabled()}
-                    onClick={() => void submit(draft())}
+                    class="flex h-8 shrink-0 items-center gap-1.5 rounded-full px-4 text-12-medium transition-opacity hover:opacity-90 disabled:opacity-40"
+                    classList={{
+                      "bg-v2-background-bg-accent text-v2-text-text-contrast": !view().running,
+                      "border border-v2-border-border-muted text-v2-state-fg-danger": view().running,
+                    }}
+                    disabled={!draft().trim() && attached().length === 0 && !view().running}
+                    onClick={() => {
+                      const sessionID = selected()
+                      if (view().running && sessionID) {
+                        void reader.cancel(sessionID).catch(fail)
+                        return
+                      }
+                      void submit(draft())
+                    }}
                   >
-                    {busy() ? language.t("desktop.surface.action.sending") : language.t("desktop.surface.action.send")}
-                    <SendIcon class="size-3.5" />
+                    <Show
+                      when={!view().running}
+                      fallback={
+                        <>
+                          <StopIcon class="size-3.5" />
+                          {language.t("desktop.surface.action.stop")}
+                        </>
+                      }
+                    >
+                      <>
+                        {busy() ? language.t("desktop.surface.action.sending") : language.t("desktop.surface.action.send")}
+                        <SendIcon class="size-3.5" />
+                      </>
+                    </Show>
                   </button>
                 </div>
               </div>
-              <div class="mt-5 flex flex-wrap justify-center gap-2">
-                <For each={SUGGESTION_KEYS}>
-                  {(suggestion) => (
-                    <button
-                      type="button"
-                      class="rounded-full border border-v2-border-border-weak px-3.5 py-1.5 text-12-regular text-v2-text-text-muted transition-colors hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
-                      onClick={() => void submit(suggestion)}
-                    >
-                      {language.t(suggestion)}
-                    </button>
-                  )}
-                </For>
+              <div class="pt-1.5 text-center text-10-regular text-v2-text-text-faint">
+                {language.t("desktop.surface.disclaimer")}
               </div>
-              </div>
-              <div class="pb-3 pt-2 text-center text-11-regular text-v2-text-text-faint">{language.t("desktop.surface.disclaimer")}</div>
             </div>
-          }
-        >
-          <header
-            class={`flex h-12 shrink-0 items-center gap-2 border-b border-v2-border-border-weak px-4 ${isMac ? "pl-20" : ""}`}
-            data-tauri-drag-region={isMac}
-          >
-            <Show when={state()} fallback={<span class="text-12-regular text-v2-text-text-faint">{language.t("desktop.surface.header.selectTask")}</span>}>
-              {(current) => (
-                <div class="flex min-w-0 flex-1 items-center gap-2">
-                  <h1 class="min-w-0 truncate text-13-medium" data-tauri-drag-region={isMac}>
-                    {current().title}
-                  </h1>
-                  <Show when={identity(events()).agent}>
-                    <span class="hidden shrink-0 text-11-regular text-v2-text-text-faint lg:inline">
-                      {identity(events()).agent}
-                    </span>
-                  </Show>
-                  <Show when={catalog().length > 0}>
-                    <MenuV2>
-                      <MenuV2.Trigger
-                        as="button"
-                        class="inline-flex shrink-0 items-center gap-1 rounded-full border border-v2-border-border-weak bg-v2-background-bg-layer-01 px-2.5 py-0.5 text-11-regular text-v2-text-text-muted transition-colors hover:bg-v2-background-bg-layer-02"
-                      >
-                        {state()?.modelSelection?.model ?? language.t("desktop.surface.header.pickModel")}
-                        <Icon name="chevron-down" size="small" />
-                      </MenuV2.Trigger>
-                      <MenuV2.Portal>
-                        <MenuV2.Content>
-                          <MenuV2.RadioGroup value={modelValue()} onChange={(value) => void pickModelValue(value)}>
-                            <For each={catalog()}>
-                              {(row) => (
-                                <MenuV2.RadioItem value={rowValue(row)}>
-                                  <span class="min-w-0 flex-1 truncate">{String(row.model_key ?? row.model ?? "")}</span>
-                                </MenuV2.RadioItem>
-                              )}
-                            </For>
-                          </MenuV2.RadioGroup>
-                        </MenuV2.Content>
-                      </MenuV2.Portal>
-                    </MenuV2>
-                  </Show>
-                  <Show when={current().pending > 0}>
-                    <span class="inline-flex shrink-0 items-center rounded-full bg-v2-background-bg-layer-01 px-2 py-0.5 text-10-regular text-v2-text-text-muted">
-                      {language.t("desktop.surface.header.pending", { count: current().pending })}
-                    </span>
-                  </Show>
-                  <Show when={current().approvals > 0}>
-                    <span class="inline-flex shrink-0 items-center rounded-full bg-v2-background-bg-layer-01 px-2 py-0.5 text-10-regular text-v2-text-text-muted">
-                      {language.t("desktop.surface.header.approvals", { count: current().approvals })}
-                    </span>
-                  </Show>
-                  <Show when={live()}>
-                    <span class="inline-flex shrink-0 items-center gap-1 rounded-full bg-v2-background-bg-layer-01 px-2 py-0.5 text-10-regular text-v2-text-text-muted">
-                      <Icon name="status-active" size="small" />
-                      {language.t("desktop.surface.header.live")}
-                    </span>
-                  </Show>
-                </div>
-              )}
-            </Show>
-          </header>
-          <div ref={scroller} class="min-h-0 flex-1 overflow-y-auto bg-v2-background-bg-base">
-            <div class="mx-auto flex w-full max-w-3xl flex-col gap-4 px-6 py-6">
-              <For each={conversation()}>
-                {(turn) => (
-                  <Show
-                    when={turn.role === "user"}
-                    fallback={
-                      <Show
-                        when={turn.role === "assistant"}
-                        fallback={
-                          <div class="py-1 pl-1 text-11-regular text-v2-text-text-faint">
-                            <Markdown text={turn.text} />
-                          </div>
-                        }
-                      >
-                        <div class="group flex gap-3">
-                          <span class="mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-md bg-v2-background-bg-accent text-v2-text-text-inverse">
-                            <SparklesIcon class="size-3.5" />
-                          </span>
-                          <div class="min-w-0 flex-1 text-13-regular leading-relaxed">
-                            <Markdown text={turn.text} />
-                            <CopyButton text={turn.text} />
-                          </div>
-                        </div>
-                      </Show>
-                    }
-                  >
-                    <div class="group flex flex-col items-end">
-                      <div class="max-w-[75%] whitespace-pre-wrap rounded-2xl rounded-br-md bg-v2-background-bg-layer-02 px-4 py-2.5 text-13-regular leading-relaxed">
-                        {turn.text}
-                      </div>
-                      <CopyButton text={turn.text} />
-                    </div>
-                  </Show>
-                )}
-              </For>
-              <For each={toolRows(events())}>
-                {(row) => (
-                  <div class="-ml-1 py-0.5">
-                    <span class="inline-flex max-w-full items-center gap-1.5 rounded-md bg-v2-background-bg-layer-01 px-2 py-1 text-10-regular text-v2-text-text-muted">
-                      <span class="font-medium">{row.tool}</span>
-                      <span class="min-w-0 truncate opacity-70">{row.resource}</span>
-                    </span>
-                  </div>
-                )}
-              </For>
-              <Show when={streaming()}>
-                {(text) => (
-                  <div class="flex gap-3 py-2">
-                    <span class="mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-md bg-v2-background-bg-accent text-v2-text-text-inverse">
-                      <SparklesIcon class="size-3.5" />
-                    </span>
-                    <div class="min-w-0 flex-1 text-13-regular leading-relaxed">
-                      <Markdown text={text()} streaming={true} />
-                    </div>
-                  </div>
-                )}
-              </Show>
-              <For each={failures(events())}>
-                {(reason) => (
-                  <div class="my-1 inline-flex items-center gap-1.5 rounded-lg bg-v2-background-bg-layer-01 px-2.5 py-1.5 text-11-regular text-v2-state-fg-danger">
-                    {language.t("desktop.surface.transcript.runFailed", { reason })}
-                  </div>
-                )}
-              </For>
-              <Show when={running(events()) && !streaming()}>
-                <div class="flex items-center gap-2 py-2 text-12-regular text-v2-text-text-faint">
-                  <span class="size-1.5 animate-pulse rounded-full bg-v2-background-bg-accent" />
-                  {language.t("desktop.surface.transcript.thinking")}
-                </div>
-              </Show>
-            </div>
-          </div>
-          <Show when={error()}>
-            {(message) => (
-              <div class="mx-4 mb-2 flex items-start gap-2 rounded-lg border border-v2-border-border-weak bg-v2-background-bg-layer-01 px-3 py-2 text-11-regular text-v2-state-fg-danger">
-                <span class="min-w-0 flex-1 break-words" role="alert">{message()}</span>
-                <button
-                  type="button"
-                  class="shrink-0 opacity-70 hover:opacity-100"
-                  aria-label={language.t("desktop.surface.action.close")}
-                  onClick={() => setError(undefined)}
-                >
-                  <Icon name="xmark-small" size="small" />
-                </button>
-              </div>
-            )}
           </Show>
-          <div class="shrink-0 px-4 pb-1">
-            <div class="mx-auto flex w-full max-w-3xl flex-col rounded-2xl border border-v2-border-border-weak bg-v2-background-bg-layer-01 px-3.5 py-2 shadow-sm transition-colors focus-within:border-v2-border-border-muted">
-              <textarea
-                class="max-h-40 min-h-9 flex-1 resize-none bg-transparent py-1.5 text-13-regular outline-none placeholder:text-v2-text-text-faint"
-                placeholder={language.t("desktop.surface.composer.placeholder")}
-                value={draft()}
-                rows={1}
-                onInput={(event) => setDraft(event.currentTarget.value)}
-                onCompositionStart={composerIme.onCompositionStart}
-                onCompositionUpdate={composerIme.onCompositionUpdate}
-                onCompositionEnd={composerIme.onCompositionEnd}
-                onBlur={composerIme.onBlur}
-                onPaste={(event) => {
-                  if (event.clipboardData?.files.length) {
-                    event.preventDefault()
-                    void attach(event.clipboardData.files)
-                  }
-                }}
-                onKeyDown={(event) => {
-                  if (composerIme.isImeComposing(event)) return
-                  if (event.key === "Escape") {
-                    event.preventDefault()
-                    const sessionID = selected()
-                    if (sessionID && running(events())) void reader.cancel(sessionID).catch(fail)
-                    return
-                  }
-                  if (event.key === "Enter" && !event.shiftKey) {
-                    event.preventDefault()
-                    void submit(draft())
-                  }
-                }}
-              />
-              <div class="flex items-center justify-between gap-2 pt-1">
-                <span />
-                <button
-                type="button"
-                class="flex h-8 shrink-0 items-center gap-1.5 rounded-full px-4 text-12-medium transition-opacity hover:opacity-90 disabled:opacity-40"
-                classList={{
-                  "bg-v2-background-bg-accent text-v2-text-text-inverse": !running(events()),
-                  "border border-v2-border-border-weak text-v2-state-fg-danger": running(events()),
-                }}
-                disabled={!draft().trim() && !running(events())}
-                onClick={() => {
-                  const sessionID = selected()
-                  if (running(events()) && sessionID) {
-                    void reader.cancel(sessionID).catch(fail)
-                    return
-                  }
-                  void submit(draft())
-                }}
-              >
-                <Show
-                  when={!running(events())}
-                  fallback={
-                    <>
-                      <StopIcon class="size-3.5" />
-                      {language.t("desktop.surface.action.stop")}
-                    </>
-                  }
-                >
-                  <>
-                    {busy() ? language.t("desktop.surface.action.sending") : language.t("desktop.surface.action.send")}
-                    <SendIcon class="size-3.5" />
-                  </>
-                </Show>
-                </button>
-              </div>
-            </div>
-          </div>
-          <div class="shrink-0 pb-2 pt-1 text-center text-10-regular text-v2-text-text-faint">
-            {language.t("desktop.surface.disclaimer")}
-          </div>
+        </main>
+
+        {/* Right AGY/Codex Inspector Drawer */}
+        <Show when={inspectorOpen()}>
+          <InspectorPanel
+            tab={inspectorTab()}
+            onTabChange={(next) => {
+              setInspectorTab(next)
+              if (next === "changes") void refreshVcs()
+              if (next === "activity" || next === "plan") void refreshInspectorAux()
+            }}
+            sessionState={sessionStateDoc()}
+            vcsStatus={vcsStatus()}
+            vcsLoading={vcsLoading()}
+            selectedDiffPath={selectedDiffPath()}
+            selectedDiff={selectedDiff()}
+            diffLoading={diffLoading()}
+            onSelectDiffPath={(path) => {
+              setSelectedDiffPath(path)
+              const sessionID = selected()
+              if (sessionID) void loadDiff(sessionID, path)
+            }}
+            onRefreshVcs={() => void refreshVcs()}
+            artifacts={view().artifacts}
+            jobs={jobsData()}
+            usage={usageData()}
+            onRunShell={runShell}
+            onOpenPath={props.onOpenPath}
+            workspace={props.workspace}
+          />
         </Show>
-      </main>
+      </div>
+
+      {/* Rename / Delete Dialog */}
       <Show when={dialog()}>
         {(current) => (
-          <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/40" onClick={() => setDialog(undefined)}>
+          <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 backdrop-blur-[2px]" onClick={() => setDialog(undefined)}>
             <form
-              class="w-96 max-w-[calc(100vw-4rem)] rounded-2xl border border-v2-border-border-weak bg-v2-background-bg-base p-5 shadow-xl"
+              class="w-96 max-w-[calc(100vw-4rem)] rounded-2xl border border-v2-border-border-muted bg-v2-background-bg-base p-5 shadow-xl"
               onClick={(event) => event.stopPropagation()}
               onSubmit={(event) => {
                 event.preventDefault()
@@ -903,7 +1845,7 @@ export function SessionSurface(props: { url: string; token: string }) {
               >
                 <h2 class="text-14-medium">{language.t("desktop.surface.dialog.renameTitle")}</h2>
                 <input
-                  class="mt-3 w-full rounded-lg border border-v2-border-border-weak bg-v2-background-bg-deep px-3 py-2 text-13-regular outline-none focus:border-v2-border-border-muted"
+                  class="mt-3 w-full rounded-lg border border-v2-border-border-muted bg-v2-background-bg-deep px-3 py-2 text-13-regular outline-none focus:border-v2-border-border-strong"
                   value={current().title}
                   autofocus
                   onInput={(event) => {
@@ -924,8 +1866,8 @@ export function SessionSurface(props: { url: string; token: string }) {
                   type="submit"
                   class="rounded-full px-4 py-1.5 text-12-medium transition-opacity hover:opacity-90"
                   classList={{
-                    "border border-v2-border-border-weak text-v2-state-fg-danger": current().kind === "delete",
-                    "bg-v2-background-bg-accent text-v2-text-text-inverse": current().kind === "rename",
+                    "border border-v2-border-border-muted text-v2-state-fg-danger": current().kind === "delete",
+                    "bg-v2-background-bg-accent text-v2-text-text-contrast": current().kind === "rename",
                   }}
                 >
                   {current().kind === "delete" ? language.t("desktop.surface.action.delete") : language.t("desktop.surface.action.save")}
@@ -935,6 +1877,17 @@ export function SessionSurface(props: { url: string; token: string }) {
           </div>
         )}
       </Show>
+
+      <CommandPalette open={paletteOpen()} commands={paletteCommands()} onClose={() => setPaletteOpen(false)} />
+      <ModelPickerDialog
+        open={modelPickerOpen()}
+        models={catalog()}
+        currentValue={modelValue()}
+        rowValue={rowValue}
+        onSelect={(value) => void pickModelValue(value)}
+        onClose={() => setModelPickerOpen(false)}
+      />
+      <ImageLightbox image={lightbox()} onClose={() => setLightbox(undefined)} />
     </div>
   )
 }

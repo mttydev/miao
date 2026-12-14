@@ -97,6 +97,8 @@ export type EngineSessionState = {
   approvals: number
   /** The model identity the Session's next provider turns will use, if any. */
   modelSelection?: { protocol: string; model: string }
+  /** Collaboration mode (`build` or `plan`) persisted on this Session. */
+  mode?: "build" | "plan"
 }
 
 /**
@@ -141,6 +143,7 @@ export function snapshotToState(snapshot: EngineSnapshot): EngineSessionState {
   const clearedThrough = clearCut(snapshot.selection)
   const messages = Array.isArray(snapshot.messages) ? snapshot.messages : undefined
   const model = modelSelection(snapshot.model_selection)
+  const mode = snapshot.mode === "plan" ? "plan" : snapshot.mode === "build" ? "build" : undefined
   return {
     id: snapshot.session_id,
     title: snapshot.title,
@@ -156,5 +159,6 @@ export function snapshotToState(snapshot: EngineSnapshot): EngineSessionState {
     pending: count(snapshot.pending),
     approvals: count(snapshot.approvals),
     ...(model ? { modelSelection: model } : {}),
+    ...(mode ? { mode } : {}),
   }
 }
