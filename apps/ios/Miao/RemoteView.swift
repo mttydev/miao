@@ -5911,8 +5911,8 @@ private struct RemoteFileCard: View {
         }
         .task(id: "\(reference.path):\(client.ready)") {
             guard client.ready else { return }
-            if case .found = effectiveProbe { return }
-            if case .missing = effectiveProbe { return }
+            if case .found = probeResult { return }
+            if case .missing = probeResult { return }
             probeResult = await client.probeRemoteFile(path: reference.path)
         }
     }
@@ -6000,6 +6000,9 @@ private struct RemoteFileCard: View {
             do {
                 let downloaded = try await client.downloadRemoteFileToTemp(path: targetPath) { pct in
                     progress = pct
+                }
+                if let refreshed = client.cachedRemoteFileProbe(path: targetPath) {
+                    probeResult = refreshed
                 }
                 downloading = false
                 onPreview(downloaded)
