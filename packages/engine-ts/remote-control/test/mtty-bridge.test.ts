@@ -746,5 +746,51 @@ PY
     const afterFinal = MttyBridge.parseAgyTranscript(completed)
     expect(afterFinal.activity).toBeUndefined()
     expect(afterFinal.activityStep).toBeUndefined()
+    expect(afterFinal.settled).toBe(true)
+  })
+
+  test("readTranscript ignores stale spinner/esc-to-cancel screen snapshot once agy transcript has settled", async () => {
+    const staleScreen = [
+      "win上的agy的内容你能看到吗",
+      "我看不到——我现在运行在这台 Linux 电脑上。",
+      "⣟ Running command...",
+      "esc to cancel                                         Gemini 4 Neon · high",
+    ].join("\n")
+    const { dir, cliPath } = await createFakeCli({ screenText: staleScreen })
+    const agyRoot = path.join(dir, "agy-root")
+    const convID = "conv-settled-stale-screen"
+    const logDir = path.join(agyRoot, "brain", convID, ".system_generated", "logs")
+    await mkdir(logDir, { recursive: true })
+    await Bun.write(
+      path.join(logDir, "transcript.jsonl"),
+      [
+        JSON.stringify({
+          step_index: 1,
+          type: "USER_INPUT",
+          source: "USER_EXPLICIT",
+          status: "DONE",
+          created_at: "2026-12-14T00:58:20Z",
+          content: "<USER_REQUEST>\nwin上的agy的内容你能看到吗\n</USER_REQUEST>",
+        }),
+        JSON.stringify({
+          step_index: 2,
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          created_at: "2026-12-14T00:58:23Z",
+          content: "我看不到——我现在运行在这台 Linux 电脑上。",
+        }),
+      ].join("\n"),
+    )
+
+    const bridge = MttyBridge.make({ cli: cliPath, scrollbackDir: path.join(dir, "scrollback"), agyRoot })
+    const snapshot = await bridge.readTranscript?.({
+      sessionID: "mtty:pane1",
+      paneID: "pane1",
+      title: "agy",
+      rawTitle: "agy",
+    })
+    expect(snapshot?.turns.length).toBe(2)
+    expect(snapshot?.activity).toBeUndefined()
+    expect(snapshot?.activityStep).toBeUndefined()
   })
 })
