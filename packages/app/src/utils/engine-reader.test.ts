@@ -290,7 +290,8 @@ describe("engine reader events", () => {
       vcs_diff: { path: "README.md", diff: "+hi", untracked: false },
       usage: { tokens: 10 },
       jobs: { jobs: [], subagents: [] },
-      shell: { exit_code: 0, stdout: "ok" },
+      shell: { call_id: "c1", state: "pending" },
+      shell_status: { state: "ended", result: { exit_code: 0, output: "ok" } },
       fork_session: { session_id: "ses_fork" },
       request_compact: { accepted: true },
       reject_question: { accepted: true },
@@ -306,6 +307,7 @@ describe("engine reader events", () => {
       await reader.usage("ses_b")
       await reader.jobs("ses_b")
       await reader.shell("ses_b", "git status", 5000)
+      await reader.shellStatus("ses_b", "c1")
       await reader.fork("ses_b", "ses_fork")
       await reader.compact("ses_b", "keep diff")
       await reader.rejectQuestion("ses_b", { question_id: "q1", input_hash: "h".repeat(64) })
@@ -319,6 +321,7 @@ describe("engine reader events", () => {
         "usage",
         "jobs",
         "shell",
+        "shell_status",
         "fork_session",
         "request_compact",
         "reject_question",

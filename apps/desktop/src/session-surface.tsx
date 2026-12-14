@@ -50,8 +50,15 @@ import {
   WrenchIcon,
 } from "./icons"
 import { createImeGuard } from "./ime"
-import { InspectorPanel, type InspectorTab } from "./inspector"
-import { ApprovalCard, CommandPalette, ImageLightbox, QuestionCard, type PaletteCommand } from "./overlays"
+import { InspectorPanel, type InspectorTab, type ShellExecutionResult } from "./inspector"
+import {
+  ApprovalCard,
+  CommandPalette,
+  ImageLightbox,
+  ModelPickerDialog,
+  QuestionCard,
+  type PaletteCommand,
+} from "./overlays"
 
 const isMac = navigator.userAgent.includes("Macintosh")
 const isWindows = navigator.userAgent.includes("Windows")
@@ -137,7 +144,7 @@ function ThinkingBlock(props: { text: string; live?: boolean }) {
   const desktop = useDesktopText()
   const [open, setOpen] = createSignal(props.live === true)
   return (
-    <div class="rounded-xl border border-v2-border-border-weak bg-v2-background-bg-layer-01/70">
+    <div class="rounded-xl border border-v2-border-border-muted bg-v2-background-bg-layer-01/70">
       <button
         type="button"
         class="flex w-full items-center gap-2 px-3 py-2 text-left text-11-medium text-v2-text-text-muted hover:text-v2-text-text-base"
@@ -151,7 +158,7 @@ function ThinkingBlock(props: { text: string; live?: boolean }) {
         {open() ? <ChevronDownIcon class="size-3.5 shrink-0" /> : <ChevronRightIcon class="size-3.5 shrink-0" />}
       </button>
       <Show when={open()}>
-        <div class="border-t border-v2-border-border-weak px-3 py-2.5 text-12-regular leading-relaxed text-v2-text-text-muted whitespace-pre-wrap">
+        <div class="border-t border-v2-border-border-muted px-3 py-2.5 text-12-regular leading-relaxed text-v2-text-text-muted whitespace-pre-wrap">
           {props.text}
         </div>
       </Show>
@@ -173,7 +180,7 @@ function ToolCallRow(props: { call: ToolCallEntry; onInspectPath: (path: string)
   const hasDetails = () => Boolean(props.call.output || props.call.input !== undefined)
 
   return (
-    <div class="rounded-lg border border-v2-border-border-weak bg-v2-background-bg-base">
+    <div class="rounded-lg border border-v2-border-border-muted bg-v2-background-bg-base">
       <button
         type="button"
         class="flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-11-regular transition-colors hover:bg-v2-background-bg-layer-01"
@@ -190,7 +197,7 @@ function ToolCallRow(props: { call: ToolCallEntry; onInspectPath: (path: string)
           <span
             role="button"
             tabIndex={0}
-            class="shrink-0 rounded border border-v2-border-border-weak px-1.5 py-0.5 text-[10px] text-v2-text-text-muted hover:bg-v2-background-bg-layer-02 hover:text-v2-text-text-base"
+            class="shrink-0 rounded border border-v2-border-border-muted px-1.5 py-0.5 text-[10px] text-v2-text-text-muted hover:bg-v2-background-bg-layer-02 hover:text-v2-text-text-base"
             onClick={(event) => {
               event.stopPropagation()
               props.onInspectPath(props.call.resource)
@@ -203,7 +210,7 @@ function ToolCallRow(props: { call: ToolCallEntry; onInspectPath: (path: string)
           <span class="size-2 shrink-0 animate-pulse rounded-full bg-v2-background-bg-accent" />
         </Show>
         <Show when={props.call.status === "done"}>
-          <CheckCircleIcon class="size-3.5 shrink-0 text-emerald-500" />
+          <CheckCircleIcon class="size-3.5 shrink-0 text-v2-state-fg-success" />
         </Show>
         <Show when={props.call.status === "error"}>
           <AlertCircleIcon class="size-3.5 shrink-0 text-v2-state-fg-danger" />
@@ -213,7 +220,7 @@ function ToolCallRow(props: { call: ToolCallEntry; onInspectPath: (path: string)
         </Show>
       </button>
       <Show when={expanded() && hasDetails()}>
-        <div class="border-t border-v2-border-border-weak bg-v2-background-bg-deep p-2.5">
+        <div class="border-t border-v2-border-border-muted bg-v2-background-bg-deep p-2.5">
           <Show when={props.call.output !== undefined}>
             <div class="mb-1 flex items-center justify-between text-[10px] text-v2-text-text-faint">
               <span>{desktop.t("timeline.output")}</span>
@@ -265,7 +272,7 @@ function ToolGroupCard(props: { calls: ToolCallEntry[]; onInspectPath: (path: st
   const summaryTools = () => Array.from(new Set(props.calls.map((call) => call.tool))).slice(0, 3).join(", ")
 
   return (
-    <div class="rounded-xl border border-v2-border-border-weak bg-v2-background-bg-layer-01/60">
+    <div class="rounded-xl border border-v2-border-border-muted bg-v2-background-bg-layer-01/60">
       <button
         type="button"
         class="flex w-full items-center gap-2 px-3 py-2 text-left text-11-medium text-v2-text-text-muted hover:text-v2-text-text-base"
@@ -277,7 +284,7 @@ function ToolGroupCard(props: { calls: ToolCallEntry[]; onInspectPath: (path: st
             anyError() ? (
               <AlertCircleIcon class="size-3.5 shrink-0 text-v2-state-fg-danger" />
             ) : (
-              <CheckCircleIcon class="size-3.5 shrink-0 text-emerald-500" />
+              <CheckCircleIcon class="size-3.5 shrink-0 text-v2-state-fg-success" />
             )
           }
         >
@@ -292,7 +299,7 @@ function ToolGroupCard(props: { calls: ToolCallEntry[]; onInspectPath: (path: st
         {open() ? <ChevronDownIcon class="size-3.5 shrink-0" /> : <ChevronRightIcon class="size-3.5 shrink-0" />}
       </button>
       <Show when={open()}>
-        <div class="flex flex-col gap-1.5 border-t border-v2-border-border-weak p-2">
+        <div class="flex flex-col gap-1.5 border-t border-v2-border-border-muted p-2">
           <For each={props.calls}>
             {(call) => <ToolCallRow call={call} onInspectPath={props.onInspectPath} />}
           </For>
@@ -339,6 +346,7 @@ export function SessionSurface(props: {
   const [inspectorOpen, setInspectorOpen] = createSignal(true)
   const [inspectorTab, setInspectorTab] = createSignal<InspectorTab>("plan")
   const [paletteOpen, setPaletteOpen] = createSignal(false)
+  const [modelPickerOpen, setModelPickerOpen] = createSignal(false)
   const [lightbox, setLightbox] = createSignal<AttachmentPreview>()
   const [dragOver, setDragOver] = createSignal(false)
   const [recentWorkspaces, setRecentWorkspaces] = createSignal<string[]>(rememberWorkspace(props.workspace))
@@ -500,7 +508,10 @@ export function SessionSurface(props: {
       fail(cause)
       return undefined
     })
-    if (opened) setState(opened)
+    if (opened) {
+      setState(opened)
+      if (opened.mode) setMode(opened.mode)
+    }
     const after = opened?.clearedThrough ?? 0
     const merge = (incoming: EngineEvent[]) =>
       setEvents((current) => {
@@ -662,8 +673,10 @@ export function SessionSurface(props: {
 
   const pickModelValue = async (value: string) => {
     const [protocol, model, route] = value.split("|")
+    if (!protocol || !model) return
+    if (!selected()) await newSession()
     const sessionID = selected()
-    if (!sessionID || !protocol || !model) return
+    if (!sessionID) return
     try {
       await reader.selectModel(sessionID, { protocol, model, route_id: route || undefined })
       await reader.snapshot(sessionID).then(setState).catch(fail)
@@ -811,16 +824,44 @@ export function SessionSurface(props: {
     }
   }
 
-  const runShell = async (command: string): Promise<string> => {
+  const runShell = async (command: string): Promise<ShellExecutionResult> => {
     if (!selected()) await newSession()
     const sessionID = selected()
-    if (!sessionID) return ""
-    const result = (await reader.shell(sessionID, command, 30_000)) as Record<string, unknown>
+    if (!sessionID) return { output: "" }
+    const launched = (await reader.shell(sessionID, command, 30_000)) as {
+      call_id?: string
+      state?: string
+      stdout?: string
+      stderr?: string
+      result?: { output?: string; exit_code?: number; duration_ms?: number }
+    }
+    const callID = launched?.call_id
+    if (callID && (launched.state === "pending" || launched.state === "running")) {
+      for (let attempt = 0; attempt < 150; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 150))
+        const status = await reader.shellStatus(sessionID, callID)
+        if (status?.state !== "pending" && status?.state !== "running") {
+          void refreshVcs(sessionID)
+          const res = status?.result
+          return {
+            output: res?.output?.trimEnd() || "(no output)",
+            exitCode: res?.exit_code,
+            durationMs: res?.duration_ms,
+          }
+        }
+      }
+      return { output: "Command is still running in the background…", exitCode: undefined }
+    }
     void refreshVcs(sessionID)
-    const stdout = typeof result?.stdout === "string" ? result.stdout : ""
-    const stderr = typeof result?.stderr === "string" ? result.stderr : ""
-    const combined = [stdout, stderr].filter(Boolean).join("\n")
-    return combined || JSON.stringify(result, null, 2)
+    if (launched?.result) {
+      return {
+        output: launched.result.output?.trimEnd() || "(no output)",
+        exitCode: launched.result.exit_code,
+        durationMs: launched.result.duration_ms,
+      }
+    }
+    const combined = [launched?.stdout, launched?.stderr].filter(Boolean).join("\n")
+    return { output: combined || JSON.stringify(launched, null, 2) }
   }
 
   const cycleTheme = () => {
@@ -875,7 +916,13 @@ export function SessionSurface(props: {
   })
 
   const welcome = () =>
-    !selected() || (view().timeline.length === 0 && !view().running && !state()?.hasMessages)
+    !selected() ||
+    (view().timeline.length === 0 &&
+      !view().running &&
+      !streamingText() &&
+      !streamingThinking() &&
+      view().pendingApprovals.length === 0 &&
+      view().pendingQuestions.length === 0)
 
   const sendDisabled = () => (!draft().trim() && attached().length === 0) || busy()
   const activeModelLabel = () =>
@@ -886,10 +933,10 @@ export function SessionSurface(props: {
 
   const statusPill = () => {
     const current = view().status
-    if (current === "approval") return { label: desktop.t("status.approval"), cls: "bg-amber-500/15 text-amber-500" }
-    if (current === "question") return { label: desktop.t("status.question"), cls: "bg-sky-500/15 text-sky-500" }
-    if (current === "running") return { label: desktop.t("status.running"), cls: "bg-v2-background-bg-accent/15 text-v2-text-text-base" }
-    if (current === "failed") return { label: desktop.t("status.failed"), cls: "bg-red-500/15 text-v2-state-fg-danger" }
+    if (current === "approval") return { label: desktop.t("status.approval"), cls: "bg-v2-state-bg-warning text-v2-state-fg-warning" }
+    if (current === "question") return { label: desktop.t("status.question"), cls: "bg-v2-state-bg-info text-v2-state-fg-info" }
+    if (current === "running") return { label: desktop.t("status.running"), cls: "bg-v2-state-bg-info text-v2-state-fg-info" }
+    if (current === "failed") return { label: desktop.t("status.failed"), cls: "bg-v2-state-bg-danger text-v2-state-fg-danger" }
     return { label: live() ? desktop.t("status.live") : desktop.t("status.idle"), cls: "bg-v2-background-bg-layer-01 text-v2-text-text-muted" }
   }
 
@@ -923,7 +970,7 @@ export function SessionSurface(props: {
     >
       {/* Top Studio Header Bar (Windows decorum & macOS traffic-light aware) */}
       <header
-        class={`flex h-11 shrink-0 items-center justify-between gap-2 border-b border-v2-border-border-weak bg-v2-background-bg-deep px-3 ${isMac ? "pl-20" : ""} ${isWindows ? "pr-36" : ""}`}
+        class={`flex h-11 shrink-0 items-center justify-between gap-2 border-b border-v2-border-border-muted bg-v2-background-bg-deep px-3 ${isMac ? "pl-20" : ""} ${isWindows ? "pr-36" : ""}`}
         data-tauri-drag-region
       >
         {/* Left: Sidebar toggle + Workspace switcher + Git branch */}
@@ -940,7 +987,7 @@ export function SessionSurface(props: {
           <MenuV2>
             <MenuV2.Trigger
               as="button"
-              class="inline-flex h-7 max-w-[200px] items-center gap-1.5 rounded-md border border-v2-border-border-weak bg-v2-background-bg-layer-01 px-2 text-12-medium text-v2-text-text-base transition-colors hover:bg-v2-background-bg-layer-02"
+              class="inline-flex h-7 max-w-[200px] items-center gap-1.5 rounded-md border border-v2-border-border-muted bg-v2-background-bg-layer-01 px-2 text-12-medium text-v2-text-text-base transition-colors hover:bg-v2-background-bg-layer-02"
               title={props.workspace}
             >
               <FolderIcon class="size-3.5 shrink-0 text-v2-text-text-muted" />
@@ -981,7 +1028,7 @@ export function SessionSurface(props: {
           <Show when={vcsStatus()?.repository}>
             <button
               type="button"
-              class="hidden h-7 items-center gap-1.5 rounded-md border border-v2-border-border-weak bg-v2-background-bg-layer-01 px-2 text-11-medium text-v2-text-text-muted transition-colors hover:bg-v2-background-bg-layer-02 hover:text-v2-text-text-base sm:inline-flex"
+              class="hidden h-7 items-center gap-1.5 rounded-md border border-v2-border-border-muted bg-v2-background-bg-layer-01 px-2 text-11-medium text-v2-text-text-muted transition-colors hover:bg-v2-background-bg-layer-02 hover:text-v2-text-text-base sm:inline-flex"
               onClick={() => {
                 setInspectorOpen(true)
                 setInspectorTab("changes")
@@ -991,7 +1038,7 @@ export function SessionSurface(props: {
               <GitBranchIcon class="size-3 shrink-0" />
               <span class="max-w-[120px] truncate">{vcsStatus()?.branch ?? "HEAD"}</span>
               <Show when={dirtyCount() > 0}>
-                <span class="rounded-full bg-amber-500/15 px-1.5 text-[10px] font-semibold text-amber-500">
+                <span class="rounded-full bg-v2-state-bg-warning px-1.5 text-[10px] font-semibold text-v2-state-fg-warning">
                   {dirtyCount()}
                 </span>
               </Show>
@@ -1027,7 +1074,7 @@ export function SessionSurface(props: {
 
         {/* Right: Mode + Permissions + Theme + Language + Palette + Inspector */}
         <div class="flex shrink-0 items-center gap-1.5">
-          <div class="hidden items-center rounded-md border border-v2-border-border-weak bg-v2-background-bg-layer-01 p-0.5 md:flex">
+          <div class="hidden items-center rounded-md border border-v2-border-border-muted bg-v2-background-bg-layer-01 p-0.5 md:flex">
             <button
               type="button"
               class="rounded px-2 py-0.5 text-11-medium transition-colors"
@@ -1056,9 +1103,9 @@ export function SessionSurface(props: {
 
           <button
             type="button"
-            class="hidden h-7 items-center gap-1 rounded-md border border-v2-border-border-weak px-2 text-11-medium transition-colors hover:bg-v2-background-bg-layer-01 lg:inline-flex"
+            class="hidden h-7 items-center gap-1 rounded-md border border-v2-border-border-muted px-2 text-11-medium transition-colors hover:bg-v2-background-bg-layer-01 lg:inline-flex"
             classList={{
-              "bg-amber-500/10 text-amber-500 border-amber-500/30": autoApprove(),
+              "bg-v2-state-bg-warning text-v2-state-fg-warning border-v2-state-border-warning": autoApprove(),
               "bg-v2-background-bg-layer-01 text-v2-text-text-muted": !autoApprove(),
             }}
             onClick={() => void toggleAutoApprove()}
@@ -1125,11 +1172,11 @@ export function SessionSurface(props: {
       <div class="flex min-h-0 flex-1 overflow-hidden">
         {/* Left Sidebar */}
         <Show when={sidebarOpen()}>
-          <aside class="flex w-[268px] shrink-0 flex-col border-r border-v2-border-border-weak bg-v2-background-bg-deep">
+          <aside class="flex w-[268px] shrink-0 flex-col border-r border-v2-border-border-muted bg-v2-background-bg-deep">
             <div class="flex flex-col gap-2 p-3">
               <div class="flex items-center justify-between gap-2">
                 <div class="flex items-center gap-2">
-                  <span class="flex size-6 items-center justify-center rounded-lg bg-v2-background-bg-accent text-v2-text-text-inverse">
+                  <span class="flex size-6 items-center justify-center rounded-lg bg-v2-background-bg-accent text-v2-text-text-contrast">
                     <SparklesIcon class="size-3.5" />
                   </span>
                   <span class="text-13-medium">miao</span>
@@ -1139,7 +1186,7 @@ export function SessionSurface(props: {
                 </div>
                 <button
                   type="button"
-                  class="inline-flex h-7 items-center gap-1 rounded-lg bg-v2-background-bg-accent px-2.5 text-11-medium text-v2-text-text-inverse transition-opacity hover:opacity-90"
+                  class="inline-flex h-7 items-center gap-1 rounded-lg bg-v2-background-bg-accent px-2.5 text-11-medium text-v2-text-text-contrast transition-opacity hover:opacity-90"
                   onClick={() => void newSession()}
                 >
                   <Icon name="plus" size="small" />
@@ -1153,7 +1200,7 @@ export function SessionSurface(props: {
                 </span>
                 <input
                   type="search"
-                  class="w-full rounded-lg border border-v2-border-border-weak bg-v2-background-bg-layer-01 py-1.5 pl-8 pr-2 text-12-regular outline-none placeholder:text-v2-text-text-faint focus:border-v2-border-border-muted"
+                  class="w-full rounded-lg border border-v2-border-border-muted bg-v2-background-bg-layer-01 py-1.5 pl-8 pr-2 text-12-regular outline-none placeholder:text-v2-text-text-faint focus:border-v2-border-border-strong"
                   placeholder={language.t("desktop.surface.sidebar.search")}
                   value={query()}
                   onInput={(event) => setQuery(event.currentTarget.value)}
@@ -1193,7 +1240,7 @@ export function SessionSurface(props: {
                               <button
                                 type="button"
                                 class="mb-0.5 flex w-full flex-col gap-0.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-v2-background-bg-layer-01"
-                                classList={{ "bg-v2-background-bg-layer-01 ring-1 ring-v2-border-border-weak": isSelected() }}
+                                classList={{ "bg-v2-background-bg-layer-01 ring-1 ring-v2-border-border-base": isSelected() }}
                                 onClick={() => void open(session)}
                               >
                                 <div class="flex w-full items-center justify-between gap-1.5">
@@ -1258,13 +1305,13 @@ export function SessionSurface(props: {
               </Show>
             </div>
 
-            <div class="flex items-center justify-between gap-2 border-t border-v2-border-border-weak px-3 py-2 text-10-regular text-v2-text-text-faint">
+            <div class="flex items-center justify-between gap-2 border-t border-v2-border-border-muted px-3 py-2 text-10-regular text-v2-text-text-faint">
               <span class="min-w-0 truncate" title={props.workspace}>
                 {workspaceTitle()}
               </span>
               <button
                 type="button"
-                class="shrink-0 rounded border border-v2-border-border-weak px-1.5 py-0.5 font-mono text-[10px] hover:text-v2-text-text-base"
+                class="shrink-0 rounded border border-v2-border-border-muted px-1.5 py-0.5 font-mono text-[10px] hover:text-v2-text-text-base"
                 onClick={() => setPaletteOpen(true)}
               >
                 Ctrl+K
@@ -1312,7 +1359,7 @@ export function SessionSurface(props: {
             fallback={
               <div class="flex min-h-0 flex-1 flex-col overflow-y-auto">
                 <div class="mx-auto flex min-h-full w-full max-w-3xl flex-col items-center justify-center px-6 py-10">
-                  <div class="mb-4 flex items-center gap-2 rounded-full border border-v2-border-border-weak bg-v2-background-bg-layer-01 px-3 py-1 text-11-medium text-v2-text-text-muted">
+                  <div class="mb-4 flex items-center gap-2 rounded-full border border-v2-border-border-muted bg-v2-background-bg-layer-01 px-3 py-1 text-11-medium text-v2-text-text-muted">
                     <FolderIcon class="size-3.5" />
                     <span>{workspaceTitle()}</span>
                     <Show when={vcsStatus()?.branch}>
@@ -1321,18 +1368,18 @@ export function SessionSurface(props: {
                       <span>{vcsStatus()?.branch}</span>
                     </Show>
                   </div>
-                  <h1 class="text-center text-24-medium tracking-tight">{desktop.t("composer.welcomeTitle")}</h1>
+                  <h1 class="text-center text-[26px] font-semibold leading-tight tracking-tight">{desktop.t("composer.welcomeTitle")}</h1>
                   <p class="mt-2 max-w-xl text-center text-13-regular text-v2-text-text-muted">
                     {desktop.t("composer.welcomeSubtitle")}
                   </p>
 
                   {/* Welcome Composer */}
-                  <div class="mt-7 flex w-full flex-col rounded-2xl border border-v2-border-border-weak bg-v2-background-bg-layer-01 shadow-sm transition-colors focus-within:border-v2-border-border-muted">
+                  <div class="mt-7 flex w-full flex-col rounded-2xl border border-v2-border-border-muted bg-v2-background-bg-layer-01 shadow-sm transition-colors focus-within:border-v2-border-border-strong">
                     <Show when={attached().length > 0}>
                       <div class="flex flex-wrap gap-2 px-4 pt-3">
                         <For each={attached()}>
                           {(item, idx) => (
-                            <div class="flex items-center gap-1.5 rounded-lg border border-v2-border-border-weak bg-v2-background-bg-base px-2 py-1 text-11-regular">
+                            <div class="flex items-center gap-1.5 rounded-lg border border-v2-border-border-muted bg-v2-background-bg-base px-2 py-1 text-11-regular">
                               <Show when={item.mime.startsWith("image/")}>
                                 <img
                                   src={`data:${item.mime};base64,${item.data}`}
@@ -1390,33 +1437,19 @@ export function SessionSurface(props: {
                           {desktop.t("composer.attach")}
                         </button>
                         <Show when={catalog().length > 0}>
-                          <MenuV2>
-                            <MenuV2.Trigger
-                              as="button"
-                              class="inline-flex h-7 items-center gap-1 rounded-md border border-v2-border-border-weak bg-v2-background-bg-base px-2 text-11-medium text-v2-text-text-muted hover:text-v2-text-text-base"
-                            >
-                              <span class="max-w-[180px] truncate">{activeModelLabel()}</span>
-                              <ChevronDownIcon class="size-3" />
-                            </MenuV2.Trigger>
-                            <MenuV2.Portal>
-                              <MenuV2.Content>
-                                <MenuV2.RadioGroup value={modelValue()} onChange={(value) => void pickModelValue(value)}>
-                                  <For each={catalog()}>
-                                    {(row) => (
-                                      <MenuV2.RadioItem value={rowValue(row)}>
-                                        <span class="min-w-0 flex-1 truncate">{String(row.model_key ?? row.model ?? "")}</span>
-                                      </MenuV2.RadioItem>
-                                    )}
-                                  </For>
-                                </MenuV2.RadioGroup>
-                              </MenuV2.Content>
-                            </MenuV2.Portal>
-                          </MenuV2>
+                          <button
+                            type="button"
+                            class="inline-flex h-7 max-w-[220px] items-center gap-1 rounded-md border border-v2-border-border-muted bg-v2-background-bg-base px-2 text-11-medium text-v2-text-text-muted hover:text-v2-text-text-base"
+                            onClick={() => setModelPickerOpen(true)}
+                          >
+                            <span class="truncate">{activeModelLabel()}</span>
+                            <ChevronDownIcon class="size-3 shrink-0" />
+                          </button>
                         </Show>
                       </div>
                       <button
                         type="button"
-                        class="flex h-8 items-center gap-1.5 rounded-full bg-v2-background-bg-accent px-4 text-12-medium text-v2-text-text-inverse transition-opacity hover:opacity-90 disabled:opacity-40"
+                        class="flex h-8 items-center gap-1.5 rounded-full bg-v2-background-bg-accent px-4 text-12-medium text-v2-text-text-contrast transition-opacity hover:opacity-90 disabled:opacity-40"
                         disabled={sendDisabled()}
                         onClick={() => void submit(draft())}
                       >
@@ -1432,7 +1465,7 @@ export function SessionSurface(props: {
                       {(key) => (
                         <button
                           type="button"
-                          class="flex items-start gap-2 rounded-xl border border-v2-border-border-weak bg-v2-background-bg-layer-01/50 px-3.5 py-2.5 text-left text-12-regular text-v2-text-text-muted transition-colors hover:border-v2-border-border-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                          class="flex items-start gap-2 rounded-xl border border-v2-border-border-muted bg-v2-background-bg-layer-01/50 px-3.5 py-2.5 text-left text-12-regular text-v2-text-text-muted transition-colors hover:border-v2-border-border-strong hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
                           onClick={() => void submit(desktop.t(key))}
                         >
                           <SparklesIcon class="mt-0.5 size-3.5 shrink-0 text-v2-text-text-faint" />
@@ -1461,7 +1494,7 @@ export function SessionSurface(props: {
                                     <Show
                                       when={att.mime.startsWith("image/")}
                                       fallback={
-                                        <div class="inline-flex items-center gap-1.5 rounded-lg border border-v2-border-border-weak bg-v2-background-bg-layer-01 px-2.5 py-1 text-11-regular text-v2-text-text-muted">
+                                        <div class="inline-flex items-center gap-1.5 rounded-lg border border-v2-border-border-muted bg-v2-background-bg-layer-01 px-2.5 py-1 text-11-regular text-v2-text-text-muted">
                                           <FileCodeIcon class="size-3.5" />
                                           <span>{att.name ?? att.mime}</span>
                                         </div>
@@ -1469,7 +1502,7 @@ export function SessionSurface(props: {
                                     >
                                       <button
                                         type="button"
-                                        class="overflow-hidden rounded-xl border border-v2-border-border-weak transition-transform hover:scale-[1.02]"
+                                        class="overflow-hidden rounded-xl border border-v2-border-border-muted transition-transform hover:scale-[1.02]"
                                         onClick={() => setLightbox(att)}
                                       >
                                         <img
@@ -1504,7 +1537,7 @@ export function SessionSurface(props: {
                       <Show when={item.kind === "assistant" ? item : undefined}>
                         {(assistant) => (
                           <div class="group flex gap-3">
-                            <span class="mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-md bg-v2-background-bg-accent text-v2-text-text-inverse">
+                            <span class="mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-md bg-v2-background-bg-accent text-v2-text-text-contrast">
                               <SparklesIcon class="size-3.5" />
                             </span>
                             <div class="min-w-0 flex-1 text-13-regular leading-relaxed">
@@ -1517,7 +1550,7 @@ export function SessionSurface(props: {
 
                       <Show when={item.kind === "failure" ? item : undefined}>
                         {(failure) => (
-                          <div class="inline-flex items-center gap-2 rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-12-regular text-v2-state-fg-danger">
+                          <div class="inline-flex items-center gap-2 rounded-xl border border-v2-state-border-danger bg-v2-state-bg-danger px-3 py-2 text-12-regular text-v2-state-fg-danger">
                             <AlertCircleIcon class="size-4 shrink-0" />
                             <span>{language.t("desktop.surface.transcript.runFailed", { reason: failure().reason })}</span>
                           </div>
@@ -1536,7 +1569,7 @@ export function SessionSurface(props: {
                 <Show when={streamingText()}>
                   {(text) => (
                     <div class="flex gap-3 py-1">
-                      <span class="mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-md bg-v2-background-bg-accent text-v2-text-text-inverse">
+                      <span class="mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-md bg-v2-background-bg-accent text-v2-text-text-contrast">
                         <SparklesIcon class="size-3.5" />
                       </span>
                       <div class="min-w-0 flex-1 text-13-regular leading-relaxed">
@@ -1582,7 +1615,7 @@ export function SessionSurface(props: {
             {/* Error Banner */}
             <Show when={error()}>
               {(message) => (
-                <div class="mx-6 mb-2 flex items-start gap-2 rounded-xl border border-red-500/30 bg-v2-background-bg-layer-01 px-3 py-2 text-11-regular text-v2-state-fg-danger">
+                <div class="mx-6 mb-2 flex items-start gap-2 rounded-xl border border-v2-state-border-danger bg-v2-state-bg-danger px-3 py-2 text-11-regular text-v2-state-fg-danger">
                   <span class="min-w-0 flex-1 break-words" role="alert">
                     {message()}
                   </span>
@@ -1600,10 +1633,10 @@ export function SessionSurface(props: {
 
             {/* Bottom Composer Dock */}
             <div class="shrink-0 px-6 pb-3 pt-1">
-              <div class="relative mx-auto flex w-full max-w-3xl flex-col rounded-2xl border border-v2-border-border-weak bg-v2-background-bg-layer-01 shadow-sm transition-colors focus-within:border-v2-border-border-muted">
+              <div class="relative mx-auto flex w-full max-w-3xl flex-col rounded-2xl border border-v2-border-border-muted bg-v2-background-bg-layer-01 shadow-sm transition-colors focus-within:border-v2-border-border-strong">
                 {/* Slash Command Autocomplete */}
                 <Show when={slashSuggestions().length > 0}>
-                  <div class="absolute bottom-full left-0 right-0 z-20 mb-2 overflow-hidden rounded-xl border border-v2-border-border-weak bg-v2-background-bg-base p-1 shadow-xl">
+                  <div class="absolute bottom-full left-0 right-0 z-20 mb-2 overflow-hidden rounded-xl border border-v2-border-border-muted bg-v2-background-bg-base p-1 shadow-xl">
                     <For each={slashSuggestions()}>
                       {(cmd) => (
                         <button
@@ -1629,7 +1662,7 @@ export function SessionSurface(props: {
                   <div class="flex flex-wrap gap-2 px-3.5 pt-2.5">
                     <For each={attached()}>
                       {(item, idx) => (
-                        <div class="flex items-center gap-1.5 rounded-lg border border-v2-border-border-weak bg-v2-background-bg-base px-2 py-1 text-11-regular">
+                        <div class="flex items-center gap-1.5 rounded-lg border border-v2-border-border-muted bg-v2-background-bg-base px-2 py-1 text-11-regular">
                           <Show when={item.mime.startsWith("image/")}>
                             <img
                               src={`data:${item.mime};base64,${item.data}`}
@@ -1695,28 +1728,14 @@ export function SessionSurface(props: {
                     </button>
 
                     <Show when={catalog().length > 0}>
-                      <MenuV2>
-                        <MenuV2.Trigger
-                          as="button"
-                          class="inline-flex h-7 max-w-[200px] items-center gap-1 rounded-md border border-v2-border-border-weak bg-v2-background-bg-base px-2 text-11-medium text-v2-text-text-muted hover:text-v2-text-text-base"
-                        >
-                          <span class="truncate">{activeModelLabel()}</span>
-                          <ChevronDownIcon class="size-3 shrink-0" />
-                        </MenuV2.Trigger>
-                        <MenuV2.Portal>
-                          <MenuV2.Content>
-                            <MenuV2.RadioGroup value={modelValue()} onChange={(value) => void pickModelValue(value)}>
-                              <For each={catalog()}>
-                                {(row) => (
-                                  <MenuV2.RadioItem value={rowValue(row)}>
-                                    <span class="min-w-0 flex-1 truncate">{String(row.model_key ?? row.model ?? "")}</span>
-                                  </MenuV2.RadioItem>
-                                )}
-                              </For>
-                            </MenuV2.RadioGroup>
-                          </MenuV2.Content>
-                        </MenuV2.Portal>
-                      </MenuV2>
+                      <button
+                        type="button"
+                        class="inline-flex h-7 max-w-[220px] items-center gap-1 rounded-md border border-v2-border-border-muted bg-v2-background-bg-base px-2 text-11-medium text-v2-text-text-muted hover:text-v2-text-text-base"
+                        onClick={() => setModelPickerOpen(true)}
+                      >
+                        <span class="truncate">{activeModelLabel()}</span>
+                        <ChevronDownIcon class="size-3 shrink-0" />
+                      </button>
                     </Show>
 
                     <button
@@ -1733,8 +1752,8 @@ export function SessionSurface(props: {
                     type="button"
                     class="flex h-8 shrink-0 items-center gap-1.5 rounded-full px-4 text-12-medium transition-opacity hover:opacity-90 disabled:opacity-40"
                     classList={{
-                      "bg-v2-background-bg-accent text-v2-text-text-inverse": !view().running,
-                      "border border-v2-border-border-weak text-v2-state-fg-danger": view().running,
+                      "bg-v2-background-bg-accent text-v2-text-text-contrast": !view().running,
+                      "border border-v2-border-border-muted text-v2-state-fg-danger": view().running,
                     }}
                     disabled={!draft().trim() && attached().length === 0 && !view().running}
                     onClick={() => {
@@ -1806,7 +1825,7 @@ export function SessionSurface(props: {
         {(current) => (
           <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 backdrop-blur-[2px]" onClick={() => setDialog(undefined)}>
             <form
-              class="w-96 max-w-[calc(100vw-4rem)] rounded-2xl border border-v2-border-border-weak bg-v2-background-bg-base p-5 shadow-xl"
+              class="w-96 max-w-[calc(100vw-4rem)] rounded-2xl border border-v2-border-border-muted bg-v2-background-bg-base p-5 shadow-xl"
               onClick={(event) => event.stopPropagation()}
               onSubmit={(event) => {
                 event.preventDefault()
@@ -1826,7 +1845,7 @@ export function SessionSurface(props: {
               >
                 <h2 class="text-14-medium">{language.t("desktop.surface.dialog.renameTitle")}</h2>
                 <input
-                  class="mt-3 w-full rounded-lg border border-v2-border-border-weak bg-v2-background-bg-deep px-3 py-2 text-13-regular outline-none focus:border-v2-border-border-muted"
+                  class="mt-3 w-full rounded-lg border border-v2-border-border-muted bg-v2-background-bg-deep px-3 py-2 text-13-regular outline-none focus:border-v2-border-border-strong"
                   value={current().title}
                   autofocus
                   onInput={(event) => {
@@ -1847,8 +1866,8 @@ export function SessionSurface(props: {
                   type="submit"
                   class="rounded-full px-4 py-1.5 text-12-medium transition-opacity hover:opacity-90"
                   classList={{
-                    "border border-v2-border-border-weak text-v2-state-fg-danger": current().kind === "delete",
-                    "bg-v2-background-bg-accent text-v2-text-text-inverse": current().kind === "rename",
+                    "border border-v2-border-border-muted text-v2-state-fg-danger": current().kind === "delete",
+                    "bg-v2-background-bg-accent text-v2-text-text-contrast": current().kind === "rename",
                   }}
                 >
                   {current().kind === "delete" ? language.t("desktop.surface.action.delete") : language.t("desktop.surface.action.save")}
@@ -1860,6 +1879,14 @@ export function SessionSurface(props: {
       </Show>
 
       <CommandPalette open={paletteOpen()} commands={paletteCommands()} onClose={() => setPaletteOpen(false)} />
+      <ModelPickerDialog
+        open={modelPickerOpen()}
+        models={catalog()}
+        currentValue={modelValue()}
+        rowValue={rowValue}
+        onSelect={(value) => void pickModelValue(value)}
+        onClose={() => setModelPickerOpen(false)}
+      />
       <ImageLightbox image={lightbox()} onClose={() => setLightbox(undefined)} />
     </div>
   )

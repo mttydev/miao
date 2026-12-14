@@ -127,7 +127,7 @@ function StartupError(props: { message: string; onRetry: () => void }) {
       <p class="max-w-md break-words text-12-regular text-v2-text-text-muted">{props.message}</p>
       <button
         type="button"
-        class="rounded-full bg-v2-background-bg-accent px-4 py-1.5 text-12-medium text-v2-text-text-inverse"
+        class="rounded-full bg-v2-background-bg-accent px-4 py-1.5 text-12-medium text-v2-text-text-contrast"
         onClick={props.onRetry}
       >
         {language.t("desktop.surface.action.retry")}

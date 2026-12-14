@@ -8,7 +8,7 @@ const zh = {
   "workspace.openInExplorer": "在文件夹中打开",
   "workspace.current": "当前工作区",
   "sidebar.all": "全部",
-  "sidebar.pinned": "置頂",
+  "sidebar.pinned": "置顶",
   "sidebar.archived": "已归档",
   "sidebar.newTask": "新建任务",
   "sidebar.commands": "命令面板",

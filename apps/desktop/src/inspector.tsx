@@ -17,6 +17,12 @@ import {
 
 export type InspectorTab = "plan" | "changes" | "artifacts" | "activity"
 
+export type ShellExecutionResult = {
+  output: string
+  exitCode?: number
+  durationMs?: number
+}
+
 export type InspectorProps = {
   tab: InspectorTab
   onTabChange: (tab: InspectorTab) => void
@@ -31,24 +37,24 @@ export type InspectorProps = {
   artifacts: SessionArtifact[]
   jobs: { jobs?: Array<Record<string, unknown>>; subagents?: Array<Record<string, unknown>> } | undefined
   usage: Record<string, unknown> | undefined
-  onRunShell: (command: string) => Promise<string>
+  onRunShell: (command: string) => Promise<ShellExecutionResult>
   onOpenPath: (path: string) => void
   workspace?: string
 }
 
 function statusBadge(file: { kind?: string; index?: string; worktree?: string }) {
-  if (file.kind === "untracked") return { label: "U", tone: "text-emerald-500 bg-emerald-500/10" }
-  if (file.kind === "conflicted") return { label: "!", tone: "text-v2-state-fg-danger bg-red-500/10" }
+  if (file.kind === "untracked") return { label: "U", tone: "text-v2-state-fg-success bg-v2-state-bg-success" }
+  if (file.kind === "conflicted") return { label: "!", tone: "text-v2-state-fg-danger bg-v2-state-bg-danger" }
   const code = (file.worktree && file.worktree !== "." ? file.worktree : file.index) || "M"
-  if (code === "A") return { label: "A", tone: "text-emerald-500 bg-emerald-500/10" }
-  if (code === "D") return { label: "D", tone: "text-v2-state-fg-danger bg-red-500/10" }
-  if (code === "R") return { label: "R", tone: "text-sky-500 bg-sky-500/10" }
-  return { label: "M", tone: "text-amber-500 bg-amber-500/10" }
+  if (code === "A") return { label: "A", tone: "text-v2-state-fg-success bg-v2-state-bg-success" }
+  if (code === "D") return { label: "D", tone: "text-v2-state-fg-danger bg-v2-state-bg-danger" }
+  if (code === "R") return { label: "R", tone: "text-v2-state-fg-info bg-v2-state-bg-info" }
+  return { label: "M", tone: "text-v2-state-fg-warning bg-v2-state-bg-warning" }
 }
 
 function todoIcon(status: EngineTodoItem["status"]) {
-  if (status === "completed") return <CheckCircleIcon class="size-3.5 shrink-0 text-emerald-500" />
-  if (status === "in_progress") return <span class="mt-0.5 size-2.5 shrink-0 animate-pulse rounded-full bg-v2-background-bg-accent" />
+  if (status === "completed") return <CheckCircleIcon class="size-3.5 shrink-0 text-v2-state-fg-success" />
+  if (status === "in_progress") return <span class="mt-1 block size-2.5 shrink-0 animate-pulse rounded-full bg-v2-background-bg-accent" />
   if (status === "blocked") return <AlertCircleIcon class="size-3.5 shrink-0 text-v2-state-fg-danger" />
   return <ClockIcon class="size-3.5 shrink-0 text-v2-text-text-faint" />
 }
@@ -63,7 +69,7 @@ function resolveFilePath(workspace: string | undefined, relative: string): strin
 function UnifiedDiffView(props: { diff: string }) {
   const lines = createMemo(() => props.diff.split("\n"))
   return (
-    <pre class="overflow-x-auto rounded-lg border border-v2-border-border-weak bg-v2-background-bg-deep p-2.5 font-mono text-[11px] leading-[1.55]">
+    <pre class="overflow-x-auto rounded-lg border border-v2-border-border-muted bg-v2-background-bg-deep p-2.5 font-mono text-[11px] leading-[1.55]">
       <For each={lines()}>
         {(line) => {
           const added = line.startsWith("+") && !line.startsWith("+++")
@@ -74,9 +80,9 @@ function UnifiedDiffView(props: { diff: string }) {
             <div
               class="whitespace-pre px-1.5"
               classList={{
-                "bg-emerald-500/12 text-emerald-500": added,
-                "bg-red-500/12 text-red-400": removed,
-                "bg-sky-500/10 text-sky-400 font-medium my-0.5": hunk,
+                "bg-v2-state-bg-success text-v2-state-fg-success": added,
+                "bg-v2-state-bg-danger text-v2-state-fg-danger": removed,
+                "bg-v2-state-bg-info text-v2-state-fg-info font-medium my-0.5": hunk,
                 "text-v2-text-text-faint": header,
                 "text-v2-text-text-base": !added && !removed && !hunk && !header,
               }}
@@ -94,7 +100,7 @@ export function InspectorPanel(props: InspectorProps) {
   const desktop = useDesktopText()
   const [shellInput, setShellInput] = createSignal("")
   const [shellRunning, setShellRunning] = createSignal(false)
-  const [shellLog, setShellLog] = createSignal<Array<{ cmd: string; out: string }>>([])
+  const [shellLog, setShellLog] = createSignal<Array<{ cmd: string; out: string; exitCode?: number; durationMs?: number }>>([])
   const [copiedDiff, setCopiedDiff] = createSignal(false)
 
   const todos = createMemo(() => props.sessionState?.todos?.value ?? [])
@@ -105,14 +111,32 @@ export function InspectorPanel(props: InspectorProps) {
     const raw = props.usage
     if (!raw || typeof raw !== "object") return []
     const out: Array<{ label: string; value: string }> = []
-    const totals = (raw.totals ?? raw.total ?? raw) as Record<string, unknown>
-    for (const [key, val] of Object.entries(totals)) {
-      if (typeof val === "number") {
-        const formatted = key.toLowerCase().includes("cost") || key.toLowerCase().includes("usd") ? `$${val.toFixed(4)}` : val.toLocaleString()
-        out.push({ label: key.replaceAll("_", " "), value: formatted })
+    const tokens = (raw.tokens ?? {}) as Record<string, unknown>
+    const tools = (raw.tools ?? {}) as Record<string, unknown>
+    const cost = (raw.cost ?? {}) as { byCurrency?: Array<{ currency?: string; amount?: number }> }
+
+    if (typeof raw.turns === "number") out.push({ label: desktop.isZh() ? "轮次" : "Turns", value: raw.turns.toLocaleString() })
+    if (typeof tools.calls === "number") {
+      const failSuffix = typeof tools.failures === "number" && tools.failures > 0 ? ` (${tools.failures} err)` : ""
+      out.push({ label: desktop.isZh() ? "工具调用" : "Tool Calls", value: `${tools.calls.toLocaleString()}${failSuffix}` })
+    }
+    if (typeof tokens.input === "number") out.push({ label: desktop.isZh() ? "输入 Tokens" : "Input Tokens", value: tokens.input.toLocaleString() })
+    if (typeof tokens.output === "number") out.push({ label: desktop.isZh() ? "输出 Tokens" : "Output Tokens", value: tokens.output.toLocaleString() })
+    if (typeof tokens.reasoning === "number" && tokens.reasoning > 0) {
+      out.push({ label: desktop.isZh() ? "推理 Tokens" : "Reasoning", value: tokens.reasoning.toLocaleString() })
+    }
+    if (typeof tokens.cacheRead === "number" && tokens.cacheRead > 0) {
+      out.push({ label: desktop.isZh() ? "缓存命中" : "Cache Read", value: tokens.cacheRead.toLocaleString() })
+    }
+    if (Array.isArray(cost.byCurrency)) {
+      for (const entry of cost.byCurrency) {
+        if (typeof entry?.amount === "number") {
+          const cur = entry.currency ?? "USD"
+          out.push({ label: `${desktop.isZh() ? "费用" : "Cost"} (${cur})`, value: `${cur === "USD" ? "$" : ""}${entry.amount.toFixed(4)}` })
+        }
       }
     }
-    return out.slice(0, 8)
+    return out
   })
 
   const runShellCommand = async () => {
@@ -120,12 +144,12 @@ export function InspectorPanel(props: InspectorProps) {
     if (!cmd || shellRunning()) return
     setShellRunning(true)
     try {
-      const out = await props.onRunShell(cmd)
-      setShellLog((prev) => [{ cmd, out }, ...prev].slice(0, 10))
+      const res = await props.onRunShell(cmd)
+      setShellLog((prev) => [{ cmd, out: res.output, exitCode: res.exitCode, durationMs: res.durationMs }, ...prev].slice(0, 10))
       setShellInput("")
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : String(cause)
-      setShellLog((prev) => [{ cmd, out: `Error: ${message}` }, ...prev].slice(0, 10))
+      setShellLog((prev) => [{ cmd, out: `Error: ${message}`, exitCode: 1 }, ...prev].slice(0, 10))
     } finally {
       setShellRunning(false)
     }
@@ -139,8 +163,8 @@ export function InspectorPanel(props: InspectorProps) {
   ]
 
   return (
-    <aside class="flex w-[372px] shrink-0 flex-col border-l border-v2-border-border-weak bg-v2-background-bg-deep">
-      <div class="flex h-11 shrink-0 items-center gap-1 border-b border-v2-border-border-weak px-2.5">
+    <aside class="flex w-[372px] shrink-0 flex-col border-l border-v2-border-border-muted bg-v2-background-bg-deep">
+      <div class="flex h-11 shrink-0 items-center gap-1 border-b border-v2-border-border-muted px-2.5">
         <For each={tabs}>
           {(item) => {
             const active = () => props.tab === item.id
@@ -172,7 +196,7 @@ export function InspectorPanel(props: InspectorProps) {
           <div class="flex flex-col gap-3">
             <Show when={props.sessionState?.goal?.value?.objective}>
               {(objective) => (
-                <div class="rounded-xl border border-v2-border-border-weak bg-v2-background-bg-layer-01 p-3">
+                <div class="rounded-xl border border-v2-border-border-muted bg-v2-background-bg-layer-01 p-3">
                   <div class="flex items-center justify-between gap-2 text-10-medium uppercase tracking-wide text-v2-text-text-faint">
                     <span>{desktop.t("inspector.goal")}</span>
                     <Show when={props.sessionState?.goal?.value?.status}>
@@ -189,7 +213,7 @@ export function InspectorPanel(props: InspectorProps) {
             <Show
               when={todos().length > 0}
               fallback={
-                <div class="flex flex-col items-center justify-center rounded-xl border border-dashed border-v2-border-border-weak px-4 py-10 text-center">
+                <div class="flex flex-col items-center justify-center rounded-xl border border-dashed border-v2-border-border-muted px-4 py-10 text-center">
                   <LayersIcon class="size-6 text-v2-text-text-faint" />
                   <p class="mt-2.5 text-12-medium text-v2-text-text-muted">{desktop.t("inspector.noSteps")}</p>
                   <p class="mt-1 text-11-regular leading-relaxed text-v2-text-text-faint">{desktop.t("inspector.noStepsHint")}</p>
@@ -210,7 +234,7 @@ export function InspectorPanel(props: InspectorProps) {
                 <div class="mt-1 flex flex-col gap-1.5">
                   <For each={todos()}>
                     {(item) => (
-                      <div class="flex items-start gap-2 rounded-lg border border-v2-border-border-weak bg-v2-background-bg-layer-01 px-2.5 py-2">
+                      <div class="flex items-start gap-2 rounded-lg border border-v2-border-border-muted bg-v2-background-bg-layer-01 px-2.5 py-2">
                         <span class="mt-0.5">{todoIcon(item.status)}</span>
                         <div class="min-w-0 flex-1">
                           <p
@@ -234,7 +258,7 @@ export function InspectorPanel(props: InspectorProps) {
 
         <Show when={props.tab === "changes"}>
           <div class="flex flex-col gap-3">
-            <div class="flex items-center justify-between gap-2 rounded-lg border border-v2-border-border-weak bg-v2-background-bg-layer-01 px-2.5 py-2">
+            <div class="flex items-center justify-between gap-2 rounded-lg border border-v2-border-border-muted bg-v2-background-bg-layer-01 px-2.5 py-2">
               <div class="flex min-w-0 items-center gap-1.5 text-12-medium">
                 <GitBranchIcon class="size-3.5 shrink-0 text-v2-text-text-muted" />
                 <span class="truncate">
@@ -261,7 +285,7 @@ export function InspectorPanel(props: InspectorProps) {
             <Show
               when={props.vcsStatus?.repository}
               fallback={
-                <div class="flex flex-col items-center justify-center rounded-xl border border-dashed border-v2-border-border-weak px-4 py-10 text-center">
+                <div class="flex flex-col items-center justify-center rounded-xl border border-dashed border-v2-border-border-muted px-4 py-10 text-center">
                   <DiffIcon class="size-6 text-v2-text-text-faint" />
                   <p class="mt-2.5 text-12-medium text-v2-text-text-muted">{desktop.t("inspector.notGit")}</p>
                   <p class="mt-1 text-11-regular leading-relaxed text-v2-text-text-faint">{desktop.t("inspector.notGitHint")}</p>
@@ -271,12 +295,12 @@ export function InspectorPanel(props: InspectorProps) {
               <Show
                 when={files().length > 0}
                 fallback={
-                  <div class="rounded-xl border border-dashed border-v2-border-border-weak px-4 py-8 text-center text-12-regular text-v2-text-text-faint">
+                  <div class="rounded-xl border border-dashed border-v2-border-border-muted px-4 py-8 text-center text-12-regular text-v2-text-text-faint">
                     {desktop.t("inspector.cleanTree")}
                   </div>
                 }
               >
-                <div class="flex max-h-52 flex-col gap-1 overflow-y-auto rounded-lg border border-v2-border-border-weak bg-v2-background-bg-layer-01 p-1.5">
+                <div class="flex max-h-52 flex-col gap-1 overflow-y-auto rounded-lg border border-v2-border-border-muted bg-v2-background-bg-layer-01 p-1.5">
                   <For each={files()}>
                     {(file) => {
                       const badge = statusBadge(file)
@@ -311,7 +335,7 @@ export function InspectorPanel(props: InspectorProps) {
                             {(diffText) => (
                               <button
                                 type="button"
-                                class="rounded-md border border-v2-border-border-weak px-2 py-0.5 text-10-medium text-v2-text-text-muted hover:bg-v2-background-bg-layer-01"
+                                class="rounded-md border border-v2-border-border-muted px-2 py-0.5 text-10-medium text-v2-text-text-muted hover:bg-v2-background-bg-layer-01"
                                 onClick={() => {
                                   void navigator.clipboard.writeText(diffText()).then(() => {
                                     setCopiedDiff(true)
@@ -325,7 +349,7 @@ export function InspectorPanel(props: InspectorProps) {
                           </Show>
                           <button
                             type="button"
-                            class="inline-flex items-center gap-1 rounded-md border border-v2-border-border-weak px-2 py-0.5 text-10-medium text-v2-text-text-muted hover:bg-v2-background-bg-layer-01"
+                            class="inline-flex items-center gap-1 rounded-md border border-v2-border-border-muted px-2 py-0.5 text-10-medium text-v2-text-text-muted hover:bg-v2-background-bg-layer-01"
                             onClick={() => props.onOpenPath(resolveFilePath(props.workspace, path()))}
                           >
                             <ExternalLinkIcon class="size-3" />
@@ -340,7 +364,7 @@ export function InspectorPanel(props: InspectorProps) {
                         <Show
                           when={props.selectedDiff?.diff}
                           fallback={
-                            <div class="rounded-lg border border-v2-border-border-weak bg-v2-background-bg-layer-01 p-3 text-11-regular text-v2-text-text-faint">
+                            <div class="rounded-lg border border-v2-border-border-muted bg-v2-background-bg-layer-01 p-3 text-11-regular text-v2-text-text-faint">
                               {props.selectedDiff?.truncated
                                 ? desktop.t("inspector.truncated")
                                 : desktop.t("inspector.untracked")}
@@ -362,7 +386,7 @@ export function InspectorPanel(props: InspectorProps) {
           <Show
             when={props.artifacts.length > 0}
             fallback={
-              <div class="flex flex-col items-center justify-center rounded-xl border border-dashed border-v2-border-border-weak px-4 py-10 text-center">
+              <div class="flex flex-col items-center justify-center rounded-xl border border-dashed border-v2-border-border-muted px-4 py-10 text-center">
                 <FileCodeIcon class="size-6 text-v2-text-text-faint" />
                 <p class="mt-2.5 text-12-medium text-v2-text-text-muted">{desktop.t("inspector.noArtifacts")}</p>
                 <p class="mt-1 text-11-regular leading-relaxed text-v2-text-text-faint">{desktop.t("inspector.noArtifactsHint")}</p>
@@ -372,7 +396,7 @@ export function InspectorPanel(props: InspectorProps) {
             <div class="flex flex-col gap-1.5">
               <For each={props.artifacts}>
                 {(artifact) => (
-                  <div class="flex items-center gap-2 rounded-lg border border-v2-border-border-weak bg-v2-background-bg-layer-01 px-2.5 py-2">
+                  <div class="flex items-center gap-2 rounded-lg border border-v2-border-border-muted bg-v2-background-bg-layer-01 px-2.5 py-2">
                     <FileCodeIcon class="size-3.5 shrink-0 text-v2-text-text-muted" />
                     <div class="min-w-0 flex-1">
                       <p class="truncate font-mono text-11-medium text-v2-text-text-base">{artifact.path}</p>
@@ -380,7 +404,7 @@ export function InspectorPanel(props: InspectorProps) {
                     </div>
                     <button
                       type="button"
-                      class="inline-flex items-center gap-1 rounded-md border border-v2-border-border-weak px-2 py-0.5 text-10-medium text-v2-text-text-muted hover:bg-v2-background-bg-layer-02"
+                      class="inline-flex items-center gap-1 rounded-md border border-v2-border-border-muted px-2 py-0.5 text-10-medium text-v2-text-text-muted hover:bg-v2-background-bg-layer-02"
                       onClick={() => props.onOpenPath(resolveFilePath(props.workspace, artifact.path))}
                     >
                       <ExternalLinkIcon class="size-3" />
@@ -409,14 +433,14 @@ export function InspectorPanel(props: InspectorProps) {
               >
                 <input
                   type="text"
-                  class="min-w-0 flex-1 rounded-lg border border-v2-border-border-weak bg-v2-background-bg-layer-01 px-2.5 py-1.5 font-mono text-11-regular outline-none placeholder:text-v2-text-text-faint focus:border-v2-border-border-muted"
+                  class="min-w-0 flex-1 rounded-lg border border-v2-border-border-muted bg-v2-background-bg-layer-01 px-2.5 py-1.5 font-mono text-11-regular outline-none placeholder:text-v2-text-text-faint focus:border-v2-border-border-strong"
                   placeholder={desktop.t("inspector.shellPlaceholder")}
                   value={shellInput()}
                   onInput={(event) => setShellInput(event.currentTarget.value)}
                 />
                 <button
                   type="submit"
-                  class="shrink-0 rounded-lg bg-v2-background-bg-accent px-3 py-1.5 text-11-medium text-v2-text-text-inverse disabled:opacity-40"
+                  class="shrink-0 rounded-lg bg-v2-background-bg-accent px-3 py-1.5 text-11-medium text-v2-text-text-contrast disabled:opacity-40"
                   disabled={!shellInput().trim() || shellRunning()}
                 >
                   {shellRunning() ? desktop.t("inspector.shellRunning") : desktop.t("inspector.shellRun")}
@@ -424,8 +448,26 @@ export function InspectorPanel(props: InspectorProps) {
               </form>
               <For each={shellLog()}>
                 {(entry) => (
-                  <div class="rounded-lg border border-v2-border-border-weak bg-v2-background-bg-layer-01 p-2">
-                    <div class="font-mono text-10-medium text-v2-text-text-muted">$ {entry.cmd}</div>
+                  <div class="rounded-lg border border-v2-border-border-muted bg-v2-background-bg-layer-01 p-2">
+                    <div class="flex items-center justify-between gap-2 font-mono text-10-medium text-v2-text-text-muted">
+                      <span class="min-w-0 truncate">$ {entry.cmd}</span>
+                      <span class="flex shrink-0 items-center gap-1.5">
+                        <Show when={entry.durationMs !== undefined}>
+                          <span class="text-v2-text-text-faint">{entry.durationMs}ms</span>
+                        </Show>
+                        <Show when={entry.exitCode !== undefined}>
+                          <span
+                            class="rounded px-1 text-[10px]"
+                            classList={{
+                              "bg-v2-state-bg-success text-v2-state-fg-success": entry.exitCode === 0,
+                              "bg-v2-state-bg-danger text-v2-state-fg-danger": entry.exitCode !== 0,
+                            }}
+                          >
+                            exit {entry.exitCode}
+                          </span>
+                        </Show>
+                      </span>
+                    </div>
                     <pre class="mt-1 max-h-44 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-v2-text-text-base">
                       {entry.out}
                     </pre>
@@ -443,7 +485,7 @@ export function InspectorPanel(props: InspectorProps) {
                 <div class="flex flex-col gap-1.5">
                   <For each={[...(props.jobs?.jobs ?? []), ...(props.jobs?.subagents ?? [])]}>
                     {(row) => (
-                      <div class="rounded-lg border border-v2-border-border-weak bg-v2-background-bg-layer-01 px-2.5 py-2 text-11-regular">
+                      <div class="rounded-lg border border-v2-border-border-muted bg-v2-background-bg-layer-01 px-2.5 py-2 text-11-regular">
                         <div class="truncate font-medium">{String(row.title ?? row.command ?? row.job_id ?? row.session_id ?? "job")}</div>
                         <div class="mt-0.5 text-10-regular text-v2-text-text-faint">{String(row.status ?? row.state ?? "")}</div>
                       </div>
@@ -462,7 +504,7 @@ export function InspectorPanel(props: InspectorProps) {
                 <div class="grid grid-cols-2 gap-1.5">
                   <For each={usageRows()}>
                     {(item) => (
-                      <div class="rounded-lg border border-v2-border-border-weak bg-v2-background-bg-layer-01 px-2.5 py-2">
+                      <div class="rounded-lg border border-v2-border-border-muted bg-v2-background-bg-layer-01 px-2.5 py-2">
                         <div class="truncate text-[10px] capitalize text-v2-text-text-faint">{item.label}</div>
                         <div class="mt-0.5 font-mono text-12-medium text-v2-text-text-base">{item.value}</div>
                       </div>

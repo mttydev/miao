@@ -228,6 +228,22 @@ export function createEngineReader(input: {
         ...(timeoutMs !== undefined ? { timeout_ms: timeoutMs } : {}),
       })
     },
+    /** Poll the status and captured output of an async shell invocation. */
+    async shellStatus(sessionID: string, callID: string) {
+      return (await transport.request("shell_status", {
+        session_id: sessionID,
+        call_id: callID,
+      })) as {
+        state?: string
+        result?: {
+          output?: string
+          exit_code?: number
+          duration_ms?: number
+          reason?: string
+          truncated?: boolean
+        }
+      }
+    },
     /** Clear the Session's provider context (the TUI's /clear). */
     async clear(sessionID: string) {
       return transport.request("session_clear", { session_id: sessionID })
