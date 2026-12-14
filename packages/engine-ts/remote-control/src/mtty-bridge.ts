@@ -726,11 +726,13 @@ export function parseAgyTranscript(jsonl: string): {
   activity?: string
   activityStep?: number
   pendingQuestion?: PendingQuestionRequest
+  settled?: boolean
 } {
   const turns: TranscriptTurn[] = []
   let activity: string | undefined
   let activityStep: number | undefined
   let pendingQuestion: PendingQuestionRequest | undefined
+  let settled = false
 
   for (const line of jsonl.split("\n")) {
     const trimmed = line.trim()
@@ -768,6 +770,7 @@ export function parseAgyTranscript(jsonl: string): {
       activity = undefined
       activityStep = undefined
       pendingQuestion = undefined
+      settled = true
       continue
     }
 
@@ -778,6 +781,7 @@ export function parseAgyTranscript(jsonl: string): {
       activity = "正在思考分析…"
       activityStep = step
       pendingQuestion = undefined
+      settled = false
       continue
     }
 
@@ -785,6 +789,7 @@ export function parseAgyTranscript(jsonl: string): {
       if (content.includes("finished with result") || content.includes("priority=MESSAGE_PRIORITY_HIGH")) {
         activity = "正在处理后台结果…"
         activityStep = step
+        settled = false
       }
       continue
     }
@@ -794,6 +799,7 @@ export function parseAgyTranscript(jsonl: string): {
         activity = undefined
         activityStep = undefined
         pendingQuestion = undefined
+        settled = true
         continue
       }
       const reply = content.trim()
@@ -811,12 +817,14 @@ export function parseAgyTranscript(jsonl: string): {
           turns.push({ step, role: "assistant", text: reply, timestamp })
           activity = undefined
           activityStep = undefined
+          settled = true
           continue
         }
         if (formatted) {
           turns.push({ step, role: "assistant", text: formatted, timestamp })
           activity = undefined
           activityStep = undefined
+          settled = true
           continue
         }
       }
@@ -828,9 +836,11 @@ export function parseAgyTranscript(jsonl: string): {
           // live indicator active at this step so mobile shows what is running.
           activity = describeAgyTool(pickPrimaryAgyTool(tools))
           activityStep = step
+          settled = false
         } else {
           activity = undefined
           activityStep = undefined
+          settled = true
         }
         continue
       }
@@ -838,9 +848,11 @@ export function parseAgyTranscript(jsonl: string): {
         pendingQuestion = undefined
         activity = describeAgyTool(pickPrimaryAgyTool(tools))
         activityStep = activityStep ?? step
+        settled = false
       } else if (typeof entry.thinking === "string" && entry.thinking.trim()) {
         activity = "正在思考分析…"
         activityStep = activityStep ?? step
+        settled = false
       }
       continue
     }
@@ -849,6 +861,7 @@ export function parseAgyTranscript(jsonl: string): {
       if (status === "RUNNING") {
         activity = activity ?? "正在执行命令…"
         activityStep = activityStep ?? step
+        settled = false
         continue
       }
       const answer = extractAgyQuestionAnswer(content)
@@ -859,6 +872,7 @@ export function parseAgyTranscript(jsonl: string): {
         turns.push({ step, role: "user", text: answer, timestamp })
         activity = "正在思考分析…"
         activityStep = step
+        settled = false
       }
     }
   }
@@ -868,6 +882,7 @@ export function parseAgyTranscript(jsonl: string): {
     turns: sliced,
     ...(activity ? { activity, activityStep } : {}),
     ...(pendingQuestion ? { pendingQuestion } : {}),
+    ...(settled ? { settled: true } : {}),
   }
 }
 
@@ -1076,9 +1091,13 @@ export function make(
     const screenIdle = isTerminalIdle(plainScreen)
     const screenQuestion = rawScreen ? detectTerminalScreenQuestion(rawScreen, pane.paneID) : undefined
     const pendingQuestion = screenQuestion?.request ?? chosen.parsed.pendingQuestion
+    // When the structured agy transcript has already settled (final assistant
+    // reply without pending tool calls, or error/cancel), do not fall back to
+    // detectScreenRunningActivity on pane.host.json, whose async flush can still
+    // carry a stale spinner / "esc to cancel" footer for several seconds.
     const liveActivity =
       !screenIdle && !screenQuestion
-        ? (chosen.parsed.activity ?? detectScreenRunningActivity(plainScreen))
+        ? (chosen.parsed.activity ?? (chosen.parsed.settled ? undefined : detectScreenRunningActivity(plainScreen)))
         : undefined
     const lastTurnStep = chosen.parsed.turns[chosen.parsed.turns.length - 1]?.step ?? 0
     const liveStep = liveActivity ? (chosen.parsed.activityStep ?? lastTurnStep + 1) : undefined
