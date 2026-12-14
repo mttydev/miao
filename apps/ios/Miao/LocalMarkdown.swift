@@ -22,9 +22,129 @@ struct LocalMarkdown: View {
     }
 
     var body: some View {
-        Markdown(text)
+        Markdown(Self.sanitizeSingleTildes(text))
             .markdownTheme(theme)
             .textSelection(.enabled)
+    }
+
+    /// Escapes lone ASCII `~` outside fenced code blocks and inline code spans
+    /// so cmark-gfm does not turn numeric ranges like `8~10 ... 30~50` into
+    /// strikethrough, while preserving standard double-tilde `~~strike~~`.
+    nonisolated static func sanitizeSingleTildes(_ input: String) -> String {
+        guard input.contains("~") else { return input }
+        let lines = input.split(separator: "\n", omittingEmptySubsequences: false)
+        var output: [String] = []
+        output.reserveCapacity(lines.count)
+
+        var activeFenceChar: Character?
+        var activeFenceCount = 0
+
+        for rawLine in lines {
+            let line = String(rawLine)
+            let strippedIndent = line.drop(while: { $0 == " " })
+            let indentCount = line.count - strippedIndent.count
+            if indentCount <= 3, let first = strippedIndent.first, first == "`" || first == "~" {
+                let runCount = strippedIndent.prefix(while: { $0 == first }).count
+                if runCount >= 3 {
+                    if let current = activeFenceChar {
+                        let rest = strippedIndent.dropFirst(runCount).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if first == current && runCount >= activeFenceCount && rest.isEmpty {
+                            activeFenceChar = nil
+                            activeFenceCount = 0
+                        }
+                        output.append(line)
+                        continue
+                    } else {
+                        let info = strippedIndent.dropFirst(runCount)
+                        if first == "~" || !info.contains("`") {
+                            activeFenceChar = first
+                            activeFenceCount = runCount
+                            output.append(line)
+                            continue
+                        }
+                    }
+                }
+            }
+
+            if activeFenceChar != nil || !line.contains("~") {
+                output.append(line)
+                continue
+            }
+
+            output.append(escapeSingleTildesInLine(line))
+        }
+
+        return output.joined(separator: "\n")
+    }
+
+    private nonisolated static func escapeSingleTildesInLine(_ line: String) -> String {
+        let chars = Array(line)
+        var result = ""
+        result.reserveCapacity(line.count + 4)
+        var i = 0
+        var inlineCodeTicks = 0
+
+        while i < chars.count {
+            let ch = chars[i]
+            if ch == "`" {
+                var j = i
+                while j < chars.count && chars[j] == "`" { j += 1 }
+                let run = j - i
+                if inlineCodeTicks == 0 {
+                    var k = j
+                    var matched = false
+                    while k < chars.count {
+                        if chars[k] == "`" {
+                            var m = k
+                            while m < chars.count && chars[m] == "`" { m += 1 }
+                            if m - k == run {
+                                matched = true
+                                break
+                            }
+                            k = m
+                        } else {
+                            k += 1
+                        }
+                    }
+                    if matched { inlineCodeTicks = run }
+                } else if run == inlineCodeTicks {
+                    inlineCodeTicks = 0
+                }
+                result.append(contentsOf: chars[i..<j])
+                i = j
+                continue
+            }
+
+            if inlineCodeTicks > 0 {
+                result.append(ch)
+                i += 1
+                continue
+            }
+
+            if ch == "\\" && i + 1 < chars.count {
+                result.append(ch)
+                result.append(chars[i + 1])
+                i += 2
+                continue
+            }
+
+            if ch == "~" {
+                var j = i
+                while j < chars.count && chars[j] == "~" { j += 1 }
+                let run = j - i
+                if run == 1 {
+                    result.append("\\~")
+                } else {
+                    result.append(contentsOf: chars[i..<j])
+                }
+                i = j
+                continue
+            }
+
+            result.append(ch)
+            i += 1
+        }
+        return result
     }
 }
 
