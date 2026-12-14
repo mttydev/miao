@@ -887,7 +887,12 @@ final class HostClient {
     private var closed = false
     private var writes = 0
     private var activeSends = 0
-    private var fileStatCache: [String: RemoteFileMetadata?] = [:]
+    private struct CachedFileStat {
+        let metadata: RemoteFileMetadata?
+        let cachedAt: Date
+    }
+
+    private var fileStatCache: [String: CachedFileStat] = [:]
     private var filePrefetchCache: [String: RemoteDownloadedFile] = [:]
     private var inFlightDownloads: [String: Task<RemoteDownloadedFile, Error>] = [:]
     private var lanUnreachableUntil: Date?
@@ -1229,8 +1234,8 @@ final class HostClient {
 
     func cachedRemoteFileProbe(path: String) -> RemoteFileProbeResult? {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let cached = fileStatCache[trimmed] else { return nil }
-        return cached.map(RemoteFileProbeResult.found) ?? .missing
+        guard !trimmed.isEmpty, let entry = fileStatCache[trimmed] else { return nil }
+        return entry.metadata.map(RemoteFileProbeResult.found) ?? .missing
     }
 
     private func isImmutableUploadPath(_ path: String) -> Bool {
@@ -1301,31 +1306,31 @@ final class HostClient {
 
     func cachedDownloadedFile(path: String) -> RemoteDownloadedFile? {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
+        // Only immutable upload paths may bypass host mtime/size validation.
+        // Normal workspace files can be overwritten in place and must validate via fsDownload(init).
+        guard !trimmed.isEmpty, isImmutableUploadPath(trimmed) else { return nil }
         if let cached = filePrefetchCache[trimmed] {
             if FileManager.default.fileExists(atPath: cached.localURL.path) {
                 return cached
             }
             filePrefetchCache.removeValue(forKey: trimmed)
         }
-        if isImmutableUploadPath(trimmed) {
-            let fileName = (trimmed as NSString).lastPathComponent
-            if let destination = try? immutableUploadDestination(remotePath: trimmed, name: fileName),
-               let attrs = try? FileManager.default.attributesOfItem(atPath: destination.path),
-               let size = attrs[.size] as? Int64,
-               size > 0 {
-                let ext = (fileName as NSString).pathExtension
-                let mime = UTType(filenameExtension: ext)?.preferredMIMEType ?? "application/octet-stream"
-                let hydrated = RemoteDownloadedFile(
-                    remotePath: trimmed,
-                    localURL: destination,
-                    name: fileName.isEmpty ? "file.bin" : fileName,
-                    size: size,
-                    mimeType: mime
-                )
-                filePrefetchCache[trimmed] = hydrated
-                return hydrated
-            }
+        let fileName = (trimmed as NSString).lastPathComponent
+        if let destination = try? immutableUploadDestination(remotePath: trimmed, name: fileName),
+           let attrs = try? FileManager.default.attributesOfItem(atPath: destination.path),
+           let size = attrs[.size] as? Int64,
+           size > 0 {
+            let ext = (fileName as NSString).pathExtension
+            let mime = UTType(filenameExtension: ext)?.preferredMIMEType ?? "application/octet-stream"
+            let hydrated = RemoteDownloadedFile(
+                remotePath: trimmed,
+                localURL: destination,
+                name: fileName.isEmpty ? "file.bin" : fileName,
+                size: size,
+                mimeType: mime
+            )
+            filePrefetchCache[trimmed] = hydrated
+            return hydrated
         }
         return nil
     }
@@ -1350,8 +1355,9 @@ final class HostClient {
     func probeRemoteFile(path: String) async -> RemoteFileProbeResult {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .missing }
-        if let cached = cachedRemoteFileProbe(path: trimmed) {
-            return cached
+        if let entry = fileStatCache[trimmed],
+           isImmutableUploadPath(trimmed) || Date().timeIntervalSince(entry.cachedAt) < 5 {
+            return entry.metadata.map(RemoteFileProbeResult.found) ?? .missing
         }
         guard ready, record.grant.permissions.contains(.prompt) else { return .unavailable }
         do {
@@ -1359,34 +1365,38 @@ final class HostClient {
                 "action": .string("stat"),
                 "path": .string(trimmed),
             ]))
+            let now = Date()
             guard result["exists"]?.bool == true,
                   result["isFile"]?.bool == true,
                   let resolvedPath = result["path"]?.string,
                   let name = result["name"]?.string else {
-                fileStatCache[trimmed] = .some(nil)
+                fileStatCache[trimmed] = CachedFileStat(metadata: nil, cachedAt: now)
                 return .missing
             }
             let size = max(0, Int64(result["size"]?.number ?? 0))
             let mtimeMs = result["mtimeMs"]?.number.map { Int64($0) }
             let mimeType = result["mimeType"]?.string ?? "application/octet-stream"
             let meta = RemoteFileMetadata(path: resolvedPath, name: name, size: size, mimeType: mimeType, mtimeMs: mtimeMs)
-            fileStatCache[trimmed] = meta
-            fileStatCache[resolvedPath] = meta
+            let statEntry = CachedFileStat(metadata: meta, cachedAt: now)
+            fileStatCache[trimmed] = statEntry
+            fileStatCache[resolvedPath] = statEntry
 
-            // Tiny files (<= 32 KiB) come inline with stat so tapping Preview opens in 0ms.
+            // Tiny files (<= 32 KiB) come inline with stat to warm the mtime-keyed disk cache.
             if let inlineB64 = result["inlineData"]?.string,
                let bytes = Data(base64Encoded: inlineB64),
                let destination = try? previewTempDestination(resolvedPath: resolvedPath, size: size, mtimeMs: mtimeMs, name: name) {
                 try? bytes.write(to: destination, options: .atomic)
-                let downloaded = RemoteDownloadedFile(
-                    remotePath: resolvedPath,
-                    localURL: destination,
-                    name: name,
-                    size: Int64(bytes.count),
-                    mimeType: mimeType
-                )
-                filePrefetchCache[trimmed] = downloaded
-                filePrefetchCache[resolvedPath] = downloaded
+                if isImmutableUploadPath(resolvedPath) || isImmutableUploadPath(trimmed) {
+                    let downloaded = RemoteDownloadedFile(
+                        remotePath: resolvedPath,
+                        localURL: destination,
+                        name: name,
+                        size: Int64(bytes.count),
+                        mimeType: mimeType
+                    )
+                    filePrefetchCache[trimmed] = downloaded
+                    filePrefetchCache[resolvedPath] = downloaded
+                }
             }
             return .found(meta)
         } catch {
@@ -1440,10 +1450,16 @@ final class HostClient {
               let name = initRes["name"]?.string else {
             throw RemoteRPCError.malformed
         }
+        let trimmedPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
         let size = max(0, Int64(initRes["size"]?.number ?? 0))
         let mtimeMs = initRes["mtimeMs"]?.number.map { Int64($0) }
         let mimeType = initRes["mimeType"]?.string ?? "application/octet-stream"
         let chunkBytes = max(4096, min(92 * 1024, Int(initRes["chunkBytes"]?.number ?? Double(92 * 1024))))
+        let freshMeta = RemoteFileMetadata(path: resolvedPath, name: name, size: size, mimeType: mimeType, mtimeMs: mtimeMs)
+        let statEntry = CachedFileStat(metadata: freshMeta, cachedAt: Date())
+        fileStatCache[trimmedPath] = statEntry
+        fileStatCache[resolvedPath] = statEntry
+        let immutable = isImmutableUploadPath(resolvedPath) || isImmutableUploadPath(trimmedPath)
 
         let destination = try previewTempDestination(resolvedPath: resolvedPath, size: size, mtimeMs: mtimeMs, name: name)
         let cacheDir = destination.deletingLastPathComponent()
@@ -1459,8 +1475,10 @@ final class HostClient {
                 size: Int64(bytes.count),
                 mimeType: mimeType
             )
-            filePrefetchCache[path.trimmingCharacters(in: .whitespacesAndNewlines)] = downloaded
-            filePrefetchCache[resolvedPath] = downloaded
+            if immutable {
+                filePrefetchCache[trimmedPath] = downloaded
+                filePrefetchCache[resolvedPath] = downloaded
+            }
             onProgress(1.0)
             return downloaded
         }
@@ -1475,8 +1493,10 @@ final class HostClient {
                 size: size,
                 mimeType: mimeType
             )
-            filePrefetchCache[path.trimmingCharacters(in: .whitespacesAndNewlines)] = downloaded
-            filePrefetchCache[resolvedPath] = downloaded
+            if immutable {
+                filePrefetchCache[trimmedPath] = downloaded
+                filePrefetchCache[resolvedPath] = downloaded
+            }
             onProgress(1.0)
             return downloaded
         }
@@ -1507,8 +1527,10 @@ final class HostClient {
                         size: size,
                         mimeType: mimeType
                     )
-                    filePrefetchCache[path.trimmingCharacters(in: .whitespacesAndNewlines)] = downloaded
-                    filePrefetchCache[resolvedPath] = downloaded
+                    if immutable {
+                        filePrefetchCache[trimmedPath] = downloaded
+                        filePrefetchCache[resolvedPath] = downloaded
+                    }
                     onProgress(1.0)
                     return downloaded
                 } catch {
@@ -1584,8 +1606,10 @@ final class HostClient {
             size: size,
             mimeType: mimeType
         )
-        filePrefetchCache[path.trimmingCharacters(in: .whitespacesAndNewlines)] = downloaded
-        filePrefetchCache[resolvedPath] = downloaded
+        if immutable {
+            filePrefetchCache[trimmedPath] = downloaded
+            filePrefetchCache[resolvedPath] = downloaded
+        }
         onProgress(1.0)
         return downloaded
     }
