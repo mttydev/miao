@@ -1895,15 +1895,23 @@ function screenMatchScore(plainScreen: string, turns: readonly TranscriptTurn[])
   const tail = plainScreen.slice(-4000).trim()
   if (!tail) return 0
   const compactScreen = tail.replace(/\s+/g, " ")
+  const tightScreen = tail.replace(/\s+/g, "")
   let score = 0
   for (const turn of turns.slice(-10).reverse()) {
     const lines = turn.text
       .split("\n")
       .map((line) => line.replace(/^[#>*`\-\s•●]+/, "").trim())
       .filter((line) => line.length >= 12 && !/^(?:[A-Za-z]:\\|~\/|\/)/.test(line))
-    for (const line of lines.slice(0, 3)) {
+    // Long replies push opening lines above the visible viewport; probe both head and tail lines
+    // and match whitespace-stripped text so wrapped CJK lines survive terminal column wrapping.
+    const candidates = lines.length <= 9 ? lines : [...lines.slice(0, 3), ...lines.slice(-6)]
+    for (const line of candidates) {
       const probe = line.slice(0, 28).replace(/\s+/g, " ").trim()
-      if (probe.length >= 12 && compactScreen.includes(probe)) {
+      const tightProbe = line.slice(0, 28).replace(/\s+/g, "")
+      if (
+        (probe.length >= 12 && compactScreen.includes(probe)) ||
+        (tightProbe.length >= 10 && tightScreen.includes(tightProbe))
+      ) {
         score += 1
         break
       }
