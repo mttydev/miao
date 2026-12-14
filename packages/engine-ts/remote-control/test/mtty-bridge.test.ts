@@ -835,8 +835,11 @@ PY
     )
     await Bun.write(
       path.join(cacheDir, "conversation_metadata.json"),
-      JSON.stringify({ conversations: { [convID]: { summary: { ID: convID, Title: "测试" } } } }),
+      JSON.stringify({ conversations: { [convID]: { summary: { ID: convID, Title: "旧标题" } } } }),
     )
+    const annDir = path.join(agyRoot, "annotations")
+    await mkdir(annDir, { recursive: true })
+    await Bun.write(path.join(annDir, `${convID}.pbtxt`), 'title:"测试"\n')
 
     const bridge = MttyBridge.make({ cli: cliPath, scrollbackDir: path.join(dir, "scrollback"), agyRoot })
     const snapshot = await bridge.readTranscript?.({
