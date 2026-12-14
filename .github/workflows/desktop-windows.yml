@@ -1,0 +1,151 @@
+name: desktop-windows
+
+on:
+  pull_request:
+    paths:
+      - "apps/desktop/**"
+      - ".github/workflows/desktop-windows.yml"
+  push:
+    branches: [main]
+    paths:
+      - "apps/desktop/**"
+      - "packages/app/src/utils/engine-reader.ts"
+      - ".github/workflows/desktop-windows.yml"
+  workflow_dispatch:
+    inputs:
+      sidecar_release:
+        description: "Release tag for miao-windows-x64.zip sidecar (latest, vX.Y.Z, or build)"
+        required: false
+        default: "latest"
+        type: string
+      upload_release:
+        description: "Optional GitHub release tag (e.g. v0.5.38) to attach built Windows installers to"
+        required: false
+        default: ""
+        type: string
+
+concurrency:
+  group: desktop-windows-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows Desktop Installer (x64)
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Setup Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+
+      - name: Setup Bun
+        uses: ./.github/actions/setup-bun
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Rust (desktop shell)
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-desktop-windows
+          workspaces: apps/desktop/src-tauri
+
+      - name: Install workspace dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Prepare Windows miao.exe sidecar
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIDECAR_RELEASE: ${{ inputs.sidecar_release || 'latest' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/sidecar"
+          if [ "$SIDECAR_RELEASE" = "build" ]; then
+            cargo build --manifest-path crates/miao-cli/Cargo.toml --release --target x86_64-pc-windows-msvc
+            cp crates/miao-cli/target/x86_64-pc-windows-msvc/release/miao.exe "$RUNNER_TEMP/sidecar/miao.exe"
+          else
+            if [ "$SIDECAR_RELEASE" = "latest" ]; then
+              gh release download --repo "${{ github.repository }}" --pattern "miao-windows-x64.zip" --dir "$RUNNER_TEMP/sidecar"
+            else
+              gh release download "$SIDECAR_RELEASE" --repo "${{ github.repository }}" --pattern "miao-windows-x64.zip" --dir "$RUNNER_TEMP/sidecar"
+            fi
+            ZIP_WIN=$(cygpath -w "$RUNNER_TEMP/sidecar/miao-windows-x64.zip")
+            DST_WIN=$(cygpath -w "$RUNNER_TEMP/sidecar/unpacked")
+            powershell -NoProfile -Command "Expand-Archive -Path '$ZIP_WIN' -DestinationPath '$DST_WIN' -Force"
+            SIDE=$(find "$RUNNER_TEMP/sidecar/unpacked" -name "miao.exe" | head -n 1)
+            test -n "$SIDE"
+            cp "$SIDE" "$RUNNER_TEMP/sidecar/miao.exe"
+          fi
+          "$RUNNER_TEMP/sidecar/miao.exe" --version
+          TAURI_ENV_TARGET_TRIPLE=x86_64-pc-windows-msvc \
+            MIAO_BINARY="$RUNNER_TEMP/sidecar/miao.exe" \
+            bun apps/desktop/scripts/prepare-sidecar.ts
+
+      - name: Run desktop typecheck and unit tests
+        run: |
+          set -euo pipefail
+          (cd apps/desktop && bun test && bun typecheck)
+
+      - name: Build Tauri Windows NSIS installer
+        working-directory: apps/desktop
+        env:
+          TAURI_ENV_TARGET_TRIPLE: x86_64-pc-windows-msvc
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+            bunx tauri build --config src-tauri/tauri.prod.conf.json --bundles nsis --target x86_64-pc-windows-msvc
+          else
+            bunx tauri build --config src-tauri/tauri.prod.conf.json --config '{"bundle":{"createUpdaterArtifacts":false}}' --bundles nsis --target x86_64-pc-windows-msvc
+          fi
+
+      - name: Collect installer and portable package
+        run: |
+          set -euo pipefail
+          VERSION=$(bun -e 'const pkg = await Bun.file("apps/desktop/package.json").json(); console.log(pkg.version)')
+          OUT="dist-desktop"
+          mkdir -p "$OUT"
+          NSIS_EXE=$(find apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis -maxdepth 1 -name "*-setup.exe" | head -n 1)
+          test -n "$NSIS_EXE"
+          cp "$NSIS_EXE" "$OUT/MiaoDesktop-${VERSION}-windows-x64-setup.exe"
+
+          PORTABLE="$RUNNER_TEMP/MiaoDesktop-${VERSION}-windows-x64-portable"
+          mkdir -p "$PORTABLE"
+          cp apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/miao.exe "$PORTABLE/MiaoDesktop.exe"
+          cp apps/desktop/src-tauri/sidecars/miao-cli-x86_64-pc-windows-msvc.exe "$PORTABLE/miao-cli.exe"
+          SRC_WIN=$(cygpath -w "$PORTABLE")
+          OUT_WIN=$(cygpath -w "$OUT/MiaoDesktop-${VERSION}-windows-x64-portable.zip")
+          powershell -NoProfile -Command "Compress-Archive -Path '$SRC_WIN\*' -DestinationPath '$OUT_WIN' -Force"
+
+          (cd "$OUT" && sha256sum *.exe *.zip > SHA256SUMS.txt)
+          ls -lh "$OUT"
+
+      - name: Upload Windows desktop artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: miao-desktop-windows-x64
+          path: dist-desktop/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Attach to GitHub Release (optional)
+        if: inputs.upload_release != ''
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+          UPLOAD_TAG: ${{ inputs.upload_release }}
+        run: |
+          set -euo pipefail
+          gh release upload "$UPLOAD_TAG" dist-desktop/* --repo "${{ github.repository }}" --clobber

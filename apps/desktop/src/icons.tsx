@@ -1,9 +1,9 @@
 import type { Component, JSX } from "solid-js"
 
 /**
- * Small inline icon set for the few glyphs the shared v2 sprite lacks
- * (send, stop, pin, trash, sparkles). Drawn in the same 24-grid stroke
- * style as @miao/ui's v2 icons so they sit next to them unnoticed.
+ * Clean 24-grid stroke icon set tailored for the desktop studio shell so every
+ * glyph matches @miao/ui's visual weight consistently across Windows, macOS,
+ * and Linux.
  */
 function make(name: string, paths: JSX.Element, filled = false): Component<{ class?: string }> {
   return (props) => (
@@ -15,7 +15,7 @@ function make(name: string, paths: JSX.Element, filled = false): Component<{ cla
       aria-hidden="true"
       fill={filled ? "currentColor" : "none"}
       stroke={filled ? "none" : "currentColor"}
-      stroke-width="2.5"
+      stroke-width="2"
       stroke-linecap="round"
       stroke-linejoin="round"
       data-icon={name}
@@ -25,16 +25,9 @@ function make(name: string, paths: JSX.Element, filled = false): Component<{ cla
   )
 }
 
-export const SendIcon = make(
-  "send",
-  <path d="M12 19V5M5 12l7-7 7 7" />,
-)
+export const SendIcon = make("send", <path d="M12 19V5M5 12l7-7 7 7" />)
 
-export const StopIcon = make(
-  "stop",
-  <rect x="6.5" y="6.5" width="11" height="11" rx="2" />,
-  true,
-)
+export const StopIcon = make("stop", <rect x="6.5" y="6.5" width="11" height="11" rx="2" />, true)
 
 export const PinIcon = make(
   "pin",
@@ -52,6 +45,211 @@ export const SparklesIcon = make(
     <>
       <path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z" />
       <path d="M20 3v4M22 5h-4M4 17v2M5 18H3" />
+    </>
+  ),
+)
+
+export const FolderIcon = make(
+  "folder",
+  <path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z" />,
+)
+
+export const GitBranchIcon = make(
+  "git-branch",
+  (
+    <>
+      <line x1="6" y1="3" x2="6" y2="15" />
+      <circle cx="18" cy="6" r="3" />
+      <circle cx="6" cy="18" r="3" />
+      <path d="M18 9a9 9 0 0 1-9 9" />
+    </>
+  ),
+)
+
+export const TerminalIcon = make(
+  "terminal",
+  (
+    <>
+      <polyline points="4 17 10 11 4 5" />
+      <line x1="12" y1="19" x2="20" y2="19" />
+    </>
+  ),
+)
+
+export const CheckCircleIcon = make(
+  "check-circle",
+  (
+    <>
+      <circle cx="12" cy="12" r="9" />
+      <path d="m9 12 2 2 4-4" />
+    </>
+  ),
+)
+
+export const ClockIcon = make(
+  "clock",
+  (
+    <>
+      <circle cx="12" cy="12" r="9" />
+      <polyline points="12 7 12 12 15 14" />
+    </>
+  ),
+)
+
+export const AlertCircleIcon = make(
+  "alert-circle",
+  (
+    <>
+      <circle cx="12" cy="12" r="9" />
+      <line x1="12" y1="8" x2="12" y2="12" />
+      <line x1="12" y1="16" x2="12.01" y2="16" />
+    </>
+  ),
+)
+
+export const ShieldIcon = make(
+  "shield",
+  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />,
+)
+
+export const SidebarLeftIcon = make(
+  "sidebar-left",
+  (
+    <>
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <line x1="9" y1="4" x2="9" y2="20" />
+    </>
+  ),
+)
+
+export const SidebarRightIcon = make(
+  "sidebar-right",
+  (
+    <>
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <line x1="15" y1="4" x2="15" y2="20" />
+    </>
+  ),
+)
+
+export const PaperclipIcon = make(
+  "paperclip",
+  <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" />,
+)
+
+export const SunIcon = make(
+  "sun",
+  (
+    <>
+      <circle cx="12" cy="12" r="4" />
+      <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+    </>
+  ),
+)
+
+export const MoonIcon = make(
+  "moon",
+  <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />,
+)
+
+export const MonitorIcon = make(
+  "monitor",
+  (
+    <>
+      <rect x="2" y="3" width="20" height="14" rx="2" />
+      <line x1="8" y1="21" x2="16" y2="21" />
+      <line x1="12" y1="17" x2="12" y2="21" />
+    </>
+  ),
+)
+
+export const CommandIcon = make(
+  "command",
+  <path d="M18 3a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3H6a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3V6a3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3h12a3 3 0 0 0 3-3 3 3 0 0 0-3-3z" />,
+)
+
+export const ChevronRightIcon = make("chevron-right", <polyline points="9 18 15 12 9 6" />)
+
+export const ChevronDownIcon = make("chevron-down", <polyline points="6 9 12 15 18 9" />)
+
+export const FileCodeIcon = make(
+  "file-code",
+  (
+    <>
+      <path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z" />
+      <polyline points="14 2 14 8 20 8" />
+      <path d="m10 13-2 2 2 2M14 17l2-2-2-2" />
+    </>
+  ),
+)
+
+export const RefreshIcon = make(
+  "refresh",
+  (
+    <>
+      <path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" />
+      <path d="M21 3v5h-5" />
+      <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" />
+      <path d="M8 16H3v5" />
+    </>
+  ),
+)
+
+export const ForkIcon = make(
+  "fork",
+  (
+    <>
+      <circle cx="12" cy="18" r="3" />
+      <circle cx="6" cy="6" r="3" />
+      <circle cx="18" cy="6" r="3" />
+      <path d="M18 9v2c0 .6-.4 1-1 1H7c-.6 0-1-.4-1-1V9" />
+      <path d="M12 12v3" />
+    </>
+  ),
+)
+
+export const ExternalLinkIcon = make(
+  "external-link",
+  (
+    <>
+      <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+      <polyline points="15 3 21 3 21 9" />
+      <line x1="10" y1="14" x2="21" y2="3" />
+    </>
+  ),
+)
+
+export const WrenchIcon = make(
+  "wrench",
+  <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z" />,
+)
+
+export const BrainIcon = make(
+  "brain",
+  (
+    <>
+      <path d="M9.5 2A2.5 2.5 0 0 1 12 4.5v15a2.5 2.5 0 0 1-4.96.44 2.5 2.5 0 0 1-2.96-3.08 3 3 0 0 1-.34-5.58 2.5 2.5 0 0 1 1.32-4.24 2.5 2.5 0 0 1 1.98-3A2.5 2.5 0 0 1 9.5 2Z" />
+      <path d="M14.5 2A2.5 2.5 0 0 0 12 4.5v15a2.5 2.5 0 0 0 4.96.44 2.5 2.5 0 0 0 2.96-3.08 3 3 0 0 0 .34-5.58 2.5 2.5 0 0 0-1.32-4.24 2.5 2.5 0 0 0-1.98-3A2.5 2.5 0 0 0 14.5 2Z" />
+    </>
+  ),
+)
+
+export const DiffIcon = make(
+  "diff",
+  (
+    <>
+      <path d="M12 3v14M5 10h14M5 21h14" />
+    </>
+  ),
+)
+
+export const LayersIcon = make(
+  "layers",
+  (
+    <>
+      <polygon points="12 2 2 7 12 12 22 7 12 2" />
+      <polyline points="2 17 12 22 22 17" />
+      <polyline points="2 12 12 17 22 12" />
     </>
   ),
 )

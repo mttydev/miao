@@ -40,9 +40,15 @@ export {
   type EngineEvent,
   type EngineModelRow,
   progressDeltaText,
+  progressReasoningDeltaText,
   type EngineReader,
   type EngineSessionState,
+  type EngineSessionStateDocument,
   type EngineSessionSummary,
+  type EngineTodoItem,
   type EngineTransport as EngineReaderTransport,
+  type EngineVcsDiff,
+  type EngineVcsFile,
+  type EngineVcsStatus,
 } from "./utils/engine-reader"
 export { appendEvents, summarizeEvent, type TranscriptRow } from "./utils/engine-transcript"

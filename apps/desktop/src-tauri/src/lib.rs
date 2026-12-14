@@ -40,6 +40,7 @@ struct ServerReadyData {
     url: String,
     username: Option<String>,
     password: Option<String>,
+    workspace: Option<String>,
 }
 
 #[derive(Clone, Copy, serde::Serialize, specta::Type, Debug)]
@@ -89,6 +90,63 @@ fn kill_sidecar(app: AppHandle) {
     let _ = server_state.kill();
 
     tracing::info!("Killed server");
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn switch_workspace(app: AppHandle, path: Option<String>) -> Result<ServerReadyData, String> {
+    let target = match path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(dir) => {
+            let candidate = PathBuf::from(dir);
+            if !candidate.is_dir() {
+                return Err(format!("Workspace directory does not exist: {dir}"));
+            }
+            server::save_workspace_dir(&app, Some(dir))?;
+            Some(candidate)
+        }
+        None => {
+            server::save_workspace_dir(&app, None)?;
+            None
+        }
+    };
+
+    kill_sidecar(app.clone());
+
+    let port = get_sidecar_port();
+    let hostname = "127.0.0.1";
+    let url = format!("http://{hostname}:{port}");
+    let password = uuid::Uuid::new_v4().to_string();
+
+    let (child, health_check, workspace) = server::spawn_local_server(
+        app.clone(),
+        hostname.to_string(),
+        port,
+        password.clone(),
+        target.as_deref(),
+    );
+
+    if let Some(server_state) = app.try_state::<ServerState>() {
+        *server_state
+            .child
+            .lock()
+            .expect("Failed to acquire mutex lock") = Some(child);
+    } else {
+        app.manage(ServerState {
+            child: Arc::new(Mutex::new(Some(child))),
+        });
+    }
+
+    match timeout(Duration::from_secs(20), health_check.0).await {
+        Ok(Ok(Ok(()))) => Ok(ServerReadyData {
+            url,
+            username: Some("miao".to_string()),
+            password: Some(password),
+            workspace: Some(workspace.display().to_string()),
+        }),
+        Ok(Ok(Err(e))) => Err(e),
+        Ok(Err(e)) => Err(format!("Sidecar health check failed: {e}")),
+        Err(_) => Err("Timed out waiting for sidecar to start in workspace".to_string()),
+    }
 }
 
 #[tauri::command]
@@ -379,6 +437,8 @@ fn make_specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             await_initialization,
             server::get_default_server_url,
             server::set_default_server_url,
+            server::get_workspace_dir,
+            switch_workspace,
             server::get_wsl_config,
             server::set_wsl_config,
             get_display_backend,
@@ -428,10 +488,20 @@ async fn initialize(app: AppHandle) {
     let hostname = "127.0.0.1";
     let url = format!("http://{hostname}:{port}");
     let password = uuid::Uuid::new_v4().to_string();
+    let saved_workspace = server::get_workspace_dir(app.clone())
+        .ok()
+        .flatten()
+        .map(PathBuf::from)
+        .filter(|path| path.is_dir());
 
     tracing::info!("Spawning sidecar on {url}");
-    let (child, health_check) =
-        server::spawn_local_server(app.clone(), hostname.to_string(), port, password.clone());
+    let (child, health_check, workspace) = server::spawn_local_server(
+        app.clone(),
+        hostname.to_string(),
+        port,
+        password.clone(),
+        saved_workspace.as_deref(),
+    );
 
     // Make sidecar credentials available immediately (before health check completes)
     let (ready_tx, ready_rx) = oneshot::channel();
@@ -439,6 +509,7 @@ async fn initialize(app: AppHandle) {
         url: url.clone(),
         username: Some("miao".to_string()),
         password: Some(password),
+        workspace: Some(workspace.display().to_string()),
     });
     app.manage(SidecarReady(ready_rx.shared()));
     app.manage(ServerState {
