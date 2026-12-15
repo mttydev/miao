@@ -245,6 +245,7 @@ final class LocalAgent {
     /// never escape the app's own storage.
     let workspace: URL
     private var task: Task<Void, Never>?
+    private var runGeneration = 0
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     /// Set when an existing on-disk file could not be read during startup (for
     /// example, iOS prewarming the app while the device is locked under the old
@@ -291,7 +292,7 @@ final class LocalAgent {
     private var legacyHistoryURL: URL { configURL.deletingLastPathComponent().appendingPathComponent("history.json") }
     private var catalogURL: URL { configURL.deletingLastPathComponent().appendingPathComponent("models-catalog.json") }
 
-    private static let streamingSession: URLSession = {
+    private let streamingSession: URLSession = {
         let config = URLSessionConfiguration.default
         // iOS URLSession.shared caps timeoutIntervalForRequest at 60s regardless of
         // URLRequest.timeoutInterval, which frequently cuts off reasoning models or
@@ -736,11 +737,13 @@ final class LocalAgent {
             appendUserMessageAndRun(userMessage, title: prompt)
             return
         }
+        runGeneration += 1
+        let prepGeneration = runGeneration
         busy = true
 
         let workspaceRoot = workspace
         let prepared = await Self.prepareAttachments(attachments, workspace: workspaceRoot)
-        guard busy, !Task.isCancelled else { return }
+        guard runGeneration == prepGeneration, busy, !Task.isCancelled else { return }
         let defaultLabel: String
         if !prompt.isEmpty {
             defaultLabel = prompt
@@ -764,12 +767,14 @@ final class LocalAgent {
     }
 
     private func appendUserMessageAndRun(_ userMessage: LocalMessage, title: String) {
+        let targetSessionID: UUID
         if let index = sessions.firstIndex(where: { $0.id == currentID }) {
             sessions[index].messages.append(userMessage)
             sessions[index].updated = Date()
             if sessions[index].title.isEmpty {
                 sessions[index].title = String(title.prefix(30))
             }
+            targetSessionID = sessions[index].id
         } else {
             let session = LocalSession(
                 title: String(title.prefix(30)),
@@ -779,12 +784,24 @@ final class LocalAgent {
             sessions.insert(session, at: 0)
             currentID = session.id
             draftGroupID = nil
+            targetSessionID = session.id
         }
         persist()
+        startRun(for: targetSessionID)
+    }
+
+    private func startRun(for sessionID: UUID) {
+        task?.cancel()
+        runGeneration += 1
+        let generation = runGeneration
         busy = true
         task = Task { [weak self] in
-            await self?.run()
-            self?.busy = false
+            guard let self else { return }
+            await self.run(generation: generation, sessionID: sessionID)
+            if self.runGeneration == generation {
+                self.busy = false
+                self.task = nil
+            }
         }
     }
 
@@ -796,13 +813,10 @@ final class LocalAgent {
         while let last = list.last, last.role == .assistant || last.role == .tool { list.removeLast() }
         guard list.contains(where: { $0.role == .user }) else { return }
         sessions[index].messages = list
+        let targetSessionID = sessions[index].id
         persist()
         error = nil
-        busy = true
-        task = Task { [weak self] in
-            await self?.run()
-            self?.busy = false
-        }
+        startRun(for: targetSessionID)
     }
 
     /// Rewinds the current Session to just before `messageID` and reports the
@@ -823,6 +837,7 @@ final class LocalAgent {
     }
 
     func stop() {
+        runGeneration += 1
         decision?.resume(returning: false)
         decision = nil
         approval = nil
@@ -830,7 +845,14 @@ final class LocalAgent {
         questionContinuation = nil
         pendingQuestion = nil
         task?.cancel()
+        task = nil
+        streamingSession.getAllTasks { tasks in
+            for item in tasks { item.cancel() }
+        }
+        error = nil
         busy = false
+        endBackgroundRun()
+        persist()
     }
 
     /// Answer the pending approval. Denying reports back to the model as a tool
@@ -890,18 +912,23 @@ final class LocalAgent {
         UIApplication.shared.endBackgroundTask(id)
     }
 
-    private func run() async {
+    private func run(generation: Int, sessionID: UUID) async {
         beginBackgroundRun()
-        defer { endBackgroundRun() }
+        defer {
+            if runGeneration == generation {
+                endBackgroundRun()
+            }
+        }
         var turnWrittenFiles: [String] = []
         // The loop is bounded so a model that keeps asking for tools cannot spin forever.
         for _ in 0..<12 {
-            if Task.isCancelled { return }
+            guard runGeneration == generation, !Task.isCancelled else { return }
             do {
-                let reply = try await completeWithRetry()
+                let reply = try await completeWithRetry(generation: generation, sessionID: sessionID)
+                guard runGeneration == generation, !Task.isCancelled else { return }
                 if !reply.tools.isEmpty {
                     for call in reply.tools {
-                        if Task.isCancelled { return }
+                        guard runGeneration == generation, !Task.isCancelled else { return }
                         if let written = try await perform(call), !turnWrittenFiles.contains(written) {
                             turnWrittenFiles.append(written)
                         }
@@ -909,39 +936,64 @@ final class LocalAgent {
                 } else {
                     // Streaming already grew the bubble; only a quiet reply needs one.
                     if reply.streamed {
-                        if !turnWrittenFiles.isEmpty, let lastIndex = messages.indices.last, messages[lastIndex].role == .assistant {
-                            messages[lastIndex].files = turnWrittenFiles
+                        if !turnWrittenFiles.isEmpty,
+                           let sIdx = sessions.firstIndex(where: { $0.id == sessionID }),
+                           let lastIndex = sessions[sIdx].messages.indices.last,
+                           sessions[sIdx].messages[lastIndex].role == .assistant {
+                            sessions[sIdx].messages[lastIndex].files = turnWrittenFiles
                         }
-                    } else {
-                        messages.append(LocalMessage(role: .assistant, text: reply.text, files: turnWrittenFiles))
+                    } else if let sIdx = sessions.firstIndex(where: { $0.id == sessionID }) {
+                        sessions[sIdx].messages.append(LocalMessage(role: .assistant, text: reply.text, files: turnWrittenFiles))
+                        sessions[sIdx].updated = Date()
                     }
                     persist()
                     return
                 }
             } catch {
+                // Swallow cancellation cleanly so tapping Stop or switching sessions
+                // never clobbers a newer turn or leaves a stale error banner behind.
+                if runGeneration != generation || Task.isCancelled || Self.isCancellationError(error) {
+                    persist()
+                    return
+                }
+                persist()
                 self.error = message(error)
                 return
             }
         }
-        messages.append(LocalMessage(role: .assistant, text: "（工具调用次数达到上限，先停在这里）", files: turnWrittenFiles))
-        persist()
+        if runGeneration == generation, let sIdx = sessions.firstIndex(where: { $0.id == sessionID }) {
+            sessions[sIdx].messages.append(LocalMessage(role: .assistant, text: "（工具调用次数达到上限，先停在这里）", files: turnWrittenFiles))
+            sessions[sIdx].updated = Date()
+            persist()
+        }
     }
 
     private struct ToolCall { let id: String; let name: String; let arguments: String }
     private struct Reply { let text: String; let tools: [ToolCall]; let streamed: Bool }
 
-    private func completeWithRetry() async throws -> Reply {
+    private static func isCancellationError(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        if let urlError = error as? URLError, urlError.code == .cancelled { return true }
+        let nsError = error as NSError
+        return nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled
+    }
+
+    private func completeWithRetry(generation: Int, sessionID: UUID) async throws -> Reply {
         let maxAttempts = 3
         var attempt = 0
         while true {
-            let beforeCount = messages.count
+            guard runGeneration == generation, !Task.isCancelled else { throw CancellationError() }
+            let beforeCount = sessions.first(where: { $0.id == sessionID })?.messages.count ?? 0
             do {
-                return try await complete()
+                return try await complete(generation: generation, sessionID: sessionID)
             } catch {
                 attempt += 1
-                guard attempt < maxAttempts,
+                let currentCount = sessions.first(where: { $0.id == sessionID })?.messages.count ?? 0
+                guard runGeneration == generation,
+                      attempt < maxAttempts,
                       !Task.isCancelled,
-                      messages.count == beforeCount,
+                      !Self.isCancellationError(error),
+                      currentCount == beforeCount,
                       Self.isRetryableError(error)
                 else {
                     throw error
@@ -969,11 +1021,27 @@ final class LocalAgent {
         return false
     }
 
+    private func flushStreamedAssistantText(_ text: String, streamed: inout Bool, generation: Int, sessionID: UUID) {
+        guard runGeneration == generation,
+              let sIdx = sessions.firstIndex(where: { $0.id == sessionID }) else { return }
+        if streamed {
+            if let lastIdx = sessions[sIdx].messages.indices.last,
+               sessions[sIdx].messages[lastIdx].role == .assistant {
+                sessions[sIdx].messages[lastIdx].text = text
+                sessions[sIdx].updated = Date()
+            }
+        } else {
+            sessions[sIdx].messages.append(LocalMessage(role: .assistant, text: text))
+            sessions[sIdx].updated = Date()
+            streamed = true
+        }
+    }
+
     /// Streams the provider response so text appears as it arrives, and folds
     /// indexed tool-call deltas back into ordered calls. Supports standard
     /// OpenAI `/chat/completions`, GitHub Copilot OAuth, ChatGPT OAuth Responses API,
-    /// Google Personal Account Gemini Cloud Code, and Command Code OAuth.
-    private func complete() async throws -> Reply {
+    /// and Command Code OAuth.
+    private func complete(generation: Int, sessionID: UUID) async throws -> Reply {
         var active = provider
         if active.authKind == .openaiOAuth {
             if !active.oauthRefreshToken.isEmpty,
@@ -989,12 +1057,14 @@ final class LocalAgent {
                 if !refreshed.accountID.isEmpty { active.oauthAccountID = refreshed.accountID }
                 save(active)
             }
-            return try await completeOpenAIResponses(active)
+            return try await completeOpenAIResponses(active, generation: generation, sessionID: sessionID)
         }
 
         var request = URLRequest(url: try endpoint(for: active))
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "content-type")
+        request.setValue("text/event-stream", forHTTPHeaderField: "accept")
+        request.setValue("no-cache", forHTTPHeaderField: "cache-control")
         request.setValue("Bearer \(active.apiKey)", forHTTPHeaderField: "authorization")
         if active.authKind == .githubCopilotOAuth {
             request.setValue("2026-06-01", forHTTPHeaderField: "X-GitHub-Api-Version")
@@ -1006,11 +1076,11 @@ final class LocalAgent {
         request.timeoutInterval = 300
         request.httpBody = try JSONSerialization.data(withJSONObject: [
             "model": active.model,
-            "messages": wireMessages(),
+            "messages": wireMessages(for: sessionID),
             "tools": toolDefinitions(),
             "stream": true,
         ])
-        let (bytes, response) = try await Self.streamingSession.bytes(for: request)
+        let (bytes, response) = try await streamingSession.bytes(for: request)
         guard let status = (response as? HTTPURLResponse)?.statusCode else { throw LocalAgentError.badResponse }
         guard (200..<300).contains(status) else {
             let body = try await bytes.reduce(into: Data()) { $0.append($1) }
@@ -1020,38 +1090,65 @@ final class LocalAgent {
         var text = ""
         var builders: [Int: (id: String?, name: String, arguments: String)] = [:]
         var streamed = false
+        var sawFinishReason = false
+        var lastFlushAt: CFAbsoluteTime = 0
+        var dirtyText = false
 
-        for try await line in bytes.lines {
-            guard line.hasPrefix("data:") else { continue }
-            let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-            if payload == "[DONE]" { break }
-            guard let object = try? JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any],
-                  let choices = object["choices"] as? [[String: Any]],
-                  let first = choices.first,
-                  let delta = first["delta"] as? [String: Any]
-            else { continue }
+        do {
+            for try await line in bytes.lines {
+                if runGeneration != generation || Task.isCancelled { break }
+                guard line.hasPrefix("data:") else { continue }
+                let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+                if payload == "[DONE]" { break }
+                guard let object = try? JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any],
+                      let choices = object["choices"] as? [[String: Any]],
+                      let first = choices.first
+                else { continue }
 
-            if let piece = delta["content"] as? String, !piece.isEmpty {
-                text += piece
-                if streamed { messages[messages.count - 1].text = text }
-                else { messages.append(LocalMessage(role: .assistant, text: text)); streamed = true }
-            }
-            if let calls = delta["tool_calls"] as? [[String: Any]] {
-                for call in calls {
-                    let index = call["index"] as? Int ?? 0
-                    var entry = builders[index] ?? (id: nil, name: "", arguments: "")
-                    if let id = call["id"] as? String, !id.isEmpty { entry.id = id }
-                    if let function = call["function"] as? [String: Any] {
-                        if let name = function["name"] as? String, !name.isEmpty {
-                            if entry.name.isEmpty { entry.name = name }
-                            else if name != entry.name { entry.name += name }
+                if let finish = first["finish_reason"] as? String, !finish.isEmpty {
+                    sawFinishReason = true
+                }
+                if let delta = first["delta"] as? [String: Any] {
+                    if let piece = delta["content"] as? String, !piece.isEmpty {
+                        text += piece
+                        dirtyText = true
+                        let now = CFAbsoluteTimeGetCurrent()
+                        if !streamed || now - lastFlushAt >= 0.08 {
+                            flushStreamedAssistantText(text, streamed: &streamed, generation: generation, sessionID: sessionID)
+                            lastFlushAt = now
+                            dirtyText = false
                         }
-                        if let arguments = function["arguments"] as? String { entry.arguments += arguments }
                     }
-                    builders[index] = entry
+                    if let calls = delta["tool_calls"] as? [[String: Any]] {
+                        for call in calls {
+                            let index = call["index"] as? Int ?? 0
+                            var entry = builders[index] ?? (id: nil, name: "", arguments: "")
+                            if let id = call["id"] as? String, !id.isEmpty { entry.id = id }
+                            if let function = call["function"] as? [String: Any] {
+                                if let name = function["name"] as? String, !name.isEmpty {
+                                    if entry.name.isEmpty { entry.name = name }
+                                    else if name != entry.name { entry.name += name }
+                                }
+                                if let arguments = function["arguments"] as? String { entry.arguments += arguments }
+                            }
+                            builders[index] = entry
+                        }
+                    }
                 }
             }
-            if Task.isCancelled { break }
+        } catch {
+            if dirtyText, !text.isEmpty {
+                flushStreamedAssistantText(text, streamed: &streamed, generation: generation, sessionID: sessionID)
+            }
+            if sawFinishReason && (!text.isEmpty || !builders.isEmpty) {
+                // Stream already delivered finish_reason before the socket closed.
+            } else {
+                throw error
+            }
+        }
+
+        if dirtyText, !text.isEmpty {
+            flushStreamedAssistantText(text, streamed: &streamed, generation: generation, sessionID: sessionID)
         }
 
         let tools: [ToolCall] = builders.keys.sorted().compactMap { index in
@@ -1063,9 +1160,12 @@ final class LocalAgent {
                 arguments: trimmedArgs.isEmpty ? "{}" : trimmedArgs
             )
         }
-        if !tools.isEmpty, text.isEmpty, streamed {
+        if !tools.isEmpty, text.isEmpty, streamed,
+           runGeneration == generation,
+           let sIdx = sessions.firstIndex(where: { $0.id == sessionID }),
+           sessions[sIdx].messages.last?.role == .assistant {
             // A turn that only calls a tool must not leave an empty bubble behind.
-            messages.removeLast()
+            sessions[sIdx].messages.removeLast()
             streamed = false
         }
         if !tools.isEmpty {
@@ -1074,7 +1174,7 @@ final class LocalAgent {
         return Reply(text: text.isEmpty ? "（模型没有返回内容）" : text, tools: [], streamed: streamed)
     }
 
-    private func completeOpenAIResponses(_ active: LocalProvider) async throws -> Reply {
+    private func completeOpenAIResponses(_ active: LocalProvider, generation: Int, sessionID: UUID) async throws -> Reply {
         let base = active.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let targetString = base.hasSuffix("/responses")
             ? base
@@ -1084,6 +1184,8 @@ final class LocalAgent {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "content-type")
+        request.setValue("text/event-stream", forHTTPHeaderField: "accept")
+        request.setValue("no-cache", forHTTPHeaderField: "cache-control")
         request.setValue("Bearer \(active.apiKey)", forHTTPHeaderField: "authorization")
         request.setValue("miao", forHTTPHeaderField: "originator")
         request.setValue("miao/ios", forHTTPHeaderField: "User-Agent")
@@ -1103,7 +1205,8 @@ final class LocalAgent {
             ]
         }
 
-        let inputItems: [[String: Any]] = messages.map { msg in
+        let sessionMessages = sessions.first(where: { $0.id == sessionID })?.messages ?? []
+        let inputItems: [[String: Any]] = sessionMessages.map { msg in
             switch msg.role {
             case .user:
                 let wireText = msg.wireText
@@ -1132,7 +1235,7 @@ final class LocalAgent {
             "stream": true,
         ])
 
-        let (bytes, response) = try await Self.streamingSession.bytes(for: request)
+        let (bytes, response) = try await streamingSession.bytes(for: request)
         guard let status = (response as? HTTPURLResponse)?.statusCode else { throw LocalAgentError.badResponse }
         guard (200..<300).contains(status) else {
             let body = try await bytes.reduce(into: Data()) { $0.append($1) }
@@ -1141,55 +1244,109 @@ final class LocalAgent {
 
         var text = ""
         var streamed = false
+        var streamFinished = false
         var callOrder: [String] = []
         var callsByItemID: [String: (callID: String, name: String, arguments: String)] = [:]
+        var lastFlushAt: CFAbsoluteTime = 0
+        var dirtyText = false
 
-        for try await line in bytes.lines {
-            guard line.hasPrefix("data:") else { continue }
-            let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-            if payload == "[DONE]" { break }
-            guard let event = try? JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any],
-                  let eventType = event["type"] as? String else { continue }
+        do {
+            for try await line in bytes.lines {
+                if runGeneration != generation || Task.isCancelled { break }
+                guard line.hasPrefix("data:") else { continue }
+                let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+                if payload == "[DONE]" {
+                    streamFinished = true
+                    break
+                }
+                guard let event = try? JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any],
+                      let eventType = event["type"] as? String else { continue }
 
-            switch eventType {
-            case "response.output_text.delta":
-                if let delta = event["delta"] as? String, !delta.isEmpty {
-                    text += delta
-                    if streamed { messages[messages.count - 1].text = text }
-                    else { messages.append(LocalMessage(role: .assistant, text: text)); streamed = true }
+                switch eventType {
+                case "response.output_text.delta":
+                    if let delta = event["delta"] as? String, !delta.isEmpty {
+                        text += delta
+                        dirtyText = true
+                        let now = CFAbsoluteTimeGetCurrent()
+                        if !streamed || now - lastFlushAt >= 0.08 {
+                            flushStreamedAssistantText(text, streamed: &streamed, generation: generation, sessionID: sessionID)
+                            lastFlushAt = now
+                            dirtyText = false
+                        }
+                    }
+                case "response.output_text.done":
+                    if text.isEmpty, let full = event["text"] as? String, !full.isEmpty {
+                        text = full
+                        dirtyText = true
+                    }
+                case "response.output_item.added":
+                    if let item = event["item"] as? [String: Any],
+                       item["type"] as? String == "function_call" {
+                        let itemID = (item["id"] as? String) ?? (item["call_id"] as? String) ?? UUID().uuidString
+                        let callID = (item["call_id"] as? String) ?? itemID
+                        let name = item["name"] as? String ?? ""
+                        let args = item["arguments"] as? String ?? ""
+                        if callsByItemID[itemID] == nil { callOrder.append(itemID) }
+                        callsByItemID[itemID] = (callID: callID, name: name, arguments: args)
+                    }
+                case "response.function_call_arguments.delta":
+                    if let itemID = event["item_id"] as? String,
+                       let delta = event["delta"] as? String {
+                        var entry = callsByItemID[itemID] ?? (callID: itemID, name: "", arguments: "")
+                        if callsByItemID[itemID] == nil { callOrder.append(itemID) }
+                        entry.arguments += delta
+                        callsByItemID[itemID] = entry
+                    }
+                case "response.output_item.done":
+                    if let item = event["item"] as? [String: Any],
+                       item["type"] as? String == "function_call" {
+                        let itemID = (item["id"] as? String) ?? (item["call_id"] as? String) ?? UUID().uuidString
+                        let callID = (item["call_id"] as? String) ?? itemID
+                        let name = item["name"] as? String ?? callsByItemID[itemID]?.name ?? ""
+                        let args = item["arguments"] as? String ?? callsByItemID[itemID]?.arguments ?? "{}"
+                        if callsByItemID[itemID] == nil { callOrder.append(itemID) }
+                        callsByItemID[itemID] = (callID: callID, name: name, arguments: args)
+                    }
+                case "response.completed", "response.done", "response.incomplete":
+                    if text.isEmpty,
+                       let resp = event["response"] as? [String: Any],
+                       let output = resp["output"] as? [[String: Any]] {
+                        let fallback = output.compactMap { item -> String? in
+                            guard let content = item["content"] as? [[String: Any]] else { return nil }
+                            let parts = content.compactMap { $0["text"] as? String }
+                            return parts.isEmpty ? nil : parts.joined()
+                        }.joined(separator: "\n")
+                        if !fallback.isEmpty {
+                            text = fallback
+                            dirtyText = true
+                        }
+                    }
+                    streamFinished = true
+                case "response.failed", "error":
+                    let errObj = (event["response"] as? [String: Any])?["error"] as? [String: Any]
+                        ?? event["error"] as? [String: Any]
+                    let msg = (errObj?["message"] as? String)
+                        ?? (event["message"] as? String)
+                        ?? "ChatGPT 返回异常"
+                    throw LocalAgentError.provider(500, msg)
+                default:
+                    break
                 }
-            case "response.output_item.added":
-                if let item = event["item"] as? [String: Any],
-                   item["type"] as? String == "function_call" {
-                    let itemID = (item["id"] as? String) ?? (item["call_id"] as? String) ?? UUID().uuidString
-                    let callID = (item["call_id"] as? String) ?? itemID
-                    let name = item["name"] as? String ?? ""
-                    let args = item["arguments"] as? String ?? ""
-                    if callsByItemID[itemID] == nil { callOrder.append(itemID) }
-                    callsByItemID[itemID] = (callID: callID, name: name, arguments: args)
-                }
-            case "response.function_call_arguments.delta":
-                if let itemID = event["item_id"] as? String,
-                   let delta = event["delta"] as? String {
-                    var entry = callsByItemID[itemID] ?? (callID: itemID, name: "", arguments: "")
-                    if callsByItemID[itemID] == nil { callOrder.append(itemID) }
-                    entry.arguments += delta
-                    callsByItemID[itemID] = entry
-                }
-            case "response.output_item.done":
-                if let item = event["item"] as? [String: Any],
-                   item["type"] as? String == "function_call" {
-                    let itemID = (item["id"] as? String) ?? (item["call_id"] as? String) ?? UUID().uuidString
-                    let callID = (item["call_id"] as? String) ?? itemID
-                    let name = item["name"] as? String ?? callsByItemID[itemID]?.name ?? ""
-                    let args = item["arguments"] as? String ?? callsByItemID[itemID]?.arguments ?? "{}"
-                    if callsByItemID[itemID] == nil { callOrder.append(itemID) }
-                    callsByItemID[itemID] = (callID: callID, name: name, arguments: args)
-                }
-            default:
-                break
+                if streamFinished { break }
             }
-            if Task.isCancelled { break }
+        } catch {
+            if dirtyText, !text.isEmpty {
+                flushStreamedAssistantText(text, streamed: &streamed, generation: generation, sessionID: sessionID)
+            }
+            if streamFinished {
+                // Terminal event already arrived before transport closed.
+            } else {
+                throw error
+            }
+        }
+
+        if dirtyText, !text.isEmpty {
+            flushStreamedAssistantText(text, streamed: &streamed, generation: generation, sessionID: sessionID)
         }
 
         let tools: [ToolCall] = callOrder.compactMap { itemID in
@@ -1197,8 +1354,11 @@ final class LocalAgent {
             let trimmedArgs = entry.arguments.trimmingCharacters(in: .whitespacesAndNewlines)
             return ToolCall(id: entry.callID, name: entry.name, arguments: trimmedArgs.isEmpty ? "{}" : trimmedArgs)
         }
-        if !tools.isEmpty, text.isEmpty, streamed {
-            messages.removeLast()
+        if !tools.isEmpty, text.isEmpty, streamed,
+           runGeneration == generation,
+           let sIdx = sessions.firstIndex(where: { $0.id == sessionID }),
+           sessions[sIdx].messages.last?.role == .assistant {
+            sessions[sIdx].messages.removeLast()
             streamed = false
         }
         if !tools.isEmpty {
@@ -1738,12 +1898,13 @@ final class LocalAgent {
         return output
     }
 
-    private func wireMessages() -> [[String: Any]] {
+    private func wireMessages(for sessionID: UUID) -> [[String: Any]] {
         var wire: [[String: Any]] = [[
             "role": "system",
             "content": systemPromptText(),
         ]]
-        for message in messages {
+        let sessionMessages = sessions.first(where: { $0.id == sessionID })?.messages ?? []
+        for message in sessionMessages {
             switch message.role {
             case .user:
                 let wireText = message.wireText

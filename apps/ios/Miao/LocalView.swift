@@ -54,6 +54,7 @@ struct LocalView: View {
     @State private var liveAssistantIDs = Set<UUID>()
     @State private var liveUserIDs = Set<UUID>()
     @State private var pinTask: Task<Void, Never>?
+    @State private var stopTapCooldownUntil: Date = .distantPast
     @AppStorage("localAccent") private var accent = 0
     @AppStorage("miao.hapticsEnabled") private var hapticsEnabled = true
 
@@ -631,6 +632,9 @@ struct LocalView: View {
             .scrollDismissesKeyboard(.interactively)
             .onTapGesture { focused = false }
             .onChange(of: agent.currentID) { _, _ in
+                speech.stop()
+                loadingMedia = false
+                attachmentNotice = nil
                 liveAssistantIDs.removeAll()
                 liveUserIDs.removeAll()
                 followsLatest = true
@@ -993,7 +997,13 @@ struct LocalView: View {
                     }
 
                     if agent.busy {
-                        Button { tap(); agent.stop() } label: {
+                        Button {
+                            stopTapCooldownUntil = Date().addingTimeInterval(0.45)
+                            speech.stop()
+                            loadingMedia = false
+                            tap()
+                            agent.stop()
+                        } label: {
                             Image(systemName: "stop.fill")
                                 .font(.system(size: 13, weight: .bold))
                                 .foregroundStyle(.white)
@@ -1331,6 +1341,7 @@ struct LocalView: View {
 
     /// Recognition only fills the draft; sending stays an explicit action.
     private func startDictation() {
+        guard Date() >= stopTapCooldownUntil else { return }
         focused = false
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         Task { await speech.start(text: draft, locale: speech.localeIdentifier) { expected, value in
