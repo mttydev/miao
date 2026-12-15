@@ -76,10 +76,15 @@ function Desktop() {
   }
 
   const pickWorkspace = async () => {
-    if (!isTauri) return
-    const picked = await open({ directory: true, multiple: false })
-    if (typeof picked === "string" && picked.trim()) {
-      await switchWorkspace(picked)
+    if (!isTauri || switching()) return
+    setSwitchError(undefined)
+    try {
+      const picked = await open({ directory: true, multiple: false })
+      if (typeof picked === "string" && picked.trim()) {
+        await switchWorkspace(picked)
+      }
+    } catch (cause) {
+      setSwitchError(cause instanceof Error ? cause.message : String(cause))
     }
   }
 
@@ -107,6 +112,8 @@ function Desktop() {
               token={current.password ?? ""}
               workspace={current.workspace ?? undefined}
               switchingWorkspace={switching()}
+              workspaceError={switchError()}
+              onClearWorkspaceError={() => setSwitchError(undefined)}
               onPickWorkspace={() => void pickWorkspace()}
               onSelectWorkspace={(dir) => void switchWorkspace(dir)}
               onOpenPath={openPath}

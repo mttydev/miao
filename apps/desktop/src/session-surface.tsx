@@ -30,11 +30,11 @@ import {
   CheckCircleIcon,
   ChevronDownIcon,
   ChevronRightIcon,
-  CommandIcon,
   FileCodeIcon,
   FolderIcon,
   ForkIcon,
   GitBranchIcon,
+  MiaoCatIcon,
   MonitorIcon,
   MoonIcon,
   PaperclipIcon,
@@ -43,7 +43,6 @@ import {
   ShieldIcon,
   SidebarLeftIcon,
   SidebarRightIcon,
-  SparklesIcon,
   StopIcon,
   SunIcon,
   TerminalIcon,
@@ -69,9 +68,7 @@ const STARTER_KEYS: DesktopTextKey[] = [
   "starter.review",
   "starter.tests",
   "starter.arch",
-  "starter.refactor",
   "starter.plan",
-  "starter.docs",
 ]
 
 const SLASH_COMMANDS = [
@@ -314,6 +311,8 @@ export function SessionSurface(props: {
   token: string
   workspace?: string
   switchingWorkspace?: boolean
+  workspaceError?: string
+  onClearWorkspaceError?: () => void
   onPickWorkspace: () => void
   onSelectWorkspace: (path?: string) => void
   onOpenPath: (path: string) => void
@@ -343,13 +342,33 @@ export function SessionSurface(props: {
   const [mode, setMode] = createSignal<"build" | "plan">("build")
   const [autoApprove, setAutoApprove] = createSignal(false)
   const [sidebarOpen, setSidebarOpen] = createSignal(true)
-  const [inspectorOpen, setInspectorOpen] = createSignal(true)
+  const [inspectorOpen, setInspectorOpen] = createSignal(false)
   const [inspectorTab, setInspectorTab] = createSignal<InspectorTab>("plan")
   const [paletteOpen, setPaletteOpen] = createSignal(false)
   const [modelPickerOpen, setModelPickerOpen] = createSignal(false)
+  const [workspaceMenuOpen, setWorkspaceMenuOpen] = createSignal(false)
   const [lightbox, setLightbox] = createSignal<AttachmentPreview>()
   const [dragOver, setDragOver] = createSignal(false)
   const [recentWorkspaces, setRecentWorkspaces] = createSignal<string[]>(rememberWorkspace(props.workspace))
+  let workspaceMenuRef: HTMLDivElement | undefined
+
+  createEffect(() => {
+    if (!workspaceMenuOpen()) return
+    const handlePointerDown = (event: MouseEvent) => {
+      if (workspaceMenuRef && !workspaceMenuRef.contains(event.target as Node)) {
+        setWorkspaceMenuOpen(false)
+      }
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setWorkspaceMenuOpen(false)
+    }
+    window.addEventListener("mousedown", handlePointerDown)
+    window.addEventListener("keydown", handleKeyDown)
+    onCleanup(() => {
+      window.removeEventListener("mousedown", handlePointerDown)
+      window.removeEventListener("keydown", handleKeyDown)
+    })
+  })
 
   // Inspector data backed directly by Rust engine RPCs
   const [sessionStateDoc, setSessionStateDoc] = createSignal<EngineSessionStateDocument>()
@@ -970,11 +989,14 @@ export function SessionSurface(props: {
     >
       {/* Top Studio Header Bar (Windows decorum & macOS traffic-light aware) */}
       <header
-        class={`flex h-11 shrink-0 items-center justify-between gap-2 border-b border-v2-border-border-muted bg-v2-background-bg-deep px-3 ${isMac ? "pl-20" : ""} ${isWindows ? "pr-36" : ""}`}
+        class={`flex h-11 shrink-0 items-center justify-between gap-2 border-b border-v2-border-border-muted/60 bg-v2-background-bg-base px-3 ${isMac ? "pl-20" : ""} ${isWindows ? "pr-36" : ""}`}
         data-tauri-drag-region
       >
         {/* Left: Sidebar toggle + Workspace switcher + Git branch */}
-        <div class="flex min-w-0 items-center gap-1.5">
+        <div
+          class="relative z-10 flex min-w-0 items-center gap-1"
+          onMouseDown={(event) => event.stopPropagation()}
+        >
           <button
             type="button"
             class="inline-flex size-7 items-center justify-center rounded-md text-v2-text-text-muted transition-colors hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
@@ -984,51 +1006,107 @@ export function SessionSurface(props: {
             <SidebarLeftIcon class="size-4" />
           </button>
 
-          <MenuV2>
-            <MenuV2.Trigger
-              as="button"
-              class="inline-flex h-7 max-w-[200px] items-center gap-1.5 rounded-md border border-v2-border-border-muted bg-v2-background-bg-layer-01 px-2 text-12-medium text-v2-text-text-base transition-colors hover:bg-v2-background-bg-layer-02"
+          <div ref={workspaceMenuRef} class="relative">
+            <button
+              type="button"
+              class="inline-flex h-7 max-w-[220px] items-center gap-1.5 rounded-md px-2 text-12-medium text-v2-text-text-base transition-colors hover:bg-v2-background-bg-layer-01 disabled:opacity-60"
               title={props.workspace}
+              disabled={props.switchingWorkspace}
+              aria-expanded={workspaceMenuOpen()}
+              aria-haspopup="menu"
+              onClick={() => setWorkspaceMenuOpen((open) => !open)}
             >
               <FolderIcon class="size-3.5 shrink-0 text-v2-text-text-muted" />
               <span class="truncate">
                 {props.switchingWorkspace ? desktop.t("workspace.switching") : workspaceTitle()}
               </span>
               <ChevronDownIcon class="size-3 shrink-0 text-v2-text-text-faint" />
-            </MenuV2.Trigger>
-            <MenuV2.Portal>
-              <MenuV2.Content>
-                <MenuV2.Item onSelect={props.onPickWorkspace}>
-                  {desktop.t("workspace.open")}
-                </MenuV2.Item>
+            </button>
+
+            <Show when={workspaceMenuOpen()}>
+              <div
+                role="menu"
+                class="absolute left-0 top-full z-50 mt-1.5 w-72 overflow-hidden rounded-xl border border-v2-border-border-muted bg-v2-background-bg-base p-1 shadow-xl"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-12-medium text-v2-text-text-base transition-colors hover:bg-v2-background-bg-layer-01"
+                  onClick={() => {
+                    setWorkspaceMenuOpen(false)
+                    props.onPickWorkspace()
+                  }}
+                >
+                  <FolderIcon class="size-3.5 shrink-0 text-v2-text-text-muted" />
+                  <span>{desktop.t("workspace.open")}</span>
+                </button>
                 <Show when={props.workspace}>
                   {(dir) => (
-                    <MenuV2.Item onSelect={() => props.onOpenPath(dir())}>
-                      {desktop.t("workspace.openInExplorer")}
-                    </MenuV2.Item>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-12-regular text-v2-text-text-muted transition-colors hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                      onClick={() => {
+                        setWorkspaceMenuOpen(false)
+                        props.onOpenPath(dir())
+                      }}
+                    >
+                      <span class="truncate">{desktop.t("workspace.openInExplorer")}</span>
+                    </button>
                   )}
                 </Show>
-                <MenuV2.Item onSelect={() => props.onSelectWorkspace(undefined)}>
-                  {desktop.t("workspace.default")}
-                </MenuV2.Item>
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-12-regular text-v2-text-text-muted transition-colors hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                  onClick={() => {
+                    setWorkspaceMenuOpen(false)
+                    props.onSelectWorkspace(undefined)
+                  }}
+                >
+                  <span class="truncate">{desktop.t("workspace.default")}</span>
+                </button>
                 <Show when={recentWorkspaces().length > 0}>
-                  <MenuV2.Separator />
-                  <For each={recentWorkspaces()}>
-                    {(dir) => (
-                      <MenuV2.Item onSelect={() => props.onSelectWorkspace(dir)}>
-                        <span class="max-w-[240px] truncate">{basenameOf(dir)} — {dir}</span>
-                      </MenuV2.Item>
-                    )}
-                  </For>
+                  <div class="my-1 border-t border-v2-border-border-muted" />
+                  <div class="px-2.5 py-1 text-[10px] font-medium uppercase tracking-wide text-v2-text-text-faint">
+                    {desktop.t("workspace.recent")}
+                  </div>
+                  <div class="max-h-48 overflow-y-auto">
+                    <For each={recentWorkspaces()}>
+                      {(dir) => {
+                        const isCurrent = () => dir === props.workspace
+                        return (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            class="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors hover:bg-v2-background-bg-layer-01"
+                            classList={{ "bg-v2-background-bg-layer-01": isCurrent() }}
+                            onClick={() => {
+                              setWorkspaceMenuOpen(false)
+                              if (!isCurrent()) props.onSelectWorkspace(dir)
+                            }}
+                          >
+                            <div class="min-w-0 flex-1">
+                              <div class="truncate text-12-medium text-v2-text-text-base">{basenameOf(dir)}</div>
+                              <div class="truncate font-mono text-[10px] text-v2-text-text-faint">{dir}</div>
+                            </div>
+                            <Show when={isCurrent()}>
+                              <CheckCircleIcon class="size-3.5 shrink-0 text-v2-state-fg-success" />
+                            </Show>
+                          </button>
+                        )
+                      }}
+                    </For>
+                  </div>
                 </Show>
-              </MenuV2.Content>
-            </MenuV2.Portal>
-          </MenuV2>
+              </div>
+            </Show>
+          </div>
 
           <Show when={vcsStatus()?.repository}>
             <button
               type="button"
-              class="hidden h-7 items-center gap-1.5 rounded-md border border-v2-border-border-muted bg-v2-background-bg-layer-01 px-2 text-11-medium text-v2-text-text-muted transition-colors hover:bg-v2-background-bg-layer-02 hover:text-v2-text-text-base sm:inline-flex"
+              class="hidden h-7 items-center gap-1.5 rounded-md px-2 text-11-medium text-v2-text-text-faint transition-colors hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base sm:inline-flex"
               onClick={() => {
                 setInspectorOpen(true)
                 setInspectorTab("changes")
@@ -1062,7 +1140,7 @@ export function SessionSurface(props: {
               </button>
             )}
           </Show>
-          <Show when={selected()}>
+          <Show when={selected() && view().status !== "idle"}>
             <span class={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-10-medium ${statusPill().cls}`}>
               <Show when={view().running}>
                 <span class="size-1.5 animate-pulse rounded-full bg-current" />
@@ -1072,48 +1150,11 @@ export function SessionSurface(props: {
           </Show>
         </div>
 
-        {/* Right: Mode + Permissions + Theme + Language + Palette + Inspector */}
-        <div class="flex shrink-0 items-center gap-1.5">
-          <div class="hidden items-center rounded-md border border-v2-border-border-muted bg-v2-background-bg-layer-01 p-0.5 md:flex">
-            <button
-              type="button"
-              class="rounded px-2 py-0.5 text-11-medium transition-colors"
-              classList={{
-                "bg-v2-background-bg-base text-v2-text-text-base shadow-xs": mode() === "build",
-                "text-v2-text-text-muted hover:text-v2-text-text-base": mode() !== "build",
-              }}
-              title={desktop.t("mode.buildDesc")}
-              onClick={() => void switchMode("build")}
-            >
-              {desktop.t("mode.build")}
-            </button>
-            <button
-              type="button"
-              class="rounded px-2 py-0.5 text-11-medium transition-colors"
-              classList={{
-                "bg-v2-background-bg-base text-v2-text-text-base shadow-xs": mode() === "plan",
-                "text-v2-text-text-muted hover:text-v2-text-text-base": mode() !== "plan",
-              }}
-              title={desktop.t("mode.planDesc")}
-              onClick={() => void switchMode("plan")}
-            >
-              {desktop.t("mode.plan")}
-            </button>
-          </div>
-
-          <button
-            type="button"
-            class="hidden h-7 items-center gap-1 rounded-md border border-v2-border-border-muted px-2 text-11-medium transition-colors hover:bg-v2-background-bg-layer-01 lg:inline-flex"
-            classList={{
-              "bg-v2-state-bg-warning text-v2-state-fg-warning border-v2-state-border-warning": autoApprove(),
-              "bg-v2-background-bg-layer-01 text-v2-text-text-muted": !autoApprove(),
-            }}
-            onClick={() => void toggleAutoApprove()}
-          >
-            <ShieldIcon class="size-3.5" />
-            <span>{autoApprove() ? desktop.t("perm.auto") : desktop.t("perm.ask")}</span>
-          </button>
-
+        {/* Right: Quiet utility icons (Theme, Language, Inspector) */}
+        <div
+          class="relative z-10 flex shrink-0 items-center gap-1"
+          onMouseDown={(event) => event.stopPropagation()}
+        >
           <button
             type="button"
             class="inline-flex size-7 items-center justify-center rounded-md text-v2-text-text-muted transition-colors hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
@@ -1141,18 +1182,9 @@ export function SessionSurface(props: {
 
           <button
             type="button"
-            class="inline-flex size-7 items-center justify-center rounded-md text-v2-text-text-muted transition-colors hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
-            title={`${desktop.t("sidebar.commands")} (Ctrl+K)`}
-            onClick={() => setPaletteOpen(true)}
-          >
-            <CommandIcon class="size-3.5" />
-          </button>
-
-          <button
-            type="button"
-            class="inline-flex h-7 items-center gap-1 rounded-md px-2 text-11-medium transition-colors"
+            class="inline-flex h-7 items-center gap-1 rounded-md px-1.5 text-11-medium transition-colors"
             classList={{
-              "bg-v2-background-bg-layer-02 text-v2-text-text-base": inspectorOpen(),
+              "bg-v2-background-bg-layer-01 text-v2-text-text-base": inspectorOpen(),
               "text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base": !inspectorOpen(),
             }}
             title={`${desktop.t("inspector.toggle")} (Ctrl+J)`}
@@ -1160,7 +1192,7 @@ export function SessionSurface(props: {
           >
             <SidebarRightIcon class="size-4" />
             <Show when={dirtyCount() + todoCount() > 0}>
-              <span class="rounded-full bg-v2-background-bg-base px-1 text-[10px]">
+              <span class="rounded-full bg-v2-background-bg-layer-02 px-1 text-[10px]">
                 {dirtyCount() + todoCount()}
               </span>
             </Show>
@@ -1168,60 +1200,75 @@ export function SessionSurface(props: {
         </div>
       </header>
 
+      <Show when={props.workspaceError}>
+        {(message) => (
+          <div class="flex items-center justify-between gap-2 border-b border-v2-state-border-danger bg-v2-state-bg-danger px-4 py-1.5 text-11-regular text-v2-state-fg-danger">
+            <span class="truncate">{message()}</span>
+            <button
+              type="button"
+              class="shrink-0 text-11-medium underline hover:opacity-80"
+              onClick={() => props.onClearWorkspaceError?.()}
+            >
+              ×
+            </button>
+          </div>
+        )}
+      </Show>
+
       {/* Main Three-Pane Body */}
       <div class="flex min-h-0 flex-1 overflow-hidden">
         {/* Left Sidebar */}
         <Show when={sidebarOpen()}>
-          <aside class="flex w-[268px] shrink-0 flex-col border-r border-v2-border-border-muted bg-v2-background-bg-deep">
-            <div class="flex flex-col gap-2 p-3">
+          <aside class="flex w-[244px] shrink-0 flex-col border-r border-v2-border-border-muted/60 bg-v2-background-bg-deep">
+            <div class="flex flex-col gap-2 px-3 pb-2 pt-3">
               <div class="flex items-center justify-between gap-2">
                 <div class="flex items-center gap-2">
-                  <span class="flex size-6 items-center justify-center rounded-lg bg-v2-background-bg-accent text-v2-text-text-contrast">
-                    <SparklesIcon class="size-3.5" />
-                  </span>
-                  <span class="text-13-medium">miao</span>
-                  <span class="rounded-full bg-v2-background-bg-layer-01 px-1.5 py-0.5 font-mono text-[10px] text-v2-text-text-faint">
-                    Rust
-                  </span>
+                  <MiaoCatIcon class="size-6 shrink-0" />
+                  <span class="text-13-medium tracking-tight">miao</span>
                 </div>
                 <button
                   type="button"
-                  class="inline-flex h-7 items-center gap-1 rounded-lg bg-v2-background-bg-accent px-2.5 text-11-medium text-v2-text-text-contrast transition-opacity hover:opacity-90"
+                  class="inline-flex h-7 items-center gap-1 rounded-md px-2 text-11-medium text-v2-text-text-muted transition-colors hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                  title={`${desktop.t("sidebar.newTask")} (Ctrl+N)`}
                   onClick={() => void newSession()}
                 >
                   <Icon name="plus" size="small" />
-                  {desktop.t("sidebar.newTask")}
+                  <span>{desktop.t("sidebar.newTask")}</span>
                 </button>
               </div>
 
-              <div class="relative">
-                <span class="absolute left-2.5 top-1/2 -translate-y-1/2 text-v2-icon-icon-muted">
-                  <Icon name="magnifying-glass" size="small" />
-                </span>
-                <input
-                  type="search"
-                  class="w-full rounded-lg border border-v2-border-border-muted bg-v2-background-bg-layer-01 py-1.5 pl-8 pr-2 text-12-regular outline-none placeholder:text-v2-text-text-faint focus:border-v2-border-border-strong"
-                  placeholder={language.t("desktop.surface.sidebar.search")}
-                  value={query()}
-                  onInput={(event) => setQuery(event.currentTarget.value)}
-                />
-              </div>
+              <Show when={sessions().length > 0}>
+                <div class="relative">
+                  <span class="absolute left-2.5 top-1/2 -translate-y-1/2 text-v2-icon-icon-muted">
+                    <Icon name="magnifying-glass" size="small" />
+                  </span>
+                  <input
+                    type="search"
+                    class="w-full rounded-lg bg-v2-background-bg-layer-01/80 py-1.5 pl-8 pr-2 text-12-regular outline-none placeholder:text-v2-text-text-faint focus:bg-v2-background-bg-layer-01"
+                    placeholder={language.t("desktop.surface.sidebar.search")}
+                    value={query()}
+                    onInput={(event) => setQuery(event.currentTarget.value)}
+                  />
+                </div>
+              </Show>
 
-              <div class="grid grid-cols-3 gap-1 rounded-lg bg-v2-background-bg-layer-01 p-0.5 text-11-medium">
-                {(["all", "pinned", "archived"] as const).map((tab) => (
-                  <button
-                    type="button"
-                    class="rounded-md py-1 transition-colors"
-                    classList={{
-                      "bg-v2-background-bg-base text-v2-text-text-base shadow-xs": sidebarFilter() === tab,
-                      "text-v2-text-text-muted hover:text-v2-text-text-base": sidebarFilter() !== tab,
-                    }}
-                    onClick={() => setSidebarFilter(tab)}
-                  >
-                    {desktop.t(`sidebar.${tab}`)}
-                  </button>
-                ))}
-              </div>
+              <Show when={sessions().some((item) => item.pinned || item.archived)}>
+                <div class="flex items-center gap-1 text-11-medium">
+                  {(["all", "pinned", "archived"] as const).map((tab) => (
+                    <button
+                      type="button"
+                      class="rounded-md px-2 py-1 transition-colors"
+                      classList={{
+                        "bg-v2-background-bg-layer-01 text-v2-text-text-base": sidebarFilter() === tab,
+                        "text-v2-text-text-faint hover:text-v2-text-text-base": sidebarFilter() !== tab,
+                      }}
+                      onClick={() => setSidebarFilter(tab)}
+                    >
+                      {desktop.t(`sidebar.${tab}`)}
+                    </button>
+                  ))}
+                </div>
+              </Show>
             </div>
 
             <div class="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
@@ -1305,18 +1352,17 @@ export function SessionSurface(props: {
               </Show>
             </div>
 
-            <div class="flex items-center justify-between gap-2 border-t border-v2-border-border-muted px-3 py-2 text-10-regular text-v2-text-text-faint">
-              <span class="min-w-0 truncate" title={props.workspace}>
-                {workspaceTitle()}
-              </span>
-              <button
-                type="button"
-                class="shrink-0 rounded border border-v2-border-border-muted px-1.5 py-0.5 font-mono text-[10px] hover:text-v2-text-text-base"
-                onClick={() => setPaletteOpen(true)}
-              >
-                Ctrl+K
-              </button>
-            </div>
+            <Show when={sessions().length > 0}>
+              <div class="flex items-center justify-end px-3 py-2">
+                <button
+                  type="button"
+                  class="rounded px-1.5 py-0.5 font-mono text-[10px] text-v2-text-text-faint transition-colors hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                  onClick={() => setPaletteOpen(true)}
+                >
+                  Ctrl+K
+                </button>
+              </div>
+            </Show>
           </aside>
         </Show>
 
@@ -1358,28 +1404,19 @@ export function SessionSurface(props: {
             when={!welcome()}
             fallback={
               <div class="flex min-h-0 flex-1 flex-col overflow-y-auto">
-                <div class="mx-auto flex min-h-full w-full max-w-3xl flex-col items-center justify-center px-6 py-10">
-                  <div class="mb-4 flex items-center gap-2 rounded-full border border-v2-border-border-muted bg-v2-background-bg-layer-01 px-3 py-1 text-11-medium text-v2-text-text-muted">
-                    <FolderIcon class="size-3.5" />
-                    <span>{workspaceTitle()}</span>
-                    <Show when={vcsStatus()?.branch}>
-                      <span class="text-v2-text-text-faint">·</span>
-                      <GitBranchIcon class="size-3" />
-                      <span>{vcsStatus()?.branch}</span>
-                    </Show>
-                  </div>
-                  <h1 class="text-center text-[26px] font-semibold leading-tight tracking-tight">{desktop.t("composer.welcomeTitle")}</h1>
-                  <p class="mt-2 max-w-xl text-center text-13-regular text-v2-text-text-muted">
-                    {desktop.t("composer.welcomeSubtitle")}
-                  </p>
+                <div class="mx-auto flex min-h-full w-full max-w-2xl flex-col items-center justify-center px-6 py-12">
+                  <MiaoCatIcon class="mb-4 size-12" />
+                  <h1 class="text-center text-[24px] font-medium leading-tight tracking-tight text-v2-text-text-base">
+                    {desktop.t("composer.welcomeTitle")}
+                  </h1>
 
                   {/* Welcome Composer */}
-                  <div class="mt-7 flex w-full flex-col rounded-2xl border border-v2-border-border-muted bg-v2-background-bg-layer-01 shadow-sm transition-colors focus-within:border-v2-border-border-strong">
+                  <div class="mt-7 flex w-full flex-col rounded-2xl border border-v2-border-border-muted bg-v2-background-bg-base shadow-sm transition-colors focus-within:border-v2-border-border-strong">
                     <Show when={attached().length > 0}>
                       <div class="flex flex-wrap gap-2 px-4 pt-3">
                         <For each={attached()}>
                           {(item, idx) => (
-                            <div class="flex items-center gap-1.5 rounded-lg border border-v2-border-border-muted bg-v2-background-bg-base px-2 py-1 text-11-regular">
+                            <div class="flex items-center gap-1.5 rounded-lg border border-v2-border-border-muted bg-v2-background-bg-layer-01 px-2 py-1 text-11-regular">
                               <Show when={item.mime.startsWith("image/")}>
                                 <img
                                   src={`data:${item.mime};base64,${item.data}`}
@@ -1402,7 +1439,7 @@ export function SessionSurface(props: {
                     </Show>
                     <textarea
                       ref={composer}
-                      class="max-h-48 min-h-24 w-full resize-none bg-transparent px-4 pt-3.5 text-13-regular outline-none placeholder:text-v2-text-text-faint"
+                      class="max-h-48 min-h-[88px] w-full resize-none bg-transparent px-4 pt-3.5 text-13-regular outline-none placeholder:text-v2-text-text-faint"
                       placeholder={desktop.t("composer.placeholder")}
                       value={draft()}
                       rows={3}
@@ -1426,50 +1463,69 @@ export function SessionSurface(props: {
                         }
                       }}
                     />
-                    <div class="flex items-center justify-between gap-2 px-3.5 pb-3 pt-1">
-                      <div class="flex items-center gap-1.5">
+                    <div class="flex items-center justify-between gap-2 px-3 pb-2.5 pt-1">
+                      <div class="flex flex-wrap items-center gap-1">
                         <button
                           type="button"
-                          class="inline-flex h-7 items-center gap-1 rounded-md px-2 text-11-medium text-v2-text-text-muted hover:bg-v2-background-bg-layer-02 hover:text-v2-text-text-base"
+                          class="inline-flex size-7 items-center justify-center rounded-md text-v2-text-text-muted transition-colors hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                          title={desktop.t("composer.attach")}
                           onClick={() => fileInput?.click()}
                         >
                           <PaperclipIcon class="size-3.5" />
-                          {desktop.t("composer.attach")}
                         </button>
                         <Show when={catalog().length > 0}>
                           <button
                             type="button"
-                            class="inline-flex h-7 max-w-[220px] items-center gap-1 rounded-md border border-v2-border-border-muted bg-v2-background-bg-base px-2 text-11-medium text-v2-text-text-muted hover:text-v2-text-text-base"
+                            class="inline-flex h-7 max-w-[200px] items-center gap-1 rounded-md px-2 text-11-medium text-v2-text-text-muted transition-colors hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
                             onClick={() => setModelPickerOpen(true)}
                           >
                             <span class="truncate">{activeModelLabel()}</span>
                             <ChevronDownIcon class="size-3 shrink-0" />
                           </button>
                         </Show>
+                        <button
+                          type="button"
+                          class="inline-flex h-7 items-center rounded-md px-2 text-11-medium text-v2-text-text-muted transition-colors hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                          title={mode() === "build" ? desktop.t("mode.buildDesc") : desktop.t("mode.planDesc")}
+                          onClick={() => void switchMode(mode() === "build" ? "plan" : "build")}
+                        >
+                          {mode() === "build" ? desktop.t("mode.build") : desktop.t("mode.plan")}
+                        </button>
+                        <button
+                          type="button"
+                          class="inline-flex h-7 items-center gap-1 rounded-md px-2 text-11-medium transition-colors hover:bg-v2-background-bg-layer-01"
+                          classList={{
+                            "text-v2-state-fg-warning": autoApprove(),
+                            "text-v2-text-text-faint hover:text-v2-text-text-base": !autoApprove(),
+                          }}
+                          onClick={() => void toggleAutoApprove()}
+                        >
+                          <ShieldIcon class="size-3" />
+                          <span>{autoApprove() ? desktop.t("perm.auto") : desktop.t("perm.ask")}</span>
+                        </button>
                       </div>
                       <button
                         type="button"
-                        class="flex h-8 items-center gap-1.5 rounded-full bg-v2-background-bg-accent px-4 text-12-medium text-v2-text-text-contrast transition-opacity hover:opacity-90 disabled:opacity-40"
+                        class="flex size-8 items-center justify-center rounded-full bg-v2-text-text-base text-v2-background-bg-base transition-opacity hover:opacity-85 disabled:opacity-25"
+                        title={language.t("desktop.surface.action.send")}
                         disabled={sendDisabled()}
                         onClick={() => void submit(draft())}
                       >
-                        {busy() ? language.t("desktop.surface.action.sending") : language.t("desktop.surface.action.send")}
                         <SendIcon class="size-3.5" />
                       </button>
                     </div>
                   </div>
 
-                  {/* Engineering Starter Grid */}
-                  <div class="mt-6 grid w-full grid-cols-1 gap-2 sm:grid-cols-2">
+                  {/* Minimal Starter Chips */}
+                  <div class="mt-4 flex w-full flex-wrap items-center justify-center gap-2">
                     <For each={STARTER_KEYS}>
                       {(key) => (
                         <button
                           type="button"
-                          class="flex items-start gap-2 rounded-xl border border-v2-border-border-muted bg-v2-background-bg-layer-01/50 px-3.5 py-2.5 text-left text-12-regular text-v2-text-text-muted transition-colors hover:border-v2-border-border-strong hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                          class="rounded-full border border-v2-border-border-muted/80 px-3 py-1.5 text-11-regular text-v2-text-text-muted transition-colors hover:border-v2-border-border-strong hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
                           onClick={() => void submit(desktop.t(key))}
                         >
-                          <SparklesIcon class="mt-0.5 size-3.5 shrink-0 text-v2-text-text-faint" />
-                          <span>{desktop.t(key)}</span>
+                          {desktop.t(key)}
                         </button>
                       )}
                     </For>
@@ -1537,9 +1593,7 @@ export function SessionSurface(props: {
                       <Show when={item.kind === "assistant" ? item : undefined}>
                         {(assistant) => (
                           <div class="group flex gap-3">
-                            <span class="mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-md bg-v2-background-bg-accent text-v2-text-text-contrast">
-                              <SparklesIcon class="size-3.5" />
-                            </span>
+                            <MiaoCatIcon class="mt-0.5 size-6 shrink-0" />
                             <div class="min-w-0 flex-1 text-13-regular leading-relaxed">
                               <Markdown text={assistant().text} />
                               <CopyButton text={assistant().text} />
@@ -1569,9 +1623,7 @@ export function SessionSurface(props: {
                 <Show when={streamingText()}>
                   {(text) => (
                     <div class="flex gap-3 py-1">
-                      <span class="mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-md bg-v2-background-bg-accent text-v2-text-text-contrast">
-                        <SparklesIcon class="size-3.5" />
-                      </span>
+                      <MiaoCatIcon class="mt-0.5 size-6 shrink-0" />
                       <div class="min-w-0 flex-1 text-13-regular leading-relaxed">
                         <Markdown text={text()} streaming={true} />
                       </div>
@@ -1633,7 +1685,7 @@ export function SessionSurface(props: {
 
             {/* Bottom Composer Dock */}
             <div class="shrink-0 px-6 pb-3 pt-1">
-              <div class="relative mx-auto flex w-full max-w-3xl flex-col rounded-2xl border border-v2-border-border-muted bg-v2-background-bg-layer-01 shadow-sm transition-colors focus-within:border-v2-border-border-strong">
+              <div class="relative mx-auto flex w-full max-w-2xl flex-col rounded-2xl border border-v2-border-border-muted bg-v2-background-bg-base shadow-sm transition-colors focus-within:border-v2-border-border-strong">
                 {/* Slash Command Autocomplete */}
                 <Show when={slashSuggestions().length > 0}>
                   <div class="absolute bottom-full left-0 right-0 z-20 mb-2 overflow-hidden rounded-xl border border-v2-border-border-muted bg-v2-background-bg-base p-1 shadow-xl">
@@ -1717,20 +1769,20 @@ export function SessionSurface(props: {
                 />
 
                 <div class="flex items-center justify-between gap-2 px-3 pb-2.5 pt-1">
-                  <div class="flex min-w-0 items-center gap-1.5">
+                  <div class="flex min-w-0 flex-wrap items-center gap-1">
                     <button
                       type="button"
-                      class="inline-flex h-7 items-center gap-1 rounded-md px-2 text-11-medium text-v2-text-text-muted hover:bg-v2-background-bg-layer-02 hover:text-v2-text-text-base"
+                      class="inline-flex size-7 items-center justify-center rounded-md text-v2-text-text-muted transition-colors hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                      title={desktop.t("composer.attach")}
                       onClick={() => fileInput?.click()}
                     >
                       <PaperclipIcon class="size-3.5" />
-                      <span class="hidden sm:inline">{desktop.t("composer.attach")}</span>
                     </button>
 
                     <Show when={catalog().length > 0}>
                       <button
                         type="button"
-                        class="inline-flex h-7 max-w-[220px] items-center gap-1 rounded-md border border-v2-border-border-muted bg-v2-background-bg-base px-2 text-11-medium text-v2-text-text-muted hover:text-v2-text-text-base"
+                        class="inline-flex h-7 max-w-[200px] items-center gap-1 rounded-md px-2 text-11-medium text-v2-text-text-muted transition-colors hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
                         onClick={() => setModelPickerOpen(true)}
                       >
                         <span class="truncate">{activeModelLabel()}</span>
@@ -1740,7 +1792,29 @@ export function SessionSurface(props: {
 
                     <button
                       type="button"
-                      class="hidden h-7 items-center gap-1 rounded-md px-2 text-11-regular text-v2-text-text-faint hover:bg-v2-background-bg-layer-02 hover:text-v2-text-text-base sm:inline-flex"
+                      class="inline-flex h-7 items-center rounded-md px-2 text-11-medium text-v2-text-text-muted transition-colors hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                      title={mode() === "build" ? desktop.t("mode.buildDesc") : desktop.t("mode.planDesc")}
+                      onClick={() => void switchMode(mode() === "build" ? "plan" : "build")}
+                    >
+                      {mode() === "build" ? desktop.t("mode.build") : desktop.t("mode.plan")}
+                    </button>
+
+                    <button
+                      type="button"
+                      class="inline-flex h-7 items-center gap-1 rounded-md px-2 text-11-medium transition-colors hover:bg-v2-background-bg-layer-01"
+                      classList={{
+                        "text-v2-state-fg-warning": autoApprove(),
+                        "text-v2-text-text-faint hover:text-v2-text-text-base": !autoApprove(),
+                      }}
+                      onClick={() => void toggleAutoApprove()}
+                    >
+                      <ShieldIcon class="size-3" />
+                      <span>{autoApprove() ? desktop.t("perm.auto") : desktop.t("perm.ask")}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      class="hidden size-7 items-center justify-center rounded-md text-v2-text-text-faint transition-colors hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base sm:inline-flex"
                       onClick={() => void forkCurrentSession()}
                       title={desktop.t("sidebar.fork")}
                     >
@@ -1750,11 +1824,12 @@ export function SessionSurface(props: {
 
                   <button
                     type="button"
-                    class="flex h-8 shrink-0 items-center gap-1.5 rounded-full px-4 text-12-medium transition-opacity hover:opacity-90 disabled:opacity-40"
+                    class="flex size-8 shrink-0 items-center justify-center rounded-full transition-opacity hover:opacity-85 disabled:opacity-25"
                     classList={{
-                      "bg-v2-background-bg-accent text-v2-text-text-contrast": !view().running,
+                      "bg-v2-text-text-base text-v2-background-bg-base": !view().running,
                       "border border-v2-border-border-muted text-v2-state-fg-danger": view().running,
                     }}
+                    title={view().running ? language.t("desktop.surface.action.stop") : language.t("desktop.surface.action.send")}
                     disabled={!draft().trim() && attached().length === 0 && !view().running}
                     onClick={() => {
                       const sessionID = selected()
@@ -1765,19 +1840,8 @@ export function SessionSurface(props: {
                       void submit(draft())
                     }}
                   >
-                    <Show
-                      when={!view().running}
-                      fallback={
-                        <>
-                          <StopIcon class="size-3.5" />
-                          {language.t("desktop.surface.action.stop")}
-                        </>
-                      }
-                    >
-                      <>
-                        {busy() ? language.t("desktop.surface.action.sending") : language.t("desktop.surface.action.send")}
-                        <SendIcon class="size-3.5" />
-                      </>
+                    <Show when={!view().running} fallback={<StopIcon class="size-3.5" />}>
+                      <SendIcon class="size-3.5" />
                     </Show>
                   </button>
                 </div>
