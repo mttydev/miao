@@ -86,4 +86,38 @@ describe("deriveSessionView", () => {
     expect(afterApproval.pendingApprovals).toHaveLength(0)
     expect(afterApproval.pendingQuestions).toHaveLength(1)
   })
+
+  test("extracts latest context window, cache hit ratio, and usage revision from usage events", () => {
+    const view = deriveSessionView([
+      ev(1, "run.started"),
+      ev(2, "usage", {
+        context_tokens: 12694,
+        context_window: 983040,
+        cache: { hitRatio: 0.42 },
+        context_parts: {
+          parts: [
+            { kind: "system", tokens: 4982 },
+            { kind: "tools", tokens: 7711 },
+            { kind: "user", tokens: 1 },
+          ],
+        },
+        model: "deepseek-v4-1-flash-261017",
+      }),
+      ev(3, "run.finished", { reason: "completed" }),
+    ])
+    expect(view.running).toBe(false)
+    expect(view.usageRevision).toBe(3)
+    expect(view.latestContext).toEqual({
+      tokens: 12694,
+      window: 983040,
+      cacheHitRatio: 0.42,
+      parts: [
+        { kind: "system", tokens: 4982 },
+        { kind: "tools", tokens: 7711 },
+        { kind: "user", tokens: 1 },
+      ],
+      model: "deepseek-v4-1-flash-261017",
+      route: undefined,
+    })
+  })
 })

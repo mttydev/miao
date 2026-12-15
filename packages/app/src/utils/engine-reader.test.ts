@@ -289,6 +289,8 @@ describe("engine reader events", () => {
       vcs_status: { repository: true, branch: "main", files: [] },
       vcs_diff: { path: "README.md", diff: "+hi", untracked: false },
       usage: { tokens: 10 },
+      usage_hourly: { buckets: [], providers: [], models: [], totals: { turns: 2, tokens: 100, cost_micros: 5000 } },
+      quota: { providers: [] },
       jobs: { jobs: [], subagents: [] },
       shell: { call_id: "c1", state: "pending" },
       shell_status: { state: "ended", result: { exit_code: 0, output: "ok" } },
@@ -305,6 +307,8 @@ describe("engine reader events", () => {
       await reader.vcsStatus("ses_b")
       await reader.vcsDiff("ses_b", "README.md")
       await reader.usage("ses_b")
+      await reader.usageHourly(24)
+      await reader.quota()
       await reader.jobs("ses_b")
       await reader.shell("ses_b", "git status", 5000)
       await reader.shellStatus("ses_b", "c1")
@@ -319,6 +323,8 @@ describe("engine reader events", () => {
         "vcs_status",
         "vcs_diff",
         "usage",
+        "usage_hourly",
+        "quota",
         "jobs",
         "shell",
         "shell_status",

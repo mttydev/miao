@@ -88,6 +88,15 @@ export type SessionArtifact = {
   lastSeq: number
 }
 
+export type SessionContextUsage = {
+  tokens: number
+  window?: number
+  cacheHitRatio?: number
+  parts: Array<{ kind: string; tokens: number }>
+  model?: string
+  route?: string
+}
+
 export type DerivedSessionView = {
   timeline: TimelineItem[]
   pendingApprovals: PendingApproval[]
@@ -99,6 +108,8 @@ export type DerivedSessionView = {
   agent?: string
   stateRevision: number
   vcsDirtySignal: number
+  usageRevision: number
+  latestContext?: SessionContextUsage
 }
 
 function classifyTool(tool: string): ToolCallEntry["kind"] {
@@ -190,6 +201,8 @@ export function deriveSessionView(events: EngineEvent[]): DerivedSessionView {
   let lastAssistantSeq = 0
   let stateRevision = 0
   let vcsDirtySignal = 0
+  let usageRevision = 0
+  let latestContext: SessionContextUsage | undefined
 
   const recordArtifact = (path: string, action: SessionArtifact["action"], seq: number) => {
     const trimmed = path.trim()
@@ -216,9 +229,47 @@ export function deriveSessionView(events: EngineEvent[]): DerivedSessionView {
     if (event.kind === "run.finished" || event.kind === "stop") {
       isRunning = false
       vcsDirtySignal = event.seq
+      usageRevision = event.seq
       const reason = typeof data.reason === "string" ? data.reason : ""
       if (event.kind === "run.finished" && reason && reason !== "completed" && reason !== "cancelled" && reason !== "interrupted") {
         rawItems.push({ kind: "failure", id: `fail_${event.seq}`, seq: event.seq, reason })
+      }
+      continue
+    }
+
+    if (event.kind === "usage" || event.kind === "run.usage") {
+      usageRevision = event.seq
+      if (event.kind === "usage") {
+        const usageObj = (data.usage ?? {}) as Record<string, unknown>
+        const tokens =
+          typeof data.context_tokens === "number"
+            ? data.context_tokens
+            : typeof usageObj.inputTokens === "number"
+              ? usageObj.inputTokens
+              : 0
+        const window = typeof data.context_window === "number" ? data.context_window : undefined
+        const cache = (data.cache ?? {}) as Record<string, unknown>
+        const cacheHitRatio = typeof cache.hitRatio === "number" ? cache.hitRatio : undefined
+        const contextParts = (data.context_parts ?? {}) as { parts?: unknown[] }
+        const parts = Array.isArray(contextParts.parts)
+          ? contextParts.parts
+              .filter((item): item is Record<string, unknown> => typeof item === "object" && item !== null)
+              .map((item) => ({
+                kind: String(item.kind ?? ""),
+                tokens: typeof item.tokens === "number" ? item.tokens : 0,
+              }))
+              .filter((item) => item.kind.length > 0 && item.tokens > 0)
+          : []
+        if (tokens > 0 || window) {
+          latestContext = {
+            tokens,
+            window,
+            cacheHitRatio,
+            parts,
+            model: typeof data.model === "string" ? data.model : undefined,
+            route: typeof data.route === "string" ? data.route : undefined,
+          }
+        }
       }
       continue
     }
@@ -535,5 +586,7 @@ export function deriveSessionView(events: EngineEvent[]): DerivedSessionView {
     agent,
     stateRevision,
     vcsDirtySignal,
+    usageRevision,
+    latestContext,
   }
 }

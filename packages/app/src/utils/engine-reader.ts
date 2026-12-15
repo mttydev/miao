@@ -111,6 +111,67 @@ export type EngineSessionStateDocument = {
   } | null
 }
 
+export type EngineHourlyBucket = {
+  start_ms?: number
+  tokens?: number
+  turns?: number
+  cost_micros?: number
+}
+
+export type EngineHourlyModel = {
+  provider?: string | null
+  model?: string
+  input?: number
+  output?: number
+  cache_read?: number
+  turns?: number
+  cost_micros?: number
+}
+
+export type EngineProviderSpend = {
+  provider?: string
+  currency?: string
+  cost_micros?: number
+  saved_micros?: number
+  rated_turns?: number
+}
+
+export type EngineHourlyUsage = {
+  buckets?: EngineHourlyBucket[]
+  models?: EngineHourlyModel[]
+  providers?: EngineProviderSpend[]
+  totals?: {
+    input?: number
+    output?: number
+    cache_read?: number
+    turns?: number
+    tokens?: number
+    cost_micros?: number
+    cost_turns?: number
+    cache_hit_ratio?: number | null
+  }
+  truncated?: boolean
+}
+
+export type EngineQuotaWindow = {
+  label?: string
+  used?: number
+  limit?: number
+  percent?: number
+  status?: string
+  resets_at_ms?: number | null
+}
+
+export type EnginePlanQuota = {
+  pending?: boolean
+  providers?: Array<{
+    provider?: string
+    label?: string
+    plan?: string
+    windows?: EngineQuotaWindow[]
+  }>
+}
+
 export type EngineTransport = {
   request(method: string, params?: unknown): Promise<unknown>
   subscribe(session: string, after?: number): Promise<void>
@@ -212,6 +273,14 @@ export function createEngineReader(input: {
     /** Read token & cost usage report for this Session. */
     async usage(sessionID: string) {
       return (await transport.request("usage", { session_id: sessionID })) as Record<string, unknown>
+    },
+    /** Read workspace-wide trailing hourly usage & spend rollup. */
+    async usageHourly(hours = 24) {
+      return (await transport.request("usage_hourly", { hours })) as EngineHourlyUsage
+    },
+    /** Read provider plan quota windows when available. */
+    async quota() {
+      return (await transport.request("quota")) as EnginePlanQuota
     },
     /** Read background jobs and subagent children for this Session. */
     async jobs(sessionID: string) {

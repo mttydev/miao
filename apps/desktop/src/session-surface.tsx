@@ -1,7 +1,9 @@
 import {
   createEngineReader,
   type EngineEvent,
+  type EngineHourlyUsage,
   type EngineModelRow,
+  type EnginePlanQuota,
   type EngineSessionState,
   type EngineSessionStateDocument,
   type EngineSessionSummary,
@@ -40,6 +42,7 @@ import {
   PaperclipIcon,
   PinIcon,
   SendIcon,
+  SettingsIcon,
   ShieldIcon,
   SidebarLeftIcon,
   SidebarRightIcon,
@@ -58,11 +61,29 @@ import {
   QuestionCard,
   type PaletteCommand,
 } from "./overlays"
+import { SettingsModal, type DesktopAppInfo, type DesktopUpdateCheck } from "./settings-modal"
 
 const isMac = navigator.userAgent.includes("Macintosh")
 const isWindows = navigator.userAgent.includes("Windows")
 
 const RECENT_WORKSPACES_KEY = "miao.desktop.recentWorkspaces"
+const SIDEBAR_OPEN_KEY = "miao.desktop.sidebarOpen"
+const INSPECTOR_OPEN_KEY = "miao.desktop.inspectorOpen"
+
+function readStoredBool(key: string, fallback: boolean): boolean {
+  try {
+    const raw = localStorage.getItem(key)
+    if (raw === "true") return true
+    if (raw === "false") return false
+  } catch {}
+  return fallback
+}
+
+function writeStoredBool(key: string, value: boolean) {
+  try {
+    localStorage.setItem(key, value ? "true" : "false")
+  } catch {}
+}
 
 const STARTER_KEYS: DesktopTextKey[] = [
   "starter.review",
@@ -310,12 +331,17 @@ export function SessionSurface(props: {
   url: string
   token: string
   workspace?: string
+  appInfo?: DesktopAppInfo
   switchingWorkspace?: boolean
   workspaceError?: string
   onClearWorkspaceError?: () => void
   onPickWorkspace: () => void
   onSelectWorkspace: (path?: string) => void
   onOpenPath: (path: string) => void
+  onOpenConfigDir: () => void
+  onCheckUpdate: () => Promise<DesktopUpdateCheck>
+  onInstallUpdate: (downloadUrl: string) => Promise<void>
+  onOpenExternal: (url: string) => void
   onNotify?: (title: string, body?: string) => void
 }) {
   const reader = createEngineReader({ url: props.url, token: props.token })
@@ -341,10 +367,26 @@ export function SessionSurface(props: {
   const [catalog, setCatalog] = createSignal<EngineModelRow[]>([])
   const [mode, setMode] = createSignal<"build" | "plan">("build")
   const [autoApprove, setAutoApprove] = createSignal(false)
-  const [sidebarOpen, setSidebarOpen] = createSignal(true)
-  const [inspectorOpen, setInspectorOpen] = createSignal(false)
-  const [inspectorTab, setInspectorTab] = createSignal<InspectorTab>("plan")
+  const [sidebarOpen, setSidebarOpenRaw] = createSignal(readStoredBool(SIDEBAR_OPEN_KEY, true))
+  const [inspectorOpen, setInspectorOpenRaw] = createSignal(readStoredBool(INSPECTOR_OPEN_KEY, true))
+  const setSidebarOpen = (next: boolean | ((prev: boolean) => boolean)) => {
+    setSidebarOpenRaw((prev) => {
+      const value = typeof next === "function" ? next(prev) : next
+      writeStoredBool(SIDEBAR_OPEN_KEY, value)
+      return value
+    })
+  }
+  const setInspectorOpen = (next: boolean | ((prev: boolean) => boolean)) => {
+    setInspectorOpenRaw((prev) => {
+      const value = typeof next === "function" ? next(prev) : next
+      writeStoredBool(INSPECTOR_OPEN_KEY, value)
+      return value
+    })
+  }
+  const [inspectorTab, setInspectorTab] = createSignal<InspectorTab>("usage")
   const [paletteOpen, setPaletteOpen] = createSignal(false)
+  const [settingsOpen, setSettingsOpen] = createSignal(false)
+  const [settingsTab, setSettingsTab] = createSignal<"general" | "models" | "updates" | "shortcuts">("general")
   const [modelPickerOpen, setModelPickerOpen] = createSignal(false)
   const [workspaceMenuOpen, setWorkspaceMenuOpen] = createSignal(false)
   const [lightbox, setLightbox] = createSignal<AttachmentPreview>()
@@ -379,6 +421,8 @@ export function SessionSurface(props: {
   const [diffLoading, setDiffLoading] = createSignal(false)
   const [jobsData, setJobsData] = createSignal<{ jobs?: Array<Record<string, unknown>>; subagents?: Array<Record<string, unknown>> }>()
   const [usageData, setUsageData] = createSignal<Record<string, unknown>>()
+  const [hourlyUsage, setHourlyUsage] = createSignal<EngineHourlyUsage>()
+  const [planQuota, setPlanQuota] = createSignal<EnginePlanQuota>()
 
   const welcomeIme = createImeGuard()
   const composerIme = createImeGuard()
@@ -479,12 +523,21 @@ export function SessionSurface(props: {
     }
   }
 
-  const refreshInspectorAux = async (sessionID = selected()) => {
-    if (!sessionID) return
+  const refreshUsageMetrics = async (sessionID = selected()) => {
     await Promise.all([
-      reader.state(sessionID).then(setSessionStateDoc).catch(() => {}),
-      reader.usage(sessionID).then(setUsageData).catch(() => {}),
-      reader.jobs(sessionID).then(setJobsData).catch(() => {}),
+      sessionID ? reader.usage(sessionID).then(setUsageData).catch(() => {}) : Promise.resolve(),
+      reader.usageHourly(24).then(setHourlyUsage).catch(() => {}),
+      reader.quota().then((q) => {
+        if (!q?.pending) setPlanQuota(q)
+      }).catch(() => {}),
+    ])
+  }
+
+  const refreshInspectorAux = async (sessionID = selected()) => {
+    await Promise.all([
+      sessionID ? reader.state(sessionID).then(setSessionStateDoc).catch(() => {}) : Promise.resolve(),
+      sessionID ? reader.jobs(sessionID).then(setJobsData).catch(() => {}) : Promise.resolve(),
+      refreshUsageMetrics(sessionID),
     ])
   }
 
@@ -494,6 +547,13 @@ export function SessionSurface(props: {
     const rev = view().stateRevision
     if (!sessionID || rev === 0) return
     void reader.state(sessionID).then(setSessionStateDoc).catch(() => {})
+  })
+
+  createEffect(() => {
+    const sessionID = selected()
+    const rev = view().usageRevision
+    if (!sessionID || rev === 0) return
+    void refreshUsageMetrics(sessionID)
   })
 
   createEffect(() => {
@@ -538,15 +598,26 @@ export function SessionSurface(props: {
         return [...current, ...incoming.filter((event) => !seen.has(event.seq))]
       })
 
+    let acceptingStream = false
+
     const unsubscribe = await reader
       .subscribe(
         session.id,
         (event) => {
           if (event.seq > after) merge([event])
-          if (
-            event.kind === "run.started" ||
+          if (event.kind === "run.started" || event.kind === "provider.started") {
+            acceptingStream = true
+            setStreamingText("")
+            setStreamingThinking("")
+          } else if (
+            event.kind === "run.finished" ||
+            event.kind === "stop" ||
             (event.kind === "message.committed" && (event.data as { role?: string })?.role === "assistant")
           ) {
+            // Stop accepting trailing ephemeral deltas once the assistant message
+            // commits or the run finishes so late chunks never leave a phantom
+            // second bubble beneath the final answer.
+            acceptingStream = false
             setStreamingText("")
             setStreamingThinking("")
           }
@@ -562,6 +633,7 @@ export function SessionSurface(props: {
       })
     detach = unsubscribe
     detachProgress = reader.subscribeProgress(session.id, (event) => {
+      if (!acceptingStream && !view().running) return
       const delta = progressDeltaText(event)
       if (delta) setStreamingText((current) => current + delta)
       const reasoning = progressReasoningDeltaText(event)
@@ -907,8 +979,25 @@ export function SessionSurface(props: {
       hint: autoApprove() ? desktop.t("perm.auto") : desktop.t("perm.ask"),
       run: () => void toggleAutoApprove(),
     },
-    { id: "sidebar", label: "Toggle Sidebar", shortcut: "Ctrl+B", run: () => setSidebarOpen((v) => !v) },
+    { id: "sidebar", label: desktop.isZh() ? "展开 / 收起左侧栏" : "Toggle Left Sidebar", shortcut: "Ctrl+B", run: () => setSidebarOpen((v) => !v) },
     { id: "inspector", label: desktop.t("inspector.toggle"), shortcut: "Ctrl+J", run: () => setInspectorOpen((v) => !v) },
+    {
+      id: "settings",
+      label: desktop.t("settings.title"),
+      shortcut: "Ctrl+,",
+      run: () => {
+        setSettingsTab("general")
+        setSettingsOpen(true)
+      },
+    },
+    {
+      id: "updates",
+      label: desktop.t("settings.checkUpdate"),
+      run: () => {
+        setSettingsTab("updates")
+        setSettingsOpen(true)
+      },
+    },
     { id: "fork", label: desktop.t("sidebar.fork"), run: () => void forkCurrentSession() },
     { id: "compact", label: desktop.t("sidebar.compact"), run: () => selected() && void reader.compact(selected()!).catch(fail) },
     { id: "clear", label: desktop.t("sidebar.clear"), run: () => void submit("/clear") },
@@ -924,6 +1013,7 @@ export function SessionSurface(props: {
       return [] as EngineSessionSummary[]
     })
     reader.modelCatalog().then(setCatalog).catch(() => setCatalog([]))
+    void refreshUsageMetrics(undefined)
     const firstActive = list.find((item) => !item.archived)
     if (firstActive) await open(firstActive)
   })
@@ -984,6 +1074,10 @@ export function SessionSurface(props: {
         } else if (mod && event.key.toLowerCase() === "j") {
           event.preventDefault()
           setInspectorOpen((v) => !v)
+        } else if (mod && event.key === ",") {
+          event.preventDefault()
+          setSettingsTab("general")
+          setSettingsOpen((v) => !v)
         }
       }}
     >
@@ -1150,7 +1244,7 @@ export function SessionSurface(props: {
           </Show>
         </div>
 
-        {/* Right: Quiet utility icons (Theme, Language, Inspector) */}
+        {/* Right: Quiet utility icons (Theme, Language, Settings, Right Sidebar) */}
         <div
           class="relative z-10 flex shrink-0 items-center gap-1"
           onMouseDown={(event) => event.stopPropagation()}
@@ -1178,6 +1272,18 @@ export function SessionSurface(props: {
             onClick={toggleLanguage}
           >
             {desktop.isZh() ? "EN" : "中"}
+          </button>
+
+          <button
+            type="button"
+            class="inline-flex size-7 items-center justify-center rounded-md text-v2-text-text-muted transition-colors hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+            title={`${desktop.t("settings.title")} (Ctrl+,)`}
+            onClick={() => {
+              setSettingsTab("general")
+              setSettingsOpen(true)
+            }}
+          >
+            <SettingsIcon class="size-3.5" />
           </button>
 
           <button
@@ -1614,13 +1720,13 @@ export function SessionSurface(props: {
                   )}
                 </For>
 
-                {/* Live Streaming Thinking */}
-                <Show when={streamingThinking()}>
+                {/* Live Streaming Thinking (strictly gated on active run) */}
+                <Show when={view().running && streamingThinking() ? streamingThinking() : ""}>
                   {(text) => <ThinkingBlock text={text()} live={true} />}
                 </Show>
 
-                {/* Live Streaming Answer */}
-                <Show when={streamingText()}>
+                {/* Live Streaming Answer (strictly gated on active run) */}
+                <Show when={view().running && streamingText() ? streamingText() : ""}>
                   {(text) => (
                     <div class="flex gap-3 py-1">
                       <MiaoCatIcon class="mt-0.5 size-6 shrink-0" />
@@ -1853,15 +1959,16 @@ export function SessionSurface(props: {
           </Show>
         </main>
 
-        {/* Right AGY/Codex Inspector Drawer */}
+        {/* Right Collapsible Sidebar (Usage/Spend, Steps, Diff, Terminal) */}
         <Show when={inspectorOpen()}>
           <InspectorPanel
             tab={inspectorTab()}
             onTabChange={(next) => {
               setInspectorTab(next)
               if (next === "changes") void refreshVcs()
-              if (next === "activity" || next === "plan") void refreshInspectorAux()
+              if (next === "usage" || next === "activity" || next === "plan") void refreshInspectorAux()
             }}
+            onClose={() => setInspectorOpen(false)}
             sessionState={sessionStateDoc()}
             vcsStatus={vcsStatus()}
             vcsLoading={vcsLoading()}
@@ -1877,6 +1984,10 @@ export function SessionSurface(props: {
             artifacts={view().artifacts}
             jobs={jobsData()}
             usage={usageData()}
+            hourlyUsage={hourlyUsage()}
+            quota={planQuota()}
+            contextUsage={view().latestContext}
+            onRefreshUsage={() => void refreshUsageMetrics()}
             onRunShell={runShell}
             onOpenPath={props.onOpenPath}
             workspace={props.workspace}
@@ -1943,6 +2054,26 @@ export function SessionSurface(props: {
       </Show>
 
       <CommandPalette open={paletteOpen()} commands={paletteCommands()} onClose={() => setPaletteOpen(false)} />
+      <SettingsModal
+        open={settingsOpen()}
+        initialTab={settingsTab()}
+        onClose={() => setSettingsOpen(false)}
+        workspace={props.workspace}
+        mode={mode()}
+        autoApprove={autoApprove()}
+        models={catalog()}
+        currentModelValue={modelValue()}
+        rowValue={rowValue}
+        appInfo={props.appInfo}
+        onSwitchMode={(next) => void switchMode(next)}
+        onToggleAutoApprove={() => void toggleAutoApprove()}
+        onSelectModel={(value) => void pickModelValue(value)}
+        onPickWorkspace={props.onPickWorkspace}
+        onOpenConfigDir={props.onOpenConfigDir}
+        onCheckUpdate={props.onCheckUpdate}
+        onInstallUpdate={props.onInstallUpdate}
+        onOpenExternal={props.onOpenExternal}
+      />
       <ModelPickerDialog
         open={modelPickerOpen()}
         models={catalog()}
