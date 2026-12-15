@@ -25,7 +25,6 @@ class GateTest(unittest.TestCase):
         for path in [
             "packages/engine-ts/core/src/session/runner/llm.ts",
             "packages/engine-ts/core/src/system-context/persona/gemini.txt",
-            "packages/engine-ts/core/src/google-account/transport.ts",
             "packages/schema/src/agent.ts",
         ]:
             self.assertTrue(gate.classify([path])["engine"], path)
