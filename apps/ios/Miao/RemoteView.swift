@@ -1481,45 +1481,101 @@ struct SessionView: View {
     @FocusState private var composing: Bool
     @Environment(\.scenePhase) private var phase
 
+    private struct IndexedMessageRow: Identifiable {
+        let id: String
+        let index: Int
+        let message: JSONValue
+    }
+
+    private func indexedRows(from messages: [JSONValue]) -> [IndexedMessageRow] {
+        var seen: [String: Int] = [:]
+        return messages.enumerated().map { index, message in
+            let rawID = message.messageID
+            let baseID = rawID.isEmpty ? "msg-idx-\(index)" : rawID
+            let occurrence = seen[baseID, default: 0]
+            seen[baseID] = occurrence + 1
+            let uniqueID = occurrence == 0 ? baseID : "\(baseID)#\(occurrence)"
+            return IndexedMessageRow(id: uniqueID, index: index, message: message)
+        }
+    }
+
     var body: some View {
+        let visibleMessages = session.displayed.filter(MessageView.isVisible)
+        let trailingLiveMessage: JSONValue? = {
+            guard let last = visibleMessages.last,
+                  MessageView.isRunning(last),
+                  !MessageView.hasFinalContent(last) else { return nil }
+            return last
+        }()
+        let mainMessages = trailingLiveMessage == nil ? visibleMessages : Array(visibleMessages.dropLast())
+        let mainRows = indexedRows(from: mainMessages)
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 20) {
-                    if session.loading { ProgressView("正在同步最新会话…") }
+                    if !visibleMessages.isEmpty && session.loading {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.mini)
+                            Text("正在同步最新会话…")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.bottom, 2)
+                    }
                     if session.loadingEarlier {
                         HStack(spacing: 6) {
                             ProgressView().controlSize(.mini)
-                            Text("正在由近及远加载更早记录…")
+                            Text("正在加载更早记录…")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.bottom, 4)
+                    } else if session.hasEarlierHistory {
+                        HStack {
+                            Spacer()
+                            Button {
+                                let anchorID = mainRows.first?.id
+                                followsLatest = false
+                                Task {
+                                    await session.loadEarlier()
+                                    if let anchorID {
+                                        try? await Task.sleep(for: .milliseconds(30))
+                                        proxy.scrollTo(anchorID, anchor: .top)
+                                    }
+                                }
+                            } label: {
+                                Label("加载更早记录", systemImage: "clock.arrow.circlepath")
+                                    .font(.caption.weight(.medium))
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(.thinMaterial, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(!client.ready)
+                            Spacer()
+                        }
+                        .padding(.bottom, 4)
                     }
                     if session.timeline.revert != nil { Label("电脑上有待确认的回退操作", systemImage: "arrow.uturn.backward").font(.footnote) }
-                    let visibleMessages = session.displayed.filter(MessageView.isVisible)
-                    let trailingLiveMessage: JSONValue? = {
-                        guard let last = visibleMessages.last,
-                              MessageView.isRunning(last),
-                              !MessageView.hasFinalContent(last) else { return nil }
-                        return last
-                    }()
-                    let mainMessages = trailingLiveMessage == nil ? visibleMessages : Array(visibleMessages.dropLast())
-                    ForEach(Array(mainMessages.enumerated()), id: \.element.messageID) { index, message in
-                        if index > 0 && message["type"]?.string == "user" {
-                            Divider()
-                                .opacity(0.35)
-                                .padding(.vertical, 6)
+                    ForEach(mainRows) { row in
+                        VStack(alignment: .leading, spacing: 12) {
+                            if row.index > 0 && row.message["type"]?.string == "user" {
+                                Divider()
+                                    .opacity(0.35)
+                                    .padding(.vertical, 6)
+                            }
+                            MessageView(
+                                sessionID: session.summary.id,
+                                message: row.message,
+                                animateStreaming: session.streamingIDs.contains(row.message.messageID),
+                                client: client,
+                                onPreviewFile: { previewingFile = $0 },
+                                onRevealTick: { pin(proxy) },
+                                onRevealComplete: { session.markRevealComplete(row.message.messageID) }
+                            )
                         }
-                        MessageView(
-                            sessionID: session.summary.id,
-                            message: message,
-                            animateStreaming: session.streamingIDs.contains(message.messageID),
-                            client: client,
-                            onPreviewFile: { previewingFile = $0 },
-                            onRevealTick: { pin(proxy) },
-                            onRevealComplete: { session.markRevealComplete(message.messageID) }
-                        )
+                        .id(row.id)
                     }
                     ForEach(session.outbox) { item in
                         OutboxView(item: item,
@@ -1633,6 +1689,19 @@ struct SessionView: View {
                 jumpTarget = nil
                 followsLatest = false
                 jump(proxy, to: target)
+            }
+            .overlay {
+                if visibleMessages.isEmpty && session.outbox.isEmpty && (session.loading || !client.ready) {
+                    VStack(spacing: 10) {
+                        ProgressView()
+                        Text(client.ready ? "正在读取历史记录…" : "正在连接电脑…")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 14)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
             }
             .overlay(alignment: .bottomTrailing) {
                 if !followsLatest {
@@ -1862,7 +1931,7 @@ struct SessionView: View {
             scheduleSelectionRefresh()
         }
         .onChange(of: session.displayed.count) { _, _ in
-            guard session.summary.projectID == "mtty", client.ready else { return }
+            guard session.summary.projectID == "mtty", client.ready, !session.loadingEarlier else { return }
             scheduleSelectionRefresh()
         }
         .onChange(of: running) { _, isRunning in

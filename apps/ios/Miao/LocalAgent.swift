@@ -268,6 +268,28 @@ final class LocalAgent {
     private var legacyHistoryURL: URL { configURL.deletingLastPathComponent().appendingPathComponent("history.json") }
     private var catalogURL: URL { configURL.deletingLastPathComponent().appendingPathComponent("models-catalog.json") }
 
+    private static let streamingSession: URLSession = {
+        let config = URLSessionConfiguration.default
+        // iOS URLSession.shared caps timeoutIntervalForRequest at 60s regardless of
+        // URLRequest.timeoutInterval, which frequently cuts off reasoning models or
+        // long tool/document generations. Use a dedicated streaming session instead.
+        config.timeoutIntervalForRequest = 300
+        config.timeoutIntervalForResource = 900
+        config.waitsForConnectivity = true
+        config.allowsExpensiveNetworkAccess = true
+        config.allowsConstrainedNetworkAccess = true
+        config.httpMaximumConnectionsPerHost = 6
+        return URLSession(configuration: config)
+    }()
+
+    private static let webToolSession: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 30
+        config.waitsForConnectivity = false
+        return URLSession(configuration: config)
+    }()
+
     private static let trackedCatalogProviders: Set<String> = [
         "openai", "github-copilot", "google", "deepseek",
         "zhipuai", "moonshotai", "alibaba", "siliconflow", "openrouter",
@@ -811,7 +833,7 @@ final class LocalAgent {
         for _ in 0..<12 {
             if Task.isCancelled { return }
             do {
-                let reply = try await complete()
+                let reply = try await completeWithRetry()
                 if !reply.tools.isEmpty {
                     for call in reply.tools {
                         if Task.isCancelled { return }
@@ -842,6 +864,45 @@ final class LocalAgent {
 
     private struct ToolCall { let id: String; let name: String; let arguments: String }
     private struct Reply { let text: String; let tools: [ToolCall]; let streamed: Bool }
+
+    private func completeWithRetry() async throws -> Reply {
+        let maxAttempts = 3
+        var attempt = 0
+        while true {
+            let beforeCount = messages.count
+            do {
+                return try await complete()
+            } catch {
+                attempt += 1
+                guard attempt < maxAttempts,
+                      !Task.isCancelled,
+                      messages.count == beforeCount,
+                      Self.isRetryableError(error)
+                else {
+                    throw error
+                }
+                let delayMs = attempt == 1 ? 1500 : 3000
+                try await Task.sleep(for: .milliseconds(delayMs))
+            }
+        }
+    }
+
+    private static func isRetryableError(_ error: Error) -> Bool {
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .timedOut, .networkConnectionLost, .notConnectedToInternet,
+                 .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed,
+                 .secureConnectionFailed, .dataNotAllowed:
+                return true
+            default:
+                return false
+            }
+        }
+        if case let LocalAgentError.provider(status, _) = error {
+            return [408, 502, 503, 504].contains(status)
+        }
+        return false
+    }
 
     /// Streams the provider response so text appears as it arrives, and folds
     /// indexed tool-call deltas back into ordered calls. Supports standard
@@ -877,14 +938,14 @@ final class LocalAgent {
         } else if active.authKind == .commandCodeOAuth {
             request.setValue(LocalOAuthClient.commandCodeCLIVersion, forHTTPHeaderField: "x-command-code-version")
         }
-        request.timeoutInterval = 120
+        request.timeoutInterval = 300
         request.httpBody = try JSONSerialization.data(withJSONObject: [
             "model": active.model,
             "messages": wireMessages(),
             "tools": toolDefinitions(),
             "stream": true,
         ])
-        let (bytes, response) = try await URLSession.shared.bytes(for: request)
+        let (bytes, response) = try await Self.streamingSession.bytes(for: request)
         guard let status = (response as? HTTPURLResponse)?.statusCode else { throw LocalAgentError.badResponse }
         guard (200..<300).contains(status) else {
             let body = try await bytes.reduce(into: Data()) { $0.append($1) }
@@ -964,7 +1025,7 @@ final class LocalAgent {
         if !active.oauthAccountID.isEmpty {
             request.setValue(active.oauthAccountID, forHTTPHeaderField: "ChatGPT-Account-Id")
         }
-        request.timeoutInterval = 120
+        request.timeoutInterval = 300
 
         let responsesTools: [[String: Any]] = toolDefinitions().compactMap { item in
             guard let fn = item["function"] as? [String: Any],
@@ -1004,7 +1065,7 @@ final class LocalAgent {
             "stream": true,
         ])
 
-        let (bytes, response) = try await URLSession.shared.bytes(for: request)
+        let (bytes, response) = try await Self.streamingSession.bytes(for: request)
         guard let status = (response as? HTTPURLResponse)?.statusCode else { throw LocalAgentError.badResponse }
         guard (200..<300).contains(status) else {
             let body = try await bytes.reduce(into: Data()) { $0.append($1) }
@@ -1762,7 +1823,7 @@ final class LocalAgent {
 
     private static func browserRequest(url: URL) -> URLRequest {
         var request = URLRequest(url: url)
-        request.timeoutInterval = 30
+        request.timeoutInterval = 15
         request.setValue(browserUserAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("zh-CN,zh;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
         return request
@@ -1887,7 +1948,7 @@ final class LocalAgent {
         for endpoint in endpoints {
             guard let url = URL(string: endpoint) else { continue }
             do {
-                let (data, response) = try await URLSession.shared.data(for: Self.browserRequest(url: url))
+                let (data, response) = try await Self.webToolSession.data(for: Self.browserRequest(url: url))
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0
                 guard (200..<300).contains(status), !data.isEmpty else { continue }
                 let html = Self.decodeText(data.prefix(350_000))
@@ -1909,7 +1970,7 @@ final class LocalAgent {
 
     private func fetch(_ value: String) async throws -> String {
         let url = try Self.parseHTTPURL(value)
-        let (data, response) = try await URLSession.shared.data(for: Self.browserRequest(url: url))
+        let (data, response) = try await Self.webToolSession.data(for: Self.browserRequest(url: url))
         let http = response as? HTTPURLResponse
         let status = http?.statusCode ?? 0
         let contentType = http?.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
@@ -1923,6 +1984,16 @@ final class LocalAgent {
 
     private func message(_ error: Error) -> String {
         if let value = error as? LocalAgentError { return value.text }
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .timedOut:
+                return "模型响应超时（已自动重试），请检查网络或切换更快的模型后再试"
+            case .networkConnectionLost, .notConnectedToInternet, .cannotConnectToHost:
+                return "网络连接中断，请检查网络后再试"
+            default:
+                break
+            }
+        }
         return error.localizedDescription
     }
 }

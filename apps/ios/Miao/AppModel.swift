@@ -1822,17 +1822,21 @@ final class RemoteSession {
             await flushCheckpoint()
             await flushDraft()
             guard epoch == generation else { return }
-            timeline = SessionTimeline()
-            initialHistoryLoaded = false
-            earliestSeq = nil
-            hasEarlierHistory = false
-            loadingEarlier = false
-            knownAssistantIDs.removeAll()
-            streamingIDs.removeAll()
-            settledOutboxIDs.removeAll()
-            install(timeline, live: nil)
-            pending = .object([:])
-            loading = true
+            // Keep modest sessions resident to avoid white flashes on quick return;
+            // only evict very long timelines from memory once checkpointed to disk.
+            if timeline.messages.count > 200 {
+                timeline = SessionTimeline()
+                initialHistoryLoaded = false
+                earliestSeq = nil
+                hasEarlierHistory = false
+                loadingEarlier = false
+                knownAssistantIDs.removeAll()
+                streamingIDs.removeAll()
+                settledOutboxIDs.removeAll()
+                install(timeline, live: nil, bumpRevision: false)
+                pending = .object([:])
+                loading = true
+            }
         }
     }
     func pause() {
@@ -1856,7 +1860,7 @@ final class RemoteSession {
         streamingIDs.remove(messageID)
     }
 
-    private func install(_ value: SessionTimeline, live projection: LiveSessionProjection?) {
+    private func install(_ value: SessionTimeline, live projection: LiveSessionProjection?, bumpRevision: Bool = true) {
         let nextDisplayed = projection?.displaying(value.messages) ?? value.messages
         for message in nextDisplayed where message["type"]?.string == "assistant" {
             if let id = message["id"]?.string, !id.isEmpty, knownAssistantIDs.insert(id).inserted, initialHistoryLoaded {
@@ -1870,7 +1874,9 @@ final class RemoteSession {
         reconcileQueued()
         guard changed else { return }
         displayed = nextDisplayed
-        revision += 1
+        if bumpRevision {
+            revision += 1
+        }
     }
 
     private func totalUserCount(in messages: [JSONValue]) -> Int {
@@ -1938,11 +1944,26 @@ final class RemoteSession {
                 let checkpoint = try await client.store.snapshot()
                 try Task.checkCancellation()
                 guard epoch == generation else { return }
-                if let saved = checkpoint.sessions.first(where: { $0.address == address }) {
+                if timeline.cursor == 0, let saved = checkpoint.sessions.first(where: { $0.address == address }) {
                     let value = try await offMain { try JSONDecoder().decode(SessionTimeline.self, from: saved.state) }
                     guard value.cursor == saved.cursor else { throw ClientStateError.invalidStorage }
                     guard epoch == generation else { return }
                     install(value, live: nil)
+                } else if displayed.isEmpty,
+                          let fallback = checkpoint.sessions.last(where: {
+                              $0.address.hostID == address.hostID && $0.address.sessionID == address.sessionID
+                          }),
+                          let value = try? await offMain({ try JSONDecoder().decode(SessionTimeline.self, from: fallback.state) }),
+                          !value.messages.isEmpty,
+                          epoch == generation {
+                    // When the host runtime restarted, show the previous cached transcript
+                    // immediately as a warm placeholder while `tail: true` fetches fresh events.
+                    for message in value.messages where message["type"]?.string == "assistant" {
+                        if let id = message["id"]?.string, !id.isEmpty {
+                            knownAssistantIDs.insert(id)
+                        }
+                    }
+                    displayed = value.messages
                 }
                 if draftRevision == revision {
                     draft = checkpoint.drafts.first(where: { $0.address == address })?.text
@@ -2025,76 +2046,103 @@ final class RemoteSession {
         }
     }
 
-    /// Backfills earlier turns from newest to oldest (`before: earliestSeq`)
-    /// after the latest tail is already on screen, without interrupting live polling.
+    /// Loads one bounded earlier history page (`before: earliestSeq`) on demand
+    /// without bumping `revision` (so SwiftUI `LazyVStack` never races `scrollTo(bottomID)`
+    /// against index-0 prepends, which caused blank white viewports).
+    func loadEarlier() async {
+        await fetchOneEarlierPage(generation: epoch)
+    }
+
+    /// Gently prefetches at most one earlier page only when the initial tail slice
+    /// contained very few visible messages (for instance after heavy tool calls).
+    /// Deeper history loads cleanly on demand via `loadEarlier()` to avoid
+    /// continuous index-0 prepends destabilizing SwiftUI's `LazyVStack`.
     private func startBackfillEarlier(generation: Int) {
         backfill?.cancel()
+        guard displayed.count < 24 else { return }
         backfill = Task { [weak self] in
             guard let self else { return }
-            self.loadingEarlier = true
             defer {
                 if self.epoch == generation {
-                    self.loadingEarlier = false
                     self.backfill = nil
                 }
             }
-            while !Task.isCancelled,
-                  self.epoch == generation,
-                  let client = self.client,
-                  client.ready,
-                  self.hasEarlierHistory,
-                  let before = self.earliestSeq,
-                  before > 1 {
-                do {
-                    let page = try await client.request(.sessionEvents, sessionID: self.summary.id, payload: .object([
-                        "before": .number(Double(before)),
-                        "limit": .number(100),
-                    ]))
-                    try Task.checkCancellation()
-                    guard self.epoch == generation else { return }
-                    let sessionID = self.summary.id
-                    let current = self.timeline
-                    let updated = try await offMain {
-                        var value = current
-                        try value.prependEarlier(page, sessionID: sessionID)
-                        return value
-                    }
-                    guard self.epoch == generation else { return }
-                    while self.isUserDragging, !Task.isCancelled, self.epoch == generation {
-                        try await Task.sleep(for: .milliseconds(120))
-                    }
-                    try Task.checkCancellation()
-                    guard self.epoch == generation else { return }
-                    // Re-apply onto the freshest timeline if live polling advanced while off-main.
-                    var finalTimeline = self.timeline
-                    if finalTimeline.cursor != current.cursor || finalTimeline.messages.count != current.messages.count {
-                        try finalTimeline.prependEarlier(page, sessionID: sessionID)
-                    } else {
-                        finalTimeline = updated
-                    }
-                    // Mark prepended assistant IDs as already known so older history never animates.
-                    for message in finalTimeline.messages where message["type"]?.string == "assistant" {
-                        if let id = message["id"]?.string, !id.isEmpty {
-                            self.knownAssistantIDs.insert(id)
-                        }
-                    }
-                    self.install(finalTimeline, live: self.live)
-                    if page["hasEarlier"]?.bool == true,
-                       let nextOldest = page["oldestSeq"]?.number,
-                       Int64(nextOldest) < before,
-                       nextOldest > 1 {
-                        self.earliestSeq = Int64(nextOldest)
-                        self.hasEarlierHistory = true
-                    } else {
-                        self.earliestSeq = nil
-                        self.hasEarlierHistory = false
-                    }
-                    self.enqueueCheckpoint(finalTimeline)
-                } catch {
-                    // Stop background backfill quietly on transient errors; latest messages stay live.
-                    return
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled, self.epoch == generation else { return }
+            while self.isUserDragging, !Task.isCancelled, self.epoch == generation {
+                try? await Task.sleep(for: .milliseconds(120))
+            }
+            guard !Task.isCancelled, self.epoch == generation else { return }
+            await self.fetchOneEarlierPage(generation: generation)
+        }
+    }
+
+    @discardableResult
+    private func fetchOneEarlierPage(generation: Int) async -> Bool {
+        guard !loadingEarlier,
+              epoch == generation,
+              let client = self.client,
+              client.ready,
+              hasEarlierHistory,
+              let before = earliestSeq,
+              before > 1 else {
+            return false
+        }
+        loadingEarlier = true
+        defer {
+            if epoch == generation {
+                loadingEarlier = false
+            }
+        }
+        do {
+            let page = try await client.request(.sessionEvents, sessionID: summary.id, payload: .object([
+                "before": .number(Double(before)),
+                "limit": .number(100),
+            ]))
+            try Task.checkCancellation()
+            guard epoch == generation else { return false }
+            let sessionID = summary.id
+            let current = timeline
+            let updated = try await offMain {
+                var value = current
+                try value.prependEarlier(page, sessionID: sessionID)
+                return value
+            }
+            guard epoch == generation else { return false }
+            while isUserDragging, !Task.isCancelled, epoch == generation {
+                try await Task.sleep(for: .milliseconds(120))
+            }
+            try Task.checkCancellation()
+            guard epoch == generation else { return false }
+            // Re-apply onto the freshest timeline if live polling advanced while off-main.
+            var finalTimeline = timeline
+            if finalTimeline.cursor != current.cursor || finalTimeline.messages.count != current.messages.count {
+                try finalTimeline.prependEarlier(page, sessionID: sessionID)
+            } else {
+                finalTimeline = updated
+            }
+            // Mark prepended assistant IDs as already known so older history never animates.
+            for message in finalTimeline.messages where message["type"]?.string == "assistant" {
+                if let id = message["id"]?.string, !id.isEmpty {
+                    knownAssistantIDs.insert(id)
                 }
             }
+            install(finalTimeline, live: live, bumpRevision: false)
+            if page["hasEarlier"]?.bool == true,
+               let nextOldest = page["oldestSeq"]?.number,
+               Int64(nextOldest) < before,
+               nextOldest > 1 {
+                earliestSeq = Int64(nextOldest)
+                hasEarlierHistory = true
+            } else {
+                earliestSeq = nil
+                hasEarlierHistory = false
+            }
+            enqueueCheckpoint(finalTimeline)
+            return true
+        } catch {
+            // Leave latest messages live on transient earlier-page failures.
+            return false
         }
     }
 
