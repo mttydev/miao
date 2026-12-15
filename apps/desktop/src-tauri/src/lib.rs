@@ -112,17 +112,41 @@ fn kill_sidecar(app: AppHandle) {
     tracing::info!("Killed server");
 }
 
+async fn stop_sidecar(app: &AppHandle) {
+    let child = app.try_state::<ServerState>().and_then(|server_state| {
+        server_state
+            .child
+            .lock()
+            .expect("Failed to acquire mutex lock")
+            .take()
+    });
+
+    let Some(child) = child else {
+        tracing::info!("Server not running");
+        return;
+    };
+
+    child.kill_and_wait(Duration::from_secs(3)).await;
+    tracing::info!("Stopped server");
+}
+
 #[tauri::command]
 #[specta::specta]
 async fn switch_workspace(app: AppHandle, path: Option<String>) -> Result<ServerReadyData, String> {
+    let default_workspace = cli::default_workspace_dir(&app);
     let target = match path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(dir) => {
             let candidate = PathBuf::from(dir);
             if !candidate.is_dir() {
                 return Err(format!("Workspace directory does not exist: {dir}"));
             }
-            server::save_workspace_dir(&app, Some(dir))?;
-            Some(candidate)
+            if cli::same_workspace_dir(&candidate, &default_workspace) {
+                server::save_workspace_dir(&app, None)?;
+                None
+            } else {
+                server::save_workspace_dir(&app, Some(dir))?;
+                Some(candidate)
+            }
         }
         None => {
             server::save_workspace_dir(&app, None)?;
@@ -130,7 +154,7 @@ async fn switch_workspace(app: AppHandle, path: Option<String>) -> Result<Server
         }
     };
 
-    kill_sidecar(app.clone());
+    stop_sidecar(&app).await;
 
     let port = get_sidecar_port();
     let hostname = "127.0.0.1";

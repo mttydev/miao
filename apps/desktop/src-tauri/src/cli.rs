@@ -16,7 +16,7 @@ use tauri_specta::Event;
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, BufReader},
     process::Command,
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     task::JoinHandle,
 };
 use tokio_stream::wrappers::ReceiverStream;
@@ -72,6 +72,7 @@ pub struct TerminatedPayload {
 #[derive(Clone, Debug)]
 pub struct CommandChild {
     kill: mpsc::Sender<()>,
+    exited: watch::Receiver<bool>,
 }
 
 impl CommandChild {
@@ -79,6 +80,15 @@ impl CommandChild {
         self.kill
             .try_send(())
             .map_err(|e| std::io::Error::other(e.to_string()))
+    }
+
+    pub async fn kill_and_wait(&self, wait_timeout: Duration) {
+        let _ = self.kill();
+        let mut rx = self.exited.clone();
+        if *rx.borrow() {
+            return;
+        }
+        let _ = tokio::time::timeout(wait_timeout, rx.wait_for(|done| *done)).await;
     }
 }
 
@@ -513,6 +523,7 @@ pub fn spawn_command(
     let guard = Arc::new(tokio::sync::RwLock::new(()));
     let (tx, rx) = mpsc::channel(256);
     let (kill_tx, mut kill_rx) = mpsc::channel(1);
+    let (exited_tx, exited_rx) = watch::channel(false);
 
     let stdout = spawn_pipe_reader(
         tx.clone(),
@@ -543,9 +554,11 @@ pub fn spawn_command(
                     }
                     kill_open = false;
                 }
-                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                _ = tokio::time::sleep(Duration::from_millis(if kill_open { 100 } else { 25 })) => {}
             }
         };
+
+        let _ = exited_tx.send(true);
 
         match status {
             Ok(status) => {
@@ -567,7 +580,13 @@ pub fn spawn_command(
     let event_stream = ReceiverStream::new(rx);
     let event_stream = sqlite_migration::logs_middleware(app.clone(), event_stream);
 
-    Ok((event_stream, CommandChild { kill: kill_tx }))
+    Ok((
+        event_stream,
+        CommandChild {
+            kill: kill_tx,
+            exited: exited_rx,
+        },
+    ))
 }
 
 fn signal_from_status(status: std::process::ExitStatus) -> Option<i32> {
@@ -579,6 +598,33 @@ fn signal_from_status(status: std::process::ExitStatus) -> Option<i32> {
         let _ = status;
         None
     }
+}
+
+fn normalize_path_for_compare(path: &std::path::Path) -> String {
+    let raw = path
+        .canonicalize()
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .to_string();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let trimmed = stripped.trim_end_matches(['\\', '/']);
+    let value = if trimmed.is_empty() { stripped } else { trimmed };
+    if cfg!(windows) {
+        value.to_ascii_lowercase()
+    } else {
+        value.to_string()
+    }
+}
+
+pub fn same_workspace_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
+    normalize_path_for_compare(a) == normalize_path_for_compare(b)
+}
+
+pub fn default_workspace_dir(app: &AppHandle) -> std::path::PathBuf {
+    app.path()
+        .app_local_data_dir()
+        .expect("Failed to resolve app local data dir")
+        .join("workspace")
 }
 
 fn workspace_db_filename(workspace: &std::path::Path) -> String {
@@ -595,6 +641,25 @@ fn workspace_db_filename(workspace: &std::path::Path) -> String {
     format!("ws_{hash:016x}.db")
 }
 
+fn resolve_workspace_and_db_in(
+    data: &std::path::Path,
+    workspace_override: Option<&std::path::Path>,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let default_workspace = data.join("workspace");
+    let engine_dir = data.join("engine");
+    for directory in [&default_workspace, &engine_dir] {
+        std::fs::create_dir_all(directory).expect("Failed to create the engine data directory");
+    }
+
+    match workspace_override.filter(|path| path.is_dir()) {
+        Some(custom) if !same_workspace_dir(custom, &default_workspace) => {
+            let db = engine_dir.join(workspace_db_filename(custom));
+            (custom.to_path_buf(), db)
+        }
+        _ => (default_workspace, engine_dir.join("miao.db")),
+    }
+}
+
 pub fn resolve_workspace_and_db(
     app: &AppHandle,
     workspace_override: Option<&std::path::Path>,
@@ -603,19 +668,7 @@ pub fn resolve_workspace_and_db(
         .path()
         .app_local_data_dir()
         .expect("Failed to resolve app local data dir");
-    let default_workspace = data.join("workspace");
-    let engine_dir = data.join("engine");
-    for directory in [&default_workspace, &engine_dir] {
-        std::fs::create_dir_all(directory).expect("Failed to create the engine data directory");
-    }
-
-    match workspace_override.filter(|path| path.is_dir()) {
-        Some(custom) => {
-            let db = engine_dir.join(workspace_db_filename(custom));
-            (custom.to_path_buf(), db)
-        }
-        None => (default_workspace, engine_dir.join("miao.db")),
-    }
+    resolve_workspace_and_db_in(&data, workspace_override)
 }
 
 pub fn serve(
@@ -816,5 +869,28 @@ mod tests {
         assert!(is_nushell("/opt/homebrew/bin/nu"));
         assert!(is_nushell("C:\\Program Files\\nu.exe"));
         assert!(!is_nushell("/bin/zsh"));
+    }
+
+    #[test]
+    fn resolve_workspace_and_db_maps_explicit_default_dir_to_miao_db() {
+        let root = std::env::temp_dir().join(format!("miao-ws-test-{}", uuid::Uuid::new_v4()));
+        let default_ws = root.join("workspace");
+        let custom_ws = root.join("custom-project");
+        std::fs::create_dir_all(&custom_ws).unwrap();
+
+        let (ws_none, db_none) = resolve_workspace_and_db_in(&root, None);
+        let (ws_explicit, db_explicit) = resolve_workspace_and_db_in(&root, Some(&default_ws));
+        let (ws_custom_1, db_custom_1) = resolve_workspace_and_db_in(&root, Some(&custom_ws));
+        let (ws_custom_2, db_custom_2) = resolve_workspace_and_db_in(&root, Some(&custom_ws));
+
+        assert_eq!(ws_none, default_ws);
+        assert_eq!(ws_explicit, default_ws);
+        assert_eq!(db_none, root.join("engine").join("miao.db"));
+        assert_eq!(db_explicit, db_none);
+        assert_eq!(ws_custom_1, custom_ws);
+        assert_eq!(db_custom_1, db_custom_2);
+        assert_ne!(db_custom_1, db_none);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
