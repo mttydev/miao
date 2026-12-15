@@ -793,4 +793,63 @@ PY
     expect(snapshot?.activity).toBeUndefined()
     expect(snapshot?.activityStep).toBeUndefined()
   })
+
+  test("matches long wrapped CJK replies whose opening lines scrolled off the terminal viewport", async () => {
+    // Only the wrapped ending lines remain on screen (the opening paragraphs scrolled off)
+    const screenText = [
+      "  明 天 巡 完 早 班 ， 还 是 得 去 街 道 转 角 走 一 趟 。",
+      "  总 不 能 真 让 那 个 神 秘 顾 客 把 伞 扣 下 当 抵 债 品 。",
+      "  > ",
+      "  ? for shortcuts",
+    ].join("\n")
+    const { dir, cliPath } = await createFakeCli({ screenText })
+    const agyRoot = path.join(dir, "agy")
+    const convID = "conv-long-cjk-1"
+    const logDir = path.join(agyRoot, "brain", convID, ".system_generated", "logs")
+    const cacheDir = path.join(agyRoot, "cache")
+    await mkdir(logDir, { recursive: true })
+    await mkdir(cacheDir, { recursive: true })
+
+    const longBody = [
+      ...Array.from({ length: 40 }, (_, i) => `第${i + 1}段开篇内容已经完全滚出了终端的历史缓冲区之外。`),
+      "明天巡完早班，还是得去街道转角走一趟。总不能真让那个神秘顾客把伞扣下当抵债品。",
+    ].join("\n")
+
+    await Bun.write(
+      path.join(logDir, "transcript.jsonl"),
+      [
+        JSON.stringify({
+          step_index: 0,
+          type: "USER_INPUT",
+          source: "USER_EXPLICIT",
+          status: "DONE",
+          content: "<USER_REQUEST>\n写一个长段落测试\n</USER_REQUEST>",
+        }),
+        JSON.stringify({
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          content: longBody,
+        }),
+      ].join("\n"),
+    )
+    await Bun.write(
+      path.join(cacheDir, "conversation_metadata.json"),
+      JSON.stringify({ conversations: { [convID]: { summary: { ID: convID, Title: "旧标题" } } } }),
+    )
+    const annDir = path.join(agyRoot, "annotations")
+    await mkdir(annDir, { recursive: true })
+    await Bun.write(path.join(annDir, `${convID}.pbtxt`), 'title:"测试"\n')
+
+    const bridge = MttyBridge.make({ cli: cliPath, scrollbackDir: path.join(dir, "scrollback"), agyRoot })
+    const snapshot = await bridge.readTranscript?.({
+      sessionID: "mtty:pane6",
+      paneID: "pane6",
+      title: "[终端] shell 3",
+      rawTitle: "shell 3",
+    })
+    expect(snapshot?.id).toBe(convID)
+    expect(snapshot?.title).toBe("测试")
+    expect(snapshot?.turns.length).toBe(2)
+  })
 })
