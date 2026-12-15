@@ -76,6 +76,22 @@ import {
   QuestionCard,
   type PaletteCommand,
 } from "./overlays"
+import {
+  GROUP_COLORS,
+  assignSessionToGroup,
+  createSessionGroup,
+  deleteSessionGroup,
+  groupColorDot,
+  loadSessionGroupState,
+  renameSessionGroup,
+  saveSessionGroupState,
+  toggleGroupCollapsed,
+  toggleSectionCollapsed,
+  type SessionGroup,
+  type SessionGroupColor,
+  type SessionGroupState,
+  type SidebarGroupMode,
+} from "./session-groups"
 import { SettingsModal, type DesktopAppInfo, type DesktopUpdateCheck } from "./settings-modal"
 
 const isMac = navigator.userAgent.includes("Macintosh")
@@ -211,7 +227,7 @@ function ThinkingBlock(props: { text: string; live?: boolean }) {
 
 function ToolCallRow(props: { call: ToolCallEntry; onInspectPath: (path: string) => void }) {
   const desktop = useDesktopText()
-  const [expanded, setExpanded] = createSignal(props.call.status === "error" || props.call.kind === "terminal")
+  const [expanded, setExpanded] = createSignal(false)
   const [copied, setCopied] = createSignal(false)
 
   const icon = () => {
@@ -220,7 +236,7 @@ function ToolCallRow(props: { call: ToolCallEntry; onInspectPath: (path: string)
     return <WrenchIcon class="size-3.5 shrink-0 text-v2-text-text-muted" />
   }
 
-  const hasDetails = () => Boolean(props.call.output || props.call.input !== undefined)
+  const hasDetails = () => Boolean(props.call.output !== undefined || props.call.input !== undefined || props.call.resource)
 
   return (
     <div class="rounded-lg border border-v2-border-border-muted bg-v2-background-bg-base">
@@ -264,6 +280,11 @@ function ToolCallRow(props: { call: ToolCallEntry; onInspectPath: (path: string)
       </button>
       <Show when={expanded() && hasDetails()}>
         <div class="border-t border-v2-border-border-muted bg-v2-background-bg-deep p-2.5">
+          <Show when={props.call.kind === "terminal" && props.call.resource}>
+            <pre class="mb-2 max-h-28 overflow-auto whitespace-pre-wrap break-words rounded-md bg-v2-background-bg-layer-01 px-2 py-1.5 font-mono text-[11px] text-v2-text-text-muted">
+              $ {props.call.resource}
+            </pre>
+          </Show>
           <Show when={props.call.output !== undefined}>
             <div class="mb-1 flex items-center justify-between text-[10px] text-v2-text-text-faint">
               <span>{desktop.t("timeline.output")}</span>
@@ -310,45 +331,54 @@ function ToolGroupCard(props: { calls: ToolCallEntry[]; onInspectPath: (path: st
   const desktop = useDesktopText()
   const anyRunning = () => props.calls.some((call) => call.status === "running")
   const anyError = () => props.calls.some((call) => call.status === "error")
-  const [open, setOpen] = createSignal(props.calls.length <= 2 || anyRunning() || anyError())
+  const [open, setOpen] = createSignal(false)
   const activeCall = () => props.calls.find((call) => call.status === "running")
   const summaryTools = () => Array.from(new Set(props.calls.map((call) => call.tool))).slice(0, 3).join(", ")
 
   return (
-    <div class="rounded-xl border border-v2-border-border-muted bg-v2-background-bg-layer-01/60">
-      <button
-        type="button"
-        class="flex w-full items-center gap-2 px-3 py-2 text-left text-11-medium text-v2-text-text-muted hover:text-v2-text-text-base"
-        onClick={() => setOpen((value) => !value)}
-      >
-        <Show
-          when={anyRunning()}
-          fallback={
-            anyError() ? (
-              <AlertCircleIcon class="size-3.5 shrink-0 text-v2-state-fg-danger" />
-            ) : (
-              <CheckCircleIcon class="size-3.5 shrink-0 text-v2-state-fg-success" />
-            )
-          }
-        >
-          <span class="size-2 shrink-0 animate-pulse rounded-full bg-v2-background-bg-accent" />
+    <Show
+      when={props.calls.length > 1}
+      fallback={
+        <Show when={props.calls[0]}>
+          {(single) => <ToolCallRow call={single()} onInspectPath={props.onInspectPath} />}
         </Show>
-        <span>
-          {activeCall()
-            ? desktop.t("timeline.runningAction", { tool: activeCall()!.tool })
-            : desktop.t("timeline.actions", { count: props.calls.length })}
-        </span>
-        <span class="min-w-0 flex-1 truncate text-10-regular text-v2-text-text-faint">{summaryTools()}</span>
-        {open() ? <ChevronDownIcon class="size-3.5 shrink-0" /> : <ChevronRightIcon class="size-3.5 shrink-0" />}
-      </button>
-      <Show when={open()}>
-        <div class="flex flex-col gap-1.5 border-t border-v2-border-border-muted p-2">
-          <For each={props.calls}>
-            {(call) => <ToolCallRow call={call} onInspectPath={props.onInspectPath} />}
-          </For>
-        </div>
-      </Show>
-    </div>
+      }
+    >
+      <div class="rounded-xl border border-v2-border-border-muted bg-v2-background-bg-layer-01/60">
+        <button
+          type="button"
+          class="flex w-full items-center gap-2 px-3 py-2 text-left text-11-medium text-v2-text-text-muted hover:text-v2-text-text-base"
+          onClick={() => setOpen((value) => !value)}
+        >
+          <Show
+            when={anyRunning()}
+            fallback={
+              anyError() ? (
+                <AlertCircleIcon class="size-3.5 shrink-0 text-v2-state-fg-danger" />
+              ) : (
+                <CheckCircleIcon class="size-3.5 shrink-0 text-v2-state-fg-success" />
+              )
+            }
+          >
+            <span class="size-2 shrink-0 animate-pulse rounded-full bg-v2-background-bg-accent" />
+          </Show>
+          <span>
+            {activeCall()
+              ? desktop.t("timeline.runningAction", { tool: activeCall()!.tool })
+              : desktop.t("timeline.actions", { count: props.calls.length })}
+          </span>
+          <span class="min-w-0 flex-1 truncate text-10-regular text-v2-text-text-faint">{summaryTools()}</span>
+          {open() ? <ChevronDownIcon class="size-3.5 shrink-0" /> : <ChevronRightIcon class="size-3.5 shrink-0" />}
+        </button>
+        <Show when={open()}>
+          <div class="flex flex-col gap-1.5 border-t border-v2-border-border-muted p-2">
+            <For each={props.calls}>
+              {(call) => <ToolCallRow call={call} onInspectPath={props.onInspectPath} />}
+            </For>
+          </div>
+        </Show>
+      </div>
+    </Show>
   )
 }
 
@@ -453,6 +483,45 @@ export function SessionSurface(props: {
   const [hourlyUsage, setHourlyUsage] = createSignal<EngineHourlyUsage>()
   const [planQuota, setPlanQuota] = createSignal<EnginePlanQuota>()
   const [forking, setForking] = createSignal(false)
+  const [groupState, setGroupStateRaw] = createSignal<SessionGroupState>(loadSessionGroupState())
+  const [groupDialog, setGroupDialog] = createSignal<
+    | { kind: "create"; name: string; color: SessionGroupColor; assignSessionId?: string }
+    | { kind: "edit"; group: SessionGroup; name: string; color: SessionGroupColor }
+  >()
+  const [draggingSessionId, setDraggingSessionId] = createSignal<string>()
+  const [dropTargetKey, setDropTargetKey] = createSignal<string>()
+
+  const updateGroupState = (updater: (prev: SessionGroupState) => SessionGroupState) => {
+    setGroupStateRaw((prev) => {
+      const next = updater(prev)
+      saveSessionGroupState(next)
+      return next
+    })
+  }
+
+  const setGroupMode = (nextMode: SidebarGroupMode) => {
+    updateGroupState((prev) => ({ ...prev, mode: nextMode }))
+  }
+
+  const confirmGroupDialog = () => {
+    const current = groupDialog()
+    if (!current) return
+    const trimmed = current.name.trim()
+    if (!trimmed) return
+    setGroupDialog(undefined)
+    if (current.kind === "create") {
+      updateGroupState((prev) => {
+        const created = createSessionGroup(prev, trimmed, current.color)
+        if (!created) return prev
+        if (current.assignSessionId) {
+          return assignSessionToGroup(created.state, current.assignSessionId, created.group.id)
+        }
+        return created.state
+      })
+      return
+    }
+    updateGroupState((prev) => renameSessionGroup(prev, current.group.id, trimmed, current.color))
+  }
 
   const displayTitle = (title: string | undefined, preview?: string) => {
     const trimmed = title?.trim()
@@ -471,26 +540,112 @@ export function SessionSurface(props: {
   const view = createMemo(() => deriveSessionView(events()))
   const fail = (cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause))
 
-  const groups = createMemo(() => {
+  type SidebarSection = {
+    key: string
+    label: string
+    rows: EngineSessionSummary[]
+    collapsed: boolean
+    customGroup?: SessionGroup
+    folderPath?: string
+    showWhenEmpty?: boolean
+  }
+
+  const groups = createMemo<SidebarSection[]>(() => {
     const needle = query().trim().toLowerCase()
     const filter = sidebarFilter()
+    const gState = groupState()
+    const searching = needle.length > 0
     const rows = sessions().filter((row) => {
       const label = displayTitle(row.title, row.preview).toLowerCase()
-      if (filter === "archived") return row.archived && (!needle || label.includes(needle))
+      const folder = basenameOf(row.location).toLowerCase()
+      const assignedGroup = gState.assignments[row.id]
+      const groupName = assignedGroup
+        ? (gState.groups.find((g) => g.id === assignedGroup)?.name.toLowerCase() ?? "")
+        : ""
+      const matches = !needle || label.includes(needle) || folder.includes(needle) || groupName.includes(needle)
+      if (filter === "archived") return row.archived && matches
       if (row.archived) return false
       if (filter === "pinned" && !row.pinned) return false
-      return !needle || label.includes(needle)
+      return matches
     })
     if (filter === "archived") {
-      return [{ label: desktop.t("sidebar.archived"), rows }]
+      return [
+        {
+          key: "archived",
+          label: desktop.t("sidebar.archived"),
+          rows,
+          collapsed: false,
+        },
+      ]
     }
+    if (gState.mode === "folder") {
+      const byFolder = new Map<string, { label: string; folderPath?: string; rows: EngineSessionSummary[] }>()
+      for (const row of rows) {
+        const key = normalizeWorkspacePath(row.location) || "__default__"
+        const existing = byFolder.get(key)
+        if (existing) {
+          existing.rows.push(row)
+        } else {
+          byFolder.set(key, {
+            label: basenameOf(row.location) || desktop.t("workspace.default"),
+            folderPath: row.location,
+            rows: [row],
+          })
+        }
+      }
+      return Array.from(byFolder.entries()).map(([key, bucket]) => ({
+        key: `folder:${key}`,
+        label: bucket.label,
+        folderPath: bucket.folderPath,
+        rows: bucket.rows,
+        collapsed: !searching && Boolean(gState.collapsedSections[`folder:${key}`]),
+      }))
+    }
+
+    const sections: SidebarSection[] = []
     const pinned = rows.filter((row) => row.pinned)
-    const others = rows.filter((row) => !row.pinned)
-    return [
-      { label: language.t("desktop.surface.group.pinned"), rows: pinned },
-      { label: language.t("desktop.surface.group.today"), rows: others.filter((row) => isToday(row.updatedAt)) },
-      { label: language.t("desktop.surface.group.earlier"), rows: others.filter((row) => !isToday(row.updatedAt)) },
-    ]
+    if (pinned.length > 0) {
+      sections.push({
+        key: "pinned",
+        label: language.t("desktop.surface.group.pinned"),
+        rows: pinned,
+        collapsed: !searching && Boolean(gState.collapsedSections.pinned),
+      })
+    }
+    const unpinned = rows.filter((row) => !row.pinned)
+    const assignedSet = new Set<string>()
+    for (const custom of gState.groups) {
+      const memberRows = unpinned.filter((row) => gState.assignments[row.id] === custom.id)
+      for (const row of memberRows) assignedSet.add(row.id)
+      sections.push({
+        key: `group:${custom.id}`,
+        label: custom.name,
+        rows: memberRows,
+        collapsed: !searching && Boolean(custom.collapsed),
+        customGroup: custom,
+        showWhenEmpty: !searching && filter === "all",
+      })
+    }
+    const ungrouped = unpinned.filter((row) => !assignedSet.has(row.id))
+    const todayRows = ungrouped.filter((row) => isToday(row.updatedAt))
+    const earlierRows = ungrouped.filter((row) => !isToday(row.updatedAt))
+    if (todayRows.length > 0) {
+      sections.push({
+        key: "today",
+        label: language.t("desktop.surface.group.today"),
+        rows: todayRows,
+        collapsed: !searching && Boolean(gState.collapsedSections.today),
+      })
+    }
+    if (earlierRows.length > 0) {
+      sections.push({
+        key: "earlier",
+        label: language.t("desktop.surface.group.earlier"),
+        rows: earlierRows,
+        collapsed: !searching && Boolean(gState.collapsedSections.earlier),
+      })
+    }
+    return sections
   })
 
   const slashSuggestions = createMemo(() => {
@@ -719,10 +874,13 @@ export function SessionSurface(props: {
     return list
   }
 
-  const newSession = async () => {
+  const newSession = async (groupId?: string) => {
     const id = `ses_${crypto.randomUUID().replaceAll("-", "").slice(0, 24)}`
     const defaultTitle = desktop.isZh() ? "新的任务" : "New Task"
     await reader.initialize(id, defaultTitle).catch(fail)
+    if (groupId) {
+      updateGroupState((prev) => assignSessionToGroup(prev, id, groupId))
+    }
     await applyRememberedModelIfNeeded(id)
     const list = await refreshSessions().catch(() => sessions())
     await open(
@@ -741,6 +899,7 @@ export function SessionSurface(props: {
     if (!sourceID || forking()) return
     const targetID = `ses_${crypto.randomUUID().replaceAll("-", "").slice(0, 24)}`
     const source = sessions().find((item) => item.id === sourceID)
+    const sourceGroupId = groupState().assignments[sourceID]
     const baseTitle = displayTitle(source?.title || state()?.title, source?.preview)
       .replace(/\s*(?:·\s*(?:分支|Fork)|\((?:分支|Fork)\))\s*$/i, "")
       .trim() || (desktop.isZh() ? "新的任务" : "New Task")
@@ -749,6 +908,9 @@ export function SessionSurface(props: {
     try {
       await reader.fork(sourceID, targetID)
       await reader.rename(targetID, forkTitle).catch(() => {})
+      if (sourceGroupId) {
+        updateGroupState((prev) => assignSessionToGroup(prev, targetID, sourceGroupId))
+      }
       const list = await refreshSessions()
       const created = list.find((item) => item.id === targetID)
       if (created) await open(created)
@@ -812,6 +974,7 @@ export function SessionSurface(props: {
     }
     try {
       await reader.remove(current.session.id)
+      updateGroupState((prev) => assignSessionToGroup(prev, current.session.id, undefined))
       if (current.session.id === selected()) closeSelected()
       await refreshSessions()
     } catch (cause) {
@@ -1531,6 +1694,44 @@ export function SessionSurface(props: {
                 </div>
               </Show>
 
+              <div class="flex items-center justify-between gap-1.5">
+                <div class="inline-flex items-center rounded-lg border border-v2-border-border-muted/60 bg-v2-background-bg-base/60 p-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    class="miao-press rounded-md px-2 py-0.5 font-medium"
+                    classList={{
+                      "bg-v2-background-bg-base text-v2-text-text-base shadow-xs": groupState().mode === "custom",
+                      "text-v2-text-text-faint hover:text-v2-text-text-base": groupState().mode !== "custom",
+                    }}
+                    onClick={() => setGroupMode("custom")}
+                  >
+                    {desktop.t("sidebar.modeCustom")}
+                  </button>
+                  <button
+                    type="button"
+                    class="miao-press rounded-md px-2 py-0.5 font-medium"
+                    classList={{
+                      "bg-v2-background-bg-base text-v2-text-text-base shadow-xs": groupState().mode === "folder",
+                      "text-v2-text-text-faint hover:text-v2-text-text-base": groupState().mode !== "folder",
+                    }}
+                    onClick={() => setGroupMode("folder")}
+                  >
+                    {desktop.t("sidebar.modeFolder")}
+                  </button>
+                </div>
+                <Show when={groupState().mode === "custom"}>
+                  <button
+                    type="button"
+                    class="miao-press inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] font-medium text-v2-text-text-faint hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                    title={desktop.t("sidebar.newGroup")}
+                    onClick={() => setGroupDialog({ kind: "create", name: "", color: "vermilion" })}
+                  >
+                    <Icon name="plus" size="small" />
+                    <span>{desktop.t("sidebar.newGroup")}</span>
+                  </button>
+                </Show>
+              </div>
+
               <Show when={sessions().some((item) => item.pinned || item.archived)}>
                 <div class="flex items-center gap-1 text-11-medium">
                   {(["all", "pinned", "archived"] as const).map((tab) => (
@@ -1553,94 +1754,263 @@ export function SessionSurface(props: {
             <div class="min-h-0 flex-1 overflow-y-auto px-2.5 pb-2">
               <For each={groups()}>
                 {(group) => (
-                  <Show when={group.rows.length > 0}>
-                    <div class="miao-kicker px-2.5 pb-1.5 pt-3 text-v2-text-text-faint">
-                      {group.label}
-                    </div>
-                    <For each={group.rows}>
-                      {(session) => {
-                        const isSelected = () => session.id === selected()
-                        return (
-                          <MenuV2.Context>
-                            <MenuV2.Context.Trigger as="div" class="contents">
+                  <Show when={group.rows.length > 0 || group.showWhenEmpty}>
+                    <div
+                      class="rounded-xl transition-colors"
+                      classList={{
+                        "bg-v2-background-bg-layer-01/80 ring-1 ring-v2-border-border-strong":
+                          dropTargetKey() === group.key && Boolean(draggingSessionId()),
+                      }}
+                      onDragOver={(event) => {
+                        if (!draggingSessionId()) return
+                        if (group.customGroup || group.key === "today" || group.key === "earlier") {
+                          event.preventDefault()
+                          setDropTargetKey(group.key)
+                        }
+                      }}
+                      onDragLeave={() => {
+                        if (dropTargetKey() === group.key) setDropTargetKey(undefined)
+                      }}
+                      onDrop={(event) => {
+                        const sid = draggingSessionId()
+                        setDropTargetKey(undefined)
+                        setDraggingSessionId(undefined)
+                        if (!sid) return
+                        event.preventDefault()
+                        if (group.customGroup) {
+                          updateGroupState((prev) => assignSessionToGroup(prev, sid, group.customGroup!.id))
+                        } else if (group.key === "today" || group.key === "earlier") {
+                          updateGroupState((prev) => assignSessionToGroup(prev, sid, undefined))
+                        }
+                      }}
+                    >
+                      <div class="group/sec flex items-center justify-between gap-1 px-2 pb-1 pt-2.5">
+                        <button
+                          type="button"
+                          class="flex min-w-0 flex-1 items-center gap-1.5 text-left text-v2-text-text-faint hover:text-v2-text-text-base"
+                          onClick={() => {
+                            if (group.customGroup) {
+                              updateGroupState((prev) => toggleGroupCollapsed(prev, group.customGroup!.id))
+                            } else {
+                              updateGroupState((prev) => toggleSectionCollapsed(prev, group.key))
+                            }
+                          }}
+                        >
+                          <Show
+                            when={!group.collapsed}
+                            fallback={<ChevronRightIcon class="size-3 shrink-0 opacity-70" />}
+                          >
+                            <ChevronDownIcon class="size-3 shrink-0 opacity-70" />
+                          </Show>
+                          <Show when={group.customGroup}>
+                            {(custom) => (
+                              <span
+                                class="size-2 shrink-0 rounded-full"
+                                style={{ background: groupColorDot(custom().color) }}
+                              />
+                            )}
+                          </Show>
+                          <Show when={group.folderPath !== undefined}>
+                            <FolderIcon class="size-3 shrink-0 opacity-70" />
+                          </Show>
+                          <span class="miao-kicker truncate">{group.label}</span>
+                          <span class="shrink-0 font-mono text-[10px] opacity-60">{group.rows.length}</span>
+                        </button>
+                        <Show when={group.customGroup}>
+                          {(custom) => (
+                            <div class="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover/sec:opacity-100">
                               <button
                                 type="button"
-                                class="miao-press relative mb-0.5 flex w-full flex-col gap-0.5 overflow-hidden rounded-xl px-3 py-2 text-left hover:bg-v2-background-bg-layer-01/80"
-                                classList={{ "bg-v2-background-bg-base shadow-xs": isSelected() }}
-                                onClick={() => void open(session)}
+                                class="inline-flex size-5 items-center justify-center rounded text-v2-text-text-faint hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                                title={desktop.t("sidebar.newTaskInGroup")}
+                                onClick={() => void newSession(custom().id)}
                               >
-                                <Show when={isSelected()}>
-                                  <span class="miao-accent-bg absolute bottom-2 left-0 top-2 w-[2.5px] rounded-r-full" />
-                                </Show>
-                                <div class="flex w-full items-center justify-between gap-1.5">
-                                  <span class="flex min-w-0 flex-1 items-center gap-1.5">
-                                    <Show
-                                      when={isSelected() && view().running}
-                                      fallback={
-                                        <Show when={session.pinned}>
-                                          <PinIcon class="size-3 shrink-0 miao-accent-text" />
-                                        </Show>
-                                      }
-                                    >
-                                      <span class="miao-accent-bg size-2 shrink-0 animate-pulse rounded-full" />
-                                    </Show>
-                                    <span class="min-w-0 flex-1 truncate text-12-medium text-v2-text-text-base">
-                                      {displayTitle(session.title, session.preview)}
-                                    </span>
-                                  </span>
-                                  <span class="shrink-0 font-mono text-[10px] text-v2-text-text-faint">
-                                    {dayLabel(session.updatedAt, language.t("desktop.surface.group.justNow"), desktop.isZh())}
-                                  </span>
-                                </div>
-                                <Show when={session.preview || session.location}>
-                                  <div class="flex items-center justify-between gap-2">
-                                    <Show when={session.preview}>
-                                      <p class="min-w-0 flex-1 truncate text-11-regular text-v2-text-text-faint">{session.preview}</p>
-                                    </Show>
-                                    <Show when={session.location}>
-                                      <span
-                                        class="inline-flex max-w-[110px] shrink-0 items-center gap-1 truncate font-mono text-[10px] text-v2-text-text-faint/80"
-                                        title={session.location}
-                                      >
-                                        <FolderIcon class="size-2.5 shrink-0 opacity-70" />
-                                        <span class="truncate">{basenameOf(session.location)}</span>
-                                      </span>
-                                    </Show>
-                                  </div>
-                                </Show>
+                                <Icon name="plus" size="small" />
                               </button>
-                            </MenuV2.Context.Trigger>
-                            <MenuV2.Context.Portal>
-                              <MenuV2.Context.Content>
-                                <MenuV2.Item onSelect={() => void togglePin(session)}>
-                                  {session.pinned ? language.t("desktop.surface.action.unpin") : language.t("desktop.surface.action.pin")}
-                                </MenuV2.Item>
-                                <MenuV2.Item onSelect={() => setDialog({ kind: "rename", session, title: displayTitle(session.title, session.preview) })}>
-                                  {language.t("desktop.surface.action.rename")}
-                                </MenuV2.Item>
-                                <MenuV2.Item onSelect={() => void forkCurrentSession(session.id)}>
-                                  {desktop.t("sidebar.fork")}
-                                </MenuV2.Item>
-                                <MenuV2.Item onSelect={() => void toggleArchive(session)}>
-                                  {session.archived ? language.t("desktop.surface.action.restore") : language.t("desktop.surface.action.archive")}
-                                </MenuV2.Item>
-                                <MenuV2.Separator />
-                                <MenuV2.Item
-                                  class="text-v2-state-fg-danger"
-                                  onSelect={() => setDialog({ kind: "delete", session, title: displayTitle(session.title, session.preview) })}
-                                >
-                                  {language.t("desktop.surface.action.delete")}
-                                </MenuV2.Item>
-                              </MenuV2.Context.Content>
-                            </MenuV2.Context.Portal>
-                          </MenuV2.Context>
-                        )
-                      }}
-                    </For>
+                              <button
+                                type="button"
+                                class="inline-flex size-5 items-center justify-center rounded text-[10px] text-v2-text-text-faint hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                                title={desktop.t("sidebar.renameGroup")}
+                                onClick={() =>
+                                  setGroupDialog({
+                                    kind: "edit",
+                                    group: custom(),
+                                    name: custom().name,
+                                    color: custom().color,
+                                  })
+                                }
+                              >
+                                ✎
+                              </button>
+                              <button
+                                type="button"
+                                class="inline-flex size-5 items-center justify-center rounded text-[11px] text-v2-text-text-faint hover:bg-v2-background-bg-layer-01 hover:text-v2-state-fg-danger"
+                                title={desktop.t("sidebar.deleteGroup")}
+                                onClick={() => updateGroupState((prev) => deleteSessionGroup(prev, custom().id))}
+                              >
+                                ×
+                              </button>
+                            </div>
+                          )}
+                        </Show>
+                      </div>
+
+                      <Show when={!group.collapsed}>
+                        <Show
+                          when={group.rows.length > 0}
+                          fallback={
+                            <p class="px-3 pb-2 pt-0.5 text-[11px] text-v2-text-text-faint/70">
+                              {desktop.t("sidebar.emptyGroupHint")}
+                            </p>
+                          }
+                        >
+                          <For each={group.rows}>
+                            {(session) => {
+                              const isSelected = () => session.id === selected()
+                              const assignedGroupId = () => groupState().assignments[session.id]
+                              return (
+                                <MenuV2.Context>
+                                  <MenuV2.Context.Trigger as="div" class="contents">
+                                    <button
+                                      type="button"
+                                      draggable={groupState().mode === "custom"}
+                                      onDragStart={() => setDraggingSessionId(session.id)}
+                                      onDragEnd={() => {
+                                        setDraggingSessionId(undefined)
+                                        setDropTargetKey(undefined)
+                                      }}
+                                      class="miao-press relative mb-0.5 flex w-full flex-col gap-0.5 overflow-hidden rounded-xl px-3 py-2 text-left hover:bg-v2-background-bg-layer-01/80"
+                                      classList={{
+                                        "bg-v2-background-bg-base shadow-xs": isSelected(),
+                                        "opacity-50": draggingSessionId() === session.id,
+                                      }}
+                                      onClick={() => void open(session)}
+                                    >
+                                      <Show when={isSelected()}>
+                                        <span class="miao-accent-bg absolute bottom-2 left-0 top-2 w-[2.5px] rounded-r-full" />
+                                      </Show>
+                                      <div class="flex w-full items-center justify-between gap-1.5">
+                                        <span class="flex min-w-0 flex-1 items-center gap-1.5">
+                                          <Show
+                                            when={isSelected() && view().running}
+                                            fallback={
+                                              <Show when={session.pinned}>
+                                                <PinIcon class="size-3 shrink-0 miao-accent-text" />
+                                              </Show>
+                                            }
+                                          >
+                                            <span class="miao-accent-bg size-2 shrink-0 animate-pulse rounded-full" />
+                                          </Show>
+                                          <span class="min-w-0 flex-1 truncate text-12-medium text-v2-text-text-base">
+                                            {displayTitle(session.title, session.preview)}
+                                          </span>
+                                        </span>
+                                        <span class="shrink-0 font-mono text-[10px] text-v2-text-text-faint">
+                                          {dayLabel(session.updatedAt, language.t("desktop.surface.group.justNow"), desktop.isZh())}
+                                        </span>
+                                      </div>
+                                      <Show when={session.preview || (session.location && groupState().mode !== "folder")}>
+                                        <div class="flex items-center justify-between gap-2">
+                                          <Show when={session.preview}>
+                                            <p class="min-w-0 flex-1 truncate text-11-regular text-v2-text-text-faint">{session.preview}</p>
+                                          </Show>
+                                          <Show when={session.location && groupState().mode !== "folder"}>
+                                            <span
+                                              class="inline-flex max-w-[110px] shrink-0 items-center gap-1 truncate font-mono text-[10px] text-v2-text-text-faint/80"
+                                              title={session.location}
+                                            >
+                                              <FolderIcon class="size-2.5 shrink-0 opacity-70" />
+                                              <span class="truncate">{basenameOf(session.location)}</span>
+                                            </span>
+                                          </Show>
+                                        </div>
+                                      </Show>
+                                    </button>
+                                  </MenuV2.Context.Trigger>
+                                  <MenuV2.Context.Portal>
+                                    <MenuV2.Context.Content>
+                                      <MenuV2.Item onSelect={() => void togglePin(session)}>
+                                        {session.pinned ? language.t("desktop.surface.action.unpin") : language.t("desktop.surface.action.pin")}
+                                      </MenuV2.Item>
+                                      <MenuV2.Item onSelect={() => setDialog({ kind: "rename", session, title: displayTitle(session.title, session.preview) })}>
+                                        {language.t("desktop.surface.action.rename")}
+                                      </MenuV2.Item>
+                                      <MenuV2.Item onSelect={() => void forkCurrentSession(session.id)}>
+                                        {desktop.t("sidebar.fork")}
+                                      </MenuV2.Item>
+                                      <MenuV2.Item onSelect={() => void toggleArchive(session)}>
+                                        {session.archived ? language.t("desktop.surface.action.restore") : language.t("desktop.surface.action.archive")}
+                                      </MenuV2.Item>
+                                      <MenuV2.Separator />
+                                      <For each={groupState().groups}>
+                                        {(custom) => (
+                                          <MenuV2.Item
+                                            onSelect={() =>
+                                              updateGroupState((prev) =>
+                                                assignSessionToGroup(
+                                                  prev,
+                                                  session.id,
+                                                  assignedGroupId() === custom.id ? undefined : custom.id,
+                                                ),
+                                              )
+                                            }
+                                          >
+                                            <span class="flex w-full items-center justify-between gap-2">
+                                              <span class="flex items-center gap-1.5 truncate">
+                                                <span
+                                                  class="size-2 shrink-0 rounded-full"
+                                                  style={{ background: groupColorDot(custom.color) }}
+                                                />
+                                                <span class="truncate">{custom.name}</span>
+                                              </span>
+                                              <Show when={assignedGroupId() === custom.id}>
+                                                <span class="text-[10px] opacity-70">✓</span>
+                                              </Show>
+                                            </span>
+                                          </MenuV2.Item>
+                                        )}
+                                      </For>
+                                      <Show when={assignedGroupId()}>
+                                        <MenuV2.Item
+                                          onSelect={() =>
+                                            updateGroupState((prev) => assignSessionToGroup(prev, session.id, undefined))
+                                          }
+                                        >
+                                          {desktop.t("sidebar.removeFromGroup")}
+                                        </MenuV2.Item>
+                                      </Show>
+                                      <MenuV2.Item
+                                        onSelect={() =>
+                                          setGroupDialog({
+                                            kind: "create",
+                                            name: "",
+                                            color: "vermilion",
+                                            assignSessionId: session.id,
+                                          })
+                                        }
+                                      >
+                                        {desktop.t("sidebar.newGroupAndMove")}
+                                      </MenuV2.Item>
+                                      <MenuV2.Separator />
+                                      <MenuV2.Item
+                                        class="text-v2-state-fg-danger"
+                                        onSelect={() => setDialog({ kind: "delete", session, title: displayTitle(session.title, session.preview) })}
+                                      >
+                                        {language.t("desktop.surface.action.delete")}
+                                      </MenuV2.Item>
+                                    </MenuV2.Context.Content>
+                                  </MenuV2.Context.Portal>
+                                </MenuV2.Context>
+                              )
+                            }}
+                          </For>
+                        </Show>
+                      </Show>
+                    </div>
                   </Show>
                 )}
               </For>
-              <Show when={groups().every((group) => group.rows.length === 0)}>
+              <Show when={groups().every((group) => group.rows.length === 0 && !group.showWhenEmpty)}>
                 <p class="px-3 py-8 text-center text-11-regular text-v2-text-text-faint">
                   {query() ? language.t("desktop.surface.sidebar.noMatch") : language.t("desktop.surface.sidebar.empty")}
                 </p>
@@ -2258,6 +2628,73 @@ export function SessionSurface(props: {
                   }}
                 >
                   {current().kind === "delete" ? language.t("desktop.surface.action.delete") : language.t("desktop.surface.action.save")}
+                </button>
+              </div>
+            </form>
+          </div>
+        )}
+      </Show>
+
+      {/* Create / Edit Group Dialog */}
+      <Show when={groupDialog()}>
+        {(current) => (
+          <div
+            class="miao-backdrop-enter fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-[4px]"
+            onClick={() => setGroupDialog(undefined)}
+          >
+            <form
+              class="miao-modal-enter miao-modal-card w-96 max-w-[calc(100vw-4rem)] rounded-2xl border border-v2-border-border-muted bg-v2-background-bg-base p-5"
+              onClick={(event) => event.stopPropagation()}
+              onSubmit={(event) => {
+                event.preventDefault()
+                confirmGroupDialog()
+              }}
+            >
+              <h2 class="text-14-medium">
+                {current().kind === "create" ? desktop.t("sidebar.newGroup") : desktop.t("sidebar.editGroup")}
+              </h2>
+              <input
+                class="mt-3 w-full rounded-xl border border-v2-border-border-muted bg-v2-background-bg-deep px-3 py-2 text-13-regular outline-none focus:border-v2-border-border-strong"
+                placeholder={desktop.t("sidebar.groupNamePlaceholder")}
+                value={current().name}
+                autofocus
+                onInput={(event) => {
+                  const name = event.currentTarget.value
+                  setGroupDialog((previous) => (previous ? { ...previous, name } : previous))
+                }}
+              />
+              <div class="mt-3.5 flex items-center justify-between gap-2">
+                <span class="text-11-medium text-v2-text-text-muted">{desktop.t("sidebar.groupColor")}</span>
+                <div class="flex items-center gap-2">
+                  <For each={GROUP_COLORS}>
+                    {(swatch) => (
+                      <button
+                        type="button"
+                        class="flex size-5 items-center justify-center rounded-full transition-transform hover:scale-110"
+                        classList={{ "ring-2 ring-v2-text-text-base ring-offset-2 ring-offset-v2-background-bg-base": current().color === swatch.id }}
+                        style={{ background: swatch.dot }}
+                        onClick={() =>
+                          setGroupDialog((previous) => (previous ? { ...previous, color: swatch.id } : previous))
+                        }
+                      />
+                    )}
+                  </For>
+                </div>
+              </div>
+              <div class="mt-5 flex justify-end gap-2">
+                <button
+                  type="button"
+                  class="miao-press rounded-full px-4 py-1.5 text-12-medium text-v2-text-text-muted hover:bg-v2-background-bg-layer-02"
+                  onClick={() => setGroupDialog(undefined)}
+                >
+                  {language.t("desktop.surface.action.cancel")}
+                </button>
+                <button
+                  type="submit"
+                  disabled={!current().name.trim()}
+                  class="miao-press rounded-full bg-v2-text-text-base px-4 py-1.5 text-12-medium text-v2-background-bg-base hover:opacity-90 disabled:opacity-35"
+                >
+                  {language.t("desktop.surface.action.save")}
                 </button>
               </div>
             </form>
