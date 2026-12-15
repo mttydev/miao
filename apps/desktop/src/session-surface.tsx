@@ -28,6 +28,7 @@ import {
 import { useDesktopText, type DesktopTextKey } from "./i18n"
 import {
   AlertCircleIcon,
+  ArrowUpRightIcon,
   BrainIcon,
   CheckCircleIcon,
   ChevronDownIcon,
@@ -53,6 +54,20 @@ import {
 } from "./icons"
 import { createImeGuard } from "./ime"
 import { InspectorPanel, type InspectorTab, type ShellExecutionResult } from "./inspector"
+import {
+  bindingFromCatalogRow,
+  bindingFromValue,
+  loadLastModel,
+  loadModelHistory,
+  mergeHistoryFromHourlyModels,
+  removeModelFromHistory,
+  resolveCatalogMatch,
+  rowValue,
+  saveLastModel,
+  saveModelHistory,
+  upsertModelHistory,
+  type StoredModelBinding,
+} from "./model-store"
 import {
   ApprovalCard,
   CommandPalette,
@@ -365,6 +380,8 @@ export function SessionSurface(props: {
   const [query, setQuery] = createSignal("")
   const [dialog, setDialog] = createSignal<{ kind: "rename" | "delete"; session: EngineSessionSummary; title: string }>()
   const [catalog, setCatalog] = createSignal<EngineModelRow[]>([])
+  const [preferredModel, setPreferredModel] = createSignal<StoredModelBinding | undefined>(loadLastModel())
+  const [modelHistory, setModelHistory] = createSignal<StoredModelBinding[]>(loadModelHistory())
   const [mode, setMode] = createSignal<"build" | "plan">("build")
   const [autoApprove, setAutoApprove] = createSignal(false)
   const [sidebarOpen, setSidebarOpenRaw] = createSignal(readStoredBool(SIDEBAR_OPEN_KEY, true))
@@ -590,6 +607,13 @@ export function SessionSurface(props: {
     if (opened) {
       setState(opened)
       if (opened.mode) setMode(opened.mode)
+      if (opened.modelSelection?.model && opened.modelSelection.model !== "model") {
+        recordSessionModelInHistory(opened.modelSelection.protocol, opened.modelSelection.model)
+      } else {
+        void applyRememberedModelIfNeeded(session.id, opened)
+      }
+    } else {
+      void applyRememberedModelIfNeeded(session.id, undefined)
     }
     const after = opened?.clearedThrough ?? 0
     const merge = (incoming: EngineEvent[]) =>
@@ -667,6 +691,7 @@ export function SessionSurface(props: {
     const id = `ses_${crypto.randomUUID().replaceAll("-", "").slice(0, 24)}`
     const defaultTitle = desktop.isZh() ? "新的任务" : "New Task"
     await reader.initialize(id, defaultTitle).catch(fail)
+    await applyRememberedModelIfNeeded(id)
     const list = await refreshSessions().catch(() => sessions())
     await open(
       list.find((session) => session.id === id) ?? {
@@ -753,23 +778,115 @@ export function SessionSurface(props: {
     }
   }
 
-  const rowValue = (row: EngineModelRow) =>
-    `${String(row.protocol ?? "")}|${String(row.model ?? "")}|${String(row.route_id ?? "")}`
+  const recordUsedModel = (binding: StoredModelBinding, bumpCount = true) => {
+    setPreferredModel(binding)
+    saveLastModel(binding)
+    setModelHistory((prev) => {
+      const next = upsertModelHistory(prev, binding, bumpCount)
+      saveModelHistory(next)
+      return next
+    })
+  }
+
+  const recordSessionModelInHistory = (protocol: string, model: string) => {
+    if (!model || model === "model" || model === "unavailable/model") return
+    const matched = resolveCatalogMatch({ protocol, model }, catalog())
+    const entry =
+      (matched ? bindingFromCatalogRow(matched) : undefined) ??
+      bindingFromValue(`${protocol}|${model}|`, catalog())
+    if (!entry) return
+    setModelHistory((prev) => {
+      const next = upsertModelHistory(prev, entry, false)
+      saveModelHistory(next)
+      return next
+    })
+    if (!preferredModel()) {
+      setPreferredModel(entry)
+      saveLastModel(entry)
+    }
+  }
+
+  const removeHistoryEntry = (entry: StoredModelBinding) => {
+    setModelHistory((prev) => {
+      const next = removeModelFromHistory(prev, entry)
+      saveModelHistory(next)
+      return next
+    })
+  }
+
+  const clearModelHistory = () => {
+    setModelHistory([])
+    saveModelHistory([])
+  }
+
+  const applyRememberedModelIfNeeded = async (sessionID: string, currentState?: EngineSessionState) => {
+    const activeSelection = currentState?.modelSelection
+    if (activeSelection?.model && activeSelection.model !== "model" && activeSelection.model !== "unavailable/model") {
+      return
+    }
+    const remembered = preferredModel()
+    if (!remembered) return
+    const matched = resolveCatalogMatch(remembered, catalog())
+    const protocol = (matched && typeof matched.protocol === "string" ? matched.protocol : remembered.protocol).trim()
+    const model = (matched && typeof matched.model === "string" ? matched.model : remembered.model).trim()
+    const routeId =
+      (matched && typeof matched.route_id === "string" && matched.route_id ? matched.route_id : remembered.route_id) ||
+      undefined
+    if (!protocol || !model) return
+    try {
+      await reader.selectModel(sessionID, { protocol, model, route_id: routeId })
+      if (selected() === sessionID) {
+        await reader.snapshot(sessionID).then(setState).catch(() => {})
+      }
+    } catch {}
+  }
+
+  // Hydrate model history from workspace's 24h usage ledger so models used previously appear automatically
+  createEffect(() => {
+    const models = hourlyUsage()?.models
+    const cat = catalog()
+    if (!models || models.length === 0) return
+    setModelHistory((prev) => {
+      const next = mergeHistoryFromHourlyModels(prev, models, cat)
+      if (next !== prev) saveModelHistory(next)
+      return next
+    })
+  })
+
+  // Apply remembered default model once catalog arrives if the opened session has no explicit model yet
+  createEffect(() => {
+    const cat = catalog()
+    const sessionID = selected()
+    const current = state()
+    if (cat.length === 0 || !sessionID) return
+    if (current?.modelSelection?.model && current.modelSelection.model !== "model") return
+    if (preferredModel()) void applyRememberedModelIfNeeded(sessionID, current)
+  })
 
   const modelValue = () => {
     const current = state()?.modelSelection
-    if (!current) return ""
-    return rowValue(catalog().find((row) => row.model === current.model && row.protocol === current.protocol) ?? {})
+    if (current && current.model && current.model !== "model") {
+      const matched = resolveCatalogMatch({ protocol: current.protocol, model: current.model }, catalog())
+      return matched ? rowValue(matched) : `${current.protocol}|${current.model}|`
+    }
+    const remembered = preferredModel()
+    if (!remembered) return ""
+    const matched = resolveCatalogMatch(remembered, catalog())
+    return matched ? rowValue(matched) : remembered.value
   }
 
-  const pickModelValue = async (value: string) => {
-    const [protocol, model, route] = value.split("|")
-    if (!protocol || !model) return
-    if (!selected()) await newSession()
+  const pickModelValue = async (value: string, fallback?: StoredModelBinding) => {
+    const binding = bindingFromValue(value, catalog(), fallback)
+    if (!binding || !binding.protocol || !binding.model) return
+    recordUsedModel(binding, true)
     const sessionID = selected()
     if (!sessionID) return
     try {
-      await reader.selectModel(sessionID, { protocol, model, route_id: route || undefined })
+      await reader.selectModel(sessionID, {
+        protocol: binding.protocol,
+        model: binding.model,
+        route_id: binding.route_id || undefined,
+      })
       await reader.snapshot(sessionID).then(setState).catch(fail)
     } catch (cause) {
       fail(cause)
@@ -898,6 +1015,7 @@ export function SessionSurface(props: {
     if (!selected()) await newSession()
     const sessionID = selected()
     if (!sessionID) return
+    await applyRememberedModelIfNeeded(sessionID, state())
     setBusy(true)
     try {
       await reader.admit(
@@ -1034,8 +1152,13 @@ export function SessionSurface(props: {
       view().pendingQuestions.length === 0)
 
   const sendDisabled = () => (!draft().trim() && attached().length === 0) || busy()
-  const activeModelLabel = () =>
-    state()?.modelSelection?.model ?? view().model ?? language.t("desktop.surface.header.pickModel")
+  const activeModelLabel = () => {
+    const bound = state()?.modelSelection?.model
+    if (bound && bound !== "model" && bound !== "unavailable/model") return bound
+    if (preferredModel()?.model) return preferredModel()!.model
+    if (view().model) return view().model!
+    return language.t("desktop.surface.header.pickModel")
+  }
   const dirtyCount = () => vcsStatus()?.files?.length ?? 0
   const todoCount = () => sessionStateDoc()?.todos?.value?.length ?? 0
   const workspaceTitle = () => basenameOf(props.workspace) || desktop.t("workspace.default")
@@ -1083,7 +1206,7 @@ export function SessionSurface(props: {
     >
       {/* Top Studio Header Bar (Windows decorum & macOS traffic-light aware) */}
       <header
-        class={`flex h-11 shrink-0 items-center justify-between gap-2 border-b border-v2-border-border-muted/60 bg-v2-background-bg-base px-3 ${isMac ? "pl-20" : ""} ${isWindows ? "pr-36" : ""}`}
+        class={`flex h-12 shrink-0 items-center justify-between gap-2 border-b border-v2-border-border-muted/60 bg-v2-background-bg-base/95 px-3.5 backdrop-blur-sm ${isMac ? "pl-20" : ""} ${isWindows ? "pr-36" : ""}`}
         data-tauri-drag-region
       >
         {/* Left: Sidebar toggle + Workspace switcher + Git branch */}
@@ -1093,7 +1216,8 @@ export function SessionSurface(props: {
         >
           <button
             type="button"
-            class="inline-flex size-7 items-center justify-center rounded-md text-v2-text-text-muted transition-colors hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+            class="miao-press inline-flex size-8 items-center justify-center rounded-lg text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+            classList={{ "text-v2-text-text-base": sidebarOpen() }}
             title="Toggle Sidebar (Ctrl+B)"
             onClick={() => setSidebarOpen((v) => !v)}
           >
@@ -1103,7 +1227,7 @@ export function SessionSurface(props: {
           <div ref={workspaceMenuRef} class="relative">
             <button
               type="button"
-              class="inline-flex h-7 max-w-[220px] items-center gap-1.5 rounded-md px-2 text-12-medium text-v2-text-text-base transition-colors hover:bg-v2-background-bg-layer-01 disabled:opacity-60"
+              class="miao-press inline-flex h-8 max-w-[230px] items-center gap-1.5 rounded-lg px-2.5 text-12-medium text-v2-text-text-base hover:bg-v2-background-bg-layer-01 disabled:opacity-60"
               title={props.workspace}
               disabled={props.switchingWorkspace}
               aria-expanded={workspaceMenuOpen()}
@@ -1120,7 +1244,7 @@ export function SessionSurface(props: {
             <Show when={workspaceMenuOpen()}>
               <div
                 role="menu"
-                class="absolute left-0 top-full z-50 mt-1.5 w-72 overflow-hidden rounded-xl border border-v2-border-border-muted bg-v2-background-bg-base p-1 shadow-xl"
+                class="miao-menu-enter miao-modal-card absolute left-0 top-full z-50 mt-1.5 w-72 overflow-hidden rounded-2xl border border-v2-border-border-muted bg-v2-background-bg-base p-1.5"
               >
                 <button
                   type="button"
@@ -1251,7 +1375,7 @@ export function SessionSurface(props: {
         >
           <button
             type="button"
-            class="inline-flex size-7 items-center justify-center rounded-md text-v2-text-text-muted transition-colors hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+            class="miao-press inline-flex size-8 items-center justify-center rounded-lg text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
             title={`${desktop.t("theme.light")} / ${desktop.t("theme.dark")} / ${desktop.t("theme.system")}`}
             onClick={cycleTheme}
           >
@@ -1268,7 +1392,7 @@ export function SessionSurface(props: {
 
           <button
             type="button"
-            class="inline-flex h-7 items-center justify-center rounded-md px-1.5 text-11-medium text-v2-text-text-muted transition-colors hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+            class="miao-press inline-flex h-8 items-center justify-center rounded-lg px-2 text-11-medium text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
             onClick={toggleLanguage}
           >
             {desktop.isZh() ? "EN" : "中"}
@@ -1276,7 +1400,7 @@ export function SessionSurface(props: {
 
           <button
             type="button"
-            class="inline-flex size-7 items-center justify-center rounded-md text-v2-text-text-muted transition-colors hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+            class="miao-press inline-flex size-8 items-center justify-center rounded-lg text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
             title={`${desktop.t("settings.title")} (Ctrl+,)`}
             onClick={() => {
               setSettingsTab("general")
@@ -1288,7 +1412,7 @@ export function SessionSurface(props: {
 
           <button
             type="button"
-            class="inline-flex h-7 items-center gap-1 rounded-md px-1.5 text-11-medium transition-colors"
+            class="miao-press inline-flex h-8 items-center gap-1.5 rounded-lg px-2 text-11-medium"
             classList={{
               "bg-v2-background-bg-layer-01 text-v2-text-text-base": inspectorOpen(),
               "text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base": !inspectorOpen(),
@@ -1298,7 +1422,7 @@ export function SessionSurface(props: {
           >
             <SidebarRightIcon class="size-4" />
             <Show when={dirtyCount() + todoCount() > 0}>
-              <span class="rounded-full bg-v2-background-bg-layer-02 px-1 text-[10px]">
+              <span class="miao-accent-pill rounded-full px-1.5 text-[10px] font-medium">
                 {dirtyCount() + todoCount()}
               </span>
             </Show>
@@ -1323,18 +1447,23 @@ export function SessionSurface(props: {
 
       {/* Main Three-Pane Body */}
       <div class="flex min-h-0 flex-1 overflow-hidden">
-        {/* Left Sidebar */}
-        <Show when={sidebarOpen()}>
-          <aside class="flex w-[244px] shrink-0 flex-col border-r border-v2-border-border-muted/60 bg-v2-background-bg-deep">
-            <div class="flex flex-col gap-2 px-3 pb-2 pt-3">
+        {/* Left Sidebar (smooth animated rail) */}
+        <aside
+          data-rail="left"
+          data-open={sidebarOpen() ? "true" : "false"}
+          aria-hidden={!sidebarOpen()}
+          class="miao-rail miao-rail-left border-r border-v2-border-border-muted/60 bg-v2-background-bg-deep"
+        >
+          <div class="miao-rail-inner flex w-[256px] flex-col">
+            <div class="flex flex-col gap-2.5 px-3.5 pb-2.5 pt-3.5">
               <div class="flex items-center justify-between gap-2">
                 <div class="flex items-center gap-2">
                   <MiaoCatIcon class="size-6 shrink-0" />
-                  <span class="text-13-medium tracking-tight">miao</span>
+                  <span class="text-14-medium tracking-tight text-v2-text-text-base">miao</span>
                 </div>
                 <button
                   type="button"
-                  class="inline-flex h-7 items-center gap-1 rounded-md px-2 text-11-medium text-v2-text-text-muted transition-colors hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                  class="miao-press inline-flex h-7 items-center gap-1 rounded-lg border border-v2-border-border-muted/80 bg-v2-background-bg-base px-2.5 text-11-medium text-v2-text-text-base hover:border-v2-border-border-strong"
                   title={`${desktop.t("sidebar.newTask")} (Ctrl+N)`}
                   onClick={() => void newSession()}
                 >
@@ -1350,7 +1479,7 @@ export function SessionSurface(props: {
                   </span>
                   <input
                     type="search"
-                    class="w-full rounded-lg bg-v2-background-bg-layer-01/80 py-1.5 pl-8 pr-2 text-12-regular outline-none placeholder:text-v2-text-text-faint focus:bg-v2-background-bg-layer-01"
+                    class="w-full rounded-xl border border-v2-border-border-muted/60 bg-v2-background-bg-base/75 py-1.5 pl-8 pr-2.5 text-12-regular outline-none transition-colors placeholder:text-v2-text-text-faint focus:border-v2-border-border-strong focus:bg-v2-background-bg-base"
                     placeholder={language.t("desktop.surface.sidebar.search")}
                     value={query()}
                     onInput={(event) => setQuery(event.currentTarget.value)}
@@ -1363,9 +1492,9 @@ export function SessionSurface(props: {
                   {(["all", "pinned", "archived"] as const).map((tab) => (
                     <button
                       type="button"
-                      class="rounded-md px-2 py-1 transition-colors"
+                      class="miao-press rounded-lg px-2.5 py-1"
                       classList={{
-                        "bg-v2-background-bg-layer-01 text-v2-text-text-base": sidebarFilter() === tab,
+                        "bg-v2-background-bg-base text-v2-text-text-base shadow-xs": sidebarFilter() === tab,
                         "text-v2-text-text-faint hover:text-v2-text-text-base": sidebarFilter() !== tab,
                       }}
                       onClick={() => setSidebarFilter(tab)}
@@ -1377,11 +1506,11 @@ export function SessionSurface(props: {
               </Show>
             </div>
 
-            <div class="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
+            <div class="min-h-0 flex-1 overflow-y-auto px-2.5 pb-2">
               <For each={groups()}>
                 {(group) => (
                   <Show when={group.rows.length > 0}>
-                    <div class="px-2 pb-1 pt-3 text-10-medium uppercase tracking-wide text-v2-text-text-faint">
+                    <div class="miao-kicker px-2.5 pb-1.5 pt-3 text-v2-text-text-faint">
                       {group.label}
                     </div>
                     <For each={group.rows}>
@@ -1392,27 +1521,30 @@ export function SessionSurface(props: {
                             <MenuV2.Context.Trigger as="div" class="contents">
                               <button
                                 type="button"
-                                class="mb-0.5 flex w-full flex-col gap-0.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-v2-background-bg-layer-01"
-                                classList={{ "bg-v2-background-bg-layer-01 ring-1 ring-v2-border-border-base": isSelected() }}
+                                class="miao-press relative mb-0.5 flex w-full flex-col gap-0.5 overflow-hidden rounded-xl px-3 py-2 text-left hover:bg-v2-background-bg-layer-01/80"
+                                classList={{ "bg-v2-background-bg-base shadow-xs": isSelected() }}
                                 onClick={() => void open(session)}
                               >
+                                <Show when={isSelected()}>
+                                  <span class="miao-accent-bg absolute bottom-2 left-0 top-2 w-[2.5px] rounded-r-full" />
+                                </Show>
                                 <div class="flex w-full items-center justify-between gap-1.5">
                                   <span class="flex min-w-0 flex-1 items-center gap-1.5">
                                     <Show
                                       when={isSelected() && view().running}
                                       fallback={
                                         <Show when={session.pinned}>
-                                          <PinIcon class="size-3 shrink-0 text-v2-icon-icon-muted" />
+                                          <PinIcon class="size-3 shrink-0 miao-accent-text" />
                                         </Show>
                                       }
                                     >
-                                      <span class="size-2 shrink-0 animate-pulse rounded-full bg-v2-background-bg-accent" />
+                                      <span class="miao-accent-bg size-2 shrink-0 animate-pulse rounded-full" />
                                     </Show>
                                     <span class="min-w-0 flex-1 truncate text-12-medium text-v2-text-text-base">
                                       {session.title}
                                     </span>
                                   </span>
-                                  <span class="shrink-0 text-10-regular text-v2-text-text-faint">
+                                  <span class="shrink-0 font-mono text-[10px] text-v2-text-text-faint">
                                     {dayLabel(session.updatedAt, language.t("desktop.surface.group.justNow"), desktop.isZh())}
                                   </span>
                                 </div>
@@ -1452,25 +1584,24 @@ export function SessionSurface(props: {
                 )}
               </For>
               <Show when={groups().every((group) => group.rows.length === 0)}>
-                <p class="px-3 py-6 text-center text-11-regular text-v2-text-text-faint">
+                <p class="px-3 py-8 text-center text-11-regular text-v2-text-text-faint">
                   {query() ? language.t("desktop.surface.sidebar.noMatch") : language.t("desktop.surface.sidebar.empty")}
                 </p>
               </Show>
             </div>
 
-            <Show when={sessions().length > 0}>
-              <div class="flex items-center justify-end px-3 py-2">
-                <button
-                  type="button"
-                  class="rounded px-1.5 py-0.5 font-mono text-[10px] text-v2-text-text-faint transition-colors hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
-                  onClick={() => setPaletteOpen(true)}
-                >
-                  Ctrl+K
-                </button>
-              </div>
-            </Show>
-          </aside>
-        </Show>
+            <div class="flex items-center justify-between border-t border-v2-border-border-muted/50 px-3.5 py-2.5">
+              <span class="truncate font-mono text-[10px] text-v2-text-text-faint">{workspaceTitle()}</span>
+              <button
+                type="button"
+                class="miao-press rounded-md border border-v2-border-border-muted/80 bg-v2-background-bg-base px-1.5 py-0.5 font-mono text-[10px] text-v2-text-text-faint hover:text-v2-text-text-base"
+                onClick={() => setPaletteOpen(true)}
+              >
+                Ctrl+K
+              </button>
+            </div>
+          </div>
+        </aside>
 
         {/* Center Conversation Stage */}
         <main
@@ -1510,14 +1641,23 @@ export function SessionSurface(props: {
             when={!welcome()}
             fallback={
               <div class="flex min-h-0 flex-1 flex-col overflow-y-auto">
-                <div class="mx-auto flex min-h-full w-full max-w-2xl flex-col items-center justify-center px-6 py-12">
-                  <MiaoCatIcon class="mb-4 size-12" />
-                  <h1 class="text-center text-[24px] font-medium leading-tight tracking-tight text-v2-text-text-base">
-                    {desktop.t("composer.welcomeTitle")}
-                  </h1>
+                <div class="mx-auto flex min-h-full w-full max-w-[680px] flex-col items-center justify-center px-6 py-14">
+                  <div class="miao-hero-enter flex flex-col items-center">
+                    <div class="mb-4 inline-flex items-center gap-2 rounded-full border border-v2-border-border-muted/80 bg-v2-background-bg-deep/70 px-3 py-1">
+                      <span class="miao-accent-bg size-1.5 rounded-full" />
+                      <span class="miao-kicker text-v2-text-text-muted">MIAO · STUDIO</span>
+                    </div>
+                    <MiaoCatIcon class="mb-3.5 size-12" />
+                    <h1 class="miao-display-title text-center text-[32px] text-v2-text-text-base sm:text-[36px]">
+                      {desktop.t("composer.welcomeTitle")}
+                    </h1>
+                    <p class="mt-2.5 max-w-md text-center text-12-regular leading-relaxed text-v2-text-text-faint">
+                      {desktop.t("composer.welcomeSubtitle")}
+                    </p>
+                  </div>
 
                   {/* Welcome Composer */}
-                  <div class="mt-7 flex w-full flex-col rounded-2xl border border-v2-border-border-muted bg-v2-background-bg-base shadow-sm transition-colors focus-within:border-v2-border-border-strong">
+                  <div class="miao-hero-delay-1 miao-composer-shell mt-8 flex w-full flex-col rounded-2xl border border-v2-border-border-muted/90 bg-v2-background-bg-base focus-within:border-v2-border-border-strong">
                     <Show when={attached().length > 0}>
                       <div class="flex flex-wrap gap-2 px-4 pt-3">
                         <For each={attached()}>
@@ -1545,7 +1685,7 @@ export function SessionSurface(props: {
                     </Show>
                     <textarea
                       ref={composer}
-                      class="max-h-48 min-h-[88px] w-full resize-none bg-transparent px-4 pt-3.5 text-13-regular outline-none placeholder:text-v2-text-text-faint"
+                      class="max-h-48 min-h-[92px] w-full resize-none bg-transparent px-4 pt-4 text-13-regular leading-relaxed outline-none placeholder:text-v2-text-text-faint"
                       placeholder={desktop.t("composer.placeholder")}
                       value={draft()}
                       rows={3}
@@ -1569,29 +1709,30 @@ export function SessionSurface(props: {
                         }
                       }}
                     />
-                    <div class="flex items-center justify-between gap-2 px-3 pb-2.5 pt-1">
+                    <div class="flex items-center justify-between gap-2 border-t border-v2-border-border-muted/45 px-3 py-2.5">
                       <div class="flex flex-wrap items-center gap-1">
                         <button
                           type="button"
-                          class="inline-flex size-7 items-center justify-center rounded-md text-v2-text-text-muted transition-colors hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                          class="miao-press inline-flex size-7 items-center justify-center rounded-lg text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
                           title={desktop.t("composer.attach")}
                           onClick={() => fileInput?.click()}
                         >
                           <PaperclipIcon class="size-3.5" />
                         </button>
-                        <Show when={catalog().length > 0}>
+                        <Show when={catalog().length > 0 || modelHistory().length > 0}>
                           <button
                             type="button"
-                            class="inline-flex h-7 max-w-[200px] items-center gap-1 rounded-md px-2 text-11-medium text-v2-text-text-muted transition-colors hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                            class="miao-press inline-flex h-7 max-w-[220px] items-center gap-1.5 rounded-lg border border-v2-border-border-muted/70 bg-v2-background-bg-deep/60 px-2.5 text-11-medium text-v2-text-text-base hover:border-v2-border-border-strong hover:bg-v2-background-bg-layer-01"
                             onClick={() => setModelPickerOpen(true)}
                           >
+                            <span class="miao-accent-bg size-1.5 shrink-0 rounded-full" />
                             <span class="truncate">{activeModelLabel()}</span>
-                            <ChevronDownIcon class="size-3 shrink-0" />
+                            <ChevronDownIcon class="size-3 shrink-0 text-v2-text-text-faint" />
                           </button>
                         </Show>
                         <button
                           type="button"
-                          class="inline-flex h-7 items-center rounded-md px-2 text-11-medium text-v2-text-text-muted transition-colors hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                          class="miao-press inline-flex h-7 items-center rounded-lg px-2 text-11-medium text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
                           title={mode() === "build" ? desktop.t("mode.buildDesc") : desktop.t("mode.planDesc")}
                           onClick={() => void switchMode(mode() === "build" ? "plan" : "build")}
                         >
@@ -1599,7 +1740,7 @@ export function SessionSurface(props: {
                         </button>
                         <button
                           type="button"
-                          class="inline-flex h-7 items-center gap-1 rounded-md px-2 text-11-medium transition-colors hover:bg-v2-background-bg-layer-01"
+                          class="miao-press inline-flex h-7 items-center gap-1 rounded-lg px-2 text-11-medium hover:bg-v2-background-bg-layer-01"
                           classList={{
                             "text-v2-state-fg-warning": autoApprove(),
                             "text-v2-text-text-faint hover:text-v2-text-text-base": !autoApprove(),
@@ -1612,7 +1753,7 @@ export function SessionSurface(props: {
                       </div>
                       <button
                         type="button"
-                        class="flex size-8 items-center justify-center rounded-full bg-v2-text-text-base text-v2-background-bg-base transition-opacity hover:opacity-85 disabled:opacity-25"
+                        class="miao-press flex size-8 items-center justify-center rounded-full bg-v2-text-text-base text-v2-background-bg-base hover:opacity-85 disabled:opacity-25"
                         title={language.t("desktop.surface.action.send")}
                         disabled={sendDisabled()}
                         onClick={() => void submit(draft())}
@@ -1622,16 +1763,17 @@ export function SessionSurface(props: {
                     </div>
                   </div>
 
-                  {/* Minimal Starter Chips */}
-                  <div class="mt-4 flex w-full flex-wrap items-center justify-center gap-2">
+                  {/* Architectural 2x2 Starter Grid (mtty.dev editorial look) */}
+                  <div class="miao-hero-delay-2 mt-5 grid w-full grid-cols-1 gap-2.5 sm:grid-cols-2">
                     <For each={STARTER_KEYS}>
                       {(key) => (
                         <button
                           type="button"
-                          class="rounded-full border border-v2-border-border-muted/80 px-3 py-1.5 text-11-regular text-v2-text-text-muted transition-colors hover:border-v2-border-border-strong hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                          class="miao-starter-card group flex items-center justify-between gap-3 rounded-xl border border-v2-border-border-muted/75 bg-v2-background-bg-base px-4 py-3 text-left text-12-regular text-v2-text-text-muted hover:border-v2-border-border-strong hover:text-v2-text-text-base"
                           onClick={() => void submit(desktop.t(key))}
                         >
-                          {desktop.t(key)}
+                          <span class="truncate">{desktop.t(key)}</span>
+                          <ArrowUpRightIcon class="size-3.5 shrink-0 text-v2-text-text-faint transition-transform duration-200 group-hover:-translate-y-0.5 group-hover:translate-x-0.5 group-hover:text-v2-text-text-base" />
                         </button>
                       )}
                     </For>
@@ -1642,13 +1784,13 @@ export function SessionSurface(props: {
           >
             {/* Scrollable Execution Timeline */}
             <div ref={scroller} class="min-h-0 flex-1 overflow-y-auto">
-              <div class="mx-auto flex w-full max-w-3xl flex-col gap-4 px-6 py-6">
+              <div class="mx-auto flex w-full max-w-[760px] flex-col gap-5 px-6 py-7">
                 <For each={view().timeline}>
                   {(item) => (
                     <>
                       <Show when={item.kind === "user" ? item : undefined}>
                         {(user) => (
-                          <div class="group flex flex-col items-end">
+                          <div class="miao-msg-enter group flex flex-col items-end">
                             <Show when={user().attachments.length > 0}>
                               <div class="mb-1.5 flex flex-wrap justify-end gap-2">
                                 <For each={user().attachments}>
@@ -1698,7 +1840,7 @@ export function SessionSurface(props: {
 
                       <Show when={item.kind === "assistant" ? item : undefined}>
                         {(assistant) => (
-                          <div class="group flex gap-3">
+                          <div class="miao-msg-enter group flex gap-3.5">
                             <MiaoCatIcon class="mt-0.5 size-6 shrink-0" />
                             <div class="min-w-0 flex-1 text-13-regular leading-relaxed">
                               <Markdown text={assistant().text} />
@@ -1790,11 +1932,11 @@ export function SessionSurface(props: {
             </Show>
 
             {/* Bottom Composer Dock */}
-            <div class="shrink-0 px-6 pb-3 pt-1">
-              <div class="relative mx-auto flex w-full max-w-2xl flex-col rounded-2xl border border-v2-border-border-muted bg-v2-background-bg-base shadow-sm transition-colors focus-within:border-v2-border-border-strong">
+            <div class="shrink-0 px-6 pb-3.5 pt-1.5">
+              <div class="miao-composer-shell relative mx-auto flex w-full max-w-[720px] flex-col rounded-2xl border border-v2-border-border-muted/90 bg-v2-background-bg-base focus-within:border-v2-border-border-strong">
                 {/* Slash Command Autocomplete */}
                 <Show when={slashSuggestions().length > 0}>
-                  <div class="absolute bottom-full left-0 right-0 z-20 mb-2 overflow-hidden rounded-xl border border-v2-border-border-muted bg-v2-background-bg-base p-1 shadow-xl">
+                  <div class="miao-menu-enter miao-modal-card absolute bottom-full left-0 right-0 z-20 mb-2 overflow-hidden rounded-2xl border border-v2-border-border-muted bg-v2-background-bg-base p-1.5">
                     <For each={slashSuggestions()}>
                       {(cmd) => (
                         <button
@@ -1885,14 +2027,15 @@ export function SessionSurface(props: {
                       <PaperclipIcon class="size-3.5" />
                     </button>
 
-                    <Show when={catalog().length > 0}>
+                    <Show when={catalog().length > 0 || modelHistory().length > 0}>
                       <button
                         type="button"
-                        class="inline-flex h-7 max-w-[200px] items-center gap-1 rounded-md px-2 text-11-medium text-v2-text-text-muted transition-colors hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                        class="miao-press inline-flex h-7 max-w-[220px] items-center gap-1.5 rounded-lg border border-v2-border-border-muted/70 bg-v2-background-bg-deep/60 px-2.5 text-11-medium text-v2-text-text-base hover:border-v2-border-border-strong hover:bg-v2-background-bg-layer-01"
                         onClick={() => setModelPickerOpen(true)}
                       >
+                        <span class="miao-accent-bg size-1.5 shrink-0 rounded-full" />
                         <span class="truncate">{activeModelLabel()}</span>
-                        <ChevronDownIcon class="size-3 shrink-0" />
+                        <ChevronDownIcon class="size-3 shrink-0 text-v2-text-text-faint" />
                       </button>
                     </Show>
 
@@ -1959,48 +2102,48 @@ export function SessionSurface(props: {
           </Show>
         </main>
 
-        {/* Right Collapsible Sidebar (Usage/Spend, Steps, Diff, Terminal) */}
-        <Show when={inspectorOpen()}>
-          <InspectorPanel
-            tab={inspectorTab()}
-            onTabChange={(next) => {
-              setInspectorTab(next)
-              if (next === "changes") void refreshVcs()
-              if (next === "usage" || next === "activity" || next === "plan") void refreshInspectorAux()
-            }}
-            onClose={() => setInspectorOpen(false)}
-            sessionState={sessionStateDoc()}
-            vcsStatus={vcsStatus()}
-            vcsLoading={vcsLoading()}
-            selectedDiffPath={selectedDiffPath()}
-            selectedDiff={selectedDiff()}
-            diffLoading={diffLoading()}
-            onSelectDiffPath={(path) => {
-              setSelectedDiffPath(path)
-              const sessionID = selected()
-              if (sessionID) void loadDiff(sessionID, path)
-            }}
-            onRefreshVcs={() => void refreshVcs()}
-            artifacts={view().artifacts}
-            jobs={jobsData()}
-            usage={usageData()}
-            hourlyUsage={hourlyUsage()}
-            quota={planQuota()}
-            contextUsage={view().latestContext}
-            onRefreshUsage={() => void refreshUsageMetrics()}
-            onRunShell={runShell}
-            onOpenPath={props.onOpenPath}
-            workspace={props.workspace}
-          />
-        </Show>
+        {/* Right Collapsible Sidebar (Usage/Billing, Steps, Diff, Terminal) */}
+        <InspectorPanel
+          open={inspectorOpen()}
+          tab={inspectorTab()}
+          onTabChange={(next) => {
+            setInspectorTab(next)
+            if (next === "changes") void refreshVcs()
+            if (next === "usage" || next === "activity" || next === "plan") void refreshInspectorAux()
+          }}
+          onClose={() => setInspectorOpen(false)}
+          sessionState={sessionStateDoc()}
+          vcsStatus={vcsStatus()}
+          vcsLoading={vcsLoading()}
+          selectedDiffPath={selectedDiffPath()}
+          selectedDiff={selectedDiff()}
+          diffLoading={diffLoading()}
+          onSelectDiffPath={(path) => {
+            setSelectedDiffPath(path)
+            const sessionID = selected()
+            if (sessionID) void loadDiff(sessionID, path)
+          }}
+          onRefreshVcs={() => void refreshVcs()}
+          artifacts={view().artifacts}
+          jobs={jobsData()}
+          usage={usageData()}
+          hourlyUsage={hourlyUsage()}
+          quota={planQuota()}
+          contextUsage={view().latestContext}
+          onRefreshUsage={() => void refreshUsageMetrics()}
+          onOpenConfigDir={props.onOpenConfigDir}
+          onRunShell={runShell}
+          onOpenPath={props.onOpenPath}
+          workspace={props.workspace}
+        />
       </div>
 
       {/* Rename / Delete Dialog */}
       <Show when={dialog()}>
         {(current) => (
-          <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 backdrop-blur-[2px]" onClick={() => setDialog(undefined)}>
+          <div class="miao-backdrop-enter fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-[4px]" onClick={() => setDialog(undefined)}>
             <form
-              class="w-96 max-w-[calc(100vw-4rem)] rounded-2xl border border-v2-border-border-muted bg-v2-background-bg-base p-5 shadow-xl"
+              class="miao-modal-enter miao-modal-card w-96 max-w-[calc(100vw-4rem)] rounded-2xl border border-v2-border-border-muted bg-v2-background-bg-base p-5"
               onClick={(event) => event.stopPropagation()}
               onSubmit={(event) => {
                 event.preventDefault()
@@ -2020,7 +2163,7 @@ export function SessionSurface(props: {
               >
                 <h2 class="text-14-medium">{language.t("desktop.surface.dialog.renameTitle")}</h2>
                 <input
-                  class="mt-3 w-full rounded-lg border border-v2-border-border-muted bg-v2-background-bg-deep px-3 py-2 text-13-regular outline-none focus:border-v2-border-border-strong"
+                  class="mt-3 w-full rounded-xl border border-v2-border-border-muted bg-v2-background-bg-deep px-3 py-2 text-13-regular outline-none focus:border-v2-border-border-strong"
                   value={current().title}
                   autofocus
                   onInput={(event) => {
@@ -2032,17 +2175,17 @@ export function SessionSurface(props: {
               <div class="mt-5 flex justify-end gap-2">
                 <button
                   type="button"
-                  class="rounded-full px-4 py-1.5 text-12-medium text-v2-text-text-muted hover:bg-v2-background-bg-layer-02"
+                  class="miao-press rounded-full px-4 py-1.5 text-12-medium text-v2-text-text-muted hover:bg-v2-background-bg-layer-02"
                   onClick={() => setDialog(undefined)}
                 >
                   {language.t("desktop.surface.action.cancel")}
                 </button>
                 <button
                   type="submit"
-                  class="rounded-full px-4 py-1.5 text-12-medium transition-opacity hover:opacity-90"
+                  class="miao-press rounded-full px-4 py-1.5 text-12-medium hover:opacity-90"
                   classList={{
                     "border border-v2-border-border-muted text-v2-state-fg-danger": current().kind === "delete",
-                    "bg-v2-background-bg-accent text-v2-text-text-contrast": current().kind === "rename",
+                    "bg-v2-text-text-base text-v2-background-bg-base": current().kind === "rename",
                   }}
                 >
                   {current().kind === "delete" ? language.t("desktop.surface.action.delete") : language.t("desktop.surface.action.save")}
@@ -2062,12 +2205,17 @@ export function SessionSurface(props: {
         mode={mode()}
         autoApprove={autoApprove()}
         models={catalog()}
+        modelHistory={modelHistory()}
+        rememberedModel={preferredModel()}
         currentModelValue={modelValue()}
+        currentModelName={activeModelLabel()}
         rowValue={rowValue}
         appInfo={props.appInfo}
         onSwitchMode={(next) => void switchMode(next)}
         onToggleAutoApprove={() => void toggleAutoApprove()}
-        onSelectModel={(value) => void pickModelValue(value)}
+        onSelectModel={(value, fallback) => void pickModelValue(value, fallback)}
+        onRemoveModelHistory={removeHistoryEntry}
+        onClearModelHistory={clearModelHistory}
         onPickWorkspace={props.onPickWorkspace}
         onOpenConfigDir={props.onOpenConfigDir}
         onCheckUpdate={props.onCheckUpdate}
@@ -2077,9 +2225,13 @@ export function SessionSurface(props: {
       <ModelPickerDialog
         open={modelPickerOpen()}
         models={catalog()}
+        history={modelHistory()}
         currentValue={modelValue()}
+        currentModelName={activeModelLabel()}
         rowValue={rowValue}
-        onSelect={(value) => void pickModelValue(value)}
+        onSelect={(value, fallback) => void pickModelValue(value, fallback)}
+        onRemoveHistory={removeHistoryEntry}
+        onClearHistory={clearModelHistory}
         onClose={() => setModelPickerOpen(false)}
       />
       <ImageLightbox image={lightbox()} onClose={() => setLightbox(undefined)} />

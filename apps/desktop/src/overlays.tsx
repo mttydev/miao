@@ -2,7 +2,20 @@ import type { EngineModelRow } from "@miao/app"
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js"
 import type { AttachmentPreview, PendingApproval, PendingQuestion } from "./events"
 import { useDesktopText } from "./i18n"
-import { AlertCircleIcon, CheckCircleIcon, CommandIcon, ShieldIcon } from "./icons"
+import {
+  AlertCircleIcon,
+  CheckCircleIcon,
+  CommandIcon,
+  HistoryIcon,
+  ShieldIcon,
+  XIcon,
+} from "./icons"
+import {
+  formatRelativeModelTime,
+  resolveCatalogMatch,
+  splitProviderAndModel,
+  type StoredModelBinding,
+} from "./model-store"
 
 function useEscapeToClose(open: () => boolean, onClose: () => void) {
   createEffect(() => {
@@ -52,14 +65,14 @@ export function CommandPalette(props: {
   return (
     <Show when={props.open}>
       <div
-        class="fixed inset-0 z-50 flex items-start justify-center bg-black/45 pt-24 backdrop-blur-[2px]"
+        class="miao-backdrop-enter fixed inset-0 z-50 flex items-start justify-center bg-black/40 pt-24 backdrop-blur-[4px]"
         onClick={props.onClose}
       >
         <div
-          class="w-[520px] max-w-[calc(100vw-2rem)] overflow-hidden rounded-2xl border border-v2-border-border-muted bg-v2-background-bg-base shadow-2xl"
+          class="miao-modal-enter miao-modal-card w-[540px] max-w-[calc(100vw-2rem)] overflow-hidden rounded-2xl border border-v2-border-border-muted bg-v2-background-bg-base"
           onClick={(event) => event.stopPropagation()}
         >
-          <div class="flex items-center gap-2.5 border-b border-v2-border-border-muted px-4 py-3">
+          <div class="flex items-center gap-2.5 border-b border-v2-border-border-muted/70 px-4 py-3.5">
             <CommandIcon class="size-4 text-v2-text-text-faint" />
             <input
               ref={inputRef}
@@ -82,14 +95,16 @@ export function CommandPalette(props: {
                 }
               }}
             />
-            <span class="rounded border border-v2-border-border-muted px-1.5 py-0.5 text-[10px] text-v2-text-text-faint">ESC</span>
+            <span class="rounded border border-v2-border-border-muted px-1.5 py-0.5 font-mono text-[10px] text-v2-text-text-faint">
+              ESC
+            </span>
           </div>
           <div class="max-h-80 overflow-y-auto p-1.5">
             <For each={filtered()}>
               {(cmd) => (
                 <button
                   type="button"
-                  class="flex w-full items-center justify-between gap-3 rounded-lg px-3 py-2 text-left transition-colors hover:bg-v2-background-bg-layer-01"
+                  class="miao-press flex w-full items-center justify-between gap-3 rounded-xl px-3 py-2 text-left hover:bg-v2-background-bg-layer-01"
                   onClick={() => {
                     props.onClose()
                     cmd.run()
@@ -110,7 +125,7 @@ export function CommandPalette(props: {
               )}
             </For>
             <Show when={filtered().length === 0}>
-              <div class="px-3 py-6 text-center text-12-regular text-v2-text-text-faint">{desktop.t("palette.empty")}</div>
+              <div class="px-3 py-8 text-center text-12-regular text-v2-text-text-faint">{desktop.t("palette.empty")}</div>
             </Show>
           </div>
         </div>
@@ -134,8 +149,8 @@ export function ApprovalCard(props: {
   })
 
   return (
-    <div class="rounded-xl border border-v2-state-border-warning bg-v2-background-bg-layer-01 p-3.5 shadow-sm">
-      <div class="flex items-start gap-2.5">
+    <div class="miao-msg-enter rounded-2xl border border-v2-state-border-warning bg-v2-background-bg-layer-01 p-4 shadow-sm">
+      <div class="flex items-start gap-3">
         <span class="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg bg-v2-state-bg-warning text-v2-state-fg-warning">
           <ShieldIcon class="size-4" />
         </span>
@@ -159,7 +174,7 @@ export function ApprovalCard(props: {
               {desktop.t("timeline.input")}
             </button>
             <Show when={expanded()}>
-              <pre class="mt-1.5 max-h-40 overflow-auto rounded-lg border border-v2-border-border-muted bg-v2-background-bg-deep p-2 font-mono text-[11px] leading-relaxed text-v2-text-text-muted">
+              <pre class="miao-tab-enter mt-1.5 max-h-40 overflow-auto rounded-lg border border-v2-border-border-muted bg-v2-background-bg-deep p-2.5 font-mono text-[11px] leading-relaxed text-v2-text-text-muted">
                 {formattedInput()}
               </pre>
             </Show>
@@ -168,7 +183,7 @@ export function ApprovalCard(props: {
             <button
               type="button"
               disabled={props.busy}
-              class="rounded-lg bg-v2-background-bg-accent px-3 py-1.5 text-12-medium text-v2-text-text-contrast transition-opacity hover:opacity-90 disabled:opacity-40"
+              class="miao-press rounded-lg bg-v2-text-text-base px-3 py-1.5 text-12-medium text-v2-background-bg-base hover:opacity-90 disabled:opacity-40"
               onClick={() => props.onDecide("allow")}
             >
               {desktop.t("approval.allowOnce")}
@@ -176,7 +191,7 @@ export function ApprovalCard(props: {
             <button
               type="button"
               disabled={props.busy}
-              class="rounded-lg border border-v2-border-border-muted bg-v2-background-bg-base px-3 py-1.5 text-12-medium text-v2-text-text-base transition-colors hover:bg-v2-background-bg-layer-02 disabled:opacity-40"
+              class="miao-press rounded-lg border border-v2-border-border-muted bg-v2-background-bg-base px-3 py-1.5 text-12-medium text-v2-text-text-base hover:bg-v2-background-bg-layer-02 disabled:opacity-40"
               onClick={() => props.onDecide("allow_always")}
             >
               {desktop.t("approval.allowAlways")}
@@ -184,7 +199,7 @@ export function ApprovalCard(props: {
             <button
               type="button"
               disabled={props.busy}
-              class="rounded-lg border border-v2-border-border-muted px-3 py-1.5 text-12-medium text-v2-state-fg-danger transition-colors hover:bg-red-500/10 disabled:opacity-40"
+              class="miao-press rounded-lg border border-v2-border-border-muted px-3 py-1.5 text-12-medium text-v2-state-fg-danger hover:bg-red-500/10 disabled:opacity-40"
               onClick={() => props.onDecide("deny")}
             >
               {desktop.t("approval.deny")}
@@ -227,8 +242,8 @@ export function QuestionCard(props: {
   }
 
   return (
-    <div class="rounded-xl border border-v2-state-border-info bg-v2-background-bg-layer-01 p-3.5 shadow-sm">
-      <div class="flex items-start gap-2.5">
+    <div class="miao-msg-enter rounded-2xl border border-v2-state-border-info bg-v2-background-bg-layer-01 p-4 shadow-sm">
+      <div class="flex items-start gap-3">
         <span class="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg bg-v2-state-bg-info text-v2-state-fg-info">
           <AlertCircleIcon class="size-4" />
         </span>
@@ -239,7 +254,7 @@ export function QuestionCard(props: {
               {(item, idx) => (
                 <div class="flex flex-col gap-1.5">
                   <Show when={item.header}>
-                    <span class="text-10-medium uppercase tracking-wide text-v2-text-text-faint">{item.header}</span>
+                    <span class="miao-kicker text-v2-text-text-faint">{item.header}</span>
                   </Show>
                   <p class="text-12-medium text-v2-text-text-base">{item.question}</p>
                   <div class="flex flex-wrap gap-1.5">
@@ -249,7 +264,7 @@ export function QuestionCard(props: {
                         return (
                           <button
                             type="button"
-                            class="rounded-lg border px-2.5 py-1.5 text-left text-11-medium transition-colors"
+                            class="miao-press rounded-lg border px-2.5 py-1.5 text-left text-11-medium"
                             classList={{
                               "border-v2-state-border-info bg-v2-state-bg-info text-v2-state-fg-info": isPicked(),
                               "border-v2-border-border-muted bg-v2-background-bg-base text-v2-text-text-muted hover:bg-v2-background-bg-layer-02": !isPicked(),
@@ -280,7 +295,7 @@ export function QuestionCard(props: {
             <button
               type="button"
               disabled={props.busy}
-              class="rounded-lg bg-v2-background-bg-accent px-3.5 py-1.5 text-12-medium text-v2-text-text-contrast transition-opacity hover:opacity-90 disabled:opacity-40"
+              class="miao-press rounded-lg bg-v2-text-text-base px-3.5 py-1.5 text-12-medium text-v2-background-bg-base hover:opacity-90 disabled:opacity-40"
               onClick={handleSubmit}
             >
               {desktop.t("question.submit")}
@@ -288,7 +303,7 @@ export function QuestionCard(props: {
             <button
               type="button"
               disabled={props.busy}
-              class="rounded-lg border border-v2-border-border-muted px-3 py-1.5 text-12-medium text-v2-text-text-muted hover:bg-v2-background-bg-layer-02 disabled:opacity-40"
+              class="miao-press rounded-lg border border-v2-border-border-muted px-3 py-1.5 text-12-medium text-v2-text-text-muted hover:bg-v2-background-bg-layer-02 disabled:opacity-40"
               onClick={props.onDismiss}
             >
               {desktop.t("question.dismiss")}
@@ -303,18 +318,24 @@ export function QuestionCard(props: {
 export function ModelPickerDialog(props: {
   open: boolean
   models: EngineModelRow[]
+  history: StoredModelBinding[]
   currentValue: string
+  currentModelName?: string
   rowValue: (row: EngineModelRow) => string
-  onSelect: (value: string) => void
+  onSelect: (value: string, fallback?: StoredModelBinding) => void
+  onRemoveHistory?: (entry: StoredModelBinding) => void
+  onClearHistory?: () => void
   onClose: () => void
 }) {
   const desktop = useDesktopText()
   const [query, setQuery] = createSignal("")
+  const [scope, setScope] = createSignal<"all" | "history">("all")
   let inputRef: HTMLInputElement | undefined
   useEscapeToClose(() => props.open, props.onClose)
   createEffect(() => {
     if (props.open) {
       setQuery("")
+      setScope("all")
       queueMicrotask(() => inputRef?.focus())
     }
   })
@@ -332,7 +353,17 @@ export function ModelPickerDialog(props: {
     return Array.from(byKey.values())
   })
 
-  const filtered = createMemo(() => {
+  const filteredHistory = createMemo(() => {
+    const q = query().trim().toLowerCase()
+    const list = props.history
+    if (!q) return list
+    return list.filter((entry) => {
+      const hay = `${entry.label} ${entry.model} ${entry.provider ?? ""} ${entry.protocol}`.toLowerCase()
+      return hay.includes(q)
+    })
+  })
+
+  const filteredCatalog = createMemo(() => {
     const q = query().trim().toLowerCase()
     if (!q) return deduplicated()
     return deduplicated().filter((row) => {
@@ -341,23 +372,54 @@ export function ModelPickerDialog(props: {
     })
   })
 
+  const groupedCatalog = createMemo(() => {
+    const map = new Map<string, EngineModelRow[]>()
+    for (const row of filteredCatalog()) {
+      const parsed = splitProviderAndModel(String(row.model_key ?? row.route_id ?? row.model ?? ""))
+      const provider = parsed.provider ?? (typeof row.account === "string" && row.account ? row.account : "default")
+      const bucket = map.get(provider) ?? []
+      bucket.push(row)
+      map.set(provider, bucket)
+    }
+    return Array.from(map.entries()).map(([provider, rows]) => ({ provider, rows }))
+  })
+
+  const isHistoryEntryActive = (entry: StoredModelBinding) => {
+    const matched = resolveCatalogMatch(entry, props.models)
+    if (matched && props.rowValue(matched) === props.currentValue) return true
+    if (props.currentValue && entry.value === props.currentValue) return true
+    return Boolean(props.currentModelName && entry.model === props.currentModelName)
+  }
+
+  const pickHistoryEntry = (entry: StoredModelBinding) => {
+    const matched = resolveCatalogMatch(entry, props.models)
+    const value = matched ? props.rowValue(matched) : entry.value
+    props.onClose()
+    props.onSelect(value, entry)
+  }
+
   return (
     <Show when={props.open}>
       <div
-        class="fixed inset-0 z-50 flex items-start justify-center bg-black/45 pt-20 backdrop-blur-[2px]"
+        class="miao-backdrop-enter fixed inset-0 z-50 flex items-start justify-center bg-black/40 pt-16 backdrop-blur-[4px]"
         onClick={props.onClose}
       >
         <div
-          class="w-[520px] max-w-[calc(100vw-2rem)] overflow-hidden rounded-2xl border border-v2-border-border-muted bg-v2-background-bg-base shadow-2xl"
+          class="miao-modal-enter miao-modal-card w-[560px] max-w-[calc(100vw-2rem)] overflow-hidden rounded-2xl border border-v2-border-border-muted bg-v2-background-bg-base"
           onClick={(event) => event.stopPropagation()}
         >
-          <div class="flex items-center gap-2.5 border-b border-v2-border-border-muted px-4 py-3">
+          {/* Search Header */}
+          <div class="flex items-center gap-2.5 border-b border-v2-border-border-muted/70 px-4 py-3.5">
             <input
               ref={inputRef}
               type="text"
               autofocus
               class="min-w-0 flex-1 bg-transparent text-13-regular outline-none placeholder:text-v2-text-text-faint"
-              placeholder={desktop.isZh() ? `搜索模型（共 ${deduplicated().length} 个可用）…` : `Search ${deduplicated().length} available models…`}
+              placeholder={
+                desktop.isZh()
+                  ? `搜索模型（${deduplicated().length} 个可用 · ${props.history.length} 个历史）…`
+                  : `Search ${deduplicated().length} available · ${props.history.length} recent models…`
+              }
               value={query()}
               onInput={(event) => setQuery(event.currentTarget.value)}
               onKeyDown={(event) => {
@@ -365,50 +427,208 @@ export function ModelPickerDialog(props: {
                   event.preventDefault()
                   props.onClose()
                 }
-                if (event.key === "Enter" && filtered()[0]) {
-                  event.preventDefault()
-                  const picked = props.rowValue(filtered()[0])
-                  props.onClose()
-                  props.onSelect(picked)
+                if (event.key === "Enter") {
+                  if (scope() === "history" && filteredHistory()[0]) {
+                    event.preventDefault()
+                    pickHistoryEntry(filteredHistory()[0])
+                    return
+                  }
+                  if (filteredHistory()[0] && query().trim().length > 0) {
+                    event.preventDefault()
+                    pickHistoryEntry(filteredHistory()[0])
+                    return
+                  }
+                  if (filteredCatalog()[0]) {
+                    event.preventDefault()
+                    const picked = props.rowValue(filteredCatalog()[0])
+                    props.onClose()
+                    props.onSelect(picked)
+                  }
                 }
               }}
             />
-            <span class="rounded border border-v2-border-border-muted px-1.5 py-0.5 text-[10px] text-v2-text-text-faint">ESC</span>
+            <span class="rounded border border-v2-border-border-muted px-1.5 py-0.5 font-mono text-[10px] text-v2-text-text-faint">
+              ESC
+            </span>
           </div>
-          <div class="max-h-80 overflow-y-auto p-1.5">
-            <For each={filtered()}>
-              {(row) => {
-                const value = () => props.rowValue(row)
-                const active = () => value() === props.currentValue
-                const label = () => String(row.model_key ?? row.model ?? "")
-                const protocol = () => String(row.protocol ?? "")
-                return (
-                  <button
-                    type="button"
-                    class="flex w-full items-center justify-between gap-3 rounded-lg px-3 py-2 text-left transition-colors hover:bg-v2-background-bg-layer-01"
-                    classList={{ "bg-v2-background-bg-layer-01": active() }}
-                    onClick={() => {
-                      props.onClose()
-                      props.onSelect(value())
+
+          {/* Scope Tabs */}
+          <div class="flex items-center justify-between border-b border-v2-border-border-muted/60 bg-v2-background-bg-deep/60 px-3 py-2">
+            <div class="flex items-center gap-1">
+              <button
+                type="button"
+                class="miao-press rounded-lg px-2.5 py-1 text-11-medium"
+                classList={{
+                  "bg-v2-background-bg-base text-v2-text-text-base shadow-xs": scope() === "all",
+                  "text-v2-text-text-muted hover:text-v2-text-text-base": scope() !== "all",
+                }}
+                onClick={() => setScope("all")}
+              >
+                {desktop.t("models.filterAll")} ({deduplicated().length})
+              </button>
+              <button
+                type="button"
+                class="miao-press inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-11-medium"
+                classList={{
+                  "bg-v2-background-bg-base text-v2-text-text-base shadow-xs": scope() === "history",
+                  "text-v2-text-text-muted hover:text-v2-text-text-base": scope() !== "history",
+                }}
+                onClick={() => setScope("history")}
+              >
+                <HistoryIcon class="size-3" />
+                <span>
+                  {desktop.t("models.filterHistory")} ({props.history.length})
+                </span>
+              </button>
+            </div>
+            <Show when={props.history.length > 0 && props.onClearHistory}>
+              <button
+                type="button"
+                class="miao-press rounded px-2 py-0.5 text-[10px] text-v2-text-text-faint hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                onClick={() => props.onClearHistory?.()}
+              >
+                {desktop.t("models.clearHistory")}
+              </button>
+            </Show>
+          </div>
+
+          {/* Model List */}
+          <div class="max-h-[420px] overflow-y-auto p-2">
+            {/* History Section */}
+            <Show when={filteredHistory().length > 0}>
+              <div class="mb-2">
+                <div class="flex items-center gap-1.5 px-2.5 py-1.5">
+                  <HistoryIcon class="size-3 miao-accent-text" />
+                  <span class="miao-kicker text-v2-text-text-faint">{desktop.t("models.historyTitle")}</span>
+                </div>
+                <div class="flex flex-col gap-0.5">
+                  <For each={filteredHistory()}>
+                    {(entry) => {
+                      const matched = () => resolveCatalogMatch(entry, props.models)
+                      const available = () => Boolean(matched() || entry.protocol)
+                      const active = () => isHistoryEntryActive(entry)
+                      return (
+                        <div
+                          class="group flex items-center gap-2 rounded-xl px-3 py-2 transition-colors hover:bg-v2-background-bg-layer-01"
+                          classList={{ "bg-v2-background-bg-layer-01/80": active() }}
+                        >
+                          <button
+                            type="button"
+                            disabled={!available()}
+                            class="flex min-w-0 flex-1 items-center justify-between gap-3 text-left disabled:opacity-50"
+                            onClick={() => pickHistoryEntry(entry)}
+                          >
+                            <div class="min-w-0 flex-1">
+                              <div class="flex items-center gap-2">
+                                <span class="truncate text-12-medium text-v2-text-text-base">{entry.model}</span>
+                                <Show when={entry.provider}>
+                                  <span class="shrink-0 rounded border border-v2-border-border-muted/80 bg-v2-background-bg-deep px-1.5 py-0.5 font-mono text-[10px] text-v2-text-text-muted">
+                                    {entry.provider}
+                                  </span>
+                                </Show>
+                                <Show when={!available()}>
+                                  <span class="shrink-0 rounded bg-v2-state-bg-warning px-1.5 py-0.5 text-[10px] text-v2-state-fg-warning">
+                                    {desktop.t("models.unavailable")}
+                                  </span>
+                                </Show>
+                              </div>
+                              <div class="mt-0.5 flex items-center gap-2 font-mono text-[10px] text-v2-text-text-faint">
+                                <span>{desktop.t("models.usedCount", { count: entry.useCount })}</span>
+                                <span>·</span>
+                                <span>{formatRelativeModelTime(entry.lastUsedAt, desktop.isZh())}</span>
+                                <Show when={entry.protocol}>
+                                  <span>·</span>
+                                  <span>{entry.protocol}</span>
+                                </Show>
+                              </div>
+                            </div>
+                            <Show when={active()}>
+                              <CheckCircleIcon class="size-4 shrink-0 miao-accent-text" />
+                            </Show>
+                          </button>
+                          <Show when={props.onRemoveHistory}>
+                            <button
+                              type="button"
+                              class="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-v2-text-text-faint opacity-0 transition-all hover:bg-v2-background-bg-layer-02 hover:text-v2-text-text-base group-hover:opacity-100"
+                              title="Remove"
+                              onClick={(event) => {
+                                event.stopPropagation()
+                                props.onRemoveHistory?.(entry)
+                              }}
+                            >
+                              <XIcon class="size-3" />
+                            </button>
+                          </Show>
+                        </div>
+                      )
                     }}
-                  >
-                    <div class="min-w-0 flex-1">
-                      <div class="truncate text-12-medium text-v2-text-text-base">{label()}</div>
-                      <Show when={protocol()}>
-                        <div class="truncate font-mono text-[10px] text-v2-text-text-faint">{protocol()}</div>
-                      </Show>
-                    </div>
-                    <Show when={active()}>
-                      <CheckCircleIcon class="size-4 shrink-0 text-v2-state-fg-success" />
-                    </Show>
-                  </button>
-                )
-              }}
-            </For>
-            <Show when={filtered().length === 0}>
-              <div class="px-3 py-6 text-center text-12-regular text-v2-text-text-faint">
-                {desktop.isZh() ? "没有匹配的模型" : "No matching models"}
+                  </For>
+                </div>
               </div>
+            </Show>
+
+            <Show when={scope() === "history" && filteredHistory().length === 0}>
+              <div class="px-4 py-10 text-center text-12-regular text-v2-text-text-faint">
+                {desktop.t("models.noHistory")}
+              </div>
+            </Show>
+
+            {/* Full Catalog Grouped by Provider */}
+            <Show when={scope() === "all"}>
+              <Show when={filteredHistory().length > 0 && groupedCatalog().length > 0}>
+                <div class="my-2 border-t border-v2-border-border-muted/60" />
+              </Show>
+              <Show when={groupedCatalog().length > 0}>
+                <div class="flex flex-col gap-2">
+                  <For each={groupedCatalog()}>
+                    {(group) => (
+                      <div>
+                        <div class="px-2.5 py-1.5">
+                          <span class="miao-kicker text-v2-text-text-faint">{group.provider}</span>
+                        </div>
+                        <div class="flex flex-col gap-0.5">
+                          <For each={group.rows}>
+                            {(row) => {
+                              const value = () => props.rowValue(row)
+                              const active = () => value() === props.currentValue
+                              const parsed = () => splitProviderAndModel(String(row.model_key ?? row.model ?? ""))
+                              const protocol = () => String(row.protocol ?? "")
+                              return (
+                                <button
+                                  type="button"
+                                  class="miao-press flex w-full items-center justify-between gap-3 rounded-xl px-3 py-2 text-left hover:bg-v2-background-bg-layer-01"
+                                  classList={{ "bg-v2-background-bg-layer-01/80": active() }}
+                                  onClick={() => {
+                                    props.onClose()
+                                    props.onSelect(value())
+                                  }}
+                                >
+                                  <div class="min-w-0 flex-1">
+                                    <div class="truncate text-12-medium text-v2-text-text-base">{parsed().model}</div>
+                                    <Show when={protocol()}>
+                                      <div class="truncate font-mono text-[10px] text-v2-text-text-faint">
+                                        {String(row.model_key ?? row.model ?? "")} · {protocol()}
+                                      </div>
+                                    </Show>
+                                  </div>
+                                  <Show when={active()}>
+                                    <CheckCircleIcon class="size-4 shrink-0 miao-accent-text" />
+                                  </Show>
+                                </button>
+                              )
+                            }}
+                          </For>
+                        </div>
+                      </div>
+                    )}
+                  </For>
+                </div>
+              </Show>
+              <Show when={filteredCatalog().length === 0 && filteredHistory().length === 0}>
+                <div class="px-3 py-10 text-center text-12-regular text-v2-text-text-faint">
+                  {desktop.isZh() ? "没有匹配的模型" : "No matching models"}
+                </div>
+              </Show>
             </Show>
           </div>
         </div>
@@ -426,13 +646,13 @@ export function ImageLightbox(props: {
     <Show when={props.image}>
       {(img) => (
         <div
-          class="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-6 backdrop-blur-sm"
+          class="miao-backdrop-enter fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-6 backdrop-blur-sm"
           onClick={props.onClose}
         >
           <img
             src={`data:${img().mime};base64,${img().data}`}
             alt={img().name ?? "attachment"}
-            class="max-h-[85vh] max-w-[90vw] rounded-xl border border-white/15 shadow-2xl"
+            class="miao-modal-enter max-h-[85vh] max-w-[90vw] rounded-2xl border border-white/15 shadow-2xl"
             onClick={(event) => event.stopPropagation()}
           />
         </div>
