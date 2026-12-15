@@ -17,7 +17,7 @@ import { Markdown } from "@miao/session-ui/markdown"
 import { useTheme } from "@miao/ui/theme/context"
 import { Icon } from "@miao/ui/v2/icon"
 import { MenuV2 } from "@miao/ui/v2/menu-v2"
-import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js"
+import { For, Index, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js"
 import {
   deriveSessionView,
   type AttachmentPreview,
@@ -1643,21 +1643,15 @@ export function SessionSurface(props: {
               <div class="flex min-h-0 flex-1 flex-col overflow-y-auto">
                 <div class="mx-auto flex min-h-full w-full max-w-[680px] flex-col items-center justify-center px-6 py-14">
                   <div class="miao-hero-enter flex flex-col items-center">
-                    <div class="mb-4 inline-flex items-center gap-2 rounded-full border border-v2-border-border-muted/80 bg-v2-background-bg-deep/70 px-3 py-1">
-                      <span class="miao-accent-bg size-1.5 rounded-full" />
-                      <span class="miao-kicker text-v2-text-text-muted">MIAO · STUDIO</span>
-                    </div>
                     <MiaoCatIcon class="mb-3.5 size-12" />
                     <h1 class="miao-display-title text-center text-[32px] text-v2-text-text-base sm:text-[36px]">
                       {desktop.t("composer.welcomeTitle")}
                     </h1>
-                    <p class="mt-2.5 max-w-md text-center text-12-regular leading-relaxed text-v2-text-text-faint">
-                      {desktop.t("composer.welcomeSubtitle")}
-                    </p>
                   </div>
 
                   {/* Welcome Composer */}
-                  <div class="miao-hero-delay-1 miao-composer-shell mt-8 flex w-full flex-col rounded-2xl border border-v2-border-border-muted/90 bg-v2-background-bg-base focus-within:border-v2-border-border-strong">
+                  <div class="miao-hero-delay-1 mt-8 w-full">
+                    <div class="miao-composer-shell flex w-full flex-col rounded-2xl border border-v2-border-border-muted/90 bg-v2-background-bg-base focus-within:border-v2-border-border-strong">
                     <Show when={attached().length > 0}>
                       <div class="flex flex-wrap gap-2 px-4 pt-3">
                         <For each={attached()}>
@@ -1761,6 +1755,7 @@ export function SessionSurface(props: {
                         <SendIcon class="size-3.5" />
                       </button>
                     </div>
+                    </div>
                   </div>
 
                   {/* Architectural 2x2 Starter Grid (mtty.dev editorial look) */}
@@ -1785,82 +1780,97 @@ export function SessionSurface(props: {
             {/* Scrollable Execution Timeline */}
             <div ref={scroller} class="min-h-0 flex-1 overflow-y-auto">
               <div class="mx-auto flex w-full max-w-[760px] flex-col gap-5 px-6 py-7">
-                <For each={view().timeline}>
+                <Index each={view().timeline}>
                   {(item) => (
                     <>
-                      <Show when={item.kind === "user" ? item : undefined}>
-                        {(user) => (
-                          <div class="miao-msg-enter group flex flex-col items-end">
-                            <Show when={user().attachments.length > 0}>
-                              <div class="mb-1.5 flex flex-wrap justify-end gap-2">
-                                <For each={user().attachments}>
-                                  {(att) => (
-                                    <Show
-                                      when={att.mime.startsWith("image/")}
-                                      fallback={
-                                        <div class="inline-flex items-center gap-1.5 rounded-lg border border-v2-border-border-muted bg-v2-background-bg-layer-01 px-2.5 py-1 text-11-regular text-v2-text-text-muted">
-                                          <FileCodeIcon class="size-3.5" />
-                                          <span>{att.name ?? att.mime}</span>
-                                        </div>
-                                      }
-                                    >
-                                      <button
-                                        type="button"
-                                        class="overflow-hidden rounded-xl border border-v2-border-border-muted transition-transform hover:scale-[1.02]"
-                                        onClick={() => setLightbox(att)}
+                      <Show when={item().kind === "user" ? item() : undefined}>
+                        {(user) => {
+                          const entry = () => user() as Extract<ReturnType<typeof item>, { kind: "user" }>
+                          return (
+                            <div class="group flex flex-col items-end">
+                              <Show when={entry().attachments.length > 0}>
+                                <div class="mb-1.5 flex flex-wrap justify-end gap-2">
+                                  <For each={entry().attachments}>
+                                    {(att) => (
+                                      <Show
+                                        when={att.mime.startsWith("image/")}
+                                        fallback={
+                                          <div class="inline-flex items-center gap-1.5 rounded-lg border border-v2-border-border-muted bg-v2-background-bg-layer-01 px-2.5 py-1 text-11-regular text-v2-text-text-muted">
+                                            <FileCodeIcon class="size-3.5" />
+                                            <span>{att.name ?? att.mime}</span>
+                                          </div>
+                                        }
                                       >
-                                        <img
-                                          src={`data:${att.mime};base64,${att.data}`}
-                                          alt={att.name ?? "attachment"}
-                                          class="max-h-36 max-w-52 object-cover"
-                                        />
-                                      </button>
-                                    </Show>
-                                  )}
-                                </For>
-                              </div>
-                            </Show>
-                            <Show when={user().text}>
-                              <div class="max-w-[82%] whitespace-pre-wrap rounded-2xl rounded-br-md bg-v2-background-bg-layer-02 px-4 py-2.5 text-13-regular leading-relaxed">
-                                {user().text}
-                              </div>
-                              <CopyButton text={user().text} />
-                            </Show>
-                          </div>
-                        )}
-                      </Show>
-
-                      <Show when={item.kind === "thinking" ? item : undefined}>
-                        {(think) => <ThinkingBlock text={think().text} />}
-                      </Show>
-
-                      <Show when={item.kind === "toolGroup" ? item : undefined}>
-                        {(group) => <ToolGroupCard calls={group().calls} onInspectPath={handleInspectPath} />}
-                      </Show>
-
-                      <Show when={item.kind === "assistant" ? item : undefined}>
-                        {(assistant) => (
-                          <div class="miao-msg-enter group flex gap-3.5">
-                            <MiaoCatIcon class="mt-0.5 size-6 shrink-0" />
-                            <div class="min-w-0 flex-1 text-13-regular leading-relaxed">
-                              <Markdown text={assistant().text} />
-                              <CopyButton text={assistant().text} />
+                                        <button
+                                          type="button"
+                                          class="overflow-hidden rounded-xl border border-v2-border-border-muted transition-transform hover:scale-[1.02]"
+                                          onClick={() => setLightbox(att)}
+                                        >
+                                          <img
+                                            src={`data:${att.mime};base64,${att.data}`}
+                                            alt={att.name ?? "attachment"}
+                                            class="max-h-36 max-w-52 object-cover"
+                                          />
+                                        </button>
+                                      </Show>
+                                    )}
+                                  </For>
+                                </div>
+                              </Show>
+                              <Show when={entry().text}>
+                                <div class="miao-user-bubble max-w-[82%] whitespace-pre-wrap bg-v2-background-bg-layer-02 px-4 py-2.5 text-13-regular leading-relaxed">
+                                  {entry().text}
+                                </div>
+                                <CopyButton text={entry().text} />
+                              </Show>
                             </div>
-                          </div>
+                          )
+                        }}
+                      </Show>
+
+                      <Show when={item().kind === "thinking" ? item() : undefined}>
+                        {(think) => <ThinkingBlock text={(think() as Extract<ReturnType<typeof item>, { kind: "thinking" }>).text} />}
+                      </Show>
+
+                      <Show when={item().kind === "toolGroup" ? item() : undefined}>
+                        {(group) => (
+                          <ToolGroupCard
+                            calls={(group() as Extract<ReturnType<typeof item>, { kind: "toolGroup" }>).calls}
+                            onInspectPath={handleInspectPath}
+                          />
                         )}
                       </Show>
 
-                      <Show when={item.kind === "failure" ? item : undefined}>
+                      <Show when={item().kind === "assistant" ? item() : undefined}>
+                        {(assistant) => {
+                          const entry = () => assistant() as Extract<ReturnType<typeof item>, { kind: "assistant" }>
+                          return (
+                            <div class="group flex gap-3.5">
+                              <MiaoCatIcon class="mt-0.5 size-6 shrink-0" />
+                              <div class="min-w-0 flex-1 text-13-regular leading-relaxed">
+                                <Markdown text={entry().text} />
+                                <CopyButton text={entry().text} />
+                              </div>
+                            </div>
+                          )
+                        }}
+                      </Show>
+
+                      <Show when={item().kind === "failure" ? item() : undefined}>
                         {(failure) => (
                           <div class="inline-flex items-center gap-2 rounded-xl border border-v2-state-border-danger bg-v2-state-bg-danger px-3 py-2 text-12-regular text-v2-state-fg-danger">
                             <AlertCircleIcon class="size-4 shrink-0" />
-                            <span>{language.t("desktop.surface.transcript.runFailed", { reason: failure().reason })}</span>
+                            <span>
+                              {language.t("desktop.surface.transcript.runFailed", {
+                                reason: (failure() as Extract<ReturnType<typeof item>, { kind: "failure" }>).reason,
+                              })}
+                            </span>
                           </div>
                         )}
                       </Show>
                     </>
                   )}
-                </For>
+                </Index>
 
                 {/* Live Streaming Thinking (strictly gated on active run) */}
                 <Show when={view().running && streamingThinking() ? streamingThinking() : ""}>

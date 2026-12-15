@@ -4,6 +4,7 @@
  */
 
 :root {
+  --radius-2xl: 0.75rem;
   --miao-ease: cubic-bezier(0.22, 1, 0.36, 1);
   --miao-ease-fast: cubic-bezier(0.2, 0.9, 0.3, 1);
   --miao-accent: #b4471f;
@@ -59,7 +60,21 @@
   color: var(--miao-accent);
 }
 
+@keyframes miao-focus-flash {
+  0% {
+    box-shadow: var(--miao-surface-shadow), 0 0 0 0 transparent;
+  }
+  28% {
+    border-color: var(--miao-accent);
+    box-shadow: var(--miao-surface-shadow), 0 0 0 3px var(--miao-accent-ring);
+  }
+  100% {
+    box-shadow: var(--miao-surface-shadow), 0 0 0 0 transparent;
+  }
+}
+
 .miao-composer-shell {
+  border-radius: 12px !important;
   box-shadow: var(--miao-surface-shadow);
   transition:
     border-color 220ms var(--miao-ease),
@@ -68,12 +83,15 @@
 }
 
 .miao-composer-shell:focus-within {
-  box-shadow:
-    var(--miao-surface-shadow),
-    0 0 0 3px var(--miao-accent-ring);
+  animation: miao-focus-flash 650ms var(--miao-ease) forwards;
+}
+
+.miao-user-bubble {
+  border-radius: 12px !important;
 }
 
 .miao-modal-card {
+  border-radius: 14px !important;
   box-shadow: var(--miao-modal-shadow);
 }
 
@@ -146,6 +164,7 @@
 }
 
 .miao-starter-card {
+  border-radius: 10px !important;
   transition:
     transform 220ms var(--miao-ease),
     border-color 220ms var(--miao-ease),
@@ -295,7 +314,8 @@
   .miao-hero-delay-1,
   .miao-hero-delay-2,
   .miao-tab-enter,
-  .miao-msg-enter {
+  .miao-msg-enter,
+  .miao-composer-shell:focus-within {
     animation: none !important;
   }
 }

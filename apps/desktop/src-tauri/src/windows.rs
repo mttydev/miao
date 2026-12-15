@@ -68,6 +68,10 @@ impl MainWindow {
 
         let window = window_builder.build()?;
 
+        if let Some(icon) = app.default_window_icon().cloned() {
+            let _ = window.set_icon(icon);
+        }
+
         // Ensure window is focused after creation (e.g., after update/relaunch)
         let _ = window.set_focus();
 
@@ -141,7 +145,11 @@ impl LoadingWindow {
         .inner_size(640.0, 480.0)
         .visible(true);
 
-        Ok(Self(window_builder.build()?))
+        let window = window_builder.build()?;
+        if let Some(icon) = app.default_window_icon().cloned() {
+            let _ = window.set_icon(icon);
+        }
+        Ok(Self(window))
     }
 }
 
