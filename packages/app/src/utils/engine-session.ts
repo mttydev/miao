@@ -24,6 +24,7 @@ export type EngineSessionSummary = {
   updatedAt: number
   pinned: boolean
   archived: boolean
+  location?: string
   parentID?: string
   preview?: string
 }
@@ -49,6 +50,7 @@ export function catalogRowToSummary(row: EngineCatalogRow): EngineSessionSummary
     updatedAt: updated,
     pinned: typeof row.pinned_at_ms === "number",
     archived: typeof row.archived_at_ms === "number",
+    ...(typeof row.location === "string" && row.location ? { location: row.location } : {}),
     ...(typeof row.parent_session_id === "string" ? { parentID: row.parent_session_id } : {}),
     ...(typeof row.preview === "string" ? { preview: row.preview } : {}),
   }

@@ -1,12 +1,12 @@
 import { useLanguage } from "@miao/app"
 
 const zh = {
-  "workspace.open": "打开项目目录…",
-  "workspace.default": "默认工作区",
-  "workspace.recent": "最近工作区",
-  "workspace.switching": "正在切换工作区…",
+  "workspace.open": "更改当前对话目录…",
+  "workspace.default": "默认目录",
+  "workspace.recent": "最近目录",
+  "workspace.switching": "正在切换目录…",
   "workspace.openInExplorer": "在文件夹中打开",
-  "workspace.current": "当前工作区",
+  "workspace.current": "当前对话目录",
   "sidebar.all": "全部",
   "sidebar.pinned": "置顶",
   "sidebar.archived": "已归档",
@@ -150,12 +150,12 @@ const zh = {
 } as const
 
 const en: Record<keyof typeof zh, string> = {
-  "workspace.open": "Open Folder…",
-  "workspace.default": "Default Workspace",
-  "workspace.recent": "Recent Workspaces",
-  "workspace.switching": "Switching workspace…",
+  "workspace.open": "Change Folder for This Task…",
+  "workspace.default": "Default Folder",
+  "workspace.recent": "Recent Folders",
+  "workspace.switching": "Switching folder…",
   "workspace.openInExplorer": "Reveal in Folder",
-  "workspace.current": "Workspace",
+  "workspace.current": "Task Folder",
   "sidebar.all": "All",
   "sidebar.pinned": "Pinned",
   "sidebar.archived": "Archived",

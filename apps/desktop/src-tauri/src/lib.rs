@@ -132,29 +132,57 @@ async fn stop_sidecar(app: &AppHandle) {
 
 #[tauri::command]
 #[specta::specta]
-async fn switch_workspace(app: AppHandle, path: Option<String>) -> Result<ServerReadyData, String> {
+async fn switch_workspace(
+    app: AppHandle,
+    path: Option<String>,
+    session_id: Option<String>,
+    relink: Option<bool>,
+) -> Result<ServerReadyData, String> {
     let default_workspace = cli::default_workspace_dir(&app);
+    let should_relink = relink.unwrap_or(false);
     let target = match path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(dir) => {
             let candidate = PathBuf::from(dir);
             if !candidate.is_dir() {
-                return Err(format!("Workspace directory does not exist: {dir}"));
-            }
-            if cli::same_workspace_dir(&candidate, &default_workspace) {
-                server::save_workspace_dir(&app, None)?;
+                if should_relink {
+                    return Err(format!("Workspace directory does not exist: {dir}"));
+                }
+                // Opening an older conversation whose directory was deleted falls
+                // back to the default workspace so its history stays readable.
+                None
+            } else if cli::same_workspace_dir(&candidate, &default_workspace) {
                 None
             } else {
-                server::save_workspace_dir(&app, Some(dir))?;
                 Some(candidate)
             }
         }
-        None => {
-            server::save_workspace_dir(&app, None)?;
-            None
-        }
+        None => None,
     };
 
+    let (resolved_workspace, db_path) = cli::resolve_workspace_and_db(&app, target.as_deref());
+    let canonical_ws = PathBuf::from(cli::canonical_location(&resolved_workspace));
+    let canonical_db = PathBuf::from(cli::canonical_location(&db_path));
+    if canonical_db.starts_with(&canonical_ws) {
+        return Err(
+            "Selected folder contains Miao's own data directory; please choose a more specific folder."
+                .to_string(),
+        );
+    }
+
     stop_sidecar(&app).await;
+
+    if should_relink {
+        if let Some(sid) = session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cli::relink_session_location(&db_path, sid, &resolved_workspace)?;
+        }
+    }
+
+    let saved = target.as_deref().map(|p| p.display().to_string());
+    server::save_workspace_dir(&app, saved.as_deref())?;
 
     let port = get_sidecar_port();
     let hostname = "127.0.0.1";

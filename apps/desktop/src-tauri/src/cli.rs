@@ -627,18 +627,25 @@ pub fn default_workspace_dir(app: &AppHandle) -> std::path::PathBuf {
         .join("workspace")
 }
 
-fn workspace_db_filename(workspace: &std::path::Path) -> String {
-    let normalized = workspace
+pub fn canonical_location(workspace: &std::path::Path) -> String {
+    let resolved = workspace
         .canonicalize()
-        .unwrap_or_else(|_| workspace.to_path_buf())
-        .to_string_lossy()
-        .to_string();
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for byte in normalized.as_bytes() {
-        hash ^= *byte as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
+        .unwrap_or_else(|_| workspace.to_path_buf());
+    #[cfg(windows)]
+    {
+        let text = resolved.as_os_str().to_string_lossy();
+        if let Some(stripped) = text.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{stripped}")
+        } else if let Some(stripped) = text.strip_prefix(r"\\?\") {
+            stripped.to_owned()
+        } else {
+            text.into_owned()
+        }
     }
-    format!("ws_{hash:016x}.db")
+    #[cfg(not(windows))]
+    {
+        resolved.display().to_string()
+    }
 }
 
 fn resolve_workspace_and_db_in(
@@ -651,12 +658,15 @@ fn resolve_workspace_and_db_in(
         std::fs::create_dir_all(directory).expect("Failed to create the engine data directory");
     }
 
+    // Keep all conversations in one shared ledger (`engine/miao.db`) so every
+    // conversation remains visible in the sidebar while each conversation keeps
+    // its own working directory in `engine_location`.
+    let db = engine_dir.join("miao.db");
     match workspace_override.filter(|path| path.is_dir()) {
         Some(custom) if !same_workspace_dir(custom, &default_workspace) => {
-            let db = engine_dir.join(workspace_db_filename(custom));
             (custom.to_path_buf(), db)
         }
-        _ => (default_workspace, engine_dir.join("miao.db")),
+        _ => (default_workspace, db),
     }
 }
 
@@ -669,6 +679,73 @@ pub fn resolve_workspace_and_db(
         .app_local_data_dir()
         .expect("Failed to resolve app local data dir");
     resolve_workspace_and_db_in(&data, workspace_override)
+}
+
+/// Rebind a single idle conversation's working directory inside `miao.db`
+/// without affecting any other conversation.
+pub fn relink_session_location(
+    db_path: &std::path::Path,
+    session_id: &str,
+    workspace: &std::path::Path,
+) -> Result<(), String> {
+    if session_id.trim().is_empty() || !db_path.exists() {
+        return Ok(());
+    }
+    let conn = rusqlite::Connection::open(db_path)
+        .map_err(|e| format!("Failed to open engine database: {e}"))?;
+    conn.busy_timeout(Duration::from_secs(5))
+        .map_err(|e| format!("Failed to configure database timeout: {e}"))?;
+
+    let has_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='engine_location')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("Failed to inspect engine database: {e}"))?;
+    if !has_table {
+        return Ok(());
+    }
+
+    let running: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM engine_run WHERE session_id=?1 AND state='running')",
+            [session_id],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    if running {
+        return Err("Cannot change folder while this conversation is running".to_string());
+    }
+
+    let exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM engine_session WHERE id=?1)",
+            [session_id],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    if !exists {
+        return Ok(());
+    }
+
+    let root = canonical_location(workspace);
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("Failed to start database transaction: {e}"))?;
+    tx.execute(
+        "INSERT INTO engine_location(session_id, root) VALUES(?1, ?2)
+         ON CONFLICT(session_id) DO UPDATE SET root = excluded.root",
+        rusqlite::params![session_id, root],
+    )
+    .map_err(|e| format!("Failed to update conversation folder: {e}"))?;
+    let _ = tx.execute(
+        "DELETE FROM engine_session_project WHERE session_id=?1",
+        [session_id],
+    );
+    tx.commit()
+        .map_err(|e| format!("Failed to commit conversation folder change: {e}"))?;
+    Ok(())
 }
 
 pub fn serve(
@@ -872,7 +949,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_workspace_and_db_maps_explicit_default_dir_to_miao_db() {
+    fn resolve_workspace_and_db_uses_single_shared_ledger_for_all_workspaces() {
         let root = std::env::temp_dir().join(format!("miao-ws-test-{}", uuid::Uuid::new_v4()));
         let default_ws = root.join("workspace");
         let custom_ws = root.join("custom-project");
@@ -880,16 +957,70 @@ mod tests {
 
         let (ws_none, db_none) = resolve_workspace_and_db_in(&root, None);
         let (ws_explicit, db_explicit) = resolve_workspace_and_db_in(&root, Some(&default_ws));
-        let (ws_custom_1, db_custom_1) = resolve_workspace_and_db_in(&root, Some(&custom_ws));
-        let (ws_custom_2, db_custom_2) = resolve_workspace_and_db_in(&root, Some(&custom_ws));
+        let (ws_custom, db_custom) = resolve_workspace_and_db_in(&root, Some(&custom_ws));
 
         assert_eq!(ws_none, default_ws);
         assert_eq!(ws_explicit, default_ws);
+        assert_eq!(ws_custom, custom_ws);
         assert_eq!(db_none, root.join("engine").join("miao.db"));
         assert_eq!(db_explicit, db_none);
-        assert_eq!(ws_custom_1, custom_ws);
-        assert_eq!(db_custom_1, db_custom_2);
-        assert_ne!(db_custom_1, db_none);
+        assert_eq!(db_custom, db_none);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn relink_session_location_updates_only_target_session() {
+        let root = std::env::temp_dir().join(format!("miao-relink-test-{}", uuid::Uuid::new_v4()));
+        let dir_a = root.join("dir_a");
+        let dir_b = root.join("dir_b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let db = root.join("miao.db");
+
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE engine_session(id TEXT PRIMARY KEY);
+                 CREATE TABLE engine_location(session_id TEXT PRIMARY KEY, root TEXT NOT NULL);
+                 CREATE TABLE engine_session_project(session_id TEXT PRIMARY KEY, project TEXT NOT NULL);
+                 CREATE TABLE engine_run(id TEXT PRIMARY KEY, session_id TEXT NOT NULL, state TEXT NOT NULL);",
+            )
+            .unwrap();
+            conn.execute("INSERT INTO engine_session VALUES ('ses_1'), ('ses_2')", [])
+                .unwrap();
+            let root_a = canonical_location(&dir_a);
+            conn.execute(
+                "INSERT INTO engine_location VALUES ('ses_1', ?1), ('ses_2', ?1)",
+                [&root_a],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO engine_session_project VALUES ('ses_1', ?1), ('ses_2', ?1)",
+                [&root_a],
+            )
+            .unwrap();
+        }
+
+        relink_session_location(&db, "ses_1", &dir_b).unwrap();
+
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let loc1: String = conn
+            .query_row(
+                "SELECT root FROM engine_location WHERE session_id='ses_1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let loc2: String = conn
+            .query_row(
+                "SELECT root FROM engine_location WHERE session_id='ses_2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(loc1, canonical_location(&dir_b));
+        assert_eq!(loc2, canonical_location(&dir_a));
 
         let _ = std::fs::remove_dir_all(&root);
     }

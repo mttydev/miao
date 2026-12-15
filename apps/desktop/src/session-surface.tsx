@@ -133,6 +133,16 @@ const basenameOf = (path?: string) => {
   return parts[parts.length - 1] || normalized
 }
 
+const normalizeWorkspacePath = (path?: string) => {
+  if (!path) return ""
+  const stripped = path.replace(/^\\\\\?\\/, "")
+  const trimmed = stripped.length > 3 ? stripped.replace(/[\\/]+$/, "") : stripped
+  return isWindows ? trimmed.toLowerCase() : trimmed
+}
+
+const sameWorkspacePath = (a?: string, b?: string) =>
+  Boolean(a && b) && normalizeWorkspacePath(a) === normalizeWorkspacePath(b)
+
 function readRecentWorkspaces(): string[] {
   try {
     const raw = localStorage.getItem(RECENT_WORKSPACES_KEY)
@@ -346,12 +356,14 @@ export function SessionSurface(props: {
   url: string
   token: string
   workspace?: string
+  initialSessionId?: string
   appInfo?: DesktopAppInfo
   switchingWorkspace?: boolean
   workspaceError?: string
   onClearWorkspaceError?: () => void
-  onPickWorkspace: () => void
-  onSelectWorkspace: (path?: string) => void
+  onPickWorkspace: (sessionId?: string) => void
+  onSelectWorkspace: (path?: string, sessionId?: string) => void
+  onActivateSessionWorkspace: (path: string, sessionId: string) => void
   onOpenPath: (path: string) => void
   onOpenConfigDir: () => void
   onCheckUpdate: () => Promise<DesktopUpdateCheck>
@@ -594,7 +606,17 @@ export function SessionSurface(props: {
   let detach: (() => void) | undefined
   let detachProgress: (() => void) | undefined
 
-  const open = async (session: EngineSessionSummary) => {
+  const open = async (session: EngineSessionSummary, options?: { skipWorkspaceSync?: boolean }) => {
+    if (
+      !options?.skipWorkspaceSync &&
+      session.location &&
+      props.workspace &&
+      !sameWorkspacePath(session.location, props.workspace) &&
+      !props.switchingWorkspace
+    ) {
+      props.onActivateSessionWorkspace(session.location, session.id)
+      return
+    }
     detach?.()
     detach = undefined
     detachProgress?.()
@@ -1104,7 +1126,7 @@ export function SessionSurface(props: {
 
   const paletteCommands = createMemo<PaletteCommand[]>(() => [
     { id: "new", label: desktop.t("sidebar.newTask"), shortcut: "Ctrl+N", run: () => void newSession() },
-    { id: "workspace", label: desktop.t("workspace.open"), hint: props.workspace, run: props.onPickWorkspace },
+    { id: "workspace", label: desktop.t("workspace.open"), hint: props.workspace, run: () => props.onPickWorkspace(selected()) },
     {
       id: "mode-toggle",
       label: mode() === "build" ? `${desktop.t("mode.plan")} (${desktop.t("mode.planDesc")})` : `${desktop.t("mode.build")} (${desktop.t("mode.buildDesc")})`,
@@ -1151,8 +1173,11 @@ export function SessionSurface(props: {
     })
     reader.modelCatalog().then(setCatalog).catch(() => setCatalog([]))
     void refreshUsageMetrics(undefined)
-    const firstActive = list.find((item) => !item.archived)
-    if (firstActive) await open(firstActive)
+    const initial = props.initialSessionId
+      ? list.find((item) => item.id === props.initialSessionId)
+      : undefined
+    const target = initial ?? list.find((item) => !item.archived)
+    if (target) await open(target, { skipWorkspaceSync: Boolean(initial && target.id === initial.id) })
   })
 
   onCleanup(() => {
@@ -1248,7 +1273,7 @@ export function SessionSurface(props: {
               type="button"
               class="miao-press inline-flex h-8 max-w-[230px] items-center gap-1.5 rounded-lg px-2.5 text-12-medium text-v2-text-text-base hover:bg-v2-background-bg-layer-01 disabled:opacity-60"
               title={props.workspace}
-              disabled={props.switchingWorkspace}
+              disabled={props.switchingWorkspace || view().running}
               aria-expanded={workspaceMenuOpen()}
               aria-haspopup="menu"
               onClick={() => setWorkspaceMenuOpen((open) => !open)}
@@ -1271,7 +1296,7 @@ export function SessionSurface(props: {
                   class="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-12-medium text-v2-text-text-base transition-colors hover:bg-v2-background-bg-layer-01"
                   onClick={() => {
                     setWorkspaceMenuOpen(false)
-                    props.onPickWorkspace()
+                    props.onPickWorkspace(selected())
                   }}
                 >
                   <FolderIcon class="size-3.5 shrink-0 text-v2-text-text-muted" />
@@ -1298,7 +1323,7 @@ export function SessionSurface(props: {
                   class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-12-regular text-v2-text-text-muted transition-colors hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
                   onClick={() => {
                     setWorkspaceMenuOpen(false)
-                    props.onSelectWorkspace(undefined)
+                    props.onSelectWorkspace(undefined, selected())
                   }}
                 >
                   <span class="truncate">{desktop.t("workspace.default")}</span>
@@ -1311,7 +1336,7 @@ export function SessionSurface(props: {
                   <div class="max-h-48 overflow-y-auto">
                     <For each={recentWorkspaces()}>
                       {(dir) => {
-                        const isCurrent = () => dir === props.workspace
+                        const isCurrent = () => sameWorkspacePath(dir, props.workspace)
                         return (
                           <button
                             type="button"
@@ -1320,7 +1345,7 @@ export function SessionSurface(props: {
                             classList={{ "bg-v2-background-bg-layer-01": isCurrent() }}
                             onClick={() => {
                               setWorkspaceMenuOpen(false)
-                              if (!isCurrent()) props.onSelectWorkspace(dir)
+                              if (!isCurrent()) props.onSelectWorkspace(dir, selected())
                             }}
                           >
                             <div class="min-w-0 flex-1">
@@ -1567,8 +1592,21 @@ export function SessionSurface(props: {
                                     {dayLabel(session.updatedAt, language.t("desktop.surface.group.justNow"), desktop.isZh())}
                                   </span>
                                 </div>
-                                <Show when={session.preview}>
-                                  <p class="truncate text-11-regular text-v2-text-text-faint">{session.preview}</p>
+                                <Show when={session.preview || session.location}>
+                                  <div class="flex items-center justify-between gap-2">
+                                    <Show when={session.preview}>
+                                      <p class="min-w-0 flex-1 truncate text-11-regular text-v2-text-text-faint">{session.preview}</p>
+                                    </Show>
+                                    <Show when={session.location}>
+                                      <span
+                                        class="inline-flex max-w-[110px] shrink-0 items-center gap-1 truncate font-mono text-[10px] text-v2-text-text-faint/80"
+                                        title={session.location}
+                                      >
+                                        <FolderIcon class="size-2.5 shrink-0 opacity-70" />
+                                        <span class="truncate">{basenameOf(session.location)}</span>
+                                      </span>
+                                    </Show>
+                                  </div>
                                 </Show>
                               </button>
                             </MenuV2.Context.Trigger>
@@ -2247,7 +2285,7 @@ export function SessionSurface(props: {
         onSelectModel={(value, fallback) => void pickModelValue(value, fallback)}
         onRemoveModelHistory={removeHistoryEntry}
         onClearModelHistory={clearModelHistory}
-        onPickWorkspace={props.onPickWorkspace}
+        onPickWorkspace={() => props.onPickWorkspace(selected())}
         onOpenConfigDir={props.onOpenConfigDir}
         onCheckUpdate={props.onCheckUpdate}
         onInstallUpdate={props.onInstallUpdate}
