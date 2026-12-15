@@ -1643,17 +1643,10 @@ export function SessionSurface(props: {
               <div class="flex min-h-0 flex-1 flex-col overflow-y-auto">
                 <div class="mx-auto flex min-h-full w-full max-w-[680px] flex-col items-center justify-center px-6 py-14">
                   <div class="miao-hero-enter flex flex-col items-center">
-                    <div class="mb-4 inline-flex items-center gap-2 rounded-full border border-v2-border-border-muted/80 bg-v2-background-bg-deep/70 px-3 py-1">
-                      <span class="miao-accent-bg size-1.5 rounded-full" />
-                      <span class="miao-kicker text-v2-text-text-muted">MIAO · STUDIO</span>
-                    </div>
                     <MiaoCatIcon class="mb-3.5 size-12" />
                     <h1 class="miao-display-title text-center text-[32px] text-v2-text-text-base sm:text-[36px]">
                       {desktop.t("composer.welcomeTitle")}
                     </h1>
-                    <p class="mt-2.5 max-w-md text-center text-12-regular leading-relaxed text-v2-text-text-faint">
-                      {desktop.t("composer.welcomeSubtitle")}
-                    </p>
                   </div>
 
                   {/* Welcome Composer */}
