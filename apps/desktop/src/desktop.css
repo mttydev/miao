@@ -60,19 +60,6 @@
   color: var(--miao-accent);
 }
 
-@keyframes miao-focus-flash {
-  0% {
-    box-shadow: var(--miao-surface-shadow), 0 0 0 0 transparent;
-  }
-  28% {
-    border-color: var(--miao-accent);
-    box-shadow: var(--miao-surface-shadow), 0 0 0 3px var(--miao-accent-ring);
-  }
-  100% {
-    box-shadow: var(--miao-surface-shadow), 0 0 0 0 transparent;
-  }
-}
-
 .miao-composer-shell {
   border-radius: 12px !important;
   box-shadow: var(--miao-surface-shadow);
@@ -80,10 +67,6 @@
     border-color 220ms var(--miao-ease),
     box-shadow 260ms var(--miao-ease),
     transform 220ms var(--miao-ease);
-}
-
-.miao-composer-shell:focus-within {
-  animation: miao-focus-flash 650ms var(--miao-ease) forwards;
 }
 
 .miao-user-bubble {
@@ -314,8 +297,7 @@
   .miao-hero-delay-1,
   .miao-hero-delay-2,
   .miao-tab-enter,
-  .miao-msg-enter,
-  .miao-composer-shell:focus-within {
+  .miao-msg-enter {
     animation: none !important;
   }
 }

@@ -440,6 +440,15 @@ export function SessionSurface(props: {
   const [usageData, setUsageData] = createSignal<Record<string, unknown>>()
   const [hourlyUsage, setHourlyUsage] = createSignal<EngineHourlyUsage>()
   const [planQuota, setPlanQuota] = createSignal<EnginePlanQuota>()
+  const [forking, setForking] = createSignal(false)
+
+  const displayTitle = (title: string | undefined, preview?: string) => {
+    const trimmed = title?.trim()
+    if (trimmed) return trimmed
+    const snippet = preview?.trim()
+    if (snippet) return snippet
+    return desktop.isZh() ? "新的任务" : "New Task"
+  }
 
   const welcomeIme = createImeGuard()
   const composerIme = createImeGuard()
@@ -454,10 +463,11 @@ export function SessionSurface(props: {
     const needle = query().trim().toLowerCase()
     const filter = sidebarFilter()
     const rows = sessions().filter((row) => {
-      if (filter === "archived") return row.archived && (!needle || row.title.toLowerCase().includes(needle))
+      const label = displayTitle(row.title, row.preview).toLowerCase()
+      if (filter === "archived") return row.archived && (!needle || label.includes(needle))
       if (row.archived) return false
       if (filter === "pinned" && !row.pinned) return false
-      return !needle || row.title.toLowerCase().includes(needle)
+      return !needle || label.includes(needle)
     })
     if (filter === "archived") {
       return [{ label: desktop.t("sidebar.archived"), rows }]
@@ -706,15 +716,24 @@ export function SessionSurface(props: {
   }
 
   const forkCurrentSession = async (sourceID = selected()) => {
-    if (!sourceID) return
+    if (!sourceID || forking()) return
     const targetID = `ses_${crypto.randomUUID().replaceAll("-", "").slice(0, 24)}`
+    const source = sessions().find((item) => item.id === sourceID)
+    const baseTitle = displayTitle(source?.title || state()?.title, source?.preview)
+      .replace(/\s*(?:·\s*(?:分支|Fork)|\((?:分支|Fork)\))\s*$/i, "")
+      .trim() || (desktop.isZh() ? "新的任务" : "New Task")
+    const forkTitle = desktop.isZh() ? `${baseTitle} · 分支` : `${baseTitle} · Fork`
+    setForking(true)
     try {
       await reader.fork(sourceID, targetID)
+      await reader.rename(targetID, forkTitle).catch(() => {})
       const list = await refreshSessions()
       const created = list.find((item) => item.id === targetID)
       if (created) await open(created)
     } catch (cause) {
       fail(cause)
+    } finally {
+      setForking(false)
     }
   }
 
@@ -1351,10 +1370,10 @@ export function SessionSurface(props: {
                 class="min-w-0 max-w-md truncate rounded px-1.5 py-0.5 text-12-medium text-v2-text-text-base hover:bg-v2-background-bg-layer-01"
                 onClick={() => {
                   const found = sessions().find((item) => item.id === current().id)
-                  if (found) setDialog({ kind: "rename", session: found, title: found.title })
+                  if (found) setDialog({ kind: "rename", session: found, title: displayTitle(found.title, found.preview) })
                 }}
               >
-                {current().title}
+                {displayTitle(current().title, sessions().find((item) => item.id === current().id)?.preview)}
               </button>
             )}
           </Show>
@@ -1541,7 +1560,7 @@ export function SessionSurface(props: {
                                       <span class="miao-accent-bg size-2 shrink-0 animate-pulse rounded-full" />
                                     </Show>
                                     <span class="min-w-0 flex-1 truncate text-12-medium text-v2-text-text-base">
-                                      {session.title}
+                                      {displayTitle(session.title, session.preview)}
                                     </span>
                                   </span>
                                   <span class="shrink-0 font-mono text-[10px] text-v2-text-text-faint">
@@ -1558,7 +1577,7 @@ export function SessionSurface(props: {
                                 <MenuV2.Item onSelect={() => void togglePin(session)}>
                                   {session.pinned ? language.t("desktop.surface.action.unpin") : language.t("desktop.surface.action.pin")}
                                 </MenuV2.Item>
-                                <MenuV2.Item onSelect={() => setDialog({ kind: "rename", session, title: session.title })}>
+                                <MenuV2.Item onSelect={() => setDialog({ kind: "rename", session, title: displayTitle(session.title, session.preview) })}>
                                   {language.t("desktop.surface.action.rename")}
                                 </MenuV2.Item>
                                 <MenuV2.Item onSelect={() => void forkCurrentSession(session.id)}>
@@ -1570,7 +1589,7 @@ export function SessionSurface(props: {
                                 <MenuV2.Separator />
                                 <MenuV2.Item
                                   class="text-v2-state-fg-danger"
-                                  onSelect={() => setDialog({ kind: "delete", session, title: session.title })}
+                                  onSelect={() => setDialog({ kind: "delete", session, title: displayTitle(session.title, session.preview) })}
                                 >
                                   {language.t("desktop.surface.action.delete")}
                                 </MenuV2.Item>
@@ -2073,11 +2092,13 @@ export function SessionSurface(props: {
 
                     <button
                       type="button"
-                      class="hidden size-7 items-center justify-center rounded-md text-v2-text-text-faint transition-colors hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base sm:inline-flex"
+                      class="hidden h-7 items-center gap-1 rounded-md px-2 text-11-medium text-v2-text-text-faint transition-colors hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base disabled:opacity-35 sm:inline-flex"
+                      disabled={forking() || view().running}
                       onClick={() => void forkCurrentSession()}
                       title={desktop.t("sidebar.fork")}
                     >
-                      <ForkIcon class="size-3.5" />
+                      <ForkIcon class="size-3" />
+                      <span>{desktop.isZh() ? "分支" : "Fork"}</span>
                     </button>
                   </div>
 
