@@ -43,6 +43,26 @@ struct ServerReadyData {
     workspace: Option<String>,
 }
 
+#[derive(Clone, serde::Serialize, specta::Type, Debug)]
+struct DesktopAppInfo {
+    version: String,
+    platform: String,
+    arch: String,
+    config_dir: String,
+}
+
+#[derive(Clone, serde::Serialize, specta::Type, Debug)]
+struct DesktopUpdateCheck {
+    current_version: String,
+    latest_version: String,
+    has_update: bool,
+    release_url: String,
+    download_url: Option<String>,
+    download_size: Option<u32>,
+    notes: Option<String>,
+    published_at: Option<String>,
+}
+
 #[derive(Clone, Copy, serde::Serialize, specta::Type, Debug)]
 #[serde(tag = "phase", rename_all = "snake_case")]
 enum InitStep {
@@ -218,6 +238,197 @@ fn resolve_app_path(app_name: &str) -> Option<String> {
         // On macOS/Linux, just return the app_name as-is since
         // the opener plugin handles them correctly
         Some(app_name.to_string())
+    }
+}
+
+#[tauri::command]
+#[specta::specta]
+fn get_app_info(app: AppHandle) -> DesktopAppInfo {
+    let config_dir = dirs::home_dir()
+        .map(|home| home.join(".config").join("miao"))
+        .or_else(|| dirs::config_dir().map(|dir| dir.join("miao")))
+        .unwrap_or_else(|| PathBuf::from(".config/miao"));
+    DesktopAppInfo {
+        version: app.package_info().version.to_string(),
+        platform: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        config_dir: config_dir.display().to_string(),
+    }
+}
+
+#[tauri::command]
+#[specta::specta]
+fn open_config_dir() -> Result<(), String> {
+    let dir = dirs::home_dir()
+        .map(|home| home.join(".config").join("miao"))
+        .or_else(|| dirs::config_dir().map(|dir| dir.join("miao")))
+        .ok_or_else(|| "Unable to determine miao config directory".to_string())?;
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("Failed to create config directory: {e}"))?;
+    tauri_plugin_opener::open_path(dir.display().to_string(), None::<&str>)
+        .map_err(|e| format!("Failed to open config directory: {e}"))
+}
+
+fn is_newer_version(latest: &str, current: &str) -> bool {
+    let parse = |raw: &str| {
+        raw.trim_start_matches(['v', 'V'])
+            .split(['-', '+'])
+            .next()
+            .unwrap_or("")
+            .split('.')
+            .map(|part| part.parse::<u64>().unwrap_or(0))
+            .collect::<Vec<_>>()
+    };
+    let lhs = parse(latest);
+    let rhs = parse(current);
+    let len = lhs.len().max(rhs.len());
+    for idx in 0..len {
+        let a = lhs.get(idx).copied().unwrap_or(0);
+        let b = rhs.get(idx).copied().unwrap_or(0);
+        if a != b {
+            return a > b;
+        }
+    }
+    false
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn check_desktop_update(app: AppHandle) -> Result<DesktopUpdateCheck, String> {
+    let current_version = app.package_info().version.to_string();
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .user_agent(format!("MiaoDesktop/{current_version}"))
+        .build()
+        .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+
+    let response = client
+        .get("https://api.github.com/repos/mttydev/miao/releases/latest")
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| format!("Failed to check updates: {e}"))?;
+
+    if !response.status().is_success() {
+        return Err(format!("GitHub API returned HTTP {}", response.status()));
+    }
+
+    let body = response
+        .text()
+        .await
+        .map_err(|e| format!("Failed to read release metadata: {e}"))?;
+    let json: serde_json::Value = serde_json::from_str(&body)
+        .map_err(|e| format!("Failed to parse release metadata: {e}"))?;
+
+    let tag = json
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let latest_version = tag.trim_start_matches(['v', 'V']).to_string();
+    let release_url = json
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("https://github.com/mttydev/miao/releases/latest")
+        .to_string();
+    let notes = json
+        .get("body")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let published_at = json
+        .get("published_at")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+
+    let asset = json
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .and_then(|assets| {
+            assets.iter().find(|entry| {
+                entry
+                    .get("name")
+                    .and_then(|n| n.as_str())
+                    .is_some_and(|name| {
+                        name == "miao-desktop-windows-x64-setup.exe"
+                            || name.ends_with("-windows-x64-setup.exe")
+                    })
+            })
+        });
+
+    let download_url = asset
+        .and_then(|a| a.get("browser_download_url"))
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    let download_size = asset
+        .and_then(|a| a.get("size"))
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u32::try_from(n).ok());
+
+    let has_update = !latest_version.is_empty() && is_newer_version(&latest_version, &current_version);
+
+    Ok(DesktopUpdateCheck {
+        current_version,
+        latest_version,
+        has_update,
+        release_url,
+        download_url,
+        download_size,
+        notes,
+        published_at,
+    })
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn install_desktop_update(app: AppHandle, download_url: String) -> Result<(), String> {
+    let trusted = download_url.starts_with("https://github.com/mttydev/miao/")
+        || download_url.starts_with("https://objects.githubusercontent.com/")
+        || download_url.starts_with("https://release-assets.githubusercontent.com/");
+    if !trusted {
+        return Err("Untrusted update download URL".to_string());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(300))
+            .user_agent("MiaoDesktop")
+            .build()
+            .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+
+        let response = client
+            .get(&download_url)
+            .send()
+            .await
+            .map_err(|e| format!("Failed to download update: {e}"))?;
+
+        if !response.status().is_success() {
+            return Err(format!("Download failed with HTTP {}", response.status()));
+        }
+
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|e| format!("Failed to read update payload: {e}"))?;
+
+        let installer = std::env::temp_dir().join("MiaoDesktop-update-setup.exe");
+        std::fs::write(&installer, &bytes)
+            .map_err(|e| format!("Failed to write update installer: {e}"))?;
+
+        kill_sidecar(app.clone());
+        Command::new(&installer)
+            .spawn()
+            .map_err(|e| format!("Failed to launch update installer: {e}"))?;
+        app.exit(0);
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = app;
+        tauri_plugin_opener::open_url(download_url, None::<&str>)
+            .map_err(|e| format!("Failed to open download link: {e}"))
     }
 }
 
@@ -447,6 +658,10 @@ fn make_specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             check_app_exists,
             wsl_path,
             resolve_app_path,
+            get_app_info,
+            open_config_dir,
+            check_desktop_update,
+            install_desktop_update,
             open_path
         ])
         .events(tauri_specta::collect_events![

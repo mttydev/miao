@@ -38,7 +38,13 @@ export { createDraftStore, type DraftStore } from "./utils/draft-store"
 export {
   createEngineReader,
   type EngineEvent,
+  type EngineHourlyBucket,
+  type EngineHourlyModel,
+  type EngineHourlyUsage,
   type EngineModelRow,
+  type EnginePlanQuota,
+  type EngineProviderSpend,
+  type EngineQuotaWindow,
   progressDeltaText,
   progressReasoningDeltaText,
   type EngineReader,

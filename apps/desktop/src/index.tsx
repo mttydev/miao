@@ -9,6 +9,7 @@ import { relaunch } from "@tauri-apps/plugin-process"
 import { createResource, createSignal, Show } from "solid-js"
 import { render } from "solid-js/web"
 import { SessionSurface } from "./session-surface"
+import type { DesktopAppInfo, DesktopUpdateCheck } from "./settings-modal"
 
 // The shell hands the renderer one sidecar and nothing else: the loopback URL,
 // the per-launch bearer token, and the active workspace directory. Every other
@@ -51,6 +52,12 @@ function awaitInitialization() {
 
 function Desktop() {
   const [ready, { refetch }] = createResource(awaitInitialization)
+  const [appInfo] = createResource<DesktopAppInfo>(async () => {
+    if (!isTauri) {
+      return { version: "0.5.38", platform: "web", arch: "x64", config_dir: "~/.config/miao" }
+    }
+    return invoke<DesktopAppInfo>("get_app_info")
+  })
   const [override, setOverride] = createSignal<ServerReadyData>()
   const [switching, setSwitching] = createSignal(false)
   const [switchError, setSwitchError] = createSignal<string>()
@@ -93,6 +100,40 @@ function Desktop() {
     void invoke("open_path", { path, appName: null }).catch(() => {})
   }
 
+  const openConfigDir = () => {
+    if (!isTauri) return
+    void invoke("open_config_dir").catch(() => {})
+  }
+
+  const checkUpdate = async (): Promise<DesktopUpdateCheck> => {
+    if (!isTauri) {
+      return {
+        current_version: "0.5.38",
+        latest_version: "0.5.38",
+        has_update: false,
+        release_url: "https://github.com/mttydev/miao/releases/latest",
+        download_url: "https://github.com/mttydev/miao/releases/latest/download/miao-desktop-windows-x64-setup.exe",
+      }
+    }
+    return invoke<DesktopUpdateCheck>("check_desktop_update")
+  }
+
+  const installUpdate = async (downloadUrl: string) => {
+    if (!isTauri) {
+      window.open(downloadUrl, "_blank", "noopener,noreferrer")
+      return
+    }
+    await invoke("install_desktop_update", { downloadUrl })
+  }
+
+  const openExternal = (url: string) => {
+    if (!isTauri) {
+      window.open(url, "_blank", "noopener,noreferrer")
+      return
+    }
+    void openUrl(url)
+  }
+
   return (
     <Show
       when={active()}
@@ -111,12 +152,17 @@ function Desktop() {
               url={current.url}
               token={current.password ?? ""}
               workspace={current.workspace ?? undefined}
+              appInfo={appInfo()}
               switchingWorkspace={switching()}
               workspaceError={switchError()}
               onClearWorkspaceError={() => setSwitchError(undefined)}
               onPickWorkspace={() => void pickWorkspace()}
               onSelectWorkspace={(dir) => void switchWorkspace(dir)}
               onOpenPath={openPath}
+              onOpenConfigDir={openConfigDir}
+              onCheckUpdate={checkUpdate}
+              onInstallUpdate={installUpdate}
+              onOpenExternal={openExternal}
               onNotify={(title, body) => void platform.notify?.(title, body)}
             />
           )}
