@@ -60,6 +60,7 @@ function Desktop() {
     return invoke<DesktopAppInfo>("get_app_info")
   })
   const [override, setOverride] = createSignal<ServerReadyData>()
+  const [targetSessionId, setTargetSessionId] = createSignal<string>()
   const [switching, setSwitching] = createSignal(false)
   const [switchError, setSwitchError] = createSignal<string>()
 
@@ -69,12 +70,17 @@ function Desktop() {
     return cause instanceof Error ? cause.message : String(cause ?? "")
   }
 
-  const switchWorkspace = async (path?: string) => {
+  const switchWorkspace = async (path?: string, sessionId?: string, relink = true) => {
     if (!isTauri || switching()) return
     setSwitching(true)
     setSwitchError(undefined)
     try {
-      const next = await invoke<ServerReadyData>("switch_workspace", { path: path ?? null })
+      const next = await invoke<ServerReadyData>("switch_workspace", {
+        path: path ?? null,
+        sessionId: sessionId ?? null,
+        relink,
+      })
+      setTargetSessionId(sessionId)
       setOverride(next)
     } catch (cause) {
       setSwitchError(cause instanceof Error ? cause.message : String(cause))
@@ -83,13 +89,13 @@ function Desktop() {
     }
   }
 
-  const pickWorkspace = async () => {
+  const pickWorkspace = async (sessionId?: string) => {
     if (!isTauri || switching()) return
     setSwitchError(undefined)
     try {
       const picked = await open({ directory: true, multiple: false })
       if (typeof picked === "string" && picked.trim()) {
-        await switchWorkspace(picked)
+        await switchWorkspace(picked, sessionId, true)
       }
     } catch (cause) {
       setSwitchError(cause instanceof Error ? cause.message : String(cause))
@@ -153,12 +159,14 @@ function Desktop() {
               url={current.url}
               token={current.password ?? ""}
               workspace={current.workspace ?? undefined}
+              initialSessionId={targetSessionId()}
               appInfo={appInfo()}
               switchingWorkspace={switching()}
               workspaceError={switchError()}
               onClearWorkspaceError={() => setSwitchError(undefined)}
-              onPickWorkspace={() => void pickWorkspace()}
-              onSelectWorkspace={(dir) => void switchWorkspace(dir)}
+              onPickWorkspace={(sessionId) => void pickWorkspace(sessionId)}
+              onSelectWorkspace={(dir, sessionId) => void switchWorkspace(dir, sessionId, true)}
+              onActivateSessionWorkspace={(dir, sessionId) => void switchWorkspace(dir, sessionId, false)}
               onOpenPath={openPath}
               onOpenConfigDir={openConfigDir}
               onCheckUpdate={checkUpdate}

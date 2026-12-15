@@ -43,6 +43,7 @@ describe("catalogRowToSummary", () => {
       updatedAt: 1794232836295,
       pinned: false,
       archived: false,
+      location: "/private/tmp/ws2",
     })
   })
 
