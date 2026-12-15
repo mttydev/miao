@@ -83,12 +83,12 @@ const zh = {
   "theme.light": "浅色",
   "theme.dark": "深色",
   "theme.system": "跟随系统",
-  "starter.review": "审查当前 Git 变更并指出潜在问题",
-  "starter.tests": "运行测试并定位修复失败用例",
-  "starter.arch": "梳理这个项目的整体架构与关键入口",
-  "starter.refactor": "重构当前模块，提升可读性与健壮性",
-  "starter.plan": "为新功能先出一份分步实施计划",
-  "starter.docs": "根据代码生成清晰的 README 与使用说明",
+  "starter.review": "审查当前 Git 变更",
+  "starter.tests": "运行并修复失败测试",
+  "starter.arch": "梳理项目整体架构",
+  "starter.refactor": "重构当前模块",
+  "starter.plan": "制定分步实施计划",
+  "starter.docs": "生成简洁 README 文档",
 } as const
 
 const en: Record<keyof typeof zh, string> = {
@@ -174,12 +174,12 @@ const en: Record<keyof typeof zh, string> = {
   "theme.light": "Light",
   "theme.dark": "Dark",
   "theme.system": "System",
-  "starter.review": "Review my current Git changes and highlight potential bugs",
-  "starter.tests": "Run tests and fix any failing cases",
-  "starter.arch": "Explain this repository's architecture and key entrypoints",
-  "starter.refactor": "Refactor this module for clarity and maintainability",
-  "starter.plan": "Draft a step-by-step implementation plan for a new feature",
-  "starter.docs": "Generate concise README and setup documentation",
+  "starter.review": "Review Git changes",
+  "starter.tests": "Run & fix tests",
+  "starter.arch": "Explain architecture",
+  "starter.refactor": "Refactor module",
+  "starter.plan": "Draft a plan",
+  "starter.docs": "Write README docs",
 }
 
 export type DesktopTextKey = keyof typeof zh
