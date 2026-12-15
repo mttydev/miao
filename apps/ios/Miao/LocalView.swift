@@ -1,8 +1,10 @@
+import AVFoundation
 import Combine
 import MiaoCore
 import PhotosUI
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 struct RemoteSelection: Equatable {
     let hostID: UUID
@@ -27,7 +29,11 @@ struct LocalView: View {
     @State private var followsLatest = true
     @State private var viewport: CGFloat = 0
     @State private var picked: [PhotosPickerItem] = []
-    @State private var attachments: [UIImage] = []
+    @State private var attachments: [ComposerAttachment] = []
+    @State private var photosPresented = false
+    @State private var fileImporterPresented = false
+    @State private var loadingMedia = false
+    @State private var attachmentNotice: String?
     @State private var speech = SpeechInput()
     @State private var appearance = false
     @State private var settingsPresented = false
@@ -668,16 +674,38 @@ struct LocalView: View {
             HStack { Spacer(minLength: 40)
                 VStack(alignment: .trailing, spacing: 6) {
                     if !message.images.isEmpty {
-                        HStack(spacing: 6) {
-                            ForEach(message.images.prefix(4), id: \.self) { encoded in
-                                if let data = Data(base64Encoded: encoded), let image = UIImage(data: data) {
-                                    Image(uiImage: image).resizable().scaledToFill()
-                                        .frame(width: 64, height: 64)
-                                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                                        .onTapGesture { viewing = encoded }
+                        if message.images.count <= 3 {
+                            HStack(spacing: 6) {
+                                ForEach(Array(message.images.enumerated()), id: \.offset) { _, encoded in
+                                    if let data = Data(base64Encoded: encoded), let image = UIImage(data: data) {
+                                        Image(uiImage: image).resizable().scaledToFill()
+                                            .frame(width: 72, height: 72)
+                                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                                            .onTapGesture { viewing = encoded }
+                                    }
                                 }
                             }
+                        } else {
+                            let columns = Array(repeating: GridItem(.fixed(72), spacing: 6), count: 3)
+                            LazyVGrid(columns: columns, alignment: .trailing, spacing: 6) {
+                                ForEach(Array(message.images.enumerated()), id: \.offset) { _, encoded in
+                                    if let data = Data(base64Encoded: encoded), let image = UIImage(data: data) {
+                                        Image(uiImage: image).resizable().scaledToFill()
+                                            .frame(width: 72, height: 72)
+                                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                                            .onTapGesture { viewing = encoded }
+                                    }
+                                }
+                            }
+                            .frame(maxWidth: 230, alignment: .trailing)
                         }
+                    }
+                    let userFiles = agent.attachedFiles(for: message)
+                    if !userFiles.isEmpty {
+                        LocalFileCardList(files: userFiles) { file in
+                            previewingLocalFile = file
+                        }
+                        .frame(maxWidth: 270, alignment: .trailing)
                     }
                     if !message.text.isEmpty {
                         Group {
@@ -853,19 +881,40 @@ struct LocalView: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
             VoiceInputNotice(speech: speech)
-            if !attachments.isEmpty {
+            if let attachmentNotice {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    Text(attachmentNotice)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button { self.attachmentNotice = nil } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 12)
+            }
+            if !attachments.isEmpty || loadingMedia {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
-                        ForEach(Array(attachments.enumerated()), id: \.offset) { index, image in
-                            Image(uiImage: image)
-                                .resizable().scaledToFill()
-                                .frame(width: 56, height: 56)
-                                .clipShape(RoundedRectangle(cornerRadius: 8))
-                                .overlay(alignment: .topTrailing) {
-                                    Button { attachments.remove(at: index) } label: {
-                                        Image(systemName: "xmark.circle.fill").foregroundStyle(.white, .black.opacity(0.5))
-                                    }.padding(2)
-                                }
+                        ForEach(attachments) { item in
+                            localAttachmentChip(for: item)
+                        }
+                        if loadingMedia {
+                            HStack(spacing: 6) {
+                                ProgressView().controlSize(.small)
+                                Text("正在准备附件…")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.horizontal, 10)
+                            .frame(height: 56)
+                            .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
                         }
                     }
                     .padding(.horizontal, 12)
@@ -882,14 +931,22 @@ struct LocalView: View {
                     .accessibilityIdentifier("localInput")
 
                 HStack(spacing: 8) {
-                    PhotosPicker(selection: $picked, maxSelectionCount: 4, matching: .images) {
+                    Menu {
+                        Button { photosPresented = true } label: {
+                            Label("选择照片或视频", systemImage: "photo.on.rectangle")
+                        }
+                        Button { fileImporterPresented = true } label: {
+                            Label("选择文件", systemImage: "doc")
+                        }
+                    } label: {
                         Image(systemName: "plus")
                             .font(.system(size: 19, weight: .medium))
                             .foregroundStyle(.primary)
                             .frame(width: 32, height: 32)
                     }
+                    .disabled(speech.active)
                     .accessibilityIdentifier("localAttach")
-                    .accessibilityLabel("添加图片")
+                    .accessibilityLabel("添加附件")
 
                     Spacer(minLength: 4)
 
@@ -936,10 +993,10 @@ struct LocalView: View {
                                     .font(.system(size: 16, weight: .bold))
                                     .foregroundStyle(.white)
                                     .frame(width: 34, height: 34)
-                                    .background(agent.ready ? tint : Color.secondary.opacity(0.35), in: Circle())
+                                    .background(agent.ready && !loadingMedia ? tint : Color.secondary.opacity(0.35), in: Circle())
                             }
                             .buttonStyle(.plain)
-                            .disabled(!agent.ready)
+                            .disabled(!agent.ready || loadingMedia)
                             .accessibilityIdentifier("localSend")
                             .accessibilityLabel("发送")
                         } else {
@@ -969,16 +1026,289 @@ struct LocalView: View {
         .padding(.horizontal, 12).padding(.top, 4).padding(.bottom, 6)
         .animation(.snappy(duration: 0.22), value: speech.active)
         .onChange(of: picked) { _, items in
-            Task {
-                var loaded: [UIImage] = []
-                for item in items {
-                    if let data = try? await item.loadTransferable(type: Data.self), let image = UIImage(data: data) {
-                        loaded.append(image)
-                    }
-                }
-                attachments = Array(loaded.prefix(4))
+            guard !items.isEmpty else { return }
+            Task { await loadPickedMedia(items) }
+        }
+        .photosPicker(
+            isPresented: $photosPresented,
+            selection: $picked,
+            maxSelectionCount: 20,
+            matching: .any(of: [.images, .videos]),
+            preferredItemEncoding: .current
+        )
+        .fileImporter(isPresented: $fileImporterPresented, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
+            if case .success(let urls) = result {
+                Task { await loadPickedFiles(urls) }
             }
         }
+    }
+
+    private func localAttachmentChip(for item: ComposerAttachment) -> some View {
+        ZStack(alignment: .topTrailing) {
+            if let image = item.image {
+                ZStack {
+                    Image(uiImage: image)
+                        .resizable().scaledToFill()
+                        .frame(width: 56, height: 56)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                    if item.isVideo {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 24, height: 24)
+                            .background(.black.opacity(0.55), in: Circle())
+                    }
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 2) {
+                    Image(systemName: item.isVideo ? "video.fill" : "doc.fill")
+                        .font(.caption)
+                        .foregroundStyle(tint)
+                    Text(item.name)
+                        .font(.caption2)
+                        .lineLimit(1)
+                    Text(ByteCountFormatter.string(fromByteCount: item.byteSize, countStyle: .file))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(8)
+                .frame(width: 116, height: 56, alignment: .leading)
+                .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+            }
+            Button {
+                attachments.removeAll { $0.id == item.id }
+                if item.isTemporaryFile, let fileURL = item.fileURL {
+                    try? FileManager.default.removeItem(at: fileURL)
+                }
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .foregroundStyle(.white, .black.opacity(0.55))
+            }
+            .padding(2)
+            .accessibilityLabel("移除附件 \(item.name)")
+        }
+    }
+
+    private func loadPickedMedia(_ items: [PhotosPickerItem]) async {
+        picked = []
+        attachmentNotice = nil
+        let maxCount = 20
+        let maxBytes: Int64 = 200 * 1024 * 1024
+        let capacity = max(0, maxCount - attachments.count)
+        guard capacity > 0 else {
+            attachmentNotice = "单次最多添加 \(maxCount) 个附件"
+            return
+        }
+        loadingMedia = true
+        defer { loadingMedia = false }
+        var failedCount = 0
+        var sizeExceeded = false
+
+        for item in items.prefix(capacity) {
+            guard attachments.count < maxCount else { break }
+            let isVideo = item.supportedContentTypes.contains {
+                $0.conforms(to: .movie) || $0.conforms(to: .video)
+            }
+            if isVideo {
+                switch await loadPickedVideo(from: item, index: attachments.count + 1, maxBytes: maxBytes) {
+                case .loaded(let attachment):
+                    attachments.append(attachment)
+                case .tooLarge:
+                    sizeExceeded = true
+                case .failed:
+                    failedCount += 1
+                }
+                continue
+            }
+            if let data = try? await item.loadTransferable(type: Data.self),
+               let jpeg = await Task.detached(priority: .userInitiated, operation: {
+                   Self.downscaledLocalJPEG(data)
+               }).value {
+                attachments.append(ComposerAttachment(
+                    id: UUID(),
+                    name: "图片 \(attachments.count + 1).jpg",
+                    mimeType: "image/jpeg",
+                    data: jpeg
+                ))
+            } else {
+                switch await loadPickedVideo(from: item, index: attachments.count + 1, maxBytes: maxBytes) {
+                case .loaded(let attachment):
+                    attachments.append(attachment)
+                case .tooLarge:
+                    sizeExceeded = true
+                case .failed:
+                    failedCount += 1
+                }
+            }
+        }
+        if sizeExceeded {
+            attachmentNotice = "本机聊天单个视频或文件不能超过 200MB"
+        } else if failedCount > 0 {
+            attachmentNotice = "无法读取部分所选照片或视频"
+        } else if items.count > capacity {
+            attachmentNotice = "单次最多添加 \(maxCount) 个附件，已保留前 \(maxCount) 个"
+        }
+    }
+
+    private enum LocalVideoLoadResult: Sendable {
+        case loaded(ComposerAttachment)
+        case tooLarge
+        case failed
+    }
+
+    private func loadPickedVideo(from item: PhotosPickerItem, index: Int, maxBytes: Int64) async -> LocalVideoLoadResult {
+        guard let movie = try? await item.loadTransferable(type: PickedMovie.self) else {
+            return .failed
+        }
+        let size = (try? movie.url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
+        guard size > 0 else {
+            try? FileManager.default.removeItem(at: movie.url)
+            return .failed
+        }
+        guard size <= maxBytes else {
+            try? FileManager.default.removeItem(at: movie.url)
+            return .tooLarge
+        }
+        let ext = Self.localVideoExtension(url: movie.url, contentTypes: item.supportedContentTypes)
+        let name = Self.localVideoDisplayName(original: movie.originalFilename, ext: ext, fallbackIndex: index)
+        let mime = UTType(filenameExtension: ext)?.preferredMIMEType
+            ?? item.supportedContentTypes.first(where: { $0.conforms(to: .movie) || $0.conforms(to: .video) })?.preferredMIMEType
+            ?? "video/quicktime"
+        let thumb = await Self.localVideoThumbnailJPEG(for: movie.url)
+        return .loaded(ComposerAttachment(
+            id: UUID(),
+            name: name,
+            mimeType: mime,
+            data: Data(),
+            fileURL: movie.url,
+            byteSize: size,
+            thumbnailData: thumb,
+            isTemporaryFile: true
+        ))
+    }
+
+    private func loadPickedFiles(_ urls: [URL]) async {
+        attachmentNotice = nil
+        let maxCount = 20
+        let maxBytes: Int64 = 200 * 1024 * 1024
+        let capacity = max(0, maxCount - attachments.count)
+        guard capacity > 0 else {
+            attachmentNotice = "单次最多添加 \(maxCount) 个附件"
+            return
+        }
+        loadingMedia = true
+        defer { loadingMedia = false }
+        var sizeExceeded = false
+        var failedCount = 0
+
+        for url in urls.prefix(capacity) {
+            guard attachments.count < maxCount else { break }
+            let staged = await Self.stagePickedFile(url, maxBytes: maxBytes)
+            switch staged {
+            case .loaded(let attachment):
+                attachments.append(attachment)
+            case .tooLarge:
+                sizeExceeded = true
+            case .failed:
+                failedCount += 1
+            }
+        }
+        if sizeExceeded {
+            attachmentNotice = "本机聊天单个文件不能超过 200MB"
+        } else if failedCount > 0 {
+            attachmentNotice = "无法读取部分所选文件"
+        } else if urls.count > capacity {
+            attachmentNotice = "单次最多添加 \(maxCount) 个附件，已保留前 \(maxCount) 个"
+        }
+    }
+
+    private nonisolated static func stagePickedFile(_ url: URL, maxBytes: Int64) async -> LocalVideoLoadResult {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
+        guard size > 0 else { return .failed }
+        guard size <= maxBytes else { return .tooLarge }
+
+        let name = url.lastPathComponent.isEmpty ? "file.bin" : url.lastPathComponent
+        let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+
+        if mime.hasPrefix("image/"), let raw = try? Data(contentsOf: url), let jpeg = downscaledLocalJPEG(raw) {
+            return .loaded(ComposerAttachment(
+                id: UUID(),
+                name: name,
+                mimeType: "image/jpeg",
+                data: jpeg
+            ))
+        }
+
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        let dir = caches.appendingPathComponent("LocalPickedFiles", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let ext = url.pathExtension
+            let stagedName = ext.isEmpty ? UUID().uuidString : "\(UUID().uuidString).\(ext)"
+            let stagedURL = dir.appendingPathComponent(stagedName)
+            try FileManager.default.copyItem(at: url, to: stagedURL)
+            let thumb: Data? = mime.hasPrefix("video/") ? await localVideoThumbnailJPEG(for: stagedURL) : nil
+            return .loaded(ComposerAttachment(
+                id: UUID(),
+                name: name,
+                mimeType: mime,
+                data: Data(),
+                fileURL: stagedURL,
+                byteSize: size,
+                thumbnailData: thumb,
+                isTemporaryFile: true
+            ))
+        } catch {
+            return .failed
+        }
+    }
+
+    private nonisolated static func localVideoExtension(url: URL, contentTypes: [UTType]) -> String {
+        let urlExt = url.pathExtension.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !urlExt.isEmpty { return urlExt }
+        if let typeExt = contentTypes.first(where: { $0.conforms(to: .movie) || $0.conforms(to: .video) })?.preferredFilenameExtension,
+           !typeExt.isEmpty {
+            return typeExt.lowercased()
+        }
+        return "mov"
+    }
+
+    private nonisolated static func localVideoDisplayName(original: String, ext: String, fallbackIndex: Int) -> String {
+        let stem = URL(fileURLWithPath: original).deletingPathExtension().lastPathComponent
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if stem.isEmpty || UUID(uuidString: stem) != nil {
+            return "视频 \(fallbackIndex).\(ext)"
+        }
+        return "\(stem).\(ext)"
+    }
+
+    private nonisolated static func localVideoThumbnailJPEG(for url: URL) async -> Data? {
+        let asset = AVURLAsset(url: url)
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 240, height: 240)
+        guard let result = try? await generator.image(at: .zero) else { return nil }
+        return UIImage(cgImage: result.image).jpegData(compressionQuality: 0.7)
+    }
+
+    private nonisolated static func downscaledLocalJPEG(_ raw: Data) -> Data? {
+        guard let image = UIImage(data: raw) else { return nil }
+        let maximum: CGFloat = 1280
+        let pixelWidth = image.size.width * image.scale
+        let pixelHeight = image.size.height * image.scale
+        let longest = max(pixelWidth, pixelHeight)
+        guard longest > 0 else { return nil }
+        let scale = min(1, maximum / longest)
+        let size = CGSize(width: max(1, (pixelWidth * scale).rounded()),
+                          height: max(1, (pixelHeight * scale).rounded()))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let resized = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: size))
+        }
+        return resized.jpegData(compressionQuality: 0.72)
     }
 
     /// Recognition only fills the draft; sending stays an explicit action.
@@ -1094,14 +1424,17 @@ struct LocalView: View {
         // land in the draft that was just cleared.
         speech.stop()
         let text = draft
-        let images = attachments
+        let pendingAttachments = attachments
         draft = ""
         attachments = []
         picked = []
+        attachmentNotice = nil
         tap()
-        agent.send(text, images: images)
-        if let latest = agent.messages.last, latest.role == .user {
-            liveUserIDs.insert(latest.id)
+        Task {
+            await agent.send(text, attachments: pendingAttachments)
+            if let latest = agent.messages.last, latest.role == .user {
+                liveUserIDs.insert(latest.id)
+            }
         }
         // A focused field can commit its keyboard composition after the button
         // action and write the text back; clear again once that lands.

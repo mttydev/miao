@@ -850,7 +850,7 @@ struct ComposerAttachment: Identifiable, Equatable, Sendable {
     }
 }
 
-private struct PickedMovie: Transferable, Sendable {
+struct PickedMovie: Transferable, Sendable {
     let url: URL
     let originalFilename: String
 

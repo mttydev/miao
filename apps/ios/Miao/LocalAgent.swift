@@ -1,6 +1,10 @@
+import AVFoundation
+import Compression
 import Foundation
 import MCP
+import PDFKit
 import UIKit
+import UniformTypeIdentifiers
 import Observation
 
 /// On-device assistant: it talks to a provider the owner configured on the phone
@@ -99,8 +103,21 @@ struct LocalMessage: Codable, Sendable, Equatable, Identifiable {
     var toolName: String?
     /// Base64 JPEG, downscaled before it is stored, for multimodal turns.
     var images: [String] = []
-    /// Workspace-relative paths written during this turn (shown as ChatGPT-style preview/download cards).
+    /// Workspace-relative paths written or attached during this turn (shown as ChatGPT-style preview/download cards).
     var files: [String] = []
+    /// Extra base64 JPEG frames (e.g. extracted video keyframes) sent to the model without cluttering the user's photo grid.
+    var modelImages: [String] = []
+    /// Extracted attachment text / metadata sent only to the model so long files never bloat the chat bubble.
+    var attachmentContext: String? = nil
+
+    var wireText: String {
+        guard let ctx = attachmentContext, !ctx.isEmpty else { return text }
+        return text.isEmpty ? ctx : "\(text)\n\n\(ctx)"
+    }
+
+    var allWireImages: [String] {
+        modelImages.isEmpty ? images : (images + modelImages)
+    }
 
     init(
         id: UUID = UUID(),
@@ -108,7 +125,9 @@ struct LocalMessage: Codable, Sendable, Equatable, Identifiable {
         text: String,
         toolName: String? = nil,
         images: [String] = [],
-        files: [String] = []
+        files: [String] = [],
+        modelImages: [String] = [],
+        attachmentContext: String? = nil
     ) {
         self.id = id
         self.role = role
@@ -116,10 +135,12 @@ struct LocalMessage: Codable, Sendable, Equatable, Identifiable {
         self.toolName = toolName
         self.images = images
         self.files = files
+        self.modelImages = modelImages
+        self.attachmentContext = attachmentContext
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, role, text, toolName, images, files
+        case id, role, text, toolName, images, files, modelImages, attachmentContext
     }
 
     init(from decoder: Decoder) throws {
@@ -130,6 +151,8 @@ struct LocalMessage: Codable, Sendable, Equatable, Identifiable {
         toolName = try container.decodeIfPresent(String.self, forKey: .toolName)
         images = try container.decodeIfPresent([String].self, forKey: .images) ?? []
         files = try container.decodeIfPresent([String].self, forKey: .files) ?? []
+        modelImages = try container.decodeIfPresent([String].self, forKey: .modelImages) ?? []
+        attachmentContext = try container.decodeIfPresent(String.self, forKey: .attachmentContext)
     }
 }
 
@@ -696,9 +719,46 @@ final class LocalAgent {
         let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard (!prompt.isEmpty || !images.isEmpty), !busy, ready else { return }
         error = nil
-        let encoded = images.prefix(4).compactMap(Self.jpeg)
-        let title = prompt.isEmpty ? "（图片）" : prompt
+        let maxEdge: CGFloat = images.count > 6 ? 768 : 1024
+        let quality: CGFloat = images.count > 6 ? 0.65 : 0.72
+        let encoded = images.compactMap { Self.jpeg($0, maxEdge: maxEdge, quality: quality) }
+        let title = prompt.isEmpty ? "（\(max(1, encoded.count)) 张图片）" : prompt
         let userMessage = LocalMessage(role: .user, text: prompt.isEmpty ? title : prompt, images: encoded)
+        appendUserMessageAndRun(userMessage, title: title)
+    }
+
+    func send(_ text: String, attachments: [ComposerAttachment]) async {
+        let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (!prompt.isEmpty || !attachments.isEmpty), !busy, ready else { return }
+        error = nil
+        busy = true
+
+        let workspaceRoot = workspace
+        let prepared = await Self.prepareAttachments(attachments, workspace: workspaceRoot)
+        guard busy, !Task.isCancelled else { return }
+        let defaultLabel: String
+        if !prompt.isEmpty {
+            defaultLabel = prompt
+        } else if !prepared.images.isEmpty && prepared.files.isEmpty {
+            defaultLabel = prepared.images.count == 1 ? "（图片）" : "（\(prepared.images.count) 张图片）"
+        } else if prepared.files.count == 1, let firstName = attachments.first?.name, !firstName.isEmpty {
+            defaultLabel = "（附件：\(firstName)）"
+        } else {
+            defaultLabel = "（\(attachments.count) 个附件）"
+        }
+
+        let userMessage = LocalMessage(
+            role: .user,
+            text: prompt.isEmpty ? defaultLabel : prompt,
+            images: prepared.images,
+            files: prepared.files,
+            modelImages: prepared.modelImages,
+            attachmentContext: prepared.context
+        )
+        appendUserMessageAndRun(userMessage, title: defaultLabel)
+    }
+
+    private func appendUserMessageAndRun(_ userMessage: LocalMessage, title: String) {
         if let index = sessions.firstIndex(where: { $0.id == currentID }) {
             sessions[index].messages.append(userMessage)
             sessions[index].updated = Date()
@@ -1041,11 +1101,13 @@ final class LocalAgent {
         let inputItems: [[String: Any]] = messages.map { msg in
             switch msg.role {
             case .user:
-                if msg.images.isEmpty {
-                    return ["role": "user", "content": [["type": "input_text", "text": msg.text]]]
+                let wireText = msg.wireText
+                let wireImages = msg.allWireImages
+                if wireImages.isEmpty {
+                    return ["role": "user", "content": [["type": "input_text", "text": wireText]]]
                 }
-                var content: [[String: Any]] = [["type": "input_text", "text": msg.text]]
-                for image in msg.images {
+                var content: [[String: Any]] = [["type": "input_text", "text": wireText]]
+                for image in wireImages {
                     content.append(["type": "input_image", "image_url": "data:image/jpeg;base64,\(image)"])
                 }
                 return ["role": "user", "content": content]
@@ -1159,7 +1221,10 @@ final class LocalAgent {
         real binary Office and PDF files directly on the phone with create_pptx (.pptx PowerPoint \
         slides), create_docx (.docx Word documents), create_xlsx (.xlsx Excel spreadsheets), and \
         create_pdf (.pdf documents), and call ask_question when you want the user to pick among \
-        options or clarify requirements via an interactive popup card. Paths are relative to the \
+        options or clarify requirements via an interactive popup card. The user may attach multiple \
+        images, videos (keyframes are automatically extracted as images for you to inspect), and \
+        documents/files (saved under `uploads/` in the workspace with extracted text provided when \
+        available). Paths are relative to the \
         workspace (for example `slides.pptx`, `report.docx`, `budget.xlsx`, `summary.pdf`, or \
         `hello.md`). Whenever the user asks for a PPT / PowerPoint, Word, Excel, PDF, or any \
         downloadable file, ALWAYS call the corresponding creation tool directly (NEVER write \
@@ -1171,8 +1236,7 @@ final class LocalAgent {
 
     /// Phone photos are far larger than a model needs; shrink once, then keep
     /// the small copy so a Session file stays reasonable.
-    static func jpeg(_ image: UIImage) -> String? {
-        let maxEdge: CGFloat = 1024
+    nonisolated static func jpeg(_ image: UIImage, maxEdge: CGFloat = 1024, quality: CGFloat = 0.7) -> String? {
         let pixelWidth = image.size.width * image.scale
         let pixelHeight = image.size.height * image.scale
         let longest = max(pixelWidth, pixelHeight)
@@ -1184,7 +1248,489 @@ final class LocalAgent {
         format.scale = 1
         let renderer = UIGraphicsImageRenderer(size: size, format: format)
         let small = renderer.image { _ in image.draw(in: CGRect(origin: .zero, size: size)) }
-        return small.jpegData(compressionQuality: 0.7)?.base64EncodedString()
+        return small.jpegData(compressionQuality: quality)?.base64EncodedString()
+    }
+
+    private struct PreparedAttachments: Sendable {
+        let images: [String]
+        let files: [String]
+        let modelImages: [String]
+        let context: String?
+    }
+
+    private nonisolated static func prepareAttachments(
+        _ attachments: [ComposerAttachment],
+        workspace: URL
+    ) async -> PreparedAttachments {
+        await Task.detached(priority: .userInitiated) {
+            var userImages: [String] = []
+            var savedFiles: [String] = []
+            var modelImages: [String] = []
+            var contextParts: [String] = []
+            var remainingTextBudget = 48_000
+
+            let imageLikeCount = attachments.filter { !$0.isVideo && $0.mimeType.hasPrefix("image/") }.count
+            let imageMaxEdge: CGFloat = imageLikeCount > 6 ? 768 : 1024
+            let imageQuality: CGFloat = imageLikeCount > 6 ? 0.65 : 0.72
+
+            let uploadsDir = workspace.appendingPathComponent("uploads", isDirectory: true)
+            try? FileManager.default.createDirectory(at: uploadsDir, withIntermediateDirectories: true)
+
+            for item in attachments {
+                defer {
+                    if item.isTemporaryFile, let tmpURL = item.fileURL {
+                        try? FileManager.default.removeItem(at: tmpURL)
+                    }
+                }
+
+                // 1. Image attachment (photo picker or image file)
+                if !item.isVideo && item.mimeType.hasPrefix("image/") {
+                    var loadedImage: UIImage?
+                    if !item.data.isEmpty {
+                        loadedImage = UIImage(data: item.data)
+                    } else if let url = item.fileURL {
+                        let scoped = url.startAccessingSecurityScopedResource()
+                        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                        if let raw = try? Data(contentsOf: url) {
+                            loadedImage = UIImage(data: raw)
+                        }
+                    }
+                    if let uiImage = loadedImage,
+                       let encoded = Self.jpeg(uiImage, maxEdge: imageMaxEdge, quality: imageQuality) {
+                        userImages.append(encoded)
+                        continue
+                    }
+                }
+
+                // Persist non-image (or unreadable image like SVG) attachment into workspace/uploads/
+                let saved = Self.saveAttachmentToWorkspace(item, uploadsDir: uploadsDir)
+                let sizeLabel = ByteCountFormatter.string(fromByteCount: saved?.size ?? item.byteSize, countStyle: .file)
+
+                // 2. Video attachment: keep playable copy in workspace + sample keyframes for vision models
+                if item.isVideo {
+                    if let saved {
+                        savedFiles.append(saved.relativePath)
+                        let analysis = await Self.extractVideoAnalysis(url: saved.url, maxFrames: 4)
+                        modelImages.append(contentsOf: analysis.frames)
+                        var meta: [String] = [
+                            "附件视频: \(item.name)",
+                            "工作区路径: \(saved.relativePath)",
+                            "大小: \(sizeLabel)",
+                        ]
+                        if let duration = analysis.durationSeconds, duration > 0 {
+                            meta.append(String(format: "时长: %.1f秒", duration))
+                        }
+                        if let dims = analysis.dimensions {
+                            meta.append("分辨率: \(Int(dims.width))×\(Int(dims.height))")
+                        }
+                        if !analysis.frames.isEmpty {
+                            meta.append("已自动提取 \(analysis.frames.count) 张关键帧图片供查看")
+                        }
+                        contextParts.append("[\(meta.joined(separator: " | "))]")
+                    } else {
+                        contextParts.append("[附件视频: \(item.name) | 大小: \(sizeLabel)（读取失败）]")
+                    }
+                    continue
+                }
+
+                // 3. Document / code / binary file attachment
+                if let saved {
+                    savedFiles.append(saved.relativePath)
+                    let ext = (item.name as NSString).pathExtension.lowercased()
+                    var extractedText: String?
+                    if remainingTextBudget > 500 {
+                        let perFileLimit = min(18_000, remainingTextBudget)
+                        extractedText = Self.extractReadableText(from: saved.url, ext: ext, mimeType: item.mimeType, limit: perFileLimit)
+                    }
+                    if let extractedText, !extractedText.isEmpty {
+                        remainingTextBudget = max(0, remainingTextBudget - extractedText.count)
+                        contextParts.append(
+                            "[附件文件: \(item.name) | 工作区路径: \(saved.relativePath) | 类型: \(item.mimeType) | 大小: \(sizeLabel)]\n<file_content>\n\(extractedText)\n</file_content>"
+                        )
+                    } else {
+                        contextParts.append(
+                            "[附件文件: \(item.name) | 工作区路径: \(saved.relativePath) | 类型: \(item.mimeType) | 大小: \(sizeLabel)（已保存到工作区）]"
+                        )
+                    }
+                } else {
+                    contextParts.append("[附件文件: \(item.name) | 大小: \(sizeLabel)（读取失败）]")
+                }
+            }
+
+            let joinedContext = contextParts.isEmpty ? nil : contextParts.joined(separator: "\n\n")
+            return PreparedAttachments(
+                images: userImages,
+                files: savedFiles,
+                modelImages: modelImages,
+                context: joinedContext
+            )
+        }.value
+    }
+
+    private nonisolated static func saveAttachmentToWorkspace(
+        _ item: ComposerAttachment,
+        uploadsDir: URL
+    ) -> (url: URL, relativePath: String, size: Int64)? {
+        let sanitized = item.name
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let baseName = sanitized.isEmpty ? "attachment.bin" : sanitized
+        let uniqueName = "\(String(UUID().uuidString.prefix(8)))-\(baseName)"
+        let destination = uploadsDir.appendingPathComponent(uniqueName)
+        do {
+            if let sourceURL = item.fileURL {
+                let scoped = sourceURL.startAccessingSecurityScopedResource()
+                defer { if scoped { sourceURL.stopAccessingSecurityScopedResource() } }
+                if FileManager.default.fileExists(atPath: destination.path) {
+                    try FileManager.default.removeItem(at: destination)
+                }
+                try FileManager.default.copyItem(at: sourceURL, to: destination)
+            } else if !item.data.isEmpty {
+                try item.data.write(to: destination, options: .atomic)
+            } else {
+                return nil
+            }
+            let attrs = try? FileManager.default.attributesOfItem(atPath: destination.path)
+            let size = (attrs?[.size] as? Int64) ?? item.byteSize
+            return (url: destination, relativePath: "uploads/\(uniqueName)", size: max(0, size))
+        } catch {
+            return nil
+        }
+    }
+
+    private nonisolated static func extractVideoAnalysis(
+        url: URL,
+        maxFrames: Int
+    ) async -> (durationSeconds: Double?, dimensions: CGSize?, frames: [String]) {
+        let asset = AVURLAsset(url: url)
+        let durationTime = try? await asset.load(.duration)
+        let seconds: Double? = {
+            guard let durationTime else { return nil }
+            let val = CMTimeGetSeconds(durationTime)
+            return val.isFinite && val > 0 ? val : nil
+        }()
+        var dims: CGSize?
+        if let tracks = try? await asset.loadTracks(withMediaType: .video),
+           let track = tracks.first,
+           let natural = try? await track.load(.naturalSize),
+           let transform = try? await track.load(.preferredTransform) {
+            let applied = natural.applying(transform)
+            dims = CGSize(width: abs(applied.width), height: abs(applied.height))
+        }
+
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 768, height: 768)
+        generator.requestedTimeToleranceBefore = CMTime(seconds: 0.5, preferredTimescale: 600)
+        generator.requestedTimeToleranceAfter = CMTime(seconds: 0.5, preferredTimescale: 600)
+
+        let samplePoints: [Double]
+        if let seconds, seconds > 0.6 {
+            let ratios = maxFrames >= 4 ? [0.10, 0.35, 0.65, 0.90] : [0.2, 0.8]
+            samplePoints = ratios.map { seconds * $0 }
+        } else {
+            samplePoints = [0]
+        }
+
+        var frames: [String] = []
+        for point in samplePoints {
+            let cm = CMTime(seconds: point, preferredTimescale: 600)
+            if let result = try? await generator.image(at: cm) {
+                let uiImage = UIImage(cgImage: result.image)
+                if let encoded = Self.jpeg(uiImage, maxEdge: 768, quality: 0.65) {
+                    frames.append(encoded)
+                }
+            }
+        }
+        return (seconds, dims, frames)
+    }
+
+    private nonisolated static func extractReadableText(
+        from url: URL,
+        ext: String,
+        mimeType: String,
+        limit: Int
+    ) -> String? {
+        if ext == "pdf" {
+            guard let pdf = PDFDocument(url: url) else { return nil }
+            var output = ""
+            for pageIndex in 0..<pdf.pageCount {
+                guard let pageText = pdf.page(at: pageIndex)?.string?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                      !pageText.isEmpty else { continue }
+                let block = "--- 第 \(pageIndex + 1) 页 ---\n\(pageText)\n\n"
+                if output.count + block.count > limit {
+                    let remain = max(0, limit - output.count)
+                    if remain > 0 { output += String(block.prefix(remain)) + "\n…（已截断）" }
+                    break
+                }
+                output += block
+            }
+            return output.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        if ext == "docx" || ext == "pptx" || ext == "xlsx" {
+            if let extracted = Self.extractOOXMLText(from: url, ext: ext, limit: limit), !extracted.isEmpty {
+                return extracted
+            }
+            return nil
+        }
+
+        let textExtensions: Set<String> = [
+            "txt", "md", "markdown", "json", "jsonl", "csv", "tsv", "xml", "yaml", "yml",
+            "toml", "ini", "cfg", "conf", "log", "html", "htm", "css", "js", "jsx", "ts", "tsx",
+            "swift", "py", "rs", "go", "java", "kt", "kts", "c", "cc", "cpp", "cxx", "h", "hpp",
+            "m", "mm", "sh", "bash", "zsh", "fish", "sql", "rb", "php", "r", "tex", "svg",
+            "env", "gitignore", "dockerfile", "makefile", "gradle", "plist", "srt", "vtt",
+        ]
+        let isLikelyText = textExtensions.contains(ext)
+            || mimeType.hasPrefix("text/")
+            || mimeType.contains("json")
+            || mimeType.contains("xml")
+            || mimeType.contains("javascript")
+
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let fileSize = attrs[.size] as? Int64,
+              fileSize > 0,
+              fileSize <= 4 * 1024 * 1024,
+              let data = try? Data(contentsOf: url)
+        else { return nil }
+
+        let probe = data.prefix(2048)
+        let containsNul = probe.contains(0)
+        guard isLikelyText || !containsNul else { return nil }
+        guard let decoded = String(data: data.prefix(256_000), encoding: .utf8) else { return nil }
+        let trimmed = decoded.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.count > limit {
+            return String(trimmed.prefix(limit)) + "\n…（已截断）"
+        }
+        return trimmed
+    }
+
+    private nonisolated static func extractOOXMLText(from url: URL, ext: String, limit: Int) -> String? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let fileSize = attrs[.size] as? Int64,
+              fileSize > 0, fileSize <= 25 * 1024 * 1024,
+              let archive = try? Data(contentsOf: url)
+        else { return nil }
+
+        let entries = Self.readZIPEntries(from: archive)
+        guard !entries.isEmpty else { return nil }
+
+        switch ext {
+        case "docx":
+            guard let xmlData = entries["word/document.xml"],
+                  let xml = String(data: xmlData, encoding: .utf8) else { return nil }
+            let text = Self.stripOOXML(xml, paragraphEndTags: ["</w:p>", "</w:tr>", "<w:br/>", "<w:br />"])
+            return text.count > limit ? String(text.prefix(limit)) + "\n…（已截断）" : text
+
+        case "pptx":
+            let slideKeys = entries.keys
+                .filter { $0.hasPrefix("ppt/slides/slide") && $0.hasSuffix(".xml") }
+                .sorted { lhs, rhs in
+                    Self.trailingNumber(in: lhs) < Self.trailingNumber(in: rhs)
+                }
+            guard !slideKeys.isEmpty else { return nil }
+            var out = ""
+            for (idx, key) in slideKeys.enumerated() {
+                guard let xmlData = entries[key],
+                      let xml = String(data: xmlData, encoding: .utf8) else { continue }
+                let slideText = Self.stripOOXML(xml, paragraphEndTags: ["</a:p>", "</a:tr>", "<a:br/>", "<a:br />"])
+                guard !slideText.isEmpty else { continue }
+                let block = "--- 第 \(idx + 1) 页 ---\n\(slideText)\n\n"
+                if out.count + block.count > limit {
+                    let remain = max(0, limit - out.count)
+                    if remain > 0 { out += String(block.prefix(remain)) + "\n…（已截断）" }
+                    break
+                }
+                out += block
+            }
+            return out.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        case "xlsx":
+            var sharedStrings: [String] = []
+            if let ssData = entries["xl/sharedStrings.xml"],
+               let ssXML = String(data: ssData, encoding: .utf8) {
+                sharedStrings = Self.extractXMLBlocks(in: ssXML, tag: "si").map {
+                    Self.stripOOXML($0, paragraphEndTags: []).replacingOccurrences(of: "\n", with: " ")
+                }
+            }
+            let sheetKeys = entries.keys
+                .filter { $0.hasPrefix("xl/worksheets/sheet") && $0.hasSuffix(".xml") }
+                .sorted { lhs, rhs in
+                    Self.trailingNumber(in: lhs) < Self.trailingNumber(in: rhs)
+                }
+            guard !sheetKeys.isEmpty else { return nil }
+            var out = ""
+            for (idx, key) in sheetKeys.enumerated() {
+                guard let xmlData = entries[key],
+                      let xml = String(data: xmlData, encoding: .utf8) else { continue }
+                let rows = Self.extractXMLBlocks(in: xml, tag: "row")
+                var lines: [String] = []
+                for row in rows {
+                    let cells = Self.extractXMLBlocks(in: row, tag: "c")
+                    var values: [String] = []
+                    for cell in cells {
+                        let isShared = cell.contains("t=\"s\"")
+                        let rawValue = Self.extractXMLBlocks(in: cell, tag: "v").first
+                            ?? Self.extractXMLBlocks(in: cell, tag: "t").first
+                            ?? ""
+                        let cleaned: String
+                        if isShared, let idxVal = Int(rawValue.trimmingCharacters(in: .whitespacesAndNewlines)),
+                           idxVal >= 0, idxVal < sharedStrings.count {
+                            cleaned = sharedStrings[idxVal]
+                        } else {
+                            cleaned = Self.decodeXMLEntities(rawValue).trimmingCharacters(in: .whitespacesAndNewlines)
+                        }
+                        if !cleaned.isEmpty { values.append(cleaned) }
+                    }
+                    if !values.isEmpty { lines.append(values.joined(separator: " | ")) }
+                }
+                guard !lines.isEmpty else { continue }
+                let block = "--- 工作表 \(idx + 1) ---\n\(lines.joined(separator: "\n"))\n\n"
+                if out.count + block.count > limit {
+                    let remain = max(0, limit - out.count)
+                    if remain > 0 { out += String(block.prefix(remain)) + "\n…（已截断）" }
+                    break
+                }
+                out += block
+            }
+            return out.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        default:
+            return nil
+        }
+    }
+
+    private nonisolated static func trailingNumber(in path: String) -> Int {
+        let digits = path.components(separatedBy: CharacterSet.decimalDigits.inverted).joined()
+        return Int(digits) ?? 0
+    }
+
+    private nonisolated static func extractXMLBlocks(in xml: String, tag: String) -> [String] {
+        let pattern = "<\(tag)(?:\\s[^>]*)?>([\\s\\S]*?)</\(tag)>"
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else { return [] }
+        let full = NSRange(xml.startIndex..<xml.endIndex, in: xml)
+        return regex.matches(in: xml, range: full).compactMap { match in
+            guard let range = Range(match.range(at: 1), in: xml) else { return nil }
+            return String(xml[range])
+        }
+    }
+
+    private nonisolated static func stripOOXML(_ xml: String, paragraphEndTags: [String]) -> String {
+        var text = xml
+        for tag in paragraphEndTags {
+            text = text.replacingOccurrences(of: tag, with: "\n")
+        }
+        if let regex = try? NSRegularExpression(pattern: "<[^>]+>", options: []) {
+            let full = NSRange(text.startIndex..<text.endIndex, in: text)
+            text = regex.stringByReplacingMatches(in: text, range: full, withTemplate: "")
+        }
+        text = decodeXMLEntities(text)
+        let lines = text
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        return lines.joined(separator: "\n")
+    }
+
+    private nonisolated static func decodeXMLEntities(_ value: String) -> String {
+        value
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&apos;", with: "'")
+            .replacingOccurrences(of: "&#10;", with: "\n")
+            .replacingOccurrences(of: "&#13;", with: "")
+    }
+
+    private nonisolated static func readZIPEntries(from data: Data) -> [String: Data] {
+        let count = data.count
+        guard count >= 22 else { return [:] }
+        let bytes = [UInt8](data)
+
+        func u16(_ offset: Int) -> Int {
+            Int(bytes[offset]) | (Int(bytes[offset + 1]) << 8)
+        }
+        func u32(_ offset: Int) -> Int {
+            Int(bytes[offset])
+                | (Int(bytes[offset + 1]) << 8)
+                | (Int(bytes[offset + 2]) << 16)
+                | (Int(bytes[offset + 3]) << 24)
+        }
+
+        let minEOCD = max(0, count - 65_557)
+        var eocdOffset: Int?
+        var cursor = count - 22
+        while cursor >= minEOCD {
+            if bytes[cursor] == 0x50 && bytes[cursor + 1] == 0x4b
+                && bytes[cursor + 2] == 0x05 && bytes[cursor + 3] == 0x06 {
+                eocdOffset = cursor
+                break
+            }
+            cursor -= 1
+        }
+        guard let eocd = eocdOffset else { return [:] }
+        let totalEntries = u16(eocd + 10)
+        let cdOffset = u32(eocd + 16)
+        guard cdOffset >= 0, cdOffset < count else { return [:] }
+
+        var result: [String: Data] = [:]
+        var pos = cdOffset
+        for _ in 0..<min(totalEntries, 512) {
+            guard pos + 46 <= count,
+                  bytes[pos] == 0x50, bytes[pos + 1] == 0x4b,
+                  bytes[pos + 2] == 0x01, bytes[pos + 3] == 0x02 else { break }
+            let method = u16(pos + 10)
+            let compSize = u32(pos + 20)
+            let uncompSize = u32(pos + 24)
+            let nameLen = u16(pos + 28)
+            let extraLen = u16(pos + 30)
+            let commentLen = u16(pos + 32)
+            let localOffset = u32(pos + 42)
+            guard pos + 46 + nameLen <= count else { break }
+            let name = String(decoding: bytes[(pos + 46)..<(pos + 46 + nameLen)], as: UTF8.self)
+            pos += 46 + nameLen + extraLen + commentLen
+
+            let wanted = name == "word/document.xml"
+                || name == "xl/sharedStrings.xml"
+                || (name.hasPrefix("ppt/slides/slide") && name.hasSuffix(".xml"))
+                || (name.hasPrefix("xl/worksheets/sheet") && name.hasSuffix(".xml"))
+            guard wanted, compSize >= 0, uncompSize >= 0, uncompSize <= 16 * 1024 * 1024,
+                  localOffset >= 0, localOffset + 30 <= count,
+                  bytes[localOffset] == 0x50, bytes[localOffset + 1] == 0x4b,
+                  bytes[localOffset + 2] == 0x03, bytes[localOffset + 3] == 0x04 else { continue }
+
+            let lNameLen = u16(localOffset + 26)
+            let lExtraLen = u16(localOffset + 28)
+            let dataStart = localOffset + 30 + lNameLen + lExtraLen
+            guard dataStart >= 0, dataStart + compSize <= count else { continue }
+            let slice = Data(bytes[dataStart..<(dataStart + compSize)])
+            if method == 0 {
+                result[name] = slice
+            } else if method == 8, let inflated = Self.inflateRawDeflate(slice, expectedSize: uncompSize) {
+                result[name] = inflated
+            }
+        }
+        return result
+    }
+
+    private nonisolated static func inflateRawDeflate(_ compressed: Data, expectedSize: Int) -> Data? {
+        let maxOut = min(max(expectedSize, 4096), 16 * 1024 * 1024)
+        var output = Data(count: maxOut)
+        let decodedSize: Int = compressed.withUnsafeBytes { srcRaw in
+            guard let srcBase = srcRaw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+            return output.withUnsafeMutableBytes { dstRaw in
+                guard let dstBase = dstRaw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                return compression_decode_buffer(dstBase, maxOut, srcBase, compressed.count, nil, COMPRESSION_ZLIB)
+            }
+        }
+        guard decodedSize > 0 else { return nil }
+        output.count = decodedSize
+        return output
     }
 
     private func wireMessages() -> [[String: Any]] {
@@ -1195,11 +1741,13 @@ final class LocalAgent {
         for message in messages {
             switch message.role {
             case .user:
-                if message.images.isEmpty {
-                    wire.append(["role": "user", "content": message.text])
+                let wireText = message.wireText
+                let wireImages = message.allWireImages
+                if wireImages.isEmpty {
+                    wire.append(["role": "user", "content": wireText])
                 } else {
-                    var parts: [[String: Any]] = [["type": "text", "text": message.text]]
-                    for image in message.images {
+                    var parts: [[String: Any]] = [["type": "text", "text": wireText]]
+                    for image in wireImages {
                         parts.append(["type": "image_url",
                                       "image_url": ["url": "data:image/jpeg;base64,\(image)"]])
                     }
@@ -1749,6 +2297,18 @@ final class LocalAgent {
             size: max(0, size),
             mimeType: Self.inferLocalMimeType(for: url.pathExtension)
         )
+    }
+
+    /// Resolves files attached by the user in this turn for native preview/playback cards.
+    func attachedFiles(for message: LocalMessage) -> [RemoteDownloadedFile] {
+        guard message.role == .user, !message.files.isEmpty else { return [] }
+        var seen = Set<String>()
+        return message.files.compactMap { rel in
+            guard let file = localDownloadedFile(for: rel), seen.insert(file.localURL.path).inserted else {
+                return nil
+            }
+            return file
+        }
     }
 
     /// Resolves files written during the assistant message's turn, including legacy
