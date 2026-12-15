@@ -149,7 +149,7 @@ export function ApprovalCard(props: {
   })
 
   return (
-    <div class="miao-msg-enter rounded-2xl border border-v2-state-border-warning bg-v2-background-bg-layer-01 p-4 shadow-sm">
+    <div class="rounded-xl border border-v2-state-border-warning bg-v2-background-bg-layer-01 p-4 shadow-sm">
       <div class="flex items-start gap-3">
         <span class="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg bg-v2-state-bg-warning text-v2-state-fg-warning">
           <ShieldIcon class="size-4" />
@@ -242,7 +242,7 @@ export function QuestionCard(props: {
   }
 
   return (
-    <div class="miao-msg-enter rounded-2xl border border-v2-state-border-info bg-v2-background-bg-layer-01 p-4 shadow-sm">
+    <div class="rounded-xl border border-v2-state-border-info bg-v2-background-bg-layer-01 p-4 shadow-sm">
       <div class="flex items-start gap-3">
         <span class="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg bg-v2-state-bg-info text-v2-state-fg-info">
           <AlertCircleIcon class="size-4" />
