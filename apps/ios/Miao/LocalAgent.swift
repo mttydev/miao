@@ -731,6 +731,11 @@ final class LocalAgent {
         let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard (!prompt.isEmpty || !attachments.isEmpty), !busy, ready else { return }
         error = nil
+        if attachments.isEmpty {
+            let userMessage = LocalMessage(role: .user, text: prompt)
+            appendUserMessageAndRun(userMessage, title: prompt)
+            return
+        }
         busy = true
 
         let workspaceRoot = workspace

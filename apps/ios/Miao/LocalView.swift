@@ -53,6 +53,7 @@ struct LocalView: View {
     @State private var copiedMessageID: UUID?
     @State private var liveAssistantIDs = Set<UUID>()
     @State private var liveUserIDs = Set<UUID>()
+    @State private var pinTask: Task<Void, Never>?
     @AppStorage("localAccent") private var accent = 0
     @AppStorage("miao.hapticsEnabled") private var hapticsEnabled = true
 
@@ -517,11 +518,25 @@ struct LocalView: View {
 
     private let bottom = "bottom"
 
-    /// Keep the newest content visible: no animation while streaming, so the
-    /// text does not fight the scroll on every token.
+    /// Keep the newest content visible without animating `LazyVStack` scroll
+    /// offsets, which on iOS can desync lazy virtualization and blank the viewport.
     private func pin(_ proxy: ScrollViewProxy) {
         guard followsLatest else { return }
-        proxy.scrollTo(bottom, anchor: .bottom)
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            proxy.scrollTo(bottom, anchor: .bottom)
+        }
+    }
+
+    private func schedulePin(_ proxy: ScrollViewProxy) {
+        guard followsLatest else { return }
+        pinTask?.cancel()
+        pinTask = Task { @MainActor in
+            await Task.yield()
+            guard !Task.isCancelled else { return }
+            pin(proxy)
+        }
     }
 
     private func open() { withAnimation(drawerAnimation) { sidebarVisible = true } }
@@ -557,12 +572,15 @@ struct LocalView: View {
                 LazyVStack(alignment: .leading, spacing: 14) {
                     let visibleMessages = agent.messages.filter { $0.role != .tool }
                     ForEach(Array(visibleMessages.enumerated()), id: \.element.id) { index, message in
-                        if index > 0 && message.role == .user {
-                            Divider()
-                                .opacity(0.35)
-                                .padding(.vertical, 6)
+                        VStack(alignment: .leading, spacing: 12) {
+                            if index > 0 && message.role == .user {
+                                Divider()
+                                    .opacity(0.35)
+                                    .padding(.vertical, 6)
+                            }
+                            row(message, onRevealTick: { schedulePin(proxy) })
                         }
-                        row(message, onRevealTick: { pin(proxy) })
+                        .id(message.id)
                     }
                     if agent.busy {
                         HStack(alignment: .top, spacing: 0) {
@@ -601,12 +619,11 @@ struct LocalView: View {
                                     guard viewport > 0 else { return }
                                     // Visible while the anchor sits inside the
                                     // scroll viewport.
-                                    followsLatest = y <= viewport
+                                    followsLatest = y <= viewport + 24
                                 }
                         })
                 }
                 .padding(.horizontal).padding(.vertical, 12)
-                .animation(.spring(response: 0.34, dampingFraction: 0.8), value: agent.messages.count)
             }
             .background(Color(.systemBackground))
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -616,15 +633,19 @@ struct LocalView: View {
             .onChange(of: agent.currentID) { _, _ in
                 liveAssistantIDs.removeAll()
                 liveUserIDs.removeAll()
+                followsLatest = true
+                schedulePin(proxy)
             }
             .onChange(of: agent.messages.count) { _, _ in
                 if agent.busy, let latest = agent.messages.last, latest.role == .assistant {
                     liveAssistantIDs.insert(latest.id)
                 }
-                withAnimation(.easeOut(duration: 0.25)) { pin(proxy) }
+                schedulePin(proxy)
             }
             .onChange(of: agent.busy) { _, busy in
-                if !busy {
+                if busy {
+                    schedulePin(proxy)
+                } else {
                     for message in agent.messages where liveAssistantIDs.contains(message.id) {
                         let key = "local:\(message.id.uuidString)"
                         if (StreamingRevealStore.shared.revealedCount(for: key) ?? 0) >= message.text.count {
@@ -633,12 +654,12 @@ struct LocalView: View {
                     }
                 }
             }
-            .onChange(of: agent.messages.last?.text) { _, _ in pin(proxy) }
+            .onChange(of: agent.messages.last?.text) { _, _ in schedulePin(proxy) }
             .onChange(of: focused) { _, _ in
                 followsLatest = true
-                pin(proxy)
+                schedulePin(proxy)
             }
-            .onAppear { pin(proxy) }
+            .onAppear { schedulePin(proxy) }
             .overlay(alignment: .bottomTrailing) {
                 if !followsLatest {
                     Button {
@@ -757,9 +778,6 @@ struct LocalView: View {
                 }
             }
             .background(Color(.systemBackground))
-            .modifier(SendFloatModifier(enabled: liveUserIDs.contains(message.id)) {
-                liveUserIDs.remove(message.id)
-            })
         case .assistant:
             VStack(alignment: .leading, spacing: 6) {
                 HStack(alignment: .top, spacing: 0) {
@@ -1429,6 +1447,7 @@ struct LocalView: View {
         attachments = []
         picked = []
         attachmentNotice = nil
+        followsLatest = true
         tap()
         Task {
             await agent.send(text, attachments: pendingAttachments)
