@@ -1,0 +1,301 @@
+/* Editorial design language & fluid motion primitives for MiaoDesktop,
+ * aligned with mtty.dev: quiet monochrome chrome, hairline rules, generous
+ * breathing room, Bodoni/Songti display headings, and burnt vermilion accent.
+ */
+
+:root {
+  --miao-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --miao-ease-fast: cubic-bezier(0.2, 0.9, 0.3, 1);
+  --miao-accent: #b4471f;
+  --miao-accent-soft: #963a18;
+  --miao-accent-tint: rgb(180 71 31 / 0.1);
+  --miao-accent-ring: rgb(180 71 31 / 0.22);
+  --miao-display: "Bodoni Moda Variable", "Bodoni Moda", "Songti SC", "STSong",
+    "STZhongsong", "Noto Serif CJK SC", "Source Han Serif SC", Georgia, serif;
+  --miao-surface-shadow: 0 24px 60px -34px rgb(10 10 12 / 0.16),
+    0 1px 2px rgb(10 10 12 / 0.04);
+  --miao-modal-shadow: 0 40px 100px -36px rgb(10 10 12 / 0.36),
+    0 0 0 1px rgb(0 0 0 / 0.05);
+}
+
+:root[data-color-scheme="dark"],
+:root.dark,
+.dark {
+  --miao-accent: #e0763f;
+  --miao-accent-soft: #ef9a72;
+  --miao-accent-tint: rgb(224 118 63 / 0.14);
+  --miao-accent-ring: rgb(224 118 63 / 0.3);
+  --miao-surface-shadow: 0 28px 70px -32px rgb(0 0 0 / 0.65),
+    0 1px 2px rgb(0 0 0 / 0.35);
+  --miao-modal-shadow: 0 50px 120px -30px rgb(0 0 0 / 0.85),
+    0 0 0 1px rgb(255 255 255 / 0.07);
+}
+
+.miao-display-title {
+  font-family: var(--miao-display);
+  font-weight: 500;
+  letter-spacing: -0.014em;
+  line-height: 1.15;
+  text-wrap: balance;
+}
+
+.miao-kicker {
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+
+.miao-accent-text {
+  color: var(--miao-accent);
+}
+
+.miao-accent-bg {
+  background-color: var(--miao-accent);
+}
+
+.miao-accent-pill {
+  background-color: var(--miao-accent-tint);
+  color: var(--miao-accent);
+}
+
+.miao-composer-shell {
+  box-shadow: var(--miao-surface-shadow);
+  transition:
+    border-color 220ms var(--miao-ease),
+    box-shadow 260ms var(--miao-ease),
+    transform 220ms var(--miao-ease);
+}
+
+.miao-composer-shell:focus-within {
+  box-shadow:
+    var(--miao-surface-shadow),
+    0 0 0 3px var(--miao-accent-ring);
+}
+
+.miao-modal-card {
+  box-shadow: var(--miao-modal-shadow);
+}
+
+/* Smooth GPU-composited collapsible sidebars */
+.miao-rail {
+  flex-shrink: 0;
+  overflow: hidden;
+  transition:
+    width 280ms var(--miao-ease),
+    opacity 220ms var(--miao-ease),
+    border-color 220ms var(--miao-ease);
+  will-change: width, opacity;
+}
+
+.miao-rail-left[data-open="true"] {
+  width: 256px;
+  opacity: 1;
+}
+
+.miao-rail-left[data-open="false"] {
+  width: 0;
+  opacity: 0;
+  border-right-width: 0;
+  pointer-events: none;
+}
+
+.miao-rail-right[data-open="true"] {
+  width: 360px;
+  opacity: 1;
+}
+
+.miao-rail-right[data-open="false"] {
+  width: 0;
+  opacity: 0;
+  border-left-width: 0;
+  pointer-events: none;
+}
+
+.miao-rail-inner {
+  height: 100%;
+  transition: transform 280ms var(--miao-ease);
+  will-change: transform;
+}
+
+.miao-rail-left[data-open="false"] > .miao-rail-inner {
+  transform: translateX(-18px);
+}
+
+.miao-rail-right[data-open="false"] > .miao-rail-inner {
+  transform: translateX(18px);
+}
+
+.miao-rail[data-open="true"] > .miao-rail-inner {
+  transform: translateX(0);
+}
+
+/* Tactile button and card motion */
+.miao-press {
+  transition:
+    transform 150ms var(--miao-ease-fast),
+    background-color 180ms var(--miao-ease),
+    border-color 180ms var(--miao-ease),
+    color 180ms var(--miao-ease),
+    opacity 180ms var(--miao-ease),
+    box-shadow 220ms var(--miao-ease);
+}
+
+.miao-press:active:not(:disabled) {
+  transform: scale(0.975);
+}
+
+.miao-starter-card {
+  transition:
+    transform 220ms var(--miao-ease),
+    border-color 220ms var(--miao-ease),
+    background-color 220ms var(--miao-ease),
+    box-shadow 260ms var(--miao-ease);
+}
+
+.miao-starter-card:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 12px 28px -18px rgb(10 10 12 / 0.22);
+}
+
+.miao-starter-card:active {
+  transform: translateY(0) scale(0.99);
+}
+
+/* Entrance animations */
+@keyframes miao-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes miao-modal-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes miao-menu-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes miao-rise-in {
+  from {
+    opacity: 0;
+    transform: translateY(12px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes miao-tab-in {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.miao-backdrop-enter {
+  animation: miao-fade-in 180ms var(--miao-ease) both;
+}
+
+.miao-modal-enter {
+  animation: miao-modal-in 240ms var(--miao-ease) both;
+}
+
+.miao-menu-enter {
+  animation: miao-menu-in 180ms var(--miao-ease) both;
+}
+
+.miao-hero-enter {
+  animation: miao-rise-in 460ms var(--miao-ease) both;
+}
+
+.miao-hero-delay-1 {
+  animation: miao-rise-in 480ms var(--miao-ease) 55ms both;
+}
+
+.miao-hero-delay-2 {
+  animation: miao-rise-in 500ms var(--miao-ease) 110ms both;
+}
+
+.miao-tab-enter {
+  animation: miao-tab-in 220ms var(--miao-ease) both;
+}
+
+.miao-msg-enter {
+  animation: miao-rise-in 240ms var(--miao-ease) both;
+}
+
+.miao-bar-grow {
+  transition:
+    height 340ms var(--miao-ease),
+    width 380ms var(--miao-ease),
+    background-color 180ms var(--miao-ease),
+    opacity 180ms var(--miao-ease);
+}
+
+/* Quiet custom scrollbars */
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: transparent;
+  border-radius: 999px;
+}
+
+*:hover::-webkit-scrollbar-thumb {
+  background: rgb(128 128 128 / 0.28);
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: rgb(128 128 128 / 0.45);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .miao-rail,
+  .miao-rail-inner,
+  .miao-press,
+  .miao-starter-card,
+  .miao-composer-shell,
+  .miao-bar-grow {
+    transition: none !important;
+  }
+  .miao-backdrop-enter,
+  .miao-modal-enter,
+  .miao-menu-enter,
+  .miao-hero-enter,
+  .miao-hero-delay-1,
+  .miao-hero-delay-2,
+  .miao-tab-enter,
+  .miao-msg-enter {
+    animation: none !important;
+  }
+}

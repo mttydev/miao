@@ -1,5 +1,6 @@
 import { LanguageProvider, loadInitialLocale, PlatformProvider, type Platform, useLanguage } from "@miao/app"
 import "@miao/app/index.css"
+import "./desktop.css"
 import { ThemeProvider } from "@miao/ui/theme/context"
 import { Channel, invoke } from "@tauri-apps/api/core"
 import { open } from "@tauri-apps/plugin-dialog"
