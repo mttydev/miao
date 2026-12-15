@@ -73,7 +73,7 @@ function formatMoney(amount: number, currency = "USD"): string {
   return `${sym}${amount.toFixed(2)}`
 }
 
-function formatResetCountdown(resetAtMs: number | undefined, isZh: boolean): string | undefined {
+function formatResetCountdown(resetAtMs: number | null | undefined, isZh: boolean): string | undefined {
   if (typeof resetAtMs !== "number" || !Number.isFinite(resetAtMs)) return undefined
   const leftSec = Math.max(0, Math.floor((resetAtMs - Date.now()) / 1000))
   if (leftSec === 0) return isZh ? "即将重置" : "Resets now"
@@ -723,7 +723,7 @@ export function InspectorPanel(props: InspectorProps) {
                           <For each={provider.windows ?? []}>
                             {(win) => {
                               const pct = () => Math.max(0, Math.min(100, win.percent ?? 0))
-                              const resetText = () => formatResetCountdown(win.reset_at_ms, desktop.isZh())
+                              const resetText = () => formatResetCountdown(win.resets_at_ms, desktop.isZh())
                               return (
                                 <div class="flex flex-col gap-1">
                                   <div class="flex items-center justify-between text-[10px] text-v2-text-text-faint">
@@ -1026,7 +1026,7 @@ export function InspectorPanel(props: InspectorProps) {
                             <FileCodeIcon class="size-3.5 shrink-0 text-v2-text-text-muted" />
                             <div class="min-w-0">
                               <div class="truncate font-mono text-[11px] text-v2-text-text-base">{artifact.path}</div>
-                              <div class="text-[10px] text-v2-text-text-faint">{artifact.tool}</div>
+                              <div class="text-[10px] text-v2-text-text-faint">{artifact.action}</div>
                             </div>
                           </div>
                           <button
