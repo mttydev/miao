@@ -1767,6 +1767,9 @@ final class RemoteSession {
     private var initialHistoryLoaded = false
     private var knownAssistantIDs = Set<String>()
     var pending: JSONValue = .object([:])
+    /// Question IDs already answered or skipped on this device; suppresses
+    /// stale terminal-screen re-detection while scrollback catches up.
+    private(set) var answeredQuestionIDs = Set<String>()
     var draft = ""
     var error: String?
     var loading = true
@@ -1854,6 +1857,31 @@ final class RemoteSession {
         await old?.value
         await flushCheckpoint()
         await flushDraft()
+    }
+
+    func markQuestionAnswered(_ requestID: String) {
+        let trimmed = requestID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        answeredQuestionIDs.insert(trimmed)
+        pending = filteringAnsweredQuestions(from: pending)
+    }
+
+    private func filteringAnsweredQuestions(from value: JSONValue) -> JSONValue {
+        guard !answeredQuestionIDs.isEmpty,
+              var object = value.object,
+              let questions = object["questions"]?.array else {
+            return value
+        }
+        let remaining = questions.filter { item in
+            let id = (item["id"]?.string ?? item["question_id"]?.string ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return id.isEmpty || !answeredQuestionIDs.contains(id)
+        }
+        if remaining.count == questions.count {
+            return value
+        }
+        object["questions"] = .array(remaining)
+        return .object(object)
     }
 
     func markRevealComplete(_ messageID: String) {
@@ -2023,7 +2051,7 @@ final class RemoteSession {
                         if !loading {
                             let value = try await client.request(.sessionPending, sessionID: summary.id)
                             guard epoch == generation else { return }
-                            pending = value
+                            pending = filteringAnsweredQuestions(from: value)
                         }
                     } catch is CancellationError {
                         throw CancellationError()
@@ -2219,9 +2247,7 @@ final class RemoteSession {
             : (trimmedText.hasPrefix("/") ? trimmedText : text)
         let item = OutboxPrompt(id: UUID(), text: displayText, queued: queue, immediate: immediate, attachments: attachments, status: .sending,
                                 detail: nil, retryable: false, baselineUserCount: baseline)
-        withAnimation(.spring(response: 0.36, dampingFraction: 0.82)) {
-            outbox.append(item)
-        }
+        outbox.append(item)
         // The bubble is the acknowledgement; keeping the draft beside it would
         // make one message look like two.
         if draft == text { edit("") }

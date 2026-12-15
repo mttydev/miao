@@ -793,4 +793,32 @@ PY
     expect(snapshot?.activity).toBeUndefined()
     expect(snapshot?.activityStep).toBeUndefined()
   })
+
+  test("replyQuestion suppresses stale terminal permission prompt that lingers in scrollback", async () => {
+    const stalePermissionScreen = [
+      "Requesting permission for:",
+      '   curl -sS -X POST "http://127.0.0.1/test"',
+      "Run this command?",
+      "> 1. Yes, run command",
+      "  2. No, cancel",
+      "esc to cancel   Gemini 4 Neon · high",
+    ].join("\n")
+    const { dir, cliPath } = await createFakeCli({ screenText: stalePermissionScreen })
+    const bridge = MttyBridge.make({ cli: cliPath, scrollbackDir: path.join(dir, "scrollback") })
+
+    const before = await bridge.listQuestions?.("pane1")
+    expect(before?.length).toBe(1)
+    const requestID = before![0]!.id
+    expect(requestID.startsWith("term_perm_")).toBe(true)
+
+    await bridge.replyQuestion?.("pane1", {
+      requestID,
+      answers: [["Yes, run command"]],
+    })
+
+    // Even if the terminal screen still displays the old permission lines above new output,
+    // the answered request ID must not re-appear as a pending question.
+    const after = await bridge.listQuestions?.("pane1")
+    expect(after).toEqual([])
+  })
 })

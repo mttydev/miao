@@ -993,6 +993,31 @@ export function make(
     { size: number; mtimeMs: number; snapshot: { readonly text: string; readonly isAlt: boolean } | undefined }
   >()
   const paneSkipPermissions = new Map<string, boolean>()
+  const answeredScreenQuestions = new Map<string, Set<string>>()
+  const markScreenQuestionAnswered = (paneID: string, requestID: string | undefined) => {
+    if (!requestID) return
+    let set = answeredScreenQuestions.get(paneID)
+    if (!set) {
+      set = new Set<string>()
+      answeredScreenQuestions.set(paneID, set)
+    }
+    set.add(requestID)
+    if (set.size > 32) {
+      const oldest = set.values().next().value
+      if (oldest) set.delete(oldest)
+    }
+  }
+  const activeScreenQuestion = (rawScreen: string, paneID: string): TerminalScreenQuestion | undefined => {
+    if (!rawScreen) return undefined
+    const detected = detectTerminalScreenQuestion(rawScreen, paneID)
+    const answered = answeredScreenQuestions.get(paneID)
+    if (!detected) {
+      if (answered && answered.size > 0) answered.clear()
+      return undefined
+    }
+    if (answered?.has(detected.request.id)) return undefined
+    return detected
+  }
   const checkPaneSkipPermissions = async (pane: Pane | undefined): Promise<boolean> => {
     if (!pane) return false
     const cached = paneSkipPermissions.get(pane.paneID)
@@ -1089,7 +1114,7 @@ export function make(
     const titles = await readAgyTitles(agyRoot)
     const title = titles.get(chosen.id)
     const screenIdle = isTerminalIdle(plainScreen)
-    const screenQuestion = rawScreen ? detectTerminalScreenQuestion(rawScreen, pane.paneID) : undefined
+    const screenQuestion = activeScreenQuestion(rawScreen, pane.paneID)
     const pendingQuestion = screenQuestion?.request ?? chosen.parsed.pendingQuestion
     // When the structured agy transcript has already settled (final assistant
     // reply without pending tool calls, or error/cancel), do not fall back to
@@ -1347,7 +1372,7 @@ export function make(
       const pane = cached ?? (await listPanes().catch(() => [])).find((entry) => entry.paneID === paneID)
       if (!pane) return []
       const rawScreen = await readRawScreen(paneID).catch(() => "")
-      const screenQuestion = rawScreen ? detectTerminalScreenQuestion(rawScreen, paneID) : undefined
+      const screenQuestion = activeScreenQuestion(rawScreen, paneID)
       if (screenQuestion) return [screenQuestion.request]
       const snapshot = await resolveTranscript(pane).catch(() => undefined)
       return snapshot?.pendingQuestion ? [snapshot.pendingQuestion] : []
@@ -1362,20 +1387,24 @@ export function make(
         if (res === undefined) throw new Error("mtty-cli pane send failed")
         if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs))
       }
+      const rawScreen = await readRawScreen(paneID).catch(() => "")
+      const screenQuestion = rawScreen ? detectTerminalScreenQuestion(rawScreen, paneID) : undefined
       if (input.reject) {
+        markScreenQuestionAnswered(paneID, input.requestID)
+        markScreenQuestionAnswered(paneID, screenQuestion?.request.id)
         await sendKey("\x1b", 120)
         paneCache = undefined
         transcriptCache.clear()
         return
       }
-      const rawScreen = await readRawScreen(paneID).catch(() => "")
-      const screenQuestion = rawScreen ? detectTerminalScreenQuestion(rawScreen, paneID) : undefined
       if (
         screenQuestion &&
         (input.requestID === screenQuestion.request.id ||
           input.requestID.startsWith("term_trust_") ||
           input.requestID.startsWith("term_perm_"))
       ) {
+        markScreenQuestionAnswered(paneID, input.requestID)
+        markScreenQuestionAnswered(paneID, screenQuestion.request.id)
         const item = screenQuestion.request.questions[0]!
         const chosen = (input.answers?.[0] ?? []).map((v) => v.trim()).filter(Boolean)
         let targetIdx = screenQuestion.selectedIndex

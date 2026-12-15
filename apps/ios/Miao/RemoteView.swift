@@ -1455,6 +1455,7 @@ struct SessionView: View {
     @State private var questionSubmitted = false
     @State private var questionError: String?
     @State private var previewingFile: RemoteDownloadedFile?
+    @State private var pinTask: Task<Void, Never>?
     private let bottomID = "session-bottom"
     /// Queueing is only meaningful while a turn is running.
     private var running: Bool { session.pending["execution"]?["type"]?.string == "running" }
@@ -1473,9 +1474,11 @@ struct SessionView: View {
         if !hostLabel.isEmpty { return "来自电脑 · \(hostLabel)" }
         return "来自电脑"
     }
+    private var permissionCount: Int {
+        session.pending["permissions"]?.array?.count ?? 0
+    }
     private var waitingCount: Int {
-        (session.pending["permissions"]?.array?.count ?? 0)
-            + pendingQuestions.count
+        permissionCount + pendingQuestions.count
     }
     @State private var notice: String?
     @FocusState private var composing: Bool
@@ -1571,7 +1574,7 @@ struct SessionView: View {
                                 animateStreaming: session.streamingIDs.contains(row.message.messageID),
                                 client: client,
                                 onPreviewFile: { previewingFile = $0 },
-                                onRevealTick: { pin(proxy) },
+                                onRevealTick: { schedulePin(proxy) },
                                 onRevealComplete: { session.markRevealComplete(row.message.messageID) }
                             )
                         }
@@ -1590,7 +1593,7 @@ struct SessionView: View {
                             animateStreaming: false,
                             client: client,
                             onPreviewFile: { previewingFile = $0 },
-                            onRevealTick: { pin(proxy) },
+                            onRevealTick: { schedulePin(proxy) },
                             onRevealComplete: { session.markRevealComplete(trailingLiveMessage.messageID) }
                         )
                     } else {
@@ -1662,7 +1665,7 @@ struct SessionView: View {
             .onChange(of: composing) { _, active in
                 if active {
                     followsLatest = true
-                    pin(proxy)
+                    schedulePin(proxy)
                 }
             }
             .onChange(of: session.loading) { wasLoading, isLoading in
@@ -1671,19 +1674,19 @@ struct SessionView: View {
                     didInitialPin = true
                     guard shouldPin, !userDragging else { return }
                     followsLatest = true
-                    pin(proxy)
+                    schedulePin(proxy)
                     Task { @MainActor in
                         try? await Task.sleep(for: .milliseconds(120))
                         if followsLatest && !userDragging { pin(proxy) }
                     }
                 }
             }
-            .onChange(of: session.revision) { _, _ in pin(proxy) }
+            .onChange(of: session.revision) { _, _ in schedulePin(proxy) }
             .onChange(of: session.outbox.count) { _, _ in
                 followsLatest = true
-                withAnimation(.easeOut(duration: 0.25)) { pin(proxy) }
+                schedulePin(proxy)
             }
-            .onAppear { pin(proxy) }
+            .onAppear { schedulePin(proxy) }
             .onChange(of: jumpTarget) { _, target in
                 guard let target else { return }
                 jumpTarget = nil
@@ -2058,13 +2061,8 @@ struct SessionView: View {
                 bannerRow(icon: "exclamationmark.triangle.fill", text: error, tint: .red, action: "重试") {
                     Task { await session.refresh() }
                 }
-            } else if let pending = activePendingQuestion {
-                bannerRow(icon: "questionmark.circle.fill", text: pending.questions.first?.question ?? "电脑有待回答的提问", tint: .blue, action: "弹出回答") {
-                    questionError = nil
-                    activeQuestionSheet = pending
-                }
-            } else if waitingCount > 0 {
-                bannerRow(icon: "hand.raised.fill", text: "\(waitingCount) 项等待你处理", tint: .orange, action: "查看") {
+            } else if permissionCount > 0 {
+                bannerRow(icon: "hand.raised.fill", text: "\(permissionCount) 项权限等待确认", tint: .orange, action: "查看") {
                     followsLatest = false
                     jump(proxy, to: "pending-requests")
                 }
@@ -2180,8 +2178,9 @@ struct SessionView: View {
                 UINotificationFeedbackGenerator().notificationOccurred(.success)
                 questionSubmitted = true
                 dismissedQuestionIDs.insert(request.id)
+                session.markQuestionAnswered(request.id)
                 notice = summaryText
-                try? await Task.sleep(for: .milliseconds(360))
+                try? await Task.sleep(for: .milliseconds(260))
                 activeQuestionSheet = nil
                 questionSubmitted = false
                 await session.refresh()
@@ -2218,18 +2217,33 @@ struct SessionView: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
-            .background(Color.blue.opacity(0.10), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(Color.blue.opacity(0.22), lineWidth: 0.75)
+                    .strokeBorder(Color.blue.opacity(0.28), lineWidth: 1)
             )
+            .shadow(color: .black.opacity(0.06), radius: 8, y: 2)
         }
         .buttonStyle(.plain)
     }
 
     private func pin(_ proxy: ScrollViewProxy) {
         guard followsLatest, !userDragging else { return }
-        proxy.scrollTo(bottomID, anchor: .bottom)
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            proxy.scrollTo(bottomID, anchor: .bottom)
+        }
+    }
+
+    private func schedulePin(_ proxy: ScrollViewProxy) {
+        guard followsLatest, !userDragging else { return }
+        pinTask?.cancel()
+        pinTask = Task { @MainActor in
+            await Task.yield()
+            guard !Task.isCancelled else { return }
+            pin(proxy)
+        }
     }
 
     /// LazyVStack renders on demand: a second pass settles rows the first pass
@@ -3060,7 +3074,6 @@ private struct OutboxView: View {
                 }
             }
         }
-        .modifier(SendFloatModifier(enabled: true))
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("outbox-\(item.id.uuidString)")
     }
@@ -4050,11 +4063,8 @@ private struct PendingView: View {
                     }.padding().background(.thinMaterial, in: RoundedRectangle(cornerRadius: 12))
                 }
             }
-            ForEach((session.pending["questions"]?.array ?? []).compactMap(QuestionPromptRequest.from)) { request in
-                QuestionCardPreview(request: request) {
-                    onOpenQuestion?(request)
-                }
-            }
+            // Pending questions are surfaced via the single opaque bar above the composer
+            // (`remotePendingQuestionBar`) + modal sheet, avoiding duplicate overlapping cards.
             if let data = session.pending["inputs"]?["data"]?.array, !data.isEmpty {
                 DisclosureGroup("待处理输入（\(data.count)）") {
                     ForEach(Array(data.enumerated()), id: \.offset) { _, input in Text(input["prompt"]?["text"]?.string ?? input.formatted).font(.footnote) }
