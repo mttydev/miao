@@ -819,21 +819,61 @@ final class LocalAgent {
         startRun(for: targetSessionID)
     }
 
-    /// Rewinds the current Session to just before `messageID` and reports the
-    /// text to put back in the composer, so the user edits instead of retyping.
-    func rewind(before messageID: UUID) -> String? {
-        guard !busy, let index = sessions.firstIndex(where: { $0.id == currentID }),
+    struct RewindDraft: Sendable {
+        let text: String
+        let attachments: [ComposerAttachment]
+    }
+
+    /// Rewinds the current Session to just before `messageID` (stopping any
+    /// in-flight generation first) and reports both the text and any attached
+    /// photos/files to put back in the composer, so the user edits instead of retyping.
+    func rewind(before messageID: UUID) -> RewindDraft? {
+        if busy { stop() }
+        guard let index = sessions.firstIndex(where: { $0.id == currentID }),
               let position = sessions[index].messages.firstIndex(where: { $0.id == messageID })
         else { return nil }
-        let text = sessions[index].messages[position].text
+        let target = sessions[index].messages[position]
+        var restoredAttachments: [ComposerAttachment] = []
+        for (imgIdx, encoded) in target.images.enumerated() {
+            if let data = Data(base64Encoded: encoded), !data.isEmpty {
+                restoredAttachments.append(ComposerAttachment(
+                    id: UUID(),
+                    name: "图片 \(imgIdx + 1).jpg",
+                    mimeType: "image/jpeg",
+                    data: data
+                ))
+            }
+        }
+        for relPath in target.files {
+            if let localFile = localDownloadedFile(for: relPath) {
+                restoredAttachments.append(ComposerAttachment(
+                    id: UUID(),
+                    name: localFile.name,
+                    mimeType: localFile.mimeType,
+                    data: Data(),
+                    fileURL: localFile.localURL,
+                    byteSize: localFile.size,
+                    isTemporaryFile: false
+                ))
+            }
+        }
+        let rawText = target.text
+        let isSyntheticPlaceholder = !restoredAttachments.isEmpty && (
+            rawText == "（图片）"
+                || (rawText.hasPrefix("（") && rawText.hasSuffix("张图片）"))
+                || (rawText.hasPrefix("（附件：") && rawText.hasSuffix("）"))
+                || (rawText.hasPrefix("（") && rawText.hasSuffix("个附件）"))
+        )
+        let editableText = isSyntheticPlaceholder ? "" : rawText
         sessions[index].messages.removeSubrange(position...)
         if sessions[index].messages.isEmpty {
             draftGroupID = sessions[index].groupID
             sessions.remove(at: index)
             currentID = nil
         }
+        error = nil
         persist()
-        return text
+        return RewindDraft(text: editableText, attachments: restoredAttachments)
     }
 
     func stop() {
