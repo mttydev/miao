@@ -617,22 +617,16 @@ struct LocalView: View {
                         }
                         .id(message.id)
                     }
-                    if agent.busy {
-                        HStack(alignment: .top, spacing: 0) {
-                            HStack(alignment: .center, spacing: 8) {
-                                TypingDotsView()
-                                Text(localBusyLabel)
-                                    .font(.footnote)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(2)
+                    LocalStreamingFooter(
+                        agent: agent,
+                        busyLabel: localBusyLabel,
+                        onOpenFile: { path in
+                            if let local = agent.localDownloadedFile(for: path) {
+                                previewingLocalFile = local
                             }
-                            .padding(.leading, 18)
-                            .padding(.trailing, 14)
-                            .padding(.vertical, 11)
-                            .background(Color.secondary.opacity(0.10), in: ChatBubbleShape(isFromCurrentUser: false))
-                            Spacer(minLength: 40)
-                        }
-                    }
+                        },
+                        onGrow: { schedulePin(proxy) }
+                    )
                     if let error = agent.error {
                         VStack(alignment: .leading, spacing: 6) {
                             Text(error).font(.footnote).foregroundStyle(.red).textSelection(.enabled)
@@ -676,24 +670,13 @@ struct LocalView: View {
                 schedulePin(proxy)
             }
             .onChange(of: agent.messages.count) { _, _ in
-                if agent.busy, let latest = agent.messages.last, latest.role == .assistant {
-                    liveAssistantIDs.insert(latest.id)
-                }
                 schedulePin(proxy)
             }
             .onChange(of: agent.busy) { _, busy in
                 if busy {
                     schedulePin(proxy)
-                } else {
-                    for message in agent.messages where liveAssistantIDs.contains(message.id) {
-                        let key = "local:\(message.id.uuidString)"
-                        if (StreamingRevealStore.shared.revealedCount(for: key) ?? 0) >= message.text.count {
-                            liveAssistantIDs.remove(message.id)
-                        }
-                    }
                 }
             }
-            .onChange(of: agent.messages.last?.text) { _, _ in schedulePin(proxy) }
             .onChange(of: focused) { _, active in
                 if active {
                     followsLatest = true
@@ -820,18 +803,9 @@ struct LocalView: View {
                         if inlineSelectingID == message.id {
                             InlineSelectableTextView(text: message.text)
                         } else {
-                            StreamingMarkdown(
-                                revealKey: "local:\(message.id.uuidString)",
-                                text: message.text,
-                                animate: liveAssistantIDs.contains(message.id),
-                                onTick: onRevealTick,
-                                onComplete: {
-                                    if !agent.busy {
-                                        liveAssistantIDs.remove(message.id)
-                                    }
-                                }
-                            )
-                            .environment(\.openURL, OpenURLAction { url in
+                            LocalMarkdown(text: message.text)
+                                .equatable()
+                                .environment(\.openURL, OpenURLAction { url in
                                 guard url.scheme?.lowercased() == "file" else {
                                     return .systemAction
                                 }
@@ -2127,6 +2101,63 @@ private struct ToolRow: View {
 
 /// Speech-bubble silhouette with a soft bottom tail: trailing for outgoing
 /// messages, mirrored to the leading side for incoming replies.
+/// Isolated live-streaming view for `LocalView`. Because only this child view
+/// observes `agent.streamingText`, streaming tokens never invalidate the parent
+/// `VStack` or re-evaluate earlier messages in long conversations.
+@MainActor
+private struct LocalStreamingFooter: View {
+    let agent: LocalAgent
+    let busyLabel: String
+    let onOpenFile: (String) -> Void
+    let onGrow: () -> Void
+
+    var body: some View {
+        let isStreamingThisSession = agent.streamingSessionID != nil
+            && agent.streamingSessionID == agent.currentID
+            && !agent.streamingText.isEmpty
+        Group {
+            if isStreamingThisSession {
+                HStack(alignment: .top, spacing: 0) {
+                    LocalMarkdown(text: agent.streamingText, isStreaming: true)
+                        .equatable()
+                        .environment(\.openURL, OpenURLAction { url in
+                            guard url.scheme?.lowercased() == "file" else {
+                                return .systemAction
+                            }
+                            onOpenFile(url.path)
+                            return .handled
+                        })
+                        .modifier(
+                            AssistantBubbleBackground(
+                                isLong: agent.streamingText.count > 800,
+                                highlighted: false
+                            )
+                        )
+                    Spacer(minLength: 40)
+                }
+                .onChange(of: agent.streamingText.count) { _, _ in
+                    onGrow()
+                }
+            } else if agent.busy {
+                HStack(alignment: .top, spacing: 0) {
+                    HStack(alignment: .center, spacing: 8) {
+                        TypingDotsView()
+                        Text(busyLabel)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                    .padding(.leading, 18)
+                    .padding(.trailing, 14)
+                    .padding(.vertical, 11)
+                    .background(Color.secondary.opacity(0.10), in: ChatBubbleShape(isFromCurrentUser: false))
+                    Spacer(minLength: 40)
+                }
+            }
+        }
+    }
+}
+
 /// Uses CoreAnimation's native `RoundedRectangle` for long assistant replies (> 800 chars)
 /// so tall articles never exceed iOS's 8192px Metal texture backing-store limit for custom `Shape`s.
 struct AssistantBubbleBackground: ViewModifier {

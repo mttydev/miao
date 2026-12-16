@@ -221,6 +221,10 @@ final class LocalAgent {
         }
     }
     private(set) var busy = false
+    /// Live streaming buffer kept separate from `sessions` so streaming deltas
+    /// never copy the session array or trigger SwiftUI re-evaluation of past messages.
+    private(set) var streamingSessionID: UUID?
+    private(set) var streamingText: String = ""
     var error: String?
     /// A tool the owner has not yet allowed. The run waits here.
     private(set) var approval: LocalApproval?
@@ -878,6 +882,7 @@ final class LocalAgent {
 
     func stop() {
         runGeneration += 1
+        commitStreamingDraftIfNeeded()
         decision?.resume(returning: false)
         decision = nil
         approval = nil
@@ -893,6 +898,27 @@ final class LocalAgent {
         busy = false
         endBackgroundRun()
         persist()
+    }
+
+    private func clearStreamingDraft() {
+        streamingSessionID = nil
+        streamingText = ""
+    }
+
+    @discardableResult
+    private func commitStreamingDraftIfNeeded(for expectedSessionID: UUID? = nil, files: [String] = []) -> Bool {
+        guard let sid = streamingSessionID else { return false }
+        if let expectedSessionID, sid != expectedSessionID { return false }
+        let draftText = streamingText
+        streamingSessionID = nil
+        streamingText = ""
+        guard !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !files.isEmpty,
+              let sIdx = sessions.firstIndex(where: { $0.id == sid }) else {
+            return false
+        }
+        sessions[sIdx].messages.append(LocalMessage(role: .assistant, text: draftText, files: files))
+        sessions[sIdx].updated = Date()
+        return true
     }
 
     /// Answer the pending approval. Denying reports back to the model as a tool
@@ -967,6 +993,15 @@ final class LocalAgent {
                 let reply = try await completeWithRetry(generation: generation, sessionID: sessionID)
                 guard runGeneration == generation, !Task.isCancelled else { return }
                 if !reply.tools.isEmpty {
+                    if !reply.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        clearStreamingDraft()
+                        if let sIdx = sessions.firstIndex(where: { $0.id == sessionID }) {
+                            sessions[sIdx].messages.append(LocalMessage(role: .assistant, text: reply.text))
+                            sessions[sIdx].updated = Date()
+                        }
+                    } else {
+                        clearStreamingDraft()
+                    }
                     for call in reply.tools {
                         guard runGeneration == generation, !Task.isCancelled else { return }
                         if let written = try await perform(call), !turnWrittenFiles.contains(written) {
@@ -974,15 +1009,8 @@ final class LocalAgent {
                         }
                     }
                 } else {
-                    // Streaming already grew the bubble; only a quiet reply needs one.
-                    if reply.streamed {
-                        if !turnWrittenFiles.isEmpty,
-                           let sIdx = sessions.firstIndex(where: { $0.id == sessionID }),
-                           let lastIndex = sessions[sIdx].messages.indices.last,
-                           sessions[sIdx].messages[lastIndex].role == .assistant {
-                            sessions[sIdx].messages[lastIndex].files = turnWrittenFiles
-                        }
-                    } else if let sIdx = sessions.firstIndex(where: { $0.id == sessionID }) {
+                    clearStreamingDraft()
+                    if let sIdx = sessions.firstIndex(where: { $0.id == sessionID }) {
                         sessions[sIdx].messages.append(LocalMessage(role: .assistant, text: reply.text, files: turnWrittenFiles))
                         sessions[sIdx].updated = Date()
                     }
@@ -993,9 +1021,13 @@ final class LocalAgent {
                 // Swallow cancellation cleanly so tapping Stop or switching sessions
                 // never clobbers a newer turn or leaves a stale error banner behind.
                 if runGeneration != generation || Task.isCancelled || Self.isCancellationError(error) {
+                    if runGeneration == generation {
+                        commitStreamingDraftIfNeeded(for: sessionID, files: turnWrittenFiles)
+                    }
                     persist()
                     return
                 }
+                commitStreamingDraftIfNeeded(for: sessionID, files: turnWrittenFiles)
                 persist()
                 self.error = message(error)
                 return
@@ -1033,6 +1065,7 @@ final class LocalAgent {
                       attempt < maxAttempts,
                       !Task.isCancelled,
                       !Self.isCancellationError(error),
+                      streamingText.isEmpty,
                       currentCount == beforeCount,
                       Self.isRetryableError(error)
                 else {
@@ -1062,19 +1095,10 @@ final class LocalAgent {
     }
 
     private func flushStreamedAssistantText(_ text: String, streamed: inout Bool, generation: Int, sessionID: UUID) {
-        guard runGeneration == generation,
-              let sIdx = sessions.firstIndex(where: { $0.id == sessionID }) else { return }
-        if streamed {
-            if let lastIdx = sessions[sIdx].messages.indices.last,
-               sessions[sIdx].messages[lastIdx].role == .assistant {
-                sessions[sIdx].messages[lastIdx].text = text
-                sessions[sIdx].updated = Date()
-            }
-        } else {
-            sessions[sIdx].messages.append(LocalMessage(role: .assistant, text: text))
-            sessions[sIdx].updated = Date()
-            streamed = true
-        }
+        guard runGeneration == generation else { return }
+        streamingSessionID = sessionID
+        streamingText = text
+        streamed = true
     }
 
     /// Streams the provider response so text appears as it arrives, and folds
@@ -1153,7 +1177,7 @@ final class LocalAgent {
                         text += piece
                         dirtyText = true
                         let now = CFAbsoluteTimeGetCurrent()
-                        if !streamed || now - lastFlushAt >= 0.08 {
+                        if !streamed || now - lastFlushAt >= 0.10 {
                             flushStreamedAssistantText(text, streamed: &streamed, generation: generation, sessionID: sessionID)
                             lastFlushAt = now
                             dirtyText = false
@@ -1200,12 +1224,9 @@ final class LocalAgent {
                 arguments: trimmedArgs.isEmpty ? "{}" : trimmedArgs
             )
         }
-        if !tools.isEmpty, text.isEmpty, streamed,
-           runGeneration == generation,
-           let sIdx = sessions.firstIndex(where: { $0.id == sessionID }),
-           sessions[sIdx].messages.last?.role == .assistant {
-            // A turn that only calls a tool must not leave an empty bubble behind.
-            sessions[sIdx].messages.removeLast()
+        if !tools.isEmpty, text.isEmpty, streamed, runGeneration == generation {
+            // A turn that only calls a tool must not leave an empty streaming bubble behind.
+            clearStreamingDraft()
             streamed = false
         }
         if !tools.isEmpty {
@@ -1308,7 +1329,7 @@ final class LocalAgent {
                         text += delta
                         dirtyText = true
                         let now = CFAbsoluteTimeGetCurrent()
-                        if !streamed || now - lastFlushAt >= 0.08 {
+                        if !streamed || now - lastFlushAt >= 0.10 {
                             flushStreamedAssistantText(text, streamed: &streamed, generation: generation, sessionID: sessionID)
                             lastFlushAt = now
                             dirtyText = false
@@ -1394,11 +1415,8 @@ final class LocalAgent {
             let trimmedArgs = entry.arguments.trimmingCharacters(in: .whitespacesAndNewlines)
             return ToolCall(id: entry.callID, name: entry.name, arguments: trimmedArgs.isEmpty ? "{}" : trimmedArgs)
         }
-        if !tools.isEmpty, text.isEmpty, streamed,
-           runGeneration == generation,
-           let sIdx = sessions.firstIndex(where: { $0.id == sessionID }),
-           sessions[sIdx].messages.last?.role == .assistant {
-            sessions[sIdx].messages.removeLast()
+        if !tools.isEmpty, text.isEmpty, streamed, runGeneration == generation {
+            clearStreamingDraft()
             streamed = false
         }
         if !tools.isEmpty {

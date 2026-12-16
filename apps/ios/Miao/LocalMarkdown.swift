@@ -7,36 +7,90 @@ import UIKit
 /// MarkdownUI parses per rendered value and paints with SwiftUI primitives; the
 /// enclosing `LazyVStack` only builds visible rows, so a long transcript does not
 /// pay for paragraphs that are off screen.
-struct LocalMarkdown: View {
+struct LocalMarkdown: View, Equatable {
     let text: String
+    var isStreaming: Bool = false
 
-    /// GitHub's text style paints `.background` behind the whole Markdown block,
-    /// which reads as a white box inside the reply's own bubble. Keep the
-    /// typography but drop that fill. A caller-level `markdownTextStyle` cannot
-    /// win here: the theme's text style is appended after it.
-    private var theme: Theme {
-        Theme.gitHub.text {
-            BackgroundColor(nil)
-            FontSize(16)
-        }
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.text == rhs.text && lhs.isStreaming == rhs.isStreaming
     }
 
     var body: some View {
-        let sanitized = Self.sanitizeSingleTildes(text)
-        let chunks = Self.splitMarkdownChunks(sanitized)
-        if chunks.count <= 1 {
-            Markdown(sanitized)
-                .markdownTheme(theme)
-                .textSelection(.enabled)
-        } else {
+        if isStreaming {
+            let split = Self.splitForStreaming(text)
             VStack(alignment: .leading, spacing: 10) {
-                ForEach(Array(chunks.enumerated()), id: \.offset) { _, chunk in
-                    Markdown(chunk)
-                        .markdownTheme(theme)
-                        .textSelection(.enabled)
+                ForEach(Array(split.settledChunks.enumerated()), id: \.offset) { _, chunk in
+                    MarkdownChunkView(text: chunk).equatable()
+                }
+                if !split.liveTail.isEmpty {
+                    Text(split.liveTail)
+                        .font(.system(size: 16))
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        } else {
+            let sanitized = Self.sanitizeSingleTildes(text)
+            let chunks = Self.splitMarkdownChunks(sanitized)
+            if chunks.count <= 1 {
+                MarkdownChunkView(text: sanitized).equatable()
+            } else {
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(Array(chunks.enumerated()), id: \.offset) { _, chunk in
+                        MarkdownChunkView(text: chunk).equatable()
+                    }
                 }
             }
         }
+    }
+
+    /// Splits an actively streaming Markdown buffer into settled ~1,400-char
+    /// paragraph chunks (skipped by SwiftUI `Equatable` once stable) plus the
+    /// currently growing tail paragraph (or unclosed fenced code block) rendered
+    /// with lightweight native `Text` so streaming stays 120fps on long articles.
+    nonisolated static func splitForStreaming(_ input: String) -> (settledChunks: [String], liveTail: String) {
+        guard let range = input.range(of: "\n\n", options: .backwards) else {
+            return ([], input)
+        }
+        let prefix = String(input[..<range.lowerBound])
+        let tail = String(input[range.upperBound...])
+        let lines = prefix.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var activeFenceChar: Character?
+        var activeFenceCount = 0
+        var fenceStartLine: Int?
+        for (idx, line) in lines.enumerated() {
+            let strippedIndent = line.drop(while: { $0 == " " })
+            let indentCount = line.count - strippedIndent.count
+            if indentCount <= 3, let first = strippedIndent.first, first == "`" || first == "~" {
+                let runCount = strippedIndent.prefix(while: { $0 == first }).count
+                if runCount >= 3 {
+                    if let current = activeFenceChar {
+                        let rest = strippedIndent.dropFirst(runCount).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if first == current && runCount >= activeFenceCount && rest.isEmpty {
+                            activeFenceChar = nil
+                            activeFenceCount = 0
+                            fenceStartLine = nil
+                        }
+                    } else {
+                        let info = strippedIndent.dropFirst(runCount)
+                        if first == "~" || !info.contains("`") {
+                            activeFenceChar = first
+                            activeFenceCount = runCount
+                            fenceStartLine = idx
+                        }
+                    }
+                }
+            }
+        }
+        if let start = fenceStartLine {
+            let safePrefix = lines[..<start].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            let fenceTail = lines[start...].joined(separator: "\n") + "\n\n" + tail
+            let chunks = safePrefix.isEmpty ? [] : splitMarkdownChunks(sanitizeSingleTildes(safePrefix))
+            return (chunks, fenceTail)
+        }
+        let trimmedPrefix = prefix.trimmingCharacters(in: .whitespacesAndNewlines)
+        let chunks = trimmedPrefix.isEmpty ? [] : splitMarkdownChunks(sanitizeSingleTildes(trimmedPrefix))
+        return (chunks, tail)
     }
 
     /// Splits very long Markdown replies along blank-line paragraph boundaries
@@ -217,6 +271,27 @@ struct LocalMarkdown: View {
             i += 1
         }
         return result
+    }
+}
+
+/// Isolated `Equatable` Markdown block so SwiftUI skips `cmark-gfm` re-parsing
+/// for every completed paragraph chunk while newer chunks stream below it.
+private struct MarkdownChunkView: View, Equatable {
+    let text: String
+
+    private static let theme: Theme = Theme.gitHub.text {
+        BackgroundColor(nil)
+        FontSize(16)
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.text == rhs.text
+    }
+
+    var body: some View {
+        Markdown(text)
+            .markdownTheme(Self.theme)
+            .textSelection(.enabled)
     }
 }
 
