@@ -795,10 +795,7 @@ struct LocalView: View {
                                 Label("选择文本", systemImage: "text.cursor")
                             }
                             Button {
-                                if let text = agent.rewind(before: message.id) {
-                                    draft = text
-                                    focused = true
-                                }
+                                editAndResend(message)
                             } label: { Label("编辑后重发", systemImage: "pencil") }
                         }
                         if inlineSelectingID == message.id {
@@ -1478,6 +1475,26 @@ struct LocalView: View {
     private func tap() {
         guard hapticsEnabled else { return }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    private func editAndResend(_ message: LocalMessage) {
+        speech.stop()
+        loadingMedia = false
+        inlineSelectingID = nil
+        attachmentNotice = nil
+        tap()
+        let targetID = message.id
+        // Wait briefly for the UIKit context menu to dismiss before removing its
+        // source bubble so SwiftUI does not cancel composer focus.
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(160))
+            guard let restored = agent.rewind(before: targetID) else { return }
+            draft = restored.text
+            attachments = restored.attachments
+            picked = []
+            try? await Task.sleep(for: .milliseconds(80))
+            focused = true
+        }
     }
 
     private func send() {
