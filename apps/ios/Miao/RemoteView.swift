@@ -1456,6 +1456,7 @@ struct SessionView: View {
     @State private var questionError: String?
     @State private var previewingFile: RemoteDownloadedFile?
     @State private var pinTask: Task<Void, Never>?
+    @State private var displayWindow = 40
     private let bottomID = "session-bottom"
     /// Queueing is only meaningful while a turn is running.
     private var running: Bool { session.pending["execution"]?["type"]?.string == "running" }
@@ -1512,9 +1513,13 @@ struct SessionView: View {
         }()
         let mainMessages = trailingLiveMessage == nil ? visibleMessages : Array(visibleMessages.dropLast())
         let mainRows = indexedRows(from: mainMessages)
+        let windowedRows = Array(mainRows.suffix(displayWindow))
+        let hiddenCachedCount = max(0, mainRows.count - windowedRows.count)
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 20) {
+                // Plain VStack + bounded display window avoids iOS 18/26 LazyVStack
+                // virtualization culling that turns tall Markdown messages blank white on scroll.
+                VStack(alignment: .leading, spacing: 20) {
                     if !visibleMessages.isEmpty && session.loading {
                         HStack(spacing: 6) {
                             ProgressView().controlSize(.mini)
@@ -1534,34 +1539,56 @@ struct SessionView: View {
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.bottom, 4)
-                    } else if session.hasEarlierHistory {
+                    } else if hiddenCachedCount > 0 || session.hasEarlierHistory {
                         HStack {
                             Spacer()
                             Button {
-                                let anchorID = mainRows.first?.id
+                                let anchorID = windowedRows.first?.id
                                 followsLatest = false
-                                Task {
-                                    await session.loadEarlier()
+                                if hiddenCachedCount > 0 {
+                                    displayWindow += 40
                                     if let anchorID {
-                                        try? await Task.sleep(for: .milliseconds(30))
-                                        proxy.scrollTo(anchorID, anchor: .top)
+                                        Task { @MainActor in
+                                            try? await Task.sleep(for: .milliseconds(30))
+                                            var transaction = Transaction()
+                                            transaction.disablesAnimations = true
+                                            withTransaction(transaction) {
+                                                proxy.scrollTo(anchorID, anchor: .top)
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    displayWindow += 100
+                                    Task {
+                                        await session.loadEarlier()
+                                        if let anchorID {
+                                            try? await Task.sleep(for: .milliseconds(30))
+                                            var transaction = Transaction()
+                                            transaction.disablesAnimations = true
+                                            withTransaction(transaction) {
+                                                proxy.scrollTo(anchorID, anchor: .top)
+                                            }
+                                        }
                                     }
                                 }
                             } label: {
-                                Label("加载更早记录", systemImage: "clock.arrow.circlepath")
+                                Label(
+                                    hiddenCachedCount > 0 ? "显示更早记录（剩余 \(hiddenCachedCount) 条）" : "加载更早记录",
+                                    systemImage: "clock.arrow.circlepath"
+                                )
                                     .font(.caption.weight(.medium))
                                     .padding(.horizontal, 12)
                                     .padding(.vertical, 6)
                                     .background(.thinMaterial, in: Capsule())
                             }
                             .buttonStyle(.plain)
-                            .disabled(!client.ready)
+                            .disabled(hiddenCachedCount == 0 && !client.ready)
                             Spacer()
                         }
                         .padding(.bottom, 4)
                     }
                     if session.timeline.revert != nil { Label("电脑上有待确认的回退操作", systemImage: "arrow.uturn.backward").font(.footnote) }
-                    ForEach(mainRows) { row in
+                    ForEach(windowedRows) { row in
                         VStack(alignment: .leading, spacing: 12) {
                             if row.index > 0 && row.message["type"]?.string == "user" {
                                 Divider()
@@ -1661,6 +1688,7 @@ struct SessionView: View {
                 followsLatest = true
                 userDragging = false
                 session.isUserDragging = false
+                displayWindow = 40
             }
             .onChange(of: composing) { _, active in
                 if active {
@@ -1691,6 +1719,12 @@ struct SessionView: View {
                 guard let target else { return }
                 jumpTarget = nil
                 followsLatest = false
+                if let idx = mainRows.firstIndex(where: { $0.id == target || $0.message.messageID == target }) {
+                    let needed = mainRows.count - idx
+                    if needed > displayWindow {
+                        displayWindow = needed
+                    }
+                }
                 jump(proxy, to: target)
             }
             .overlay {
@@ -3131,11 +3165,8 @@ private struct MessageView: View, Equatable {
                         HStack(alignment: .bottom) {
                             Spacer(minLength: 56)
                             userContent(displayText: cleanedText)
-                                .padding(.leading, 12)
-                                .padding(.trailing, 18)
-                                .padding(.vertical, 12)
                                 .foregroundStyle(.white)
-                                .background(Color.blue, in: ChatBubbleShape(isFromCurrentUser: true))
+                                .modifier(UserBubbleBackground(isLong: cleanedText.count > 800, verticalPadding: 12))
                                 .contentShape(Rectangle())
                                 .onTapGesture(count: 2) {
                                     if !inlineSelecting && !cleanedText.isEmpty {
@@ -3207,13 +3238,11 @@ private struct MessageView: View, Equatable {
                                     }
                             }
                         }
-                        .padding(.leading, 18)
-                        .padding(.trailing, 12)
-                        .padding(.vertical, 12)
-                        .background(Color.secondary.opacity(0.10), in: ChatBubbleShape(isFromCurrentUser: false))
-                        .overlay(
-                            ChatBubbleShape(isFromCurrentUser: false)
-                                .stroke(inlineSelecting ? Color.blue.opacity(0.4) : Color.clear, lineWidth: 1)
+                        .modifier(
+                            AssistantBubbleBackground(
+                                isLong: plainText.count > 800,
+                                highlighted: inlineSelecting
+                            )
                         )
                         Spacer(minLength: isTerminalScreenMessage ? 8 : 40)
                     }
