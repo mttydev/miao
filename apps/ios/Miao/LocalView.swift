@@ -55,6 +55,7 @@ struct LocalView: View {
     @State private var liveUserIDs = Set<UUID>()
     @State private var pinTask: Task<Void, Never>?
     @State private var stopTapCooldownUntil: Date = .distantPast
+    @State private var displayWindow = 40
     @AppStorage("localAccent") private var accent = 0
     @AppStorage("miao.hapticsEnabled") private var hapticsEnabled = true
 
@@ -568,11 +569,44 @@ struct LocalView: View {
     }
 
     private var transcript: some View {
-        ScrollViewReader { proxy in
+        let visibleMessages = agent.messages.filter { $0.role != .tool }
+        let windowedMessages = Array(visibleMessages.suffix(displayWindow))
+        let hiddenCount = max(0, visibleMessages.count - windowedMessages.count)
+        return ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 14) {
-                    let visibleMessages = agent.messages.filter { $0.role != .tool }
-                    ForEach(Array(visibleMessages.enumerated()), id: \.element.id) { index, message in
+                // Plain VStack + bounded display window eliminates iOS 18/26 LazyVStack
+                // virtualization culling that blanks the viewport when scrolling tall messages.
+                VStack(alignment: .leading, spacing: 14) {
+                    if hiddenCount > 0 {
+                        HStack {
+                            Spacer()
+                            Button {
+                                let anchorID = windowedMessages.first?.id
+                                followsLatest = false
+                                displayWindow += 40
+                                if let anchorID {
+                                    Task { @MainActor in
+                                        try? await Task.sleep(for: .milliseconds(30))
+                                        var transaction = Transaction()
+                                        transaction.disablesAnimations = true
+                                        withTransaction(transaction) {
+                                            proxy.scrollTo(anchorID, anchor: .top)
+                                        }
+                                    }
+                                }
+                            } label: {
+                                Label("显示更早记录（剩余 \(hiddenCount) 条）", systemImage: "clock.arrow.circlepath")
+                                    .font(.caption.weight(.medium))
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(.thinMaterial, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            Spacer()
+                        }
+                        .padding(.bottom, 4)
+                    }
+                    ForEach(Array(windowedMessages.enumerated()), id: \.element.id) { index, message in
                         VStack(alignment: .leading, spacing: 12) {
                             if index > 0 && message.role == .user {
                                 Divider()
@@ -635,6 +669,7 @@ struct LocalView: View {
                 speech.stop()
                 loadingMedia = false
                 attachmentNotice = nil
+                displayWindow = 40
                 liveAssistantIDs.removeAll()
                 liveUserIDs.removeAll()
                 followsLatest = true
@@ -659,9 +694,11 @@ struct LocalView: View {
                 }
             }
             .onChange(of: agent.messages.last?.text) { _, _ in schedulePin(proxy) }
-            .onChange(of: focused) { _, _ in
-                followsLatest = true
-                schedulePin(proxy)
+            .onChange(of: focused) { _, active in
+                if active {
+                    followsLatest = true
+                    schedulePin(proxy)
+                }
             }
             .onAppear { schedulePin(proxy) }
             .overlay(alignment: .bottomTrailing) {
@@ -749,10 +786,7 @@ struct LocalView: View {
                                     }
                             }
                         }
-                        .padding(.leading, 12)
-                        .padding(.trailing, 18)
-                        .padding(.vertical, 10)
-                        .background(Color.blue, in: ChatBubbleShape(isFromCurrentUser: true))
+                        .modifier(UserBubbleBackground(isLong: message.text.count > 800, verticalPadding: 10))
                         .contextMenu {
                             Button { UIPasteboard.general.string = message.text } label: {
                                 Label("复制", systemImage: "doc.on.doc")
@@ -817,13 +851,11 @@ struct LocalView: View {
                             }
                         }
                     }
-                    .padding(.leading, 18)
-                    .padding(.trailing, 12)
-                    .padding(.vertical, 12)
-                    .background(Color.secondary.opacity(0.10), in: ChatBubbleShape(isFromCurrentUser: false))
-                    .overlay(
-                        ChatBubbleShape(isFromCurrentUser: false)
-                            .stroke(inlineSelectingID == message.id ? Color.blue.opacity(0.4) : Color.clear, lineWidth: 1)
+                    .modifier(
+                        AssistantBubbleBackground(
+                            isLong: message.text.count > 800,
+                            highlighted: inlineSelectingID == message.id
+                        )
                     )
                     Spacer(minLength: 40)
                 }
@@ -2078,6 +2110,62 @@ private struct ToolRow: View {
 
 /// Speech-bubble silhouette with a soft bottom tail: trailing for outgoing
 /// messages, mirrored to the leading side for incoming replies.
+/// Uses CoreAnimation's native `RoundedRectangle` for long assistant replies (> 800 chars)
+/// so tall articles never exceed iOS's 8192px Metal texture backing-store limit for custom `Shape`s.
+struct AssistantBubbleBackground: ViewModifier {
+    let isLong: Bool
+    let highlighted: Bool
+
+    func body(content: Content) -> some View {
+        if isLong {
+            content
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+                .background(
+                    Color.secondary.opacity(0.10),
+                    in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .stroke(highlighted ? Color.blue.opacity(0.4) : Color.clear, lineWidth: 1)
+                )
+        } else {
+            content
+                .padding(.leading, 18)
+                .padding(.trailing, 12)
+                .padding(.vertical, 12)
+                .background(
+                    Color.secondary.opacity(0.10),
+                    in: ChatBubbleShape(isFromCurrentUser: false)
+                )
+                .overlay(
+                    ChatBubbleShape(isFromCurrentUser: false)
+                        .stroke(highlighted ? Color.blue.opacity(0.4) : Color.clear, lineWidth: 1)
+                )
+        }
+    }
+}
+
+struct UserBubbleBackground: ViewModifier {
+    let isLong: Bool
+    var verticalPadding: CGFloat = 12
+
+    func body(content: Content) -> some View {
+        if isLong {
+            content
+                .padding(.horizontal, 14)
+                .padding(.vertical, verticalPadding)
+                .background(Color.blue, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        } else {
+            content
+                .padding(.leading, 12)
+                .padding(.trailing, 18)
+                .padding(.vertical, verticalPadding)
+                .background(Color.blue, in: ChatBubbleShape(isFromCurrentUser: true))
+        }
+    }
+}
+
 struct ChatBubbleShape: Shape {
     let isFromCurrentUser: Bool
     var cornerRadius: CGFloat = 18

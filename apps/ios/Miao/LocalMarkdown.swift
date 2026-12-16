@@ -22,9 +22,81 @@ struct LocalMarkdown: View {
     }
 
     var body: some View {
-        Markdown(Self.sanitizeSingleTildes(text))
-            .markdownTheme(theme)
-            .textSelection(.enabled)
+        let sanitized = Self.sanitizeSingleTildes(text)
+        let chunks = Self.splitMarkdownChunks(sanitized)
+        if chunks.count <= 1 {
+            Markdown(sanitized)
+                .markdownTheme(theme)
+                .textSelection(.enabled)
+        } else {
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(Array(chunks.enumerated()), id: \.offset) { _, chunk in
+                    Markdown(chunk)
+                        .markdownTheme(theme)
+                        .textSelection(.enabled)
+                }
+            }
+        }
+    }
+
+    /// Splits very long Markdown replies along blank-line paragraph boundaries
+    /// (never inside fenced code blocks or pipe tables) so no single MarkdownUI
+    /// backing layer exceeds iOS's 8192px Metal texture limit on long articles.
+    nonisolated static func splitMarkdownChunks(_ input: String, targetChunkChars: Int = 1400) -> [String] {
+        guard input.count > targetChunkChars else { return [input] }
+        let lines = input.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var chunks: [String] = []
+        var buffer: [String] = []
+        var bufferChars = 0
+        var activeFenceChar: Character?
+        var activeFenceCount = 0
+
+        for idx in lines.indices {
+            let line = lines[idx]
+            let strippedIndent = line.drop(while: { $0 == " " })
+            let indentCount = line.count - strippedIndent.count
+            if indentCount <= 3, let first = strippedIndent.first, first == "`" || first == "~" {
+                let runCount = strippedIndent.prefix(while: { $0 == first }).count
+                if runCount >= 3 {
+                    if let current = activeFenceChar {
+                        let rest = strippedIndent.dropFirst(runCount).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if first == current && runCount >= activeFenceCount && rest.isEmpty {
+                            activeFenceChar = nil
+                            activeFenceCount = 0
+                        }
+                    } else {
+                        let info = strippedIndent.dropFirst(runCount)
+                        if first == "~" || !info.contains("`") {
+                            activeFenceChar = first
+                            activeFenceCount = runCount
+                        }
+                    }
+                }
+            }
+
+            let isBlank = line.trimmingCharacters(in: .whitespaces).isEmpty
+            let nextIsTable = (idx + 1 < lines.count) && lines[idx + 1].trimmingCharacters(in: .whitespaces).hasPrefix("|")
+            let prevIsTable = !buffer.isEmpty && (buffer.last?.trimmingCharacters(in: .whitespaces).hasPrefix("|") ?? false)
+
+            if activeFenceChar == nil && isBlank && !nextIsTable && !prevIsTable && bufferChars >= targetChunkChars {
+                let joined = buffer.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !joined.isEmpty {
+                    chunks.append(joined)
+                }
+                buffer.removeAll(keepingCapacity: true)
+                bufferChars = 0
+                continue
+            }
+
+            buffer.append(line)
+            bufferChars += line.count + 1
+        }
+
+        let tail = buffer.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tail.isEmpty {
+            chunks.append(tail)
+        }
+        return chunks.isEmpty ? [input] : chunks
     }
 
     /// Escapes lone ASCII `~` outside fenced code blocks and inline code spans
