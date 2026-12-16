@@ -1604,6 +1604,7 @@ struct SessionView: View {
                                 onRevealTick: { schedulePin(proxy) },
                                 onRevealComplete: { session.markRevealComplete(row.message.messageID) }
                             )
+                            .equatable()
                         }
                         .id(row.id)
                     }
@@ -3626,10 +3627,12 @@ struct StreamingMarkdown: View {
     }
 
     var body: some View {
-        let shown = (!animate || revealedCount >= text.count)
+        let revealing = animate && revealedCount < text.count
+        let shown = !revealing
             ? text
             : String(text.prefix(revealedCount))
-        LocalMarkdown(text: shown)
+        LocalMarkdown(text: shown, isStreaming: revealing)
+            .equatable()
             .onAppear {
                 if let recorded = StreamingRevealStore.shared.revealedCount(for: revealKey) {
                     revealedCount = max(revealedCount, min(recorded, text.count))
@@ -3693,17 +3696,17 @@ struct StreamingMarkdown: View {
                 let remaining = text.count - revealedCount
                 let step: Int
                 if remaining <= 24 {
-                    step = 1
-                } else if remaining <= 120 {
                     step = 2
+                } else if remaining <= 120 {
+                    step = 5
                 } else {
-                    step = max(3, remaining / 28)
+                    step = max(8, remaining / 12)
                 }
                 revealedCount = min(text.count, revealedCount + step)
                 StreamingRevealStore.shared.record(count: revealedCount, for: key)
                 tickCount += 1
-                if tickCount % 4 == 0 { onTick?() }
-                try? await Task.sleep(for: .milliseconds(20))
+                if tickCount % 3 == 0 { onTick?() }
+                try? await Task.sleep(for: .milliseconds(50))
             }
             if !Task.isCancelled {
                 StreamingRevealStore.shared.record(count: revealedCount, for: key)
