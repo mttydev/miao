@@ -24,8 +24,10 @@ add('assets-file', 'isa = PBXFileReference; lastKnownFileType = folder.assetcata
 add('assets-build', f'isa = PBXBuildFile; fileRef = {ident("assets-file")};')
 add('icon-license-file', 'isa = PBXFileReference; lastKnownFileType = text; path = "Icon-LICENSE.txt"; sourceTree = "<group>";')
 add('icon-license-build', f'isa = PBXBuildFile; fileRef = {ident("icon-license-file")};')
+add('localizable-file', 'isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = "Localizable.xcstrings"; sourceTree = "<group>";')
+add('localizable-build', f'isa = PBXBuildFile; fileRef = {ident("localizable-file")};')
 add('app', 'isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Miao.app; sourceTree = BUILT_PRODUCTS_DIR;')
-add('source-group', f'isa = PBXGroup; children = {refs(["file:" + name for name in files] + ["assets-file", "icon-license-file"])}; path = Miao; sourceTree = "<group>";')
+add('source-group', f'isa = PBXGroup; children = {refs(["file:" + name for name in files] + ["assets-file", "icon-license-file", "localizable-file"])}; path = Miao; sourceTree = "<group>";')
 add('products', f'isa = PBXGroup; children = {refs(["app", "ui-product"])}; name = Products; sourceTree = "<group>";')
 add('ui-file', 'isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairingUITests.swift; sourceTree = "<group>";')
 add('ui-build', f'isa = PBXBuildFile; fileRef = {ident("ui-file")};')
@@ -47,6 +49,7 @@ remote = [
     ("markdown", "https://github.com/swiftlang/swift-markdown.git", "main", ["Markdown"]),
     # Textual needs iOS 18; MarkdownUI keeps the app's iOS 17 floor.
     ("markdownui", "https://github.com/gonzalezreal/swift-markdown-ui.git", "main", ["MarkdownUI"]),
+    ("swiftmath", "https://github.com/mgriebling/SwiftMath.git", "main", ["SwiftMath"]),
     ("highlightr", "https://github.com/raspu/Highlightr.git", "master", ["Highlightr"]),
     ("mcp", "https://github.com/modelcontextprotocol/swift-sdk.git", "main", ["MCP"]),
 ]
@@ -59,7 +62,7 @@ for slug, url, branch, products in remote:
         remote_products.append(f'prod-{product}')
 add('sources', f'isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = {refs(["build:" + name for name in files])}; runOnlyForDeploymentPostprocessing = 0;')
 add('frameworks', f'isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = {refs(["framework-build"] + ["fb-" + product for _, _, _, products in remote for product in products])}; runOnlyForDeploymentPostprocessing = 0;')
-add('resources', f'isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = {refs(["assets-build", "icon-license-build"])}; runOnlyForDeploymentPostprocessing = 0;')
+add('resources', f'isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = {refs(["assets-build", "icon-license-build", "localizable-build"])}; runOnlyForDeploymentPostprocessing = 0;')
 for config in ['Debug', 'Release']:
     common = 'CLANG_ENABLE_MODULES = YES; IPHONEOS_DEPLOYMENT_TARGET = 17.0; SDKROOT = iphoneos;'
     if config == 'Debug':
@@ -85,7 +88,7 @@ add('target', f'''isa = PBXNativeTarget; buildConfigurationList = {ident("target
 add('ui-target', f'''isa = PBXNativeTarget; buildConfigurationList = {ident("ui-configs")}; buildPhases = {refs(["ui-sources"])}; buildRules = (); dependencies = {refs(["ui-dependency"])}; name = MiaoUITests; productName = MiaoUITests; productReference = {ident("ui-product")}; productType = "com.apple.product-type.bundle.ui-testing";''')
 add('project', f'''isa = PBXProject; attributes = {{ BuildIndependentTargetsInParallel = YES; LastUpgradeCheck = 1500; }};
     buildConfigurationList = {ident("project-configs")}; compatibilityVersion = "Xcode 14.0";
-    developmentRegion = en; hasScannedForEncodings = 0; knownRegions = (en, Base, "zh-Hans");
+    developmentRegion = "zh-Hans"; hasScannedForEncodings = 0; knownRegions = (en, Base, "zh-Hans");
     mainGroup = {ident("main-group")}; packageReferences = {refs(["package"] + ["pkg-" + slug for slug, _, _, _ in remote])};
     productRefGroup = {ident("products")}; projectDirPath = ""; projectRoot = ""; targets = {refs(["target", "ui-target"])};''')
 (root / 'Miao.xcodeproj/project.pbxproj').write_text('// !$*UTF8*$!\n{\n\tarchiveVersion = 1;\n\tclasses = {};\n\tobjectVersion = 56;\n\tobjects = {\n' + '\n'.join(entries) + '\n\t};\n\trootObject = ' + ident('project') + ';\n}\n')
