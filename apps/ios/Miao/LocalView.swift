@@ -26,7 +26,8 @@ struct LocalView: View {
     /// False while the reader is looking further up; then streaming must not
     /// yank the transcript back down.
     @State private var followsLatest = true
-    @State private var viewport: CGFloat = 0
+    @State private var userDragging = false
+    @State private var suppressUnpinUntil: Date = .distantPast
     @State private var appearance = false
     @State private var settingsPresented = false
     @State private var guidePresented = false
@@ -45,7 +46,6 @@ struct LocalView: View {
     @State private var liveAssistantIDs = Set<UUID>()
     @State private var liveUserIDs = Set<UUID>()
     @State private var pinTask: Task<Void, Never>?
-    @State private var extraMessages = 0
     @State private var dismissComposerToken = 0
     @State private var resetComposerToken = 0
     @State private var focusPinToken = 0
@@ -372,6 +372,7 @@ struct LocalView: View {
                 onFocusOpened: { focusPinToken &+= 1 },
                 onSend: { text, pendingAttachments in
                     followsLatest = true
+                    suppressUnpinUntil = Date().addingTimeInterval(0.75)
                     Task {
                         await agent.send(text, attachments: pendingAttachments)
                         if let latest = agent.messages.last, latest.role == .user {
@@ -531,10 +532,11 @@ struct LocalView: View {
 
     private let bottom = "bottom"
 
-    /// Keep the newest content visible without animating `LazyVStack` scroll
-    /// offsets, which on iOS can desync lazy virtualization and blank the viewport.
+    /// Pin the `List` to the bottom anchor without animation so self-sizing cells
+    /// settle immediately without overshooting or blanking the viewport.
     private func pin(_ proxy: ScrollViewProxy) {
-        guard followsLatest else { return }
+        guard followsLatest, !userDragging else { return }
+        suppressUnpinUntil = Date().addingTimeInterval(0.45)
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
@@ -542,13 +544,19 @@ struct LocalView: View {
         }
     }
 
-    private func schedulePin(_ proxy: ScrollViewProxy) {
-        guard followsLatest else { return }
+    private func schedulePin(_ proxy: ScrollViewProxy, followUp: Bool = false) {
+        guard followsLatest, !userDragging else { return }
+        suppressUnpinUntil = Date().addingTimeInterval(followUp ? 0.75 : 0.45)
         pinTask?.cancel()
         pinTask = Task { @MainActor in
             await Task.yield()
             guard !Task.isCancelled else { return }
             pin(proxy)
+            if followUp {
+                try? await Task.sleep(for: .milliseconds(100))
+                guard !Task.isCancelled else { return }
+                pin(proxy)
+            }
         }
     }
 
@@ -579,69 +587,83 @@ struct LocalView: View {
         .frame(maxWidth: .infinity)
     }
 
-    /// Computes a character-budgeted tail window so long novel/article chats keep
-    /// only a lightweight set of recent chapters mounted (at least 4 messages, up to
-    /// 24 messages or ~16k chars) plus any user-requested `extraMessages` expansion.
-    private static func smartVisibleCount(for messages: [LocalMessage], extraMessages: Int) -> Int {
-        guard !messages.isEmpty else { return 0 }
-        let minBase = 4
-        let maxBase = 24
-        let charBudget = 16_000
-        var baseCount = 0
-        var chars = 0
-        for msg in messages.reversed() {
-            if baseCount >= maxBase { break }
-            if baseCount >= minBase && chars + msg.text.count > charBudget { break }
-            baseCount += 1
-            chars += msg.text.count
+    /// Flattens messages into bounded chunk cells (~600 chars each) so every
+    /// `UICollectionViewCell` inside `List` stays tiny, recycles smoothly, and
+    /// never exceeds iOS's Metal texture size limits on long novel chats.
+    private func flattenedLocalRows(from messages: [LocalMessage]) -> [LocalTranscriptRow] {
+        var rows: [LocalTranscriptRow] = []
+        rows.reserveCapacity(messages.count * 2)
+        for (index, message) in messages.enumerated() {
+            let showDivider = index > 0 && message.role == .user
+            switch message.role {
+            case .user:
+                let attachedFiles = agent.attachedFiles(for: message)
+                let hasMedia = !message.images.isEmpty || !attachedFiles.isEmpty
+                if hasMedia {
+                    rows.append(LocalTranscriptRow(
+                        id: "\(message.id.uuidString):uh",
+                        message: message,
+                        kind: .userHeader(showDivider: showDivider, attachedFiles: attachedFiles)
+                    ))
+                }
+                if !message.text.isEmpty {
+                    let chunks = MarkdownChunkCache.shared.plainTextChunks(for: message.text)
+                    for (chunkIdx, chunk) in chunks.enumerated() {
+                        let position = BubbleSegmentPosition.position(at: chunkIdx, count: chunks.count)
+                        rows.append(LocalTranscriptRow(
+                            id: chunkIdx == 0 ? message.id.uuidString : "\(message.id.uuidString):u:\(chunkIdx)",
+                            message: message,
+                            kind: .userText(
+                                chunk: chunk,
+                                position: position,
+                                isShortSingle: chunks.count == 1 && message.text.count <= 600,
+                                showDivider: !hasMedia && showDivider && chunkIdx == 0
+                            )
+                        ))
+                    }
+                }
+            case .assistant:
+                let chunks = message.text.isEmpty
+                    ? []
+                    : MarkdownChunkCache.shared.markdownChunks(for: message.text)
+                for (chunkIdx, chunk) in chunks.enumerated() {
+                    let position = BubbleSegmentPosition.position(at: chunkIdx, count: chunks.count)
+                    rows.append(LocalTranscriptRow(
+                        id: chunkIdx == 0 ? message.id.uuidString : "\(message.id.uuidString):a:\(chunkIdx)",
+                        message: message,
+                        kind: .assistantChunk(
+                            chunk: chunk,
+                            position: position,
+                            isShortSingle: chunks.count == 1 && message.text.count <= 600
+                        )
+                    ))
+                }
+                let generatedFiles = agent.generatedFiles(for: message)
+                if !generatedFiles.isEmpty || !message.text.isEmpty {
+                    rows.append(LocalTranscriptRow(
+                        id: "\(message.id.uuidString):af",
+                        message: message,
+                        kind: .assistantFooter(generatedFiles: generatedFiles)
+                    ))
+                }
+            case .tool:
+                break
+            }
         }
-        return min(messages.count, baseCount + max(0, extraMessages))
+        return rows
     }
 
     private var transcript: some View {
         let visibleMessages = agent.messages.filter { $0.role != .tool }
-        let keepCount = Self.smartVisibleCount(for: visibleMessages, extraMessages: extraMessages)
-        let windowedMessages = Array(visibleMessages.suffix(keepCount))
-        let hiddenCount = max(0, visibleMessages.count - windowedMessages.count)
+        let rows = flattenedLocalRows(from: visibleMessages)
         let lastAssistantID = visibleMessages.last(where: { $0.role == .assistant })?.id
         return ScrollViewReader { proxy in
-            ScrollView {
-                // Plain VStack + character-budgeted display window eliminates iOS 18/26
-                // LazyVStack virtualization culling while keeping CoreAnimation light.
-                VStack(alignment: .leading, spacing: 14) {
-                    if hiddenCount > 0 {
-                        HStack {
-                            Spacer()
-                            Button {
-                                let anchorID = windowedMessages.first?.id
-                                followsLatest = false
-                                extraMessages += 12
-                                if let anchorID {
-                                    Task { @MainActor in
-                                        try? await Task.sleep(for: .milliseconds(30))
-                                        var transaction = Transaction()
-                                        transaction.disablesAnimations = true
-                                        withTransaction(transaction) {
-                                            proxy.scrollTo(anchorID, anchor: .top)
-                                        }
-                                    }
-                                }
-                            } label: {
-                                Label("显示更早记录（剩余 \(hiddenCount) 条）", systemImage: "clock.arrow.circlepath")
-                                    .font(.caption.weight(.medium))
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 6)
-                                    .background(.thinMaterial, in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            Spacer()
-                        }
-                        .padding(.bottom, 4)
-                    }
-                    LocalMessagesList(
-                        messages: windowedMessages,
-                        copiedMessageID: copiedMessageID,
-                        lastAssistantID: lastAssistantID,
+            List {
+                ForEach(rows) { row in
+                    LocalTranscriptRowView(
+                        row: row,
+                        isCopied: copiedMessageID == row.message.id,
+                        isLastAssistant: row.message.id == lastAssistantID,
                         agent: agent,
                         onViewImage: { viewing = $0 },
                         onPreviewFile: { previewingLocalFile = $0 },
@@ -658,59 +680,98 @@ struct LocalView: View {
                         onRetryLast: { agent.retryLast() }
                     )
                     .equatable()
-                    LocalStreamingFooter(
-                        agent: agent,
-                        busyLabel: localBusyLabel,
-                        onOpenFile: { path in
-                            if let local = agent.localDownloadedFile(for: path) {
-                                previewingLocalFile = local
-                            }
-                        },
-                        onGrow: { schedulePin(proxy) }
-                    )
-                    if let error = agent.error {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(error).font(.footnote).foregroundStyle(.red).textSelection(.enabled)
-                            Button { agent.retryLast() } label: {
-                                Label("重试", systemImage: "arrow.clockwise").font(.footnote)
-                            }
-                            .disabled(agent.busy)
-                        }
-                        .padding(8)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-                    }
-                    // A real anchor at the end scrolls past the last bubble, which
-                    // anchoring to a message cannot do while it grows.
-                    Color.clear.frame(height: 1).id(bottom)
-                        .background(GeometryReader { geo in
-                            Color.clear
-                                .onChange(of: geo.frame(in: .named("transcript")).minY) { _, y in
-                                    guard viewport > 0 else { return }
-                                    let next = y <= viewport + 24
-                                    if followsLatest != next {
-                                        followsLatest = next
-                                    }
-                                }
-                        })
+                    .id(row.id)
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(row.rowInsets)
                 }
-                .padding(.horizontal).padding(.vertical, 12)
+                LocalStreamingRows(
+                    agent: agent,
+                    busyLabel: localBusyLabel,
+                    onOpenFile: { path in
+                        if let local = agent.localDownloadedFile(for: path) {
+                            previewingLocalFile = local
+                        }
+                    },
+                    onGrow: { schedulePin(proxy) }
+                )
+                if let error = agent.error {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(error).font(.footnote).foregroundStyle(.red).textSelection(.enabled)
+                        Button { agent.retryLast() } label: {
+                            Label("重试", systemImage: "arrow.clockwise").font(.footnote)
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(agent.busy)
+                    }
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                }
+                // A real anchor at the end scrolls past the last bubble, which
+                // anchoring to a message cannot do while it grows.
+                Color.clear
+                    .frame(height: 1)
+                    .id(bottom)
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 10, trailing: 0))
+                    .onAppear {
+                        if #unavailable(iOS 18.0) {
+                            if !followsLatest { followsLatest = true }
+                        }
+                    }
+                    .onDisappear {
+                        if #unavailable(iOS 18.0) {
+                            if userDragging || Date() >= suppressUnpinUntil {
+                                if followsLatest { followsLatest = false }
+                            }
+                        }
+                    }
             }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .listSectionSpacing(0)
+            .environment(\.defaultMinListRowHeight, 1)
             .background(Color(.systemBackground))
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .coordinateSpace(name: "transcript")
             .scrollDismissesKeyboard(.interactively)
-            .onTapGesture { dismissComposerToken &+= 1 }
+            .simultaneousGesture(TapGesture().onEnded { dismissComposerToken &+= 1 })
+            .modifier(
+                TranscriptScrollTrackingModifier(
+                    onDraggingChanged: { dragging in
+                        userDragging = dragging
+                        if dragging {
+                            suppressUnpinUntil = .distantPast
+                            pinTask?.cancel()
+                        }
+                    },
+                    onUserScrolledUp: {
+                        if followsLatest { followsLatest = false }
+                        pinTask?.cancel()
+                    },
+                    onNearBottomChanged: { nearBottom in
+                        if nearBottom {
+                            if !followsLatest { followsLatest = true }
+                        } else if userDragging || Date() >= suppressUnpinUntil {
+                            if followsLatest { followsLatest = false }
+                        }
+                    }
+                )
+            )
             .onChange(of: agent.currentID) { _, _ in
                 resetComposerToken &+= 1
-                extraMessages = 0
                 liveAssistantIDs.removeAll()
                 liveUserIDs.removeAll()
+                userDragging = false
                 followsLatest = true
-                schedulePin(proxy)
+                schedulePin(proxy, followUp: true)
             }
             .onChange(of: agent.messages.count) { _, _ in
-                schedulePin(proxy)
+                schedulePin(proxy, followUp: true)
             }
             .onChange(of: agent.busy) { _, busy in
                 if busy {
@@ -719,12 +780,13 @@ struct LocalView: View {
             }
             .onChange(of: focusPinToken) { _, _ in
                 followsLatest = true
-                schedulePin(proxy)
+                schedulePin(proxy, followUp: true)
             }
-            .onAppear { schedulePin(proxy) }
+            .onAppear { schedulePin(proxy, followUp: true) }
             .overlay(alignment: .bottomTrailing) {
                 if !followsLatest {
                     Button {
+                        userDragging = false
                         followsLatest = true
                         pin(proxy)
                     } label: {
@@ -736,10 +798,6 @@ struct LocalView: View {
                     .accessibilityIdentifier("localJumpLatest")
                 }
             }
-            .background(GeometryReader { geo in
-                Color.clear.onAppear { viewport = geo.size.height }
-                    .onChange(of: geo.size.height) { _, value in viewport = value }
-            })
         }
     }
 
@@ -858,13 +916,57 @@ private struct LocalEditDraftRequest: Equatable {
     let attachments: [ComposerAttachment]
 }
 
-/// Isolated `Equatable` message list so typing in the composer, flipping `followsLatest`,
-/// or streaming live tokens never re-evaluates past message rows or touches `FileManager`.
+private struct LocalTranscriptRow: Identifiable, Equatable {
+    let id: String
+    let message: LocalMessage
+    let kind: Kind
+
+    enum Kind: Equatable {
+        case userHeader(showDivider: Bool, attachedFiles: [RemoteDownloadedFile])
+        case userText(chunk: String, position: BubbleSegmentPosition, isShortSingle: Bool, showDivider: Bool)
+        case assistantChunk(chunk: String, position: BubbleSegmentPosition, isShortSingle: Bool)
+        case assistantFooter(generatedFiles: [RemoteDownloadedFile])
+    }
+
+    var rowInsets: EdgeInsets {
+        switch kind {
+        case .userHeader(let showDivider, _):
+            return EdgeInsets(top: showDivider ? 10 : 7, leading: 16, bottom: 4, trailing: 16)
+        case .userText(_, let position, _, let showDivider):
+            switch position {
+            case .single:
+                return EdgeInsets(top: showDivider ? 10 : 7, leading: 16, bottom: 7, trailing: 16)
+            case .top:
+                return EdgeInsets(top: showDivider ? 10 : 7, leading: 16, bottom: 0, trailing: 16)
+            case .middle:
+                return EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16)
+            case .bottom:
+                return EdgeInsets(top: 0, leading: 16, bottom: 7, trailing: 16)
+            }
+        case .assistantChunk(_, let position, _):
+            switch position {
+            case .single:
+                return EdgeInsets(top: 7, leading: 16, bottom: 3, trailing: 16)
+            case .top:
+                return EdgeInsets(top: 7, leading: 16, bottom: 0, trailing: 16)
+            case .middle:
+                return EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16)
+            case .bottom:
+                return EdgeInsets(top: 0, leading: 16, bottom: 3, trailing: 16)
+            }
+        case .assistantFooter:
+            return EdgeInsets(top: 3, leading: 16, bottom: 7, trailing: 16)
+        }
+    }
+}
+
+/// Isolated `Equatable` transcript cell so `List` (`UICollectionView`) recycles
+/// small bounded chunks and skips diffing unchanged cells.
 @MainActor
-private struct LocalMessagesList: View, Equatable {
-    let messages: [LocalMessage]
-    let copiedMessageID: UUID?
-    let lastAssistantID: UUID?
+private struct LocalTranscriptRowView: View, Equatable {
+    let row: LocalTranscriptRow
+    let isCopied: Bool
+    let isLastAssistant: Bool
     let agent: LocalAgent
     let onViewImage: (String) -> Void
     let onPreviewFile: (RemoteDownloadedFile) -> Void
@@ -874,105 +976,98 @@ private struct LocalMessagesList: View, Equatable {
     let onRetryLast: () -> Void
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.messages == rhs.messages
-            && lhs.copiedMessageID == rhs.copiedMessageID
-            && lhs.lastAssistantID == rhs.lastAssistantID
+        lhs.row == rhs.row
+            && lhs.isCopied == rhs.isCopied
+            && lhs.isLastAssistant == rhs.isLastAssistant
     }
 
     var body: some View {
-        ForEach(Array(messages.enumerated()), id: \.element.id) { index, message in
+        switch row.kind {
+        case .userHeader(let showDivider, let attachedFiles):
             VStack(alignment: .leading, spacing: 12) {
-                if index > 0 && message.role == .user {
-                    Divider()
-                        .opacity(0.35)
-                        .padding(.vertical, 6)
+                if showDivider {
+                    Divider().opacity(0.35).padding(.vertical, 6)
                 }
-                row(message)
-            }
-            .id(message.id)
-        }
-    }
-
-    @ViewBuilder private func row(_ message: LocalMessage) -> some View {
-        switch message.role {
-        case .user:
-            HStack { Spacer(minLength: 40)
-                VStack(alignment: .trailing, spacing: 6) {
-                    if !message.images.isEmpty {
-                        if message.images.count <= 3 {
-                            HStack(spacing: 6) {
-                                ForEach(Array(message.images.enumerated()), id: \.offset) { _, encoded in
-                                    if let data = Data(base64Encoded: encoded), let image = UIImage(data: data) {
-                                        Image(uiImage: image).resizable().scaledToFill()
-                                            .frame(width: 72, height: 72)
-                                            .clipShape(RoundedRectangle(cornerRadius: 10))
-                                            .onTapGesture { onViewImage(encoded) }
-                                    }
-                                }
-                            }
-                        } else {
-                            let columns = Array(repeating: GridItem(.fixed(72), spacing: 6), count: 3)
-                            LazyVGrid(columns: columns, alignment: .trailing, spacing: 6) {
-                                ForEach(Array(message.images.enumerated()), id: \.offset) { _, encoded in
-                                    if let data = Data(base64Encoded: encoded), let image = UIImage(data: data) {
-                                        Image(uiImage: image).resizable().scaledToFill()
-                                            .frame(width: 72, height: 72)
-                                            .clipShape(RoundedRectangle(cornerRadius: 10))
-                                            .onTapGesture { onViewImage(encoded) }
-                                    }
-                                }
-                            }
-                            .frame(maxWidth: 230, alignment: .trailing)
+                HStack {
+                    Spacer(minLength: 40)
+                    VStack(alignment: .trailing, spacing: 6) {
+                        if !row.message.images.isEmpty {
+                            userImagesView(row.message.images)
+                        }
+                        if !attachedFiles.isEmpty {
+                            LocalFileCardList(files: attachedFiles, onPreview: onPreviewFile)
+                                .frame(maxWidth: 270, alignment: .trailing)
                         }
                     }
-                    let userFiles = agent.attachedFiles(for: message)
-                    if !userFiles.isEmpty {
-                        LocalFileCardList(files: userFiles, onPreview: onPreviewFile)
-                            .frame(maxWidth: 270, alignment: .trailing)
-                    }
-                    if !message.text.isEmpty {
-                        Text(message.text)
-                            .foregroundStyle(.white)
-                            .textSelection(.enabled)
-                            .modifier(UserBubbleBackground(isLong: message.text.count > 800, verticalPadding: 10))
-                            .contextMenu {
-                                Button { UIPasteboard.general.string = message.text } label: {
-                                    Label("复制", systemImage: "doc.on.doc")
-                                }
-                                Button { onSelectText(message.text) } label: {
-                                    Label("选择文本", systemImage: "text.cursor")
-                                }
-                                Button {
-                                    onEditAndResend(message)
-                                } label: { Label("编辑后重发", systemImage: "pencil") }
+                }
+            }
+        case .userText(let chunk, let position, let isShortSingle, let showDivider):
+            VStack(alignment: .leading, spacing: 12) {
+                if showDivider {
+                    Divider().opacity(0.35).padding(.vertical, 6)
+                }
+                HStack {
+                    Spacer(minLength: 40)
+                    Text(chunk)
+                        .foregroundStyle(.white)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .modifier(
+                            UserBubbleSegmentBackground(
+                                position: position,
+                                isShortSingle: isShortSingle,
+                                verticalPadding: 10
+                            )
+                        )
+                        .contextMenu {
+                            Button { UIPasteboard.general.string = row.message.text } label: {
+                                Label("复制", systemImage: "doc.on.doc")
                             }
+                            Button { onSelectText(row.message.text) } label: {
+                                Label("选择文本", systemImage: "text.cursor")
+                            }
+                            Button {
+                                onEditAndResend(row.message)
+                            } label: { Label("编辑后重发", systemImage: "pencil") }
+                        }
+                }
+            }
+        case .assistantChunk(let chunk, let position, let isShortSingle):
+            HStack(alignment: .top, spacing: 0) {
+                MarkdownChunkView(text: chunk)
+                    .equatable()
+                    .environment(\.openURL, OpenURLAction { url in
+                        guard url.scheme?.lowercased() == "file" else {
+                            return .systemAction
+                        }
+                        if let local = agent.localDownloadedFile(for: url.path) {
+                            onPreviewFile(local)
+                        }
+                        return .handled
+                    })
+                    .modifier(
+                        AssistantBubbleSegmentBackground(
+                            position: position,
+                            isShortSingle: isShortSingle
+                        )
+                    )
+                Spacer(minLength: 40)
+            }
+            .contextMenu {
+                Button { UIPasteboard.general.string = row.message.text } label: {
+                    Label("复制回答", systemImage: "doc.on.doc")
+                }
+                Button { onSelectText(row.message.text) } label: {
+                    Label("选择文本", systemImage: "text.cursor")
+                }
+                if isLastAssistant {
+                    Button { onRetryLast() } label: {
+                        Label("重新生成", systemImage: "arrow.clockwise")
                     }
                 }
             }
-            .background(Color(.systemBackground))
-        case .assistant:
+        case .assistantFooter(let generatedFiles):
             VStack(alignment: .leading, spacing: 6) {
-                HStack(alignment: .top, spacing: 0) {
-                    LocalMarkdown(text: message.text)
-                        .equatable()
-                        .environment(\.openURL, OpenURLAction { url in
-                            guard url.scheme?.lowercased() == "file" else {
-                                return .systemAction
-                            }
-                            if let local = agent.localDownloadedFile(for: url.path) {
-                                onPreviewFile(local)
-                            }
-                            return .handled
-                        })
-                        .modifier(
-                            AssistantBubbleBackground(
-                                isLong: message.text.count > 800,
-                                highlighted: false
-                            )
-                        )
-                    Spacer(minLength: 40)
-                }
-                let generatedFiles = agent.generatedFiles(for: message)
                 if !generatedFiles.isEmpty {
                     HStack(alignment: .top, spacing: 0) {
                         LocalFileCardList(files: generatedFiles, onPreview: onPreviewFile)
@@ -980,44 +1075,58 @@ private struct LocalMessagesList: View, Equatable {
                         Spacer(minLength: 40)
                     }
                 }
-                if !message.text.isEmpty {
+                if !row.message.text.isEmpty {
                     HStack(spacing: 14) {
                         Button {
-                            onCopy(message.id, message.text)
+                            onCopy(row.message.id, row.message.text)
                         } label: {
                             Label(
-                                copiedMessageID == message.id ? "已复制" : "复制",
-                                systemImage: copiedMessageID == message.id ? "checkmark" : "doc.on.doc"
+                                isCopied ? "已复制" : "复制",
+                                systemImage: isCopied ? "checkmark" : "doc.on.doc"
                             )
                         }
+                        .buttonStyle(.borderless)
                         Button {
-                            onSelectText(message.text)
+                            onSelectText(row.message.text)
                         } label: {
                             Label("选择文本", systemImage: "text.cursor")
                         }
+                        .buttonStyle(.borderless)
                     }
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .buttonStyle(.plain)
                     .padding(.leading, 14)
                 }
             }
-            .background(Color(.systemBackground))
-            .contextMenu {
-                Button { UIPasteboard.general.string = message.text } label: {
-                    Label("复制回答", systemImage: "doc.on.doc")
-                }
-                Button { onSelectText(message.text) } label: {
-                    Label("选择文本", systemImage: "text.cursor")
-                }
-                if message.id == lastAssistantID {
-                    Button { onRetryLast() } label: {
-                        Label("重新生成", systemImage: "arrow.clockwise")
+        }
+    }
+
+    @ViewBuilder
+    private func userImagesView(_ images: [String]) -> some View {
+        if images.count <= 3 {
+            HStack(spacing: 6) {
+                ForEach(Array(images.enumerated()), id: \.offset) { _, encoded in
+                    if let data = Data(base64Encoded: encoded), let image = UIImage(data: data) {
+                        Image(uiImage: image).resizable().scaledToFill()
+                            .frame(width: 72, height: 72)
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                            .onTapGesture { onViewImage(encoded) }
                     }
                 }
             }
-        case .tool:
-            EmptyView()
+        } else {
+            let columns = Array(repeating: GridItem(.fixed(72), spacing: 6), count: 3)
+            LazyVGrid(columns: columns, alignment: .trailing, spacing: 6) {
+                ForEach(Array(images.enumerated()), id: \.offset) { _, encoded in
+                    if let data = Data(base64Encoded: encoded), let image = UIImage(data: data) {
+                        Image(uiImage: image).resizable().scaledToFill()
+                            .frame(width: 72, height: 72)
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                            .onTapGesture { onViewImage(encoded) }
+                    }
+                }
+            }
+            .frame(maxWidth: 230, alignment: .trailing)
         }
     }
 }
@@ -2164,11 +2273,13 @@ private struct ToolRow: View {
 
 /// Speech-bubble silhouette with a soft bottom tail: trailing for outgoing
 /// messages, mirrored to the leading side for incoming replies.
-/// Isolated live-streaming view for `LocalView`. Because only this child view
+/// Isolated live-streaming rows for `LocalView`. Because only this child view
 /// observes `agent.streamingText`, streaming tokens never invalidate the parent
-/// `VStack` or re-evaluate earlier messages in long conversations.
+/// `List` or re-evaluate earlier messages in long conversations. Settled chunks
+/// and the growing tail render as separate bounded `List` cells so even a long
+/// novel chapter never creates a tall `CALayer` while streaming.
 @MainActor
-private struct LocalStreamingFooter: View {
+private struct LocalStreamingRows: View {
     let agent: LocalAgent
     let busyLabel: String
     let onOpenFile: (String) -> Void
@@ -2178,10 +2289,15 @@ private struct LocalStreamingFooter: View {
         let isStreamingThisSession = agent.streamingSessionID != nil
             && agent.streamingSessionID == agent.currentID
             && !agent.streamingText.isEmpty
-        Group {
-            if isStreamingThisSession {
+        if isStreamingThisSession {
+            let split = LocalMarkdown.splitForStreaming(agent.streamingText)
+            let tailChunks = split.liveTail.isEmpty ? [] : LocalMarkdown.splitPlainTextChunks(split.liveTail)
+            let totalCount = split.settledChunks.count + tailChunks.count
+            let isShortSingle = totalCount == 1 && agent.streamingText.count <= 600
+            ForEach(Array(split.settledChunks.enumerated()), id: \.offset) { idx, chunk in
+                let position = BubbleSegmentPosition.position(at: idx, count: totalCount)
                 HStack(alignment: .top, spacing: 0) {
-                    LocalMarkdown(text: agent.streamingText, isStreaming: true)
+                    MarkdownChunkView(text: chunk)
                         .equatable()
                         .environment(\.openURL, OpenURLAction { url in
                             guard url.scheme?.lowercased() == "file" else {
@@ -2191,41 +2307,91 @@ private struct LocalStreamingFooter: View {
                             return .handled
                         })
                         .modifier(
-                            AssistantBubbleBackground(
-                                isLong: agent.streamingText.count > 800,
-                                highlighted: false
+                            AssistantBubbleSegmentBackground(
+                                position: position,
+                                isShortSingle: isShortSingle
                             )
                         )
                     Spacer(minLength: 40)
                 }
+                .id("local-stream-c-\(idx)")
+                .listRowSeparator(.hidden)
+                .listRowBackground(Color.clear)
+                .listRowInsets(Self.insets(for: position))
                 .onChange(of: agent.streamingText.count) { _, _ in
-                    onGrow()
-                }
-            } else if agent.busy {
-                HStack(alignment: .top, spacing: 0) {
-                    HStack(alignment: .center, spacing: 8) {
-                        TypingDotsView()
-                        Text(busyLabel)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
+                    if tailChunks.isEmpty && idx == split.settledChunks.count - 1 {
+                        onGrow()
                     }
-                    .padding(.leading, 18)
-                    .padding(.trailing, 14)
-                    .padding(.vertical, 11)
-                    .background(Color.secondary.opacity(0.10), in: ChatBubbleShape(isFromCurrentUser: false))
-                    Spacer(minLength: 40)
                 }
             }
+            ForEach(Array(tailChunks.enumerated()), id: \.offset) { idx, chunk in
+                let globalIndex = split.settledChunks.count + idx
+                let position = BubbleSegmentPosition.position(at: globalIndex, count: totalCount)
+                HStack(alignment: .top, spacing: 0) {
+                    Text(chunk)
+                        .font(.system(size: 16))
+                        .foregroundStyle(.primary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .modifier(
+                            AssistantBubbleSegmentBackground(
+                                position: position,
+                                isShortSingle: isShortSingle
+                            )
+                        )
+                    Spacer(minLength: 40)
+                }
+                .id("local-stream-t-\(idx)")
+                .listRowSeparator(.hidden)
+                .listRowBackground(Color.clear)
+                .listRowInsets(Self.insets(for: position))
+                .onChange(of: agent.streamingText.count) { _, _ in
+                    if idx == tailChunks.count - 1 {
+                        onGrow()
+                    }
+                }
+            }
+        } else if agent.busy {
+            HStack(alignment: .top, spacing: 0) {
+                HStack(alignment: .center, spacing: 8) {
+                    TypingDotsView()
+                    Text(busyLabel)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+                .padding(.leading, 18)
+                .padding(.trailing, 14)
+                .padding(.vertical, 11)
+                .background(Color.secondary.opacity(0.10), in: ChatBubbleShape(isFromCurrentUser: false))
+                Spacer(minLength: 40)
+            }
+            .id("local-stream-busy")
+            .listRowSeparator(.hidden)
+            .listRowBackground(Color.clear)
+            .listRowInsets(EdgeInsets(top: 7, leading: 16, bottom: 7, trailing: 16))
+        }
+    }
+
+    private static func insets(for position: BubbleSegmentPosition) -> EdgeInsets {
+        switch position {
+        case .single:
+            return EdgeInsets(top: 7, leading: 16, bottom: 7, trailing: 16)
+        case .top:
+            return EdgeInsets(top: 7, leading: 16, bottom: 0, trailing: 16)
+        case .middle:
+            return EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16)
+        case .bottom:
+            return EdgeInsets(top: 0, leading: 16, bottom: 7, trailing: 16)
         }
     }
 }
 
-/// Uses CoreAnimation's native `RoundedRectangle` for long assistant replies (> 800 chars)
-/// so tall articles never exceed iOS's 8192px Metal texture backing-store limit for custom `Shape`s.
+/// Uses CoreAnimation's native `RoundedRectangle` for long assistant replies (> 600 chars)
+/// and avoids full-height `Shape.stroke` overlays so tall bubbles never exceed iOS's
+/// Metal texture backing-store limits.
 struct AssistantBubbleBackground: ViewModifier {
     let isLong: Bool
-    let highlighted: Bool
 
     func body(content: Content) -> some View {
         if isLong {
@@ -2236,10 +2402,6 @@ struct AssistantBubbleBackground: ViewModifier {
                     Color.secondary.opacity(0.10),
                     in: RoundedRectangle(cornerRadius: 18, style: .continuous)
                 )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .stroke(highlighted ? Color.blue.opacity(0.4) : Color.clear, lineWidth: 1)
-                )
         } else {
             content
                 .padding(.leading, 18)
@@ -2248,10 +2410,6 @@ struct AssistantBubbleBackground: ViewModifier {
                 .background(
                     Color.secondary.opacity(0.10),
                     in: ChatBubbleShape(isFromCurrentUser: false)
-                )
-                .overlay(
-                    ChatBubbleShape(isFromCurrentUser: false)
-                        .stroke(highlighted ? Color.blue.opacity(0.4) : Color.clear, lineWidth: 1)
                 )
         }
     }
@@ -3952,6 +4110,6 @@ private struct LocalFileCard: View {
                     .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
             )
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.borderless)
     }
 }
