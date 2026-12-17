@@ -3382,6 +3382,7 @@ private struct SessionDrawer: View {
 
     private func sessionRow(_ item: LocalSession, indented: Bool = false) -> some View {
         let isSelected = activeRemote == nil && item.id == agent.currentID
+        let isRunning = agent.isSessionBusy(item.id)
         return Button {
             activeRemote = nil
             agent.selectSession(item.id)
@@ -3391,6 +3392,11 @@ private struct SessionDrawer: View {
                 Text(item.title.isEmpty ? "新会话" : item.title)
                     .lineLimit(1)
                 Spacer(minLength: 8)
+                if isRunning {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .accessibilityLabel("正在回复")
+                }
                 if isSelected {
                     Image(systemName: "checkmark")
                         .foregroundStyle(Color.blue)
