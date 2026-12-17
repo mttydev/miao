@@ -72,6 +72,8 @@ struct LocalMarkdown: View, Equatable {
         var activeFenceChar: Character?
         var activeFenceCount = 0
         var fenceStartLine: Int?
+        var activeMathDelimiter: String?
+        var mathStartLine: Int?
         for (idx, line) in lines.enumerated() {
             let strippedIndent = line.drop(while: { $0 == " " })
             let indentCount = line.count - strippedIndent.count
@@ -95,8 +97,17 @@ struct LocalMarkdown: View, Equatable {
                     }
                 }
             }
+            if activeFenceChar == nil {
+                let wasInMath = activeMathDelimiter != nil
+                updateDisplayMathState(for: line, activeDelimiter: &activeMathDelimiter)
+                if !wasInMath && activeMathDelimiter != nil {
+                    mathStartLine = idx
+                } else if activeMathDelimiter == nil {
+                    mathStartLine = nil
+                }
+            }
         }
-        if let start = fenceStartLine {
+        if let start = fenceStartLine ?? mathStartLine {
             let safePrefix = lines[..<start].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
             let fenceTail = lines[start...].joined(separator: "\n") + separator + tail
             let chunks = safePrefix.isEmpty
@@ -129,6 +140,7 @@ struct LocalMarkdown: View, Equatable {
         var activeFenceChar: Character?
         var activeFenceCount = 0
         var activeFenceOpenLine: String?
+        var activeMathDelimiter: String?
 
         func flushBuffer() {
             let joined = buffer.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -172,21 +184,29 @@ struct LocalMarkdown: View, Equatable {
                 }
             }
 
+            let inMathBeforeLine = activeMathDelimiter != nil
+            var nextMathDelimiter = activeMathDelimiter
+            if activeFenceChar == nil && !isOpeningFence {
+                updateDisplayMathState(for: line, activeDelimiter: &nextMathDelimiter)
+            }
+            let inDisplayMath = inMathBeforeLine || nextMathDelimiter != nil
+
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             let isBlank = trimmed.isEmpty
             let isTableLine = trimmed.hasPrefix("|")
             let nextIsTable = (idx + 1 < lines.count) && lines[idx + 1].trimmingCharacters(in: .whitespaces).hasPrefix("|")
             let prevIsTable = !buffer.isEmpty && (buffer.last?.trimmingCharacters(in: .whitespaces).hasPrefix("|") ?? false)
 
-            // 1) Preferred split: blank line outside fences and tables once past target size.
-            if activeFenceChar == nil && !isOpeningFence && isBlank && !nextIsTable && !prevIsTable && bufferChars >= targetChunkChars {
+            // 1) Preferred split: blank line outside fences, display math, and tables once past target size.
+            if activeFenceChar == nil && !isOpeningFence && !inDisplayMath && isBlank && !nextIsTable && !prevIsTable && bufferChars >= targetChunkChars {
                 flushBuffer()
+                activeMathDelimiter = nextMathDelimiter
                 continue
             }
 
             // 2) Fallback split for single-newline prose (e.g. Chinese novels without blank lines):
-            // split cleanly between lines outside fences and tables.
-            if activeFenceChar == nil && !isOpeningFence && !isTableLine && !prevIsTable && bufferChars >= hardLineBreakChars {
+            // split cleanly between lines outside fences, display math, and tables.
+            if activeFenceChar == nil && !isOpeningFence && !inDisplayMath && !isTableLine && !prevIsTable && bufferChars >= hardLineBreakChars {
                 flushBuffer()
             }
 
@@ -201,7 +221,7 @@ struct LocalMarkdown: View, Equatable {
             }
 
             // 4) Single ultra-long prose line with no newlines: split on sentence punctuation.
-            if activeFenceChar == nil && !isOpeningFence && !isTableLine && line.count > hardCharLimit {
+            if activeFenceChar == nil && !isOpeningFence && !inDisplayMath && !isTableLine && line.count > hardCharLimit {
                 if !buffer.isEmpty {
                     flushBuffer()
                 }
@@ -210,6 +230,7 @@ struct LocalMarkdown: View, Equatable {
                 activeFenceChar = nextFenceChar
                 activeFenceCount = nextFenceCount
                 activeFenceOpenLine = nextFenceOpenLine
+                activeMathDelimiter = nextMathDelimiter
                 continue
             }
 
@@ -218,6 +239,7 @@ struct LocalMarkdown: View, Equatable {
             activeFenceChar = nextFenceChar
             activeFenceCount = nextFenceCount
             activeFenceOpenLine = nextFenceOpenLine
+            activeMathDelimiter = nextMathDelimiter
         }
 
         flushBuffer()
@@ -318,6 +340,7 @@ struct LocalMarkdown: View, Equatable {
 
         var activeFenceChar: Character?
         var activeFenceCount = 0
+        var activeMathDelimiter: String?
 
         for rawLine in lines {
             let line = String(rawLine)
@@ -346,7 +369,11 @@ struct LocalMarkdown: View, Equatable {
                 }
             }
 
-            if activeFenceChar != nil || !line.contains("~") {
+            let wasInMath = activeMathDelimiter != nil
+            if activeFenceChar == nil {
+                updateDisplayMathState(for: line, activeDelimiter: &activeMathDelimiter)
+            }
+            if activeFenceChar != nil || wasInMath || activeMathDelimiter != nil || !line.contains("~") {
                 output.append(line)
                 continue
             }
@@ -355,6 +382,58 @@ struct LocalMarkdown: View, Equatable {
         }
 
         return output.joined(separator: "\n")
+    }
+
+    private nonisolated static func updateDisplayMathState(for line: String, activeDelimiter: inout String?) {
+        guard line.contains("\\[") || line.contains("\\]") || line.contains("$$") else { return }
+        let chars = Array(line)
+        let n = chars.count
+        var i = 0
+        var inlineTicks = 0
+        while i < n {
+            let ch = chars[i]
+            if ch == "`" {
+                var j = i
+                while j < n && chars[j] == "`" { j += 1 }
+                let run = j - i
+                if inlineTicks == 0 {
+                    inlineTicks = run
+                } else if run == inlineTicks {
+                    inlineTicks = 0
+                }
+                i = j
+                continue
+            }
+            if inlineTicks > 0 {
+                i += 1
+                continue
+            }
+            if activeDelimiter == nil {
+                if ch == "\\" && i + 1 < n && chars[i + 1] == "[" {
+                    activeDelimiter = "\\]"
+                    i += 2
+                    continue
+                }
+                if ch == "$" && i + 1 < n && chars[i + 1] == "$" && (i == 0 || chars[i - 1] != "\\") {
+                    activeDelimiter = "$$"
+                    i += 2
+                    continue
+                }
+            } else if activeDelimiter == "\\]" {
+                if ch == "\\" && i + 1 < n && chars[i + 1] == "]" {
+                    activeDelimiter = nil
+                    i += 2
+                    continue
+                }
+            } else if activeDelimiter == "$$" {
+                if ch == "$" && i + 1 < n && chars[i + 1] == "$" && (i == 0 || chars[i - 1] != "\\") {
+                    activeDelimiter = nil
+                    i += 2
+                    continue
+                }
+            }
+            i += 1
+        }
     }
 
     private nonisolated static func escapeSingleTildesInLine(_ line: String) -> String {
@@ -430,8 +509,11 @@ struct LocalMarkdown: View, Equatable {
 
 /// Isolated `Equatable` Markdown block so SwiftUI skips `cmark-gfm` re-parsing
 /// for every completed paragraph chunk while newer chunks stream below it.
+/// Renders both display LaTeX (`\[...\]`, `$$...$$`) and inline LaTeX (`\(...\)`, `$...$`)
+/// natively via `SwiftMath`.
 struct MarkdownChunkView: View, Equatable {
     let text: String
+    @Environment(\.colorScheme) private var colorScheme
 
     private static let theme: Theme = Theme.gitHub.text {
         BackgroundColor(nil)
@@ -443,10 +525,31 @@ struct MarkdownChunkView: View, Equatable {
     }
 
     var body: some View {
-        Markdown(text)
-            .markdownTheme(Self.theme)
-            .textSelection(.enabled)
-            .fixedSize(horizontal: false, vertical: true)
+        if !MathMarkdownParser.containsMathSyntax(text) {
+            Markdown(text)
+                .markdownTheme(Self.theme)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        } else {
+            let isDark = colorScheme == .dark
+            let segments = MathMarkdownParser.splitSegments(text)
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
+                    switch segment {
+                    case .markdown(let md):
+                        let processed = MathMarkdownParser.replaceInlineMathWithImageLinks(md)
+                        Markdown(processed)
+                            .markdownTheme(Self.theme)
+                            .markdownInlineImageProvider(MiaoMathInlineImageProvider(isDark: isDark))
+                            .markdownImageProvider(MiaoMathBlockImageProvider(isDark: isDark))
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    case .displayMath(let latex):
+                        DisplayMathView(latex: latex)
+                    }
+                }
+            }
+        }
     }
 }
 
