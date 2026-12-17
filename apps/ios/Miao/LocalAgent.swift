@@ -251,6 +251,7 @@ final class LocalAgent {
     /// streaming deltas never copy the session array or re-evaluate past messages.
     private(set) var streamingTexts: [UUID: String] = [:]
     private(set) var sessionErrors: [UUID: String] = [:]
+    private(set) var sessionTransientStatuses: [UUID: String] = [:]
     private(set) var sessionApprovals: [UUID: LocalApproval] = [:]
     private(set) var sessionPendingQuestions: [UUID: QuestionPromptRequest] = [:]
     private var draftBusy = false
@@ -274,6 +275,10 @@ final class LocalAgent {
     var streamingText: String {
         guard let id = currentID else { return "" }
         return streamingTexts[id] ?? ""
+    }
+
+    var transientStatus: String? {
+        currentID.flatMap { sessionTransientStatuses[$0] }
     }
 
     var error: String? {
@@ -363,19 +368,24 @@ final class LocalAgent {
     private var legacyHistoryURL: URL { configURL.deletingLastPathComponent().appendingPathComponent("history.json") }
     private var catalogURL: URL { configURL.deletingLastPathComponent().appendingPathComponent("models-catalog.json") }
 
-    private let streamingSession: URLSession = {
-        let config = URLSessionConfiguration.default
+    private nonisolated static func makeStreamingConfiguration(ephemeral: Bool) -> URLSessionConfiguration {
+        let config: URLSessionConfiguration = ephemeral ? .ephemeral : .default
         // iOS URLSession.shared caps timeoutIntervalForRequest at 60s regardless of
         // URLRequest.timeoutInterval, which frequently cuts off reasoning models or
-        // long tool/document generations. Use a dedicated streaming session instead.
-        config.timeoutIntervalForRequest = 300
-        config.timeoutIntervalForResource = 900
+        // long document/story generations. Use generous streaming timeouts and disable
+        // URL caching so SSE streams never stall on cached or stale connections.
+        config.timeoutIntervalForRequest = 600
+        config.timeoutIntervalForResource = 1800
         config.waitsForConnectivity = true
         config.allowsExpensiveNetworkAccess = true
         config.allowsConstrainedNetworkAccess = true
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.httpMaximumConnectionsPerHost = 6
-        return URLSession(configuration: config)
-    }()
+        return config
+    }
+
+    private let streamingSession: URLSession = URLSession(configuration: LocalAgent.makeStreamingConfiguration(ephemeral: false))
 
     private static let webToolSession: URLSession = {
         let config = URLSessionConfiguration.default
@@ -922,22 +932,74 @@ final class LocalAgent {
         sessionGenerations[sessionID] == generation
     }
 
-    private func startRun(for sessionID: UUID) {
+    private func startRun(
+        for sessionID: UUID,
+        initialContinuationPrefix: String? = nil,
+        initialWrittenFiles: [String] = []
+    ) {
         sessionTasks[sessionID]?.cancel()
         let generation = sessionGenerations[sessionID, default: 0] + 1
         sessionGenerations[sessionID] = generation
         sessionErrors[sessionID] = nil
+        sessionTransientStatuses.removeValue(forKey: sessionID)
         runningSessionIDs.insert(sessionID)
         beginBackgroundRun()
         sessionTasks[sessionID] = Task { [weak self] in
             guard let self else { return }
-            await self.run(generation: generation, sessionID: sessionID)
+            await self.run(
+                generation: generation,
+                sessionID: sessionID,
+                initialContinuationPrefix: initialContinuationPrefix,
+                initialWrittenFiles: initialWrittenFiles
+            )
             if self.sessionGenerations[sessionID] == generation {
+                self.sessionTransientStatuses.removeValue(forKey: sessionID)
                 self.runningSessionIDs.remove(sessionID)
                 self.sessionTasks.removeValue(forKey: sessionID)
                 self.endBackgroundRunIfIdle()
             }
         }
+    }
+
+    /// True when the active session ended with a partial/existing assistant reply
+    /// that can be seamlessly continued from its cutoff point without discarding it.
+    var canContinueLast: Bool {
+        guard !busy, ready,
+              let session = sessions.first(where: { $0.id == currentID }),
+              let last = session.messages.last,
+              last.role == .assistant,
+              !last.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              session.messages.contains(where: { $0.role == .user })
+        else { return false }
+        return true
+    }
+
+    /// Seamlessly continues generating from the end of the last assistant reply
+    /// (for example after an offline/network cutoff) without discarding what was
+    /// already written.
+    func continueLast() {
+        guard !busy, ready,
+              let index = sessions.firstIndex(where: { $0.id == currentID }),
+              let last = sessions[index].messages.last,
+              last.role == .assistant
+        else { return }
+        let partial = last.text
+        let preservedFiles = last.files
+        guard !partial.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            retryLast()
+            return
+        }
+        // Keep the existing on-disk snapshot untouched until this continuation
+        // commits or stops, so an OS kill mid-resume can never lose `partial`.
+        sessions[index].messages.removeLast()
+        let targetSessionID = sessions[index].id
+        streamingTexts[targetSessionID] = partial
+        sessionErrors[targetSessionID] = nil
+        startRun(
+            for: targetSessionID,
+            initialContinuationPrefix: partial,
+            initialWrittenFiles: preservedFiles
+        )
     }
 
     /// Drops the tail of the current Session (the answer and its tool traffic)
@@ -1031,6 +1093,7 @@ final class LocalAgent {
         sessionPendingQuestions.removeValue(forKey: sessionID)
         sessionTasks.removeValue(forKey: sessionID)?.cancel()
         sessionErrors.removeValue(forKey: sessionID)
+        sessionTransientStatuses.removeValue(forKey: sessionID)
         runningSessionIDs.remove(sessionID)
         endBackgroundRunIfIdle()
         persist()
@@ -1113,15 +1176,25 @@ final class LocalAgent {
         UIApplication.shared.endBackgroundTask(id)
     }
 
-    private func run(generation: Int, sessionID: UUID) async {
+    private func run(
+        generation: Int,
+        sessionID: UUID,
+        initialContinuationPrefix: String? = nil,
+        initialWrittenFiles: [String] = []
+    ) async {
         beginBackgroundRun()
-        var turnWrittenFiles: [String] = []
+        var turnWrittenFiles: [String] = initialWrittenFiles
         // The loop is bounded so a model that keeps asking for tools cannot spin forever.
-        for _ in 0..<12 {
+        for step in 0..<12 {
             guard isActiveRun(generation: generation, sessionID: sessionID), !Task.isCancelled else { return }
             do {
-                let reply = try await completeWithRetry(generation: generation, sessionID: sessionID)
+                let reply = try await completeWithRetry(
+                    generation: generation,
+                    sessionID: sessionID,
+                    initialPrefix: step == 0 ? initialContinuationPrefix : nil
+                )
                 guard isActiveRun(generation: generation, sessionID: sessionID), !Task.isCancelled else { return }
+                sessionTransientStatuses.removeValue(forKey: sessionID)
                 if !reply.tools.isEmpty {
                     if !reply.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         clearStreamingDraft(for: sessionID)
@@ -1148,6 +1221,7 @@ final class LocalAgent {
                     return
                 }
             } catch {
+                sessionTransientStatuses.removeValue(forKey: sessionID)
                 // Swallow cancellation cleanly so tapping Stop never clobbers a newer turn
                 // or leaves a stale error banner behind.
                 if !isActiveRun(generation: generation, sessionID: sessionID) || Task.isCancelled || Self.isCancellationError(error) {
@@ -1157,9 +1231,9 @@ final class LocalAgent {
                     persist()
                     return
                 }
-                commitStreamingDraftIfNeeded(for: sessionID, files: turnWrittenFiles)
+                let preservedPartial = commitStreamingDraftIfNeeded(for: sessionID, files: turnWrittenFiles)
                 persist()
-                sessionErrors[sessionID] = message(error)
+                sessionErrors[sessionID] = message(error, hasPartialReply: preservedPartial)
                 return
             }
         }
@@ -1181,29 +1255,113 @@ final class LocalAgent {
         return nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled
     }
 
-    private func completeWithRetry(generation: Int, sessionID: UUID) async throws -> Reply {
-        let maxAttempts = 3
-        var attempt = 0
+    /// Merges a resumed continuation chunk onto an already-streamed prefix,
+    /// stripping any overlapping suffix/prefix repeated by the model at the cutoff.
+    nonisolated static func mergeContinuation(prefix: String, continuation: String) -> String {
+        guard !prefix.isEmpty else { return continuation }
+        guard !continuation.isEmpty else { return prefix }
+
+        let prefixChars = Array(prefix)
+        let contChars = Array(continuation)
+        let maxCheck = min(prefixChars.count, contChars.count, 160)
+
+        if maxCheck >= 2 {
+            for overlap in stride(from: maxCheck, through: 2, by: -1) {
+                if prefixChars[(prefixChars.count - overlap)...].elementsEqual(contChars[..<overlap]) {
+                    return prefix + String(contChars[overlap...])
+                }
+            }
+        }
+
+        var leadingTrim = 0
+        while leadingTrim < contChars.count && leadingTrim < 4,
+              contChars[leadingTrim] == "\n" || contChars[leadingTrim] == "\r" || contChars[leadingTrim] == " " {
+            leadingTrim += 1
+        }
+        if leadingTrim > 0 {
+            let trimmedMax = min(prefixChars.count, contChars.count - leadingTrim, 160)
+            if trimmedMax >= 4 {
+                for overlap in stride(from: trimmedMax, through: 4, by: -1) {
+                    if prefixChars[(prefixChars.count - overlap)...].elementsEqual(contChars[leadingTrim..<(leadingTrim + overlap)]) {
+                        return prefix + String(contChars[(leadingTrim + overlap)...])
+                    }
+                }
+            }
+        }
+
+        return prefix + continuation
+    }
+
+    private static func continuationInstruction(for prefix: String) -> String {
+        let tail = String(prefix.suffix(80))
+        return """
+        刚才的输出因网络中断停在了以下内容末尾：
+        「\(tail)」
+        请紧接着最后一个字无缝续写剩余内容。不要重复已经写过的任何字，不要加任何说明、道歉或开头语，直接从断点处继续输出。
+        """
+    }
+
+    private func completeWithRetry(
+        generation: Int,
+        sessionID: UUID,
+        initialPrefix: String? = nil
+    ) async throws -> Reply {
+        let maxPreTokenAttempts = 3
+        let maxAutoContinuations = 3
+        let maxContinuationRetries = 2
+
+        var accumulatedPrefix = initialPrefix ?? ""
+        var preTokenAttempts = 0
+        var continuationCount = 0
+        var continuationRetries = 0
+        var useFreshConnection = !accumulatedPrefix.isEmpty
+
         while true {
             guard isActiveRun(generation: generation, sessionID: sessionID), !Task.isCancelled else { throw CancellationError() }
             let beforeCount = sessions.first(where: { $0.id == sessionID })?.messages.count ?? 0
             do {
-                return try await complete(generation: generation, sessionID: sessionID)
+                return try await complete(
+                    generation: generation,
+                    sessionID: sessionID,
+                    continuationPrefix: accumulatedPrefix.isEmpty ? nil : accumulatedPrefix,
+                    freshConnection: useFreshConnection
+                )
             } catch {
-                attempt += 1
                 let currentCount = sessions.first(where: { $0.id == sessionID })?.messages.count ?? 0
                 guard isActiveRun(generation: generation, sessionID: sessionID),
-                      attempt < maxAttempts,
                       !Task.isCancelled,
                       !Self.isCancellationError(error),
-                      (streamingTexts[sessionID] ?? "").isEmpty,
                       currentCount == beforeCount,
                       Self.isRetryableError(error)
                 else {
                     throw error
                 }
-                let delayMs = attempt == 1 ? 1500 : 3000
-                try await Task.sleep(for: .milliseconds(delayMs))
+
+                let latestPartial = streamingTexts[sessionID] ?? accumulatedPrefix
+                if latestPartial.isEmpty {
+                    preTokenAttempts += 1
+                    guard preTokenAttempts < maxPreTokenAttempts else { throw error }
+                    useFreshConnection = true
+                    sessionTransientStatuses[sessionID] = "网络波动，正在自动重连（\(preTokenAttempts + 1)/\(maxPreTokenAttempts)）…"
+                    let delayMs = preTokenAttempts == 1 ? 1500 : 3000
+                    try await Task.sleep(for: .milliseconds(delayMs))
+                } else {
+                    if latestPartial.count > accumulatedPrefix.count {
+                        // Forward progress was made before the socket dropped; advance the cutoff
+                        // and seamlessly continue from the exact last character received.
+                        accumulatedPrefix = latestPartial
+                        continuationCount += 1
+                        continuationRetries = 0
+                        guard continuationCount <= maxAutoContinuations else { throw error }
+                    } else {
+                        continuationRetries += 1
+                        guard continuationRetries <= maxContinuationRetries else { throw error }
+                    }
+                    useFreshConnection = true
+                    sessionTransientStatuses[sessionID] = "网络波动，正在从断点无缝续写…"
+                    let delayMs = continuationRetries <= 1 ? 1500 : 3500
+                    try await Task.sleep(for: .milliseconds(delayMs))
+                }
             }
         }
     }
@@ -1213,20 +1371,53 @@ final class LocalAgent {
             switch urlError.code {
             case .timedOut, .networkConnectionLost, .notConnectedToInternet,
                  .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed,
-                 .secureConnectionFailed, .dataNotAllowed:
+                 .secureConnectionFailed, .dataNotAllowed, .cannotParseResponse:
                 return true
             default:
                 return false
             }
         }
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain {
+            let retryableCodes: Set<Int> = [
+                NSURLErrorTimedOut,
+                NSURLErrorNetworkConnectionLost,
+                NSURLErrorNotConnectedToInternet,
+                NSURLErrorCannotConnectToHost,
+                NSURLErrorCannotFindHost,
+                NSURLErrorDNSLookupFailed,
+                NSURLErrorSecureConnectionFailed,
+                NSURLErrorDataNotAllowed,
+                NSURLErrorCannotParseResponse,
+            ]
+            if retryableCodes.contains(nsError.code) {
+                return true
+            }
+        }
+        if nsError.domain == NSPOSIXErrorDomain {
+            let retryablePosix: Set<Int32> = [
+                POSIXErrorCode.ECONNRESET.rawValue,
+                POSIXErrorCode.EPIPE.rawValue,
+                POSIXErrorCode.ETIMEDOUT.rawValue,
+                POSIXErrorCode.ECONNABORTED.rawValue,
+                POSIXErrorCode.ENETDOWN.rawValue,
+                POSIXErrorCode.ENETRESET.rawValue,
+            ]
+            if retryablePosix.contains(Int32(nsError.code)) {
+                return true
+            }
+        }
         if case let LocalAgentError.provider(status, _) = error {
-            return [408, 502, 503, 504].contains(status)
+            return [408, 502, 503, 504, 520, 522, 524].contains(status)
         }
         return false
     }
 
     private func flushStreamedAssistantText(_ text: String, streamed: inout Bool, generation: Int, sessionID: UUID) {
         guard isActiveRun(generation: generation, sessionID: sessionID) else { return }
+        if sessionTransientStatuses[sessionID] != nil {
+            sessionTransientStatuses.removeValue(forKey: sessionID)
+        }
         streamingTexts[sessionID] = text
         streamed = true
     }
@@ -1235,7 +1426,12 @@ final class LocalAgent {
     /// indexed tool-call deltas back into ordered calls. Supports standard
     /// OpenAI `/chat/completions`, GitHub Copilot OAuth, ChatGPT OAuth Responses API,
     /// and Command Code OAuth.
-    private func complete(generation: Int, sessionID: UUID) async throws -> Reply {
+    private func complete(
+        generation: Int,
+        sessionID: UUID,
+        continuationPrefix: String? = nil,
+        freshConnection: Bool = false
+    ) async throws -> Reply {
         var active = provider
         if active.authKind == .openaiOAuth {
             if !active.oauthRefreshToken.isEmpty,
@@ -1251,7 +1447,13 @@ final class LocalAgent {
                 if !refreshed.accountID.isEmpty { active.oauthAccountID = refreshed.accountID }
                 save(active)
             }
-            return try await completeOpenAIResponses(active, generation: generation, sessionID: sessionID)
+            return try await completeOpenAIResponses(
+                active,
+                generation: generation,
+                sessionID: sessionID,
+                continuationPrefix: continuationPrefix,
+                freshConnection: freshConnection
+            )
         }
 
         var request = URLRequest(url: try endpoint(for: active))
@@ -1267,26 +1469,38 @@ final class LocalAgent {
         } else if active.authKind == .commandCodeOAuth {
             request.setValue(LocalOAuthClient.commandCodeCLIVersion, forHTTPHeaderField: "x-command-code-version")
         }
-        request.timeoutInterval = 300
+        request.timeoutInterval = 600
         request.httpBody = try JSONSerialization.data(withJSONObject: [
             "model": active.model,
-            "messages": wireMessages(for: sessionID),
+            "messages": wireMessages(for: sessionID, continuationPrefix: continuationPrefix),
             "tools": toolDefinitions(),
             "stream": true,
         ])
-        let (bytes, response) = try await streamingSession.bytes(for: request)
+        let activeSession: URLSession = freshConnection
+            ? URLSession(configuration: Self.makeStreamingConfiguration(ephemeral: true))
+            : streamingSession
+        defer {
+            if freshConnection {
+                activeSession.finishTasksAndInvalidate()
+            }
+        }
+        let (bytes, response) = try await activeSession.bytes(for: request)
         guard let status = (response as? HTTPURLResponse)?.statusCode else { throw LocalAgentError.badResponse }
         guard (200..<300).contains(status) else {
             let body = try await bytes.reduce(into: Data()) { $0.append($1) }
             throw LocalAgentError.provider(status, String(decoding: body.prefix(400), as: UTF8.self))
         }
 
-        var text = ""
+        let prefix = continuationPrefix ?? ""
+        var deltaText = ""
         var builders: [Int: (id: String?, name: String, arguments: String)] = [:]
         var streamed = false
         var sawFinishReason = false
         var lastFlushAt: CFAbsoluteTime = 0
         var dirtyText = false
+        let mergedText: (String) -> String = { delta in
+            prefix.isEmpty ? delta : Self.mergeContinuation(prefix: prefix, continuation: delta)
+        }
 
         do {
             for try await line in bytes.lines {
@@ -1304,11 +1518,11 @@ final class LocalAgent {
                 }
                 if let delta = first["delta"] as? [String: Any] {
                     if let piece = delta["content"] as? String, !piece.isEmpty {
-                        text += piece
+                        deltaText += piece
                         dirtyText = true
                         let now = CFAbsoluteTimeGetCurrent()
                         if !streamed || now - lastFlushAt >= 0.10 {
-                            flushStreamedAssistantText(text, streamed: &streamed, generation: generation, sessionID: sessionID)
+                            flushStreamedAssistantText(mergedText(deltaText), streamed: &streamed, generation: generation, sessionID: sessionID)
                             lastFlushAt = now
                             dirtyText = false
                         }
@@ -1331,18 +1545,19 @@ final class LocalAgent {
                 }
             }
         } catch {
-            if dirtyText, !text.isEmpty {
-                flushStreamedAssistantText(text, streamed: &streamed, generation: generation, sessionID: sessionID)
+            if dirtyText, !deltaText.isEmpty {
+                flushStreamedAssistantText(mergedText(deltaText), streamed: &streamed, generation: generation, sessionID: sessionID)
             }
-            if sawFinishReason && (!text.isEmpty || !builders.isEmpty) {
+            if sawFinishReason && (!deltaText.isEmpty || !builders.isEmpty || !prefix.isEmpty) {
                 // Stream already delivered finish_reason before the socket closed.
             } else {
                 throw error
             }
         }
 
-        if dirtyText, !text.isEmpty {
-            flushStreamedAssistantText(text, streamed: &streamed, generation: generation, sessionID: sessionID)
+        let finalText = mergedText(deltaText)
+        if dirtyText, !deltaText.isEmpty {
+            flushStreamedAssistantText(finalText, streamed: &streamed, generation: generation, sessionID: sessionID)
         }
 
         let tools: [ToolCall] = builders.keys.sorted().compactMap { index in
@@ -1354,18 +1569,24 @@ final class LocalAgent {
                 arguments: trimmedArgs.isEmpty ? "{}" : trimmedArgs
             )
         }
-        if !tools.isEmpty, text.isEmpty, streamed, isActiveRun(generation: generation, sessionID: sessionID) {
+        if !tools.isEmpty, finalText.isEmpty, streamed, isActiveRun(generation: generation, sessionID: sessionID) {
             // A turn that only calls a tool must not leave an empty streaming bubble behind.
             clearStreamingDraft(for: sessionID)
             streamed = false
         }
         if !tools.isEmpty {
-            return Reply(text: text, tools: tools, streamed: streamed)
+            return Reply(text: finalText, tools: tools, streamed: streamed)
         }
-        return Reply(text: text.isEmpty ? "（模型没有返回内容）" : text, tools: [], streamed: streamed)
+        return Reply(text: finalText.isEmpty ? "（模型没有返回内容）" : finalText, tools: [], streamed: streamed)
     }
 
-    private func completeOpenAIResponses(_ active: LocalProvider, generation: Int, sessionID: UUID) async throws -> Reply {
+    private func completeOpenAIResponses(
+        _ active: LocalProvider,
+        generation: Int,
+        sessionID: UUID,
+        continuationPrefix: String? = nil,
+        freshConnection: Bool = false
+    ) async throws -> Reply {
         let base = active.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let targetString = base.hasSuffix("/responses")
             ? base
@@ -1383,7 +1604,7 @@ final class LocalAgent {
         if !active.oauthAccountID.isEmpty {
             request.setValue(active.oauthAccountID, forHTTPHeaderField: "ChatGPT-Account-Id")
         }
-        request.timeoutInterval = 300
+        request.timeoutInterval = 600
 
         let responsesTools: [[String: Any]] = toolDefinitions().compactMap { item in
             guard let fn = item["function"] as? [String: Any],
@@ -1397,7 +1618,7 @@ final class LocalAgent {
         }
 
         let sessionMessages = sessions.first(where: { $0.id == sessionID })?.messages ?? []
-        let inputItems: [[String: Any]] = sessionMessages.map { msg in
+        var inputItems: [[String: Any]] = sessionMessages.map { msg in
             switch msg.role {
             case .user:
                 let wireText = msg.wireText
@@ -1416,6 +1637,10 @@ final class LocalAgent {
                 return ["role": "user", "content": [["type": "input_text", "text": "[\(msg.toolName ?? "tool")] \(msg.text)"]]]
             }
         }
+        if let prefix = continuationPrefix, !prefix.isEmpty {
+            inputItems.append(["role": "assistant", "content": [["type": "output_text", "text": prefix]]])
+            inputItems.append(["role": "user", "content": [["type": "input_text", "text": Self.continuationInstruction(for: prefix)]]])
+        }
 
         request.httpBody = try JSONSerialization.data(withJSONObject: [
             "model": active.model,
@@ -1426,20 +1651,32 @@ final class LocalAgent {
             "stream": true,
         ])
 
-        let (bytes, response) = try await streamingSession.bytes(for: request)
+        let activeSession: URLSession = freshConnection
+            ? URLSession(configuration: Self.makeStreamingConfiguration(ephemeral: true))
+            : streamingSession
+        defer {
+            if freshConnection {
+                activeSession.finishTasksAndInvalidate()
+            }
+        }
+        let (bytes, response) = try await activeSession.bytes(for: request)
         guard let status = (response as? HTTPURLResponse)?.statusCode else { throw LocalAgentError.badResponse }
         guard (200..<300).contains(status) else {
             let body = try await bytes.reduce(into: Data()) { $0.append($1) }
             throw LocalAgentError.provider(status, String(decoding: body.prefix(400), as: UTF8.self))
         }
 
-        var text = ""
+        let prefix = continuationPrefix ?? ""
+        var deltaText = ""
         var streamed = false
         var streamFinished = false
         var callOrder: [String] = []
         var callsByItemID: [String: (callID: String, name: String, arguments: String)] = [:]
         var lastFlushAt: CFAbsoluteTime = 0
         var dirtyText = false
+        let mergedText: (String) -> String = { delta in
+            prefix.isEmpty ? delta : Self.mergeContinuation(prefix: prefix, continuation: delta)
+        }
 
         do {
             for try await line in bytes.lines {
@@ -1456,18 +1693,18 @@ final class LocalAgent {
                 switch eventType {
                 case "response.output_text.delta":
                     if let delta = event["delta"] as? String, !delta.isEmpty {
-                        text += delta
+                        deltaText += delta
                         dirtyText = true
                         let now = CFAbsoluteTimeGetCurrent()
                         if !streamed || now - lastFlushAt >= 0.10 {
-                            flushStreamedAssistantText(text, streamed: &streamed, generation: generation, sessionID: sessionID)
+                            flushStreamedAssistantText(mergedText(deltaText), streamed: &streamed, generation: generation, sessionID: sessionID)
                             lastFlushAt = now
                             dirtyText = false
                         }
                     }
                 case "response.output_text.done":
-                    if text.isEmpty, let full = event["text"] as? String, !full.isEmpty {
-                        text = full
+                    if deltaText.isEmpty, let full = event["text"] as? String, !full.isEmpty {
+                        deltaText = full
                         dirtyText = true
                     }
                 case "response.output_item.added":
@@ -1499,7 +1736,7 @@ final class LocalAgent {
                         callsByItemID[itemID] = (callID: callID, name: name, arguments: args)
                     }
                 case "response.completed", "response.done", "response.incomplete":
-                    if text.isEmpty,
+                    if deltaText.isEmpty,
                        let resp = event["response"] as? [String: Any],
                        let output = resp["output"] as? [[String: Any]] {
                         let fallback = output.compactMap { item -> String? in
@@ -1508,7 +1745,7 @@ final class LocalAgent {
                             return parts.isEmpty ? nil : parts.joined()
                         }.joined(separator: "\n")
                         if !fallback.isEmpty {
-                            text = fallback
+                            deltaText = fallback
                             dirtyText = true
                         }
                     }
@@ -1526,8 +1763,8 @@ final class LocalAgent {
                 if streamFinished { break }
             }
         } catch {
-            if dirtyText, !text.isEmpty {
-                flushStreamedAssistantText(text, streamed: &streamed, generation: generation, sessionID: sessionID)
+            if dirtyText, !deltaText.isEmpty {
+                flushStreamedAssistantText(mergedText(deltaText), streamed: &streamed, generation: generation, sessionID: sessionID)
             }
             if streamFinished {
                 // Terminal event already arrived before transport closed.
@@ -1536,8 +1773,9 @@ final class LocalAgent {
             }
         }
 
-        if dirtyText, !text.isEmpty {
-            flushStreamedAssistantText(text, streamed: &streamed, generation: generation, sessionID: sessionID)
+        let finalText = mergedText(deltaText)
+        if dirtyText, !deltaText.isEmpty {
+            flushStreamedAssistantText(finalText, streamed: &streamed, generation: generation, sessionID: sessionID)
         }
 
         let tools: [ToolCall] = callOrder.compactMap { itemID in
@@ -1545,14 +1783,14 @@ final class LocalAgent {
             let trimmedArgs = entry.arguments.trimmingCharacters(in: .whitespacesAndNewlines)
             return ToolCall(id: entry.callID, name: entry.name, arguments: trimmedArgs.isEmpty ? "{}" : trimmedArgs)
         }
-        if !tools.isEmpty, text.isEmpty, streamed, isActiveRun(generation: generation, sessionID: sessionID) {
+        if !tools.isEmpty, finalText.isEmpty, streamed, isActiveRun(generation: generation, sessionID: sessionID) {
             clearStreamingDraft(for: sessionID)
             streamed = false
         }
         if !tools.isEmpty {
-            return Reply(text: text, tools: tools, streamed: streamed)
+            return Reply(text: finalText, tools: tools, streamed: streamed)
         }
-        return Reply(text: text.isEmpty ? "（模型没有返回内容）" : text, tools: [], streamed: streamed)
+        return Reply(text: finalText.isEmpty ? "（模型没有返回内容）" : finalText, tools: [], streamed: streamed)
     }
 
     private func endpoint(for active: LocalProvider) throws -> URL {
@@ -2086,7 +2324,7 @@ final class LocalAgent {
         return output
     }
 
-    private func wireMessages(for sessionID: UUID) -> [[String: Any]] {
+    private func wireMessages(for sessionID: UUID, continuationPrefix: String? = nil) -> [[String: Any]] {
         var wire: [[String: Any]] = [[
             "role": "system",
             "content": systemPromptText(),
@@ -2111,6 +2349,10 @@ final class LocalAgent {
             case .tool:
                 wire.append(["role": "user", "content": "[\(message.toolName ?? "tool")] \(message.text)"])
             }
+        }
+        if let prefix = continuationPrefix, !prefix.isEmpty {
+            wire.append(["role": "assistant", "content": prefix])
+            wire.append(["role": "user", "content": Self.continuationInstruction(for: prefix)])
         }
         return wire
     }
@@ -2901,14 +3143,18 @@ final class LocalAgent {
         return "HTTP \(status)\n\(String(body.prefix(20_000)))"
     }
 
-    private func message(_ error: Error) -> String {
+    private func message(_ error: Error, hasPartialReply: Bool = false) -> String {
         if let value = error as? LocalAgentError { return value.text }
         if let urlError = error as? URLError {
             switch urlError.code {
             case .timedOut:
-                return "模型响应超时（已自动重试），请检查网络或切换更快的模型后再试"
+                return hasPartialReply
+                    ? "模型响应超时（已自动重连），已保留已生成内容，可点击「继续生成」从断点续写"
+                    : "模型响应超时（已自动重试），请检查网络或切换更快的模型后再试"
             case .networkConnectionLost, .notConnectedToInternet, .cannotConnectToHost:
-                return "网络连接中断，请检查网络后再试"
+                return hasPartialReply
+                    ? "网络连接中断（已自动重连），已保留已生成内容，可点击「继续生成」从断点续写"
+                    : "网络连接中断（已自动重试），请检查网络后再试"
             default:
                 break
             }
