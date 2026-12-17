@@ -1456,7 +1456,7 @@ struct SessionView: View {
     @State private var questionError: String?
     @State private var previewingFile: RemoteDownloadedFile?
     @State private var pinTask: Task<Void, Never>?
-    @State private var displayWindow = 40
+    @State private var extraRows = 0
     private let bottomID = "session-bottom"
     /// Queueing is only meaningful while a turn is running.
     private var running: Bool { session.pending["execution"]?["type"]?.string == "running" }
@@ -1485,10 +1485,37 @@ struct SessionView: View {
     @FocusState private var composing: Bool
     @Environment(\.scenePhase) private var phase
 
-    private struct IndexedMessageRow: Identifiable {
+    private struct IndexedMessageRow: Identifiable, Equatable {
         let id: String
         let index: Int
         let message: JSONValue
+    }
+
+    private static func estimatedCharCount(of message: JSONValue) -> Int {
+        var total = (message["text"]?.string?.count ?? 0) + (message["summary"]?.string?.count ?? 0)
+        if let parts = message["content"]?.array {
+            for part in parts {
+                total += (part["text"]?.string?.count ?? 0)
+            }
+        }
+        return total
+    }
+
+    private static func smartVisibleRowCount(for rows: [IndexedMessageRow], extraRows: Int) -> Int {
+        guard !rows.isEmpty else { return 0 }
+        let minBase = 4
+        let maxBase = 24
+        let charBudget = 16_000
+        var baseCount = 0
+        var chars = 0
+        for row in rows.reversed() {
+            if baseCount >= maxBase { break }
+            let len = estimatedCharCount(of: row.message)
+            if baseCount >= minBase && chars + len > charBudget { break }
+            baseCount += 1
+            chars += len
+        }
+        return min(rows.count, baseCount + max(0, extraRows))
     }
 
     private func indexedRows(from messages: [JSONValue]) -> [IndexedMessageRow] {
@@ -1513,12 +1540,13 @@ struct SessionView: View {
         }()
         let mainMessages = trailingLiveMessage == nil ? visibleMessages : Array(visibleMessages.dropLast())
         let mainRows = indexedRows(from: mainMessages)
-        let windowedRows = Array(mainRows.suffix(displayWindow))
+        let keepCount = Self.smartVisibleRowCount(for: mainRows, extraRows: extraRows)
+        let windowedRows = Array(mainRows.suffix(keepCount))
         let hiddenCachedCount = max(0, mainRows.count - windowedRows.count)
         ScrollViewReader { proxy in
             ScrollView {
-                // Plain VStack + bounded display window avoids iOS 18/26 LazyVStack
-                // virtualization culling that turns tall Markdown messages blank white on scroll.
+                // Plain VStack + character-budgeted display window avoids iOS 18/26 LazyVStack
+                // virtualization culling while keeping scrolling light on long conversations.
                 VStack(alignment: .leading, spacing: 20) {
                     if !visibleMessages.isEmpty && session.loading {
                         HStack(spacing: 6) {
@@ -1546,7 +1574,7 @@ struct SessionView: View {
                                 let anchorID = windowedRows.first?.id
                                 followsLatest = false
                                 if hiddenCachedCount > 0 {
-                                    displayWindow += 40
+                                    extraRows += 12
                                     if let anchorID {
                                         Task { @MainActor in
                                             try? await Task.sleep(for: .milliseconds(30))
@@ -1558,7 +1586,7 @@ struct SessionView: View {
                                         }
                                     }
                                 } else {
-                                    displayWindow += 100
+                                    extraRows += 100
                                     Task {
                                         await session.loadEarlier()
                                         if let anchorID {
@@ -1588,26 +1616,16 @@ struct SessionView: View {
                         .padding(.bottom, 4)
                     }
                     if session.timeline.revert != nil { Label("电脑上有待确认的回退操作", systemImage: "arrow.uturn.backward").font(.footnote) }
-                    ForEach(windowedRows) { row in
-                        VStack(alignment: .leading, spacing: 12) {
-                            if row.index > 0 && row.message["type"]?.string == "user" {
-                                Divider()
-                                    .opacity(0.35)
-                                    .padding(.vertical, 6)
-                            }
-                            MessageView(
-                                sessionID: session.summary.id,
-                                message: row.message,
-                                animateStreaming: session.streamingIDs.contains(row.message.messageID),
-                                client: client,
-                                onPreviewFile: { previewingFile = $0 },
-                                onRevealTick: { schedulePin(proxy) },
-                                onRevealComplete: { session.markRevealComplete(row.message.messageID) }
-                            )
-                            .equatable()
-                        }
-                        .id(row.id)
-                    }
+                    RemoteMessagesList(
+                        sessionID: session.summary.id,
+                        rows: windowedRows,
+                        streamingIDs: session.streamingIDs,
+                        client: client,
+                        onPreviewFile: { previewingFile = $0 },
+                        onRevealTick: { schedulePin(proxy) },
+                        onRevealComplete: { session.markRevealComplete($0) }
+                    )
+                    .equatable()
                     ForEach(session.outbox) { item in
                         OutboxView(item: item,
                             retry: { Task { await session.retry(item) } },
@@ -1660,7 +1678,10 @@ struct SessionView: View {
                                 // Allow active user drags to update pinning immediately (even during backfill),
                                 // while ignoring layout height shifts caused solely by loading/backfill.
                                 if userDragging || (!session.loading && !session.loadingEarlier) {
-                                    followsLatest = y <= viewport + 24
+                                    let next = y <= viewport + 24
+                                    if followsLatest != next {
+                                        followsLatest = next
+                                    }
                                 }
                             }
                         })
@@ -1689,7 +1710,7 @@ struct SessionView: View {
                 followsLatest = true
                 userDragging = false
                 session.isUserDragging = false
-                displayWindow = 40
+                extraRows = 0
             }
             .onChange(of: composing) { _, active in
                 if active {
@@ -1722,8 +1743,8 @@ struct SessionView: View {
                 followsLatest = false
                 if let idx = mainRows.firstIndex(where: { $0.id == target || $0.message.messageID == target }) {
                     let needed = mainRows.count - idx
-                    if needed > displayWindow {
-                        displayWindow = needed
+                    if needed > keepCount {
+                        extraRows += needed - keepCount
                     }
                 }
                 jump(proxy, to: target)
@@ -2260,6 +2281,46 @@ struct SessionView: View {
             .shadow(color: .black.opacity(0.06), radius: 8, y: 2)
         }
         .buttonStyle(.plain)
+    }
+
+    @MainActor
+    private struct RemoteMessagesList: View, Equatable {
+        let sessionID: String
+        let rows: [IndexedMessageRow]
+        let streamingIDs: Set<String>
+        let client: HostClient
+        let onPreviewFile: (RemoteDownloadedFile) -> Void
+        let onRevealTick: () -> Void
+        let onRevealComplete: (String) -> Void
+
+        nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.sessionID == rhs.sessionID
+                && lhs.rows == rhs.rows
+                && lhs.streamingIDs == rhs.streamingIDs
+        }
+
+        var body: some View {
+            ForEach(rows) { row in
+                VStack(alignment: .leading, spacing: 12) {
+                    if row.index > 0 && row.message["type"]?.string == "user" {
+                        Divider()
+                            .opacity(0.35)
+                            .padding(.vertical, 6)
+                    }
+                    MessageView(
+                        sessionID: sessionID,
+                        message: row.message,
+                        animateStreaming: streamingIDs.contains(row.message.messageID),
+                        client: client,
+                        onPreviewFile: onPreviewFile,
+                        onRevealTick: onRevealTick,
+                        onRevealComplete: { onRevealComplete(row.message.messageID) }
+                    )
+                    .equatable()
+                }
+                .id(row.id)
+            }
+        }
     }
 
     private func pin(_ proxy: ScrollViewProxy) {

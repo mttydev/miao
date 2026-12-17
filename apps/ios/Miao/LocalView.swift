@@ -21,20 +21,12 @@ struct LocalView: View {
     @State private var activeRemote: RemoteSelection?
     @State private var creatingRemoteForHost: UUID?
     @State private var sceneID = UUID()
-    @State private var draft = ""
     @State private var configuring = false
     @State private var sidebarVisible = false
     /// False while the reader is looking further up; then streaming must not
     /// yank the transcript back down.
     @State private var followsLatest = true
     @State private var viewport: CGFloat = 0
-    @State private var picked: [PhotosPickerItem] = []
-    @State private var attachments: [ComposerAttachment] = []
-    @State private var photosPresented = false
-    @State private var fileImporterPresented = false
-    @State private var loadingMedia = false
-    @State private var attachmentNotice: String?
-    @State private var speech = SpeechInput()
     @State private var appearance = false
     @State private var settingsPresented = false
     @State private var guidePresented = false
@@ -54,8 +46,11 @@ struct LocalView: View {
     @State private var liveAssistantIDs = Set<UUID>()
     @State private var liveUserIDs = Set<UUID>()
     @State private var pinTask: Task<Void, Never>?
-    @State private var stopTapCooldownUntil: Date = .distantPast
-    @State private var displayWindow = 40
+    @State private var extraMessages = 0
+    @State private var dismissComposerToken = 0
+    @State private var resetComposerToken = 0
+    @State private var focusPinToken = 0
+    @State private var pendingEditDraft: LocalEditDraftRequest?
     @AppStorage("localAccent") private var accent = 0
     @AppStorage("miao.hapticsEnabled") private var hapticsEnabled = true
 
@@ -67,7 +62,6 @@ struct LocalView: View {
         default: return .accentColor
         }
     }
-    @FocusState private var focused: Bool
     @Environment(\.scenePhase) private var phase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -249,12 +243,12 @@ struct LocalView: View {
                 .presentationDetents([.medium])
             }
                     .onDisappear {
-                        speech.stop()
+                        dismissComposerToken &+= 1
                         Task { await detachRemote() }
                     }
                     .onChange(of: phase) { _, value in
                         if value == .active { agent.reloadProtectedDataIfNeeded() }
-                        if value == .background { speech.stop() }
+                        if value == .background { dismissComposerToken &+= 1 }
                         Task { await updateRemotePhase(value) }
                     }
                     .onChange(of: remote.accountSignedIn) { _, signedIn in
@@ -368,7 +362,25 @@ struct LocalView: View {
                 .padding(.horizontal, 16)
                 .padding(.top, 4)
             }
-            composer
+            LocalComposerView(
+                agent: agent,
+                tint: tint,
+                hapticsEnabled: hapticsEnabled,
+                dismissToken: dismissComposerToken,
+                resetToken: resetComposerToken,
+                editDraft: pendingEditDraft,
+                onConfigure: { configuring = true },
+                onFocusOpened: { focusPinToken &+= 1 },
+                onSend: { text, pendingAttachments in
+                    followsLatest = true
+                    Task {
+                        await agent.send(text, attachments: pendingAttachments)
+                        if let latest = agent.messages.last, latest.role == .user {
+                            liveUserIDs.insert(latest.id)
+                        }
+                    }
+                }
+            )
         }
         .navigationTitle(agent.currentTitle)
         .navigationBarTitleDisplayMode(.inline)
@@ -568,14 +580,35 @@ struct LocalView: View {
         .frame(maxWidth: .infinity)
     }
 
+    /// Computes a character-budgeted tail window so long novel/article chats keep
+    /// only a lightweight set of recent chapters mounted (at least 4 messages, up to
+    /// 24 messages or ~16k chars) plus any user-requested `extraMessages` expansion.
+    private static func smartVisibleCount(for messages: [LocalMessage], extraMessages: Int) -> Int {
+        guard !messages.isEmpty else { return 0 }
+        let minBase = 4
+        let maxBase = 24
+        let charBudget = 16_000
+        var baseCount = 0
+        var chars = 0
+        for msg in messages.reversed() {
+            if baseCount >= maxBase { break }
+            if baseCount >= minBase && chars + msg.text.count > charBudget { break }
+            baseCount += 1
+            chars += msg.text.count
+        }
+        return min(messages.count, baseCount + max(0, extraMessages))
+    }
+
     private var transcript: some View {
         let visibleMessages = agent.messages.filter { $0.role != .tool }
-        let windowedMessages = Array(visibleMessages.suffix(displayWindow))
+        let keepCount = Self.smartVisibleCount(for: visibleMessages, extraMessages: extraMessages)
+        let windowedMessages = Array(visibleMessages.suffix(keepCount))
         let hiddenCount = max(0, visibleMessages.count - windowedMessages.count)
+        let lastAssistantID = visibleMessages.last(where: { $0.role == .assistant })?.id
         return ScrollViewReader { proxy in
             ScrollView {
-                // Plain VStack + bounded display window eliminates iOS 18/26 LazyVStack
-                // virtualization culling that blanks the viewport when scrolling tall messages.
+                // Plain VStack + character-budgeted display window eliminates iOS 18/26
+                // LazyVStack virtualization culling while keeping CoreAnimation light.
                 VStack(alignment: .leading, spacing: 14) {
                     if hiddenCount > 0 {
                         HStack {
@@ -583,7 +616,7 @@ struct LocalView: View {
                             Button {
                                 let anchorID = windowedMessages.first?.id
                                 followsLatest = false
-                                displayWindow += 40
+                                extraMessages += 12
                                 if let anchorID {
                                     Task { @MainActor in
                                         try? await Task.sleep(for: .milliseconds(30))
@@ -606,17 +639,28 @@ struct LocalView: View {
                         }
                         .padding(.bottom, 4)
                     }
-                    ForEach(Array(windowedMessages.enumerated()), id: \.element.id) { index, message in
-                        VStack(alignment: .leading, spacing: 12) {
-                            if index > 0 && message.role == .user {
-                                Divider()
-                                    .opacity(0.35)
-                                    .padding(.vertical, 6)
+                    LocalMessagesList(
+                        messages: windowedMessages,
+                        inlineSelectingID: inlineSelectingID,
+                        copiedMessageID: copiedMessageID,
+                        lastAssistantID: lastAssistantID,
+                        agent: agent,
+                        onViewImage: { viewing = $0 },
+                        onPreviewFile: { previewingLocalFile = $0 },
+                        onSelectText: { selectingMessageText = $0 },
+                        onSetInlineSelecting: { inlineSelectingID = $0 },
+                        onCopy: { id, text in
+                            UIPasteboard.general.string = text
+                            copiedMessageID = id
+                            Task {
+                                try? await Task.sleep(for: .seconds(1.5))
+                                if copiedMessageID == id { copiedMessageID = nil }
                             }
-                            row(message, onRevealTick: { schedulePin(proxy) })
-                        }
-                        .id(message.id)
-                    }
+                        },
+                        onEditAndResend: { editAndResend($0) },
+                        onRetryLast: { agent.retryLast() }
+                    )
+                    .equatable()
                     LocalStreamingFooter(
                         agent: agent,
                         busyLabel: localBusyLabel,
@@ -646,9 +690,10 @@ struct LocalView: View {
                             Color.clear
                                 .onChange(of: geo.frame(in: .named("transcript")).minY) { _, y in
                                     guard viewport > 0 else { return }
-                                    // Visible while the anchor sits inside the
-                                    // scroll viewport.
-                                    followsLatest = y <= viewport + 24
+                                    let next = y <= viewport + 24
+                                    if followsLatest != next {
+                                        followsLatest = next
+                                    }
                                 }
                         })
                 }
@@ -658,12 +703,10 @@ struct LocalView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .coordinateSpace(name: "transcript")
             .scrollDismissesKeyboard(.interactively)
-            .onTapGesture { focused = false }
+            .onTapGesture { dismissComposerToken &+= 1 }
             .onChange(of: agent.currentID) { _, _ in
-                speech.stop()
-                loadingMedia = false
-                attachmentNotice = nil
-                displayWindow = 40
+                resetComposerToken &+= 1
+                extraMessages = 0
                 liveAssistantIDs.removeAll()
                 liveUserIDs.removeAll()
                 followsLatest = true
@@ -677,11 +720,9 @@ struct LocalView: View {
                     schedulePin(proxy)
                 }
             }
-            .onChange(of: focused) { _, active in
-                if active {
-                    followsLatest = true
-                    schedulePin(proxy)
-                }
+            .onChange(of: focusPinToken) { _, _ in
+                followsLatest = true
+                schedulePin(proxy)
             }
             .onAppear { schedulePin(proxy) }
             .overlay(alignment: .bottomTrailing) {
@@ -713,7 +754,153 @@ struct LocalView: View {
         return "正在思考…"
     }
 
-    @ViewBuilder private func row(_ message: LocalMessage, onRevealTick: @escaping () -> Void) -> some View {
+    /// A tool the app has not been allowed to run yet: name it, show what it
+    /// would touch, and let the owner decide.
+    private func approvalCard(_ approval: LocalApproval) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("需要你确认：\(approval.tool)", systemImage: "hand.raised")
+                .font(.footnote.weight(.semibold))
+            Text(approval.detail)
+                .font(.system(.caption, design: .monospaced))
+                .lineLimit(3).foregroundStyle(.secondary)
+            HStack(spacing: 10) {
+                Button("允许一次") { tap(); agent.resolve(true) }
+                    .buttonStyle(.borderedProminent)
+                    .accessibilityIdentifier("localApprove")
+                Button("拒绝", role: .destructive) { agent.resolve(false) }
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("localDeny")
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.thinMaterial)
+        .accessibilityIdentifier("localApproval")
+    }
+
+    private func completeLocalQuestion(answers: [[String]], rejected: Bool) {
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        let summaryText = rejected
+            ? "已跳过该提问"
+            : {
+                let joined = answers.flatMap { $0 }.joined(separator: "、")
+                return joined.isEmpty ? "已提交回答" : "已提交回答：\(joined)"
+            }()
+        localQuestionSubmitted = true
+        agent.resolveQuestion(answers: answers, rejected: rejected)
+        dismissedLocalQuestionID = nil
+        localQuestionNotice = summaryText
+        Task {
+            try? await Task.sleep(for: .milliseconds(320))
+            activeLocalQuestion = nil
+            localQuestionSubmitted = false
+            try? await Task.sleep(for: .seconds(4))
+            if localQuestionNotice == summaryText { localQuestionNotice = nil }
+        }
+    }
+
+    private func pendingQuestionBar(_ request: QuestionPromptRequest) -> some View {
+        Button {
+            tap()
+            activeLocalQuestion = request
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "questionmark.circle.fill")
+                    .font(.subheadline)
+                    .foregroundStyle(Color.blue)
+                Text(request.questions.first?.question ?? "miao 有待回答的提问")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text("打开提问")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color.blue, in: Capsule())
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(Color.blue.opacity(0.10), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(Color.blue.opacity(0.22), lineWidth: 0.75)
+            )
+            .padding(.horizontal, 12)
+            .padding(.top, 4)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func tap() {
+        guard hapticsEnabled else { return }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    private func editAndResend(_ message: LocalMessage) {
+        resetComposerToken &+= 1
+        inlineSelectingID = nil
+        tap()
+        let targetID = message.id
+        // Wait briefly for the UIKit context menu to dismiss before removing its
+        // source bubble so SwiftUI does not cancel composer focus.
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(160))
+            guard let restored = agent.rewind(before: targetID) else { return }
+            pendingEditDraft = LocalEditDraftRequest(
+                text: restored.text,
+                attachments: restored.attachments
+            )
+        }
+    }
+}
+
+private struct LocalEditDraftRequest: Equatable {
+    let id = UUID()
+    let text: String
+    let attachments: [ComposerAttachment]
+}
+
+/// Isolated `Equatable` message list so typing in the composer, flipping `followsLatest`,
+/// or streaming live tokens never re-evaluates past message rows or touches `FileManager`.
+@MainActor
+private struct LocalMessagesList: View, Equatable {
+    let messages: [LocalMessage]
+    let inlineSelectingID: UUID?
+    let copiedMessageID: UUID?
+    let lastAssistantID: UUID?
+    let agent: LocalAgent
+    let onViewImage: (String) -> Void
+    let onPreviewFile: (RemoteDownloadedFile) -> Void
+    let onSelectText: (String) -> Void
+    let onSetInlineSelecting: (UUID?) -> Void
+    let onCopy: (UUID, String) -> Void
+    let onEditAndResend: (LocalMessage) -> Void
+    let onRetryLast: () -> Void
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.messages == rhs.messages
+            && lhs.inlineSelectingID == rhs.inlineSelectingID
+            && lhs.copiedMessageID == rhs.copiedMessageID
+            && lhs.lastAssistantID == rhs.lastAssistantID
+    }
+
+    var body: some View {
+        ForEach(Array(messages.enumerated()), id: \.element.id) { index, message in
+            VStack(alignment: .leading, spacing: 12) {
+                if index > 0 && message.role == .user {
+                    Divider()
+                        .opacity(0.35)
+                        .padding(.vertical, 6)
+                }
+                row(message)
+            }
+            .id(message.id)
+        }
+    }
+
+    @ViewBuilder private func row(_ message: LocalMessage) -> some View {
         switch message.role {
         case .user:
             HStack { Spacer(minLength: 40)
@@ -726,7 +913,7 @@ struct LocalView: View {
                                         Image(uiImage: image).resizable().scaledToFill()
                                             .frame(width: 72, height: 72)
                                             .clipShape(RoundedRectangle(cornerRadius: 10))
-                                            .onTapGesture { viewing = encoded }
+                                            .onTapGesture { onViewImage(encoded) }
                                     }
                                 }
                             }
@@ -738,7 +925,7 @@ struct LocalView: View {
                                         Image(uiImage: image).resizable().scaledToFill()
                                             .frame(width: 72, height: 72)
                                             .clipShape(RoundedRectangle(cornerRadius: 10))
-                                            .onTapGesture { viewing = encoded }
+                                            .onTapGesture { onViewImage(encoded) }
                                     }
                                 }
                             }
@@ -747,10 +934,8 @@ struct LocalView: View {
                     }
                     let userFiles = agent.attachedFiles(for: message)
                     if !userFiles.isEmpty {
-                        LocalFileCardList(files: userFiles) { file in
-                            previewingLocalFile = file
-                        }
-                        .frame(maxWidth: 270, alignment: .trailing)
+                        LocalFileCardList(files: userFiles, onPreview: onPreviewFile)
+                            .frame(maxWidth: 270, alignment: .trailing)
                     }
                     if !message.text.isEmpty {
                         Group {
@@ -765,7 +950,7 @@ struct LocalView: View {
                                     .foregroundStyle(.white)
                                     .contentShape(Rectangle())
                                     .onTapGesture(count: 2) {
-                                        inlineSelectingID = message.id
+                                        onSetInlineSelecting(message.id)
                                     }
                             }
                         }
@@ -774,16 +959,16 @@ struct LocalView: View {
                             Button { UIPasteboard.general.string = message.text } label: {
                                 Label("复制", systemImage: "doc.on.doc")
                             }
-                            Button { selectingMessageText = message.text } label: {
+                            Button { onSelectText(message.text) } label: {
                                 Label("选择文本", systemImage: "text.cursor")
                             }
                             Button {
-                                editAndResend(message)
+                                onEditAndResend(message)
                             } label: { Label("编辑后重发", systemImage: "pencil") }
                         }
                         if inlineSelectingID == message.id {
                             Button {
-                                inlineSelectingID = nil
+                                onSetInlineSelecting(nil)
                             } label: {
                                 Label("完成选择", systemImage: "checkmark.circle.fill")
                             }
@@ -806,20 +991,20 @@ struct LocalView: View {
                             LocalMarkdown(text: message.text)
                                 .equatable()
                                 .environment(\.openURL, OpenURLAction { url in
-                                guard url.scheme?.lowercased() == "file" else {
-                                    return .systemAction
+                                    guard url.scheme?.lowercased() == "file" else {
+                                        return .systemAction
+                                    }
+                                    if let local = agent.localDownloadedFile(for: url.path) {
+                                        onPreviewFile(local)
+                                    }
+                                    return .handled
+                                })
+                                .contentShape(Rectangle())
+                                .onTapGesture(count: 2) {
+                                    if !message.text.isEmpty {
+                                        onSetInlineSelecting(message.id)
+                                    }
                                 }
-                                if let local = agent.localDownloadedFile(for: url.path) {
-                                    previewingLocalFile = local
-                                }
-                                return .handled
-                            })
-                            .contentShape(Rectangle())
-                            .onTapGesture(count: 2) {
-                                if !message.text.isEmpty && !liveAssistantIDs.contains(message.id) {
-                                    inlineSelectingID = message.id
-                                }
-                            }
                         }
                     }
                     .modifier(
@@ -830,27 +1015,18 @@ struct LocalView: View {
                     )
                     Spacer(minLength: 40)
                 }
-                if !liveAssistantIDs.contains(message.id) {
-                    let generatedFiles = agent.generatedFiles(for: message)
-                    if !generatedFiles.isEmpty {
-                        HStack(alignment: .top, spacing: 0) {
-                            LocalFileCardList(files: generatedFiles) { file in
-                                previewingLocalFile = file
-                            }
+                let generatedFiles = agent.generatedFiles(for: message)
+                if !generatedFiles.isEmpty {
+                    HStack(alignment: .top, spacing: 0) {
+                        LocalFileCardList(files: generatedFiles, onPreview: onPreviewFile)
                             .padding(.leading, 8)
-                            Spacer(minLength: 40)
-                        }
+                        Spacer(minLength: 40)
                     }
                 }
-                if !message.text.isEmpty && !liveAssistantIDs.contains(message.id) {
+                if !message.text.isEmpty {
                     HStack(spacing: 14) {
                         Button {
-                            UIPasteboard.general.string = message.text
-                            copiedMessageID = message.id
-                            Task {
-                                try? await Task.sleep(for: .seconds(1.5))
-                                if copiedMessageID == message.id { copiedMessageID = nil }
-                            }
+                            onCopy(message.id, message.text)
                         } label: {
                             Label(
                                 copiedMessageID == message.id ? "已复制" : "复制",
@@ -859,14 +1035,14 @@ struct LocalView: View {
                         }
                         if inlineSelectingID == message.id {
                             Button {
-                                inlineSelectingID = nil
+                                onSetInlineSelecting(nil)
                             } label: {
                                 Label("完成选择", systemImage: "checkmark.circle.fill")
                                     .foregroundStyle(.blue)
                             }
                         } else {
                             Button {
-                                selectingMessageText = message.text
+                                onSelectText(message.text)
                             } label: {
                                 Label("选择文本", systemImage: "text.cursor")
                             }
@@ -879,16 +1055,15 @@ struct LocalView: View {
                 }
             }
             .background(Color(.systemBackground))
-            .transition(.opacity)
             .contextMenu {
                 Button { UIPasteboard.general.string = message.text } label: {
                     Label("复制回答", systemImage: "doc.on.doc")
                 }
-                Button { selectingMessageText = message.text } label: {
+                Button { onSelectText(message.text) } label: {
                     Label("选择文本", systemImage: "text.cursor")
                 }
-                if message.id == agent.messages.last(where: { $0.role == .assistant })?.id {
-                    Button { agent.retryLast() } label: {
+                if message.id == lastAssistantID {
+                    Button { onRetryLast() } label: {
                         Label("重新生成", systemImage: "arrow.clockwise")
                     }
                 }
@@ -897,8 +1072,35 @@ struct LocalView: View {
             EmptyView()
         }
     }
+}
 
-    private var composer: some View {
+/// Self-contained composer for `LocalView`. Owns `draft`, `focused`, `attachments`,
+/// and `speech` locally so every keystroke re-evaluates only this tiny view and
+/// never touches the conversation transcript above it.
+@MainActor
+private struct LocalComposerView: View {
+    let agent: LocalAgent
+    let tint: Color
+    let hapticsEnabled: Bool
+    let dismissToken: Int
+    let resetToken: Int
+    let editDraft: LocalEditDraftRequest?
+    let onConfigure: () -> Void
+    let onFocusOpened: () -> Void
+    let onSend: (String, [ComposerAttachment]) -> Void
+
+    @State private var draft = ""
+    @State private var picked: [PhotosPickerItem] = []
+    @State private var attachments: [ComposerAttachment] = []
+    @State private var photosPresented = false
+    @State private var fileImporterPresented = false
+    @State private var loadingMedia = false
+    @State private var attachmentNotice: String?
+    @State private var speech = SpeechInput()
+    @State private var stopTapCooldownUntil: Date = .distantPast
+    @FocusState private var focused: Bool
+
+    var body: some View {
         VStack(spacing: 6) {
             if speech.active {
                 VoiceInputPanel(speech: speech, tint: tint,
@@ -976,7 +1178,7 @@ struct LocalView: View {
                     Spacer(minLength: 4)
 
                     if !agent.provider.model.isEmpty, !speech.active {
-                        Button { configuring = true } label: {
+                        Button { onConfigure() } label: {
                             HStack(spacing: 4) {
                                 Image(systemName: "cpu")
                                     .font(.caption2)
@@ -1056,6 +1258,31 @@ struct LocalView: View {
         }
         .padding(.horizontal, 12).padding(.top, 4).padding(.bottom, 6)
         .animation(.snappy(duration: 0.22), value: speech.active)
+        .onChange(of: focused) { _, active in
+            if active { onFocusOpened() }
+        }
+        .onChange(of: dismissToken) { _, _ in
+            focused = false
+            speech.stop()
+        }
+        .onChange(of: resetToken) { _, _ in
+            speech.stop()
+            loadingMedia = false
+            attachmentNotice = nil
+        }
+        .onChange(of: editDraft?.id) { _, _ in
+            guard let editDraft else { return }
+            speech.stop()
+            loadingMedia = false
+            attachmentNotice = nil
+            draft = editDraft.text
+            attachments = editDraft.attachments
+            picked = []
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(80))
+                focused = true
+            }
+        }
         .onChange(of: picked) { _, items in
             guard !items.isEmpty else { return }
             Task { await loadPickedMedia(items) }
@@ -1072,6 +1299,11 @@ struct LocalView: View {
                 Task { await loadPickedFiles(urls) }
             }
         }
+    }
+
+    private func tap() {
+        guard hapticsEnabled else { return }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
 
     private func localAttachmentChip(for item: ComposerAttachment) -> some View {
@@ -1342,14 +1574,11 @@ struct LocalView: View {
         return resized.jpegData(compressionQuality: 0.72)
     }
 
-    /// Recognition only fills the draft; sending stays an explicit action.
     private func startDictation() {
         guard Date() >= stopTapCooldownUntil else { return }
         focused = false
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         Task { await speech.start(text: draft, locale: speech.localeIdentifier) { expected, value in
-            // An edit while listening wins: the next partial result must not
-            // overwrite what the operator typed.
             guard draft == expected else { return false }
             draft = value
             return true
@@ -1367,113 +1596,7 @@ struct LocalView: View {
         UIAccessibility.post(notification: .announcement, argument: "已取消听写，恢复原草稿")
     }
 
-    /// A tool the app has not been allowed to run yet: name it, show what it
-    /// would touch, and let the owner decide.
-    private func approvalCard(_ approval: LocalApproval) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Label("需要你确认：\(approval.tool)", systemImage: "hand.raised")
-                .font(.footnote.weight(.semibold))
-            Text(approval.detail)
-                .font(.system(.caption, design: .monospaced))
-                .lineLimit(3).foregroundStyle(.secondary)
-            HStack(spacing: 10) {
-                Button("允许一次") { tap(); agent.resolve(true) }
-                    .buttonStyle(.borderedProminent)
-                    .accessibilityIdentifier("localApprove")
-                Button("拒绝", role: .destructive) { agent.resolve(false) }
-                    .buttonStyle(.bordered)
-                    .accessibilityIdentifier("localDeny")
-            }
-        }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.thinMaterial)
-        .accessibilityIdentifier("localApproval")
-    }
-
-    private func completeLocalQuestion(answers: [[String]], rejected: Bool) {
-        UINotificationFeedbackGenerator().notificationOccurred(.success)
-        let summaryText = rejected
-            ? "已跳过该提问"
-            : {
-                let joined = answers.flatMap { $0 }.joined(separator: "、")
-                return joined.isEmpty ? "已提交回答" : "已提交回答：\(joined)"
-            }()
-        localQuestionSubmitted = true
-        agent.resolveQuestion(answers: answers, rejected: rejected)
-        dismissedLocalQuestionID = nil
-        localQuestionNotice = summaryText
-        Task {
-            try? await Task.sleep(for: .milliseconds(320))
-            activeLocalQuestion = nil
-            localQuestionSubmitted = false
-            try? await Task.sleep(for: .seconds(4))
-            if localQuestionNotice == summaryText { localQuestionNotice = nil }
-        }
-    }
-
-    private func pendingQuestionBar(_ request: QuestionPromptRequest) -> some View {
-        Button {
-            tap()
-            activeLocalQuestion = request
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: "questionmark.circle.fill")
-                    .font(.subheadline)
-                    .foregroundStyle(Color.blue)
-                Text(request.questions.first?.question ?? "miao 有待回答的提问")
-                    .font(.footnote.weight(.medium))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                Text("打开提问")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(Color.blue, in: Capsule())
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(Color.blue.opacity(0.10), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(Color.blue.opacity(0.22), lineWidth: 0.75)
-            )
-            .padding(.horizontal, 12)
-            .padding(.top, 4)
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func tap() {
-        guard hapticsEnabled else { return }
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-    }
-
-    private func editAndResend(_ message: LocalMessage) {
-        speech.stop()
-        loadingMedia = false
-        inlineSelectingID = nil
-        attachmentNotice = nil
-        tap()
-        let targetID = message.id
-        // Wait briefly for the UIKit context menu to dismiss before removing its
-        // source bubble so SwiftUI does not cancel composer focus.
-        Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(160))
-            guard let restored = agent.rewind(before: targetID) else { return }
-            draft = restored.text
-            attachments = restored.attachments
-            picked = []
-            try? await Task.sleep(for: .milliseconds(80))
-            focused = true
-        }
-    }
-
     private func send() {
-        // Sending ends listening first: otherwise a late partial result would
-        // land in the draft that was just cleared.
         speech.stop()
         let text = draft
         let pendingAttachments = attachments
@@ -1481,16 +1604,8 @@ struct LocalView: View {
         attachments = []
         picked = []
         attachmentNotice = nil
-        followsLatest = true
         tap()
-        Task {
-            await agent.send(text, attachments: pendingAttachments)
-            if let latest = agent.messages.last, latest.role == .user {
-                liveUserIDs.insert(latest.id)
-            }
-        }
-        // A focused field can commit its keyboard composition after the button
-        // action and write the text back; clear again once that lands.
+        onSend(text, pendingAttachments)
         DispatchQueue.main.async { draft = "" }
     }
 }
