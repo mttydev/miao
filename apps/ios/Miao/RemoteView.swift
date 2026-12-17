@@ -337,17 +337,14 @@ struct RemoteView: View {
         }
         .frame(maxWidth: 330)
         .frame(maxHeight: .infinity)
-        .background(drawerSurface)
-        .clipShape(
-            UnevenRoundedRectangle(
-                topLeadingRadius: 0,
-                bottomLeadingRadius: 0,
-                bottomTrailingRadius: 18,
-                topTrailingRadius: 18,
-                style: .continuous
-            )
-        )
-        .shadow(color: .black.opacity(0.10), radius: 30, x: 10, y: 0)
+        .background(drawerSurface, ignoresSafeAreaEdges: [.top, .bottom, .leading])
+        .overlay(alignment: .trailing) {
+            Rectangle()
+                .fill(Color.primary.opacity(0.08))
+                .frame(width: 0.5)
+                .ignoresSafeArea(edges: [.top, .bottom])
+        }
+        .shadow(color: .black.opacity(0.14), radius: 24, x: 8, y: 0)
     }
 
     @ViewBuilder private func sidebarContent(_ client: HostClient) -> some View {

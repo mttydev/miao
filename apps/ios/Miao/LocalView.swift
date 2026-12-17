@@ -314,17 +314,14 @@ struct LocalView: View {
                     )
                         .frame(width: drawerWidth)
                         .frame(maxHeight: .infinity)
-                        .background(drawerSurface)
-                        .clipShape(
-                            UnevenRoundedRectangle(
-                                topLeadingRadius: 0,
-                                bottomLeadingRadius: 0,
-                                bottomTrailingRadius: 18,
-                                topTrailingRadius: 18,
-                                style: .continuous
-                            )
-                        )
-                        .shadow(color: .black.opacity(0.10), radius: 30, x: 10, y: 0)
+                        .background(drawerSurface, ignoresSafeAreaEdges: [.top, .bottom, .leading])
+                        .overlay(alignment: .trailing) {
+                            Rectangle()
+                                .fill(Color.primary.opacity(0.08))
+                                .frame(width: 0.5)
+                                .ignoresSafeArea(edges: [.top, .bottom])
+                        }
+                        .shadow(color: .black.opacity(0.14), radius: 24, x: 8, y: 0)
                         .transition(
                             .asymmetric(
                                 insertion: .move(edge: .leading),
@@ -3093,7 +3090,7 @@ private struct SessionDrawer: View {
             .padding(.vertical, 12)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(drawerSurface)
+        .background(drawerSurface, ignoresSafeAreaEdges: [.top, .bottom, .leading])
         .alert("重命名会话", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
             TextField("名称", text: $title)
             Button("保存") {
