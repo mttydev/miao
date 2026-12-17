@@ -1457,6 +1457,7 @@ struct SessionView: View {
     @State private var previewingFile: RemoteDownloadedFile?
     @State private var pinTask: Task<Void, Never>?
     @State private var selectingMessageText: String?
+    @State private var inlineSelectingRowID: String?
     @State private var copiedMessageID: String?
     private let bottomID = "session-bottom"
     /// Queueing is only meaningful while a turn is running.
@@ -1737,9 +1738,19 @@ struct SessionView: View {
                         sessionID: session.summary.id,
                         row: row,
                         isCopied: copiedMessageID == row.messageKey,
+                        isInlineSelecting: inlineSelectingRowID == row.id,
                         client: client,
                         onPreviewFile: { previewingFile = $0 },
                         onSelectText: { selectingMessageText = $0 },
+                        onBeginInlineSelect: {
+                            composing = false
+                            inlineSelectingRowID = row.id
+                        },
+                        onEndInlineSelect: {
+                            if inlineSelectingRowID == row.id {
+                                inlineSelectingRowID = nil
+                            }
+                        },
                         onCopy: { key, text in
                             UIPasteboard.general.string = text
                             copiedMessageID = key
@@ -1866,10 +1877,12 @@ struct SessionView: View {
                 followsLatest = true
                 userDragging = false
                 session.isUserDragging = false
+                inlineSelectingRowID = nil
                 schedulePin(proxy, followUp: true)
             }
             .onChange(of: composing) { _, active in
                 if active {
+                    inlineSelectingRowID = nil
                     followsLatest = true
                     schedulePin(proxy, followUp: true)
                 }
@@ -1941,19 +1954,6 @@ struct SessionView: View {
                 ToolbarItem(placement: .topBarLeading) {
                     Button(action: onSidebar) { Image(systemName: "list.bullet") }
                         .accessibilityLabel("会话侧栏").accessibilityIdentifier("sessionSidebar")
-                }
-            }
-            if executionID != nil {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        sendImmediately()
-                    } label: {
-                        Image(systemName: "paperplane.circle.fill")
-                            .foregroundStyle(Color.accentColor)
-                    }
-                    .accessibilityIdentifier("immediateSend")
-                    .accessibilityLabel("立即发送")
-                    .disabled(!client.ready || client.sending(session.summary.id) || loadingMedia)
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {
@@ -2446,9 +2446,12 @@ struct SessionView: View {
         let sessionID: String
         let row: RemoteTranscriptRow
         let isCopied: Bool
+        let isInlineSelecting: Bool
         let client: HostClient
         let onPreviewFile: (RemoteDownloadedFile) -> Void
         let onSelectText: (String) -> Void
+        let onBeginInlineSelect: () -> Void
+        let onEndInlineSelect: () -> Void
         let onCopy: (String, String) -> Void
         let onRevealTick: () -> Void
         let onRevealComplete: (String) -> Void
@@ -2457,6 +2460,7 @@ struct SessionView: View {
             lhs.sessionID == rhs.sessionID
                 && lhs.row == rhs.row
                 && lhs.isCopied == rhs.isCopied
+                && lhs.isInlineSelecting == rhs.isInlineSelecting
         }
 
         var body: some View {
@@ -2472,8 +2476,11 @@ struct SessionView: View {
                         sessionID: sessionID,
                         message: indexed.message,
                         animateStreaming: animateStreaming,
+                        isInlineSelecting: isInlineSelecting,
                         client: client,
                         onPreviewFile: onPreviewFile,
+                        onBeginInlineSelect: onBeginInlineSelect,
+                        onEndInlineSelect: onEndInlineSelect,
                         onRevealTick: onRevealTick,
                         onRevealComplete: { onRevealComplete(indexed.message.messageID) }
                     )
@@ -2486,12 +2493,24 @@ struct SessionView: View {
                             .opacity(0.35)
                             .padding(.vertical, 6)
                     }
-                    HStack(alignment: .bottom) {
-                        Spacer(minLength: 56)
-                        Text(chunk)
-                            .foregroundStyle(.white)
-                            .textSelection(.enabled)
-                            .fixedSize(horizontal: false, vertical: true)
+                    VStack(alignment: .trailing, spacing: 4) {
+                        HStack(alignment: .bottom) {
+                            Spacer(minLength: 56)
+                            Group {
+                                if isInlineSelecting {
+                                    InlineSelectableTextView(
+                                        text: chunk,
+                                        textColor: .white,
+                                        tintColor: .white,
+                                        onDismissOutside: onEndInlineSelect
+                                    )
+                                } else {
+                                    Text(chunk)
+                                        .foregroundStyle(.white)
+                                        .textSelection(.enabled)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
                             .modifier(
                                 UserBubbleSegmentBackground(
                                     position: position,
@@ -2499,6 +2518,23 @@ struct SessionView: View {
                                     verticalPadding: 12
                                 )
                             )
+                            .onTapGesture(count: 2) {
+                                if !isInlineSelecting {
+                                    onBeginInlineSelect()
+                                }
+                            }
+                        }
+                        if isInlineSelecting {
+                            Button {
+                                onEndInlineSelect()
+                            } label: {
+                                Label("完成选择", systemImage: "checkmark.circle.fill")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                            .buttonStyle(.borderless)
+                            .padding(.trailing, 8)
+                        }
                     }
                 }
                 .contextMenu {
@@ -2510,33 +2546,62 @@ struct SessionView: View {
                     }
                 }
             case .assistantChunk(let chunk, let position, let fullText):
-                HStack(alignment: .top, spacing: 0) {
-                    MarkdownChunkView(text: chunk)
-                        .equatable()
-                        .environment(\.openURL, OpenURLAction { url in
-                            guard url.scheme?.lowercased() == "file" else {
-                                return .systemAction
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(alignment: .top, spacing: 0) {
+                        Group {
+                            if isInlineSelecting {
+                                InlineSelectableTextView(
+                                    text: chunk,
+                                    textColor: .label,
+                                    tintColor: .systemBlue,
+                                    onDismissOutside: onEndInlineSelect
+                                )
+                            } else {
+                                MarkdownChunkView(text: chunk)
+                                    .equatable()
+                                    .environment(\.openURL, OpenURLAction { url in
+                                        guard url.scheme?.lowercased() == "file" else {
+                                            return .systemAction
+                                        }
+                                        let remotePath = url.path
+                                        guard !remotePath.isEmpty else { return .handled }
+                                        if let cached = client.cachedDownloadedFile(path: remotePath) {
+                                            onPreviewFile(cached)
+                                            return .handled
+                                        }
+                                        Task {
+                                            if let downloaded = try? await client.downloadRemoteFileToTemp(path: remotePath, onProgress: { _ in }) {
+                                                onPreviewFile(downloaded)
+                                            }
+                                        }
+                                        return .handled
+                                    })
                             }
-                            let remotePath = url.path
-                            guard !remotePath.isEmpty else { return .handled }
-                            if let cached = client.cachedDownloadedFile(path: remotePath) {
-                                onPreviewFile(cached)
-                                return .handled
-                            }
-                            Task {
-                                if let downloaded = try? await client.downloadRemoteFileToTemp(path: remotePath, onProgress: { _ in }) {
-                                    onPreviewFile(downloaded)
-                                }
-                            }
-                            return .handled
-                        })
+                        }
                         .modifier(
                             AssistantBubbleSegmentBackground(
                                 position: position,
                                 isShortSingle: false
                             )
                         )
-                    Spacer(minLength: 40)
+                        .onTapGesture(count: 2) {
+                            if !isInlineSelecting {
+                                onBeginInlineSelect()
+                            }
+                        }
+                        Spacer(minLength: 40)
+                    }
+                    if isInlineSelecting {
+                        Button {
+                            onEndInlineSelect()
+                        } label: {
+                            Label("完成选择", systemImage: "checkmark.circle.fill")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        .buttonStyle(.borderless)
+                        .padding(.leading, 14)
+                    }
                 }
                 .contextMenu {
                     Button { UIPasteboard.general.string = fullText } label: {
@@ -2671,6 +2736,36 @@ struct SessionView: View {
                 remotePendingQuestionBar(pending)
             }
             if client.record.grant.permissions.contains(.prompt) {
+                if executionID != nil, !speech.active {
+                    let immediateDisabled = !client.ready || client.sending(session.summary.id) || loadingMedia
+                    HStack(spacing: 8) {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.mini)
+                            Text("电脑正在执行")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 4)
+                        Button {
+                            sendImmediately()
+                        } label: {
+                            Label("立即发送", systemImage: "paperplane.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(
+                                    immediateDisabled ? Color.secondary.opacity(0.35) : Color.accentColor,
+                                    in: Capsule()
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("immediateSend")
+                        .accessibilityLabel("立即发送")
+                        .disabled(immediateDisabled)
+                    }
+                    .padding(.horizontal, 4)
+                }
                 if !attachments.isEmpty || loadingMedia {
                     composerAttachmentStrip
                 }
@@ -3449,15 +3544,21 @@ private struct MessageView: View, Equatable {
     let sessionID: String
     let message: JSONValue
     var animateStreaming: Bool = false
+    var isInlineSelecting: Bool = false
     var client: HostClient? = nil
     var onPreviewFile: ((RemoteDownloadedFile) -> Void)? = nil
+    var onBeginInlineSelect: (() -> Void)? = nil
+    var onEndInlineSelect: (() -> Void)? = nil
     var onRevealTick: (() -> Void)? = nil
     var onRevealComplete: (() -> Void)? = nil
     @State private var copied = false
     @State private var selectingText = false
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.sessionID == rhs.sessionID && lhs.message == rhs.message && lhs.animateStreaming == rhs.animateStreaming
+        lhs.sessionID == rhs.sessionID
+            && lhs.message == rhs.message
+            && lhs.animateStreaming == rhs.animateStreaming
+            && lhs.isInlineSelecting == rhs.isInlineSelecting
     }
 
     var body: some View {
@@ -3492,11 +3593,40 @@ private struct MessageView: View, Equatable {
                         }
                     }
                     if !cleanedText.isEmpty || hasInlineAttachments {
-                        HStack(alignment: .bottom) {
-                            Spacer(minLength: 56)
-                            userContent(displayText: cleanedText)
-                                .foregroundStyle(.white)
+                        VStack(alignment: .trailing, spacing: 4) {
+                            HStack(alignment: .bottom) {
+                                Spacer(minLength: 56)
+                                Group {
+                                    if isInlineSelecting, !cleanedText.isEmpty {
+                                        InlineSelectableTextView(
+                                            text: cleanedText,
+                                            textColor: .white,
+                                            tintColor: .white,
+                                            onDismissOutside: onEndInlineSelect
+                                        )
+                                    } else {
+                                        userContent(displayText: cleanedText)
+                                            .foregroundStyle(.white)
+                                    }
+                                }
                                 .modifier(UserBubbleBackground(isLong: cleanedText.count > 600, verticalPadding: 12))
+                                .onTapGesture(count: 2) {
+                                    if !isInlineSelecting, !cleanedText.isEmpty {
+                                        onBeginInlineSelect?()
+                                    }
+                                }
+                            }
+                            if isInlineSelecting {
+                                Button {
+                                    onEndInlineSelect?()
+                                } label: {
+                                    Label("完成选择", systemImage: "checkmark.circle.fill")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(Color.accentColor)
+                                }
+                                .buttonStyle(.borderless)
+                                .padding(.trailing, 8)
+                            }
                         }
                     }
                 }
@@ -3520,31 +3650,58 @@ private struct MessageView: View, Equatable {
             } else {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(alignment: .top, spacing: 0) {
-                        content
-                            .environment(\.openURL, OpenURLAction { url in
-                                guard url.scheme?.lowercased() == "file",
-                                      let client, let onPreviewFile else {
-                                    return .systemAction
-                                }
-                                let remotePath = url.path
-                                guard !remotePath.isEmpty else { return .handled }
-                                if let cached = client.cachedDownloadedFile(path: remotePath) {
-                                    onPreviewFile(cached)
-                                    return .handled
-                                }
-                                Task {
-                                    if let downloaded = try? await client.downloadRemoteFileToTemp(path: remotePath, onProgress: { _ in }) {
-                                        onPreviewFile(downloaded)
-                                    }
-                                }
-                                return .handled
-                            })
-                            .modifier(
-                                AssistantBubbleBackground(
-                                    isLong: plainText.count > 600
+                        Group {
+                            if isInlineSelecting, !plainText.isEmpty {
+                                InlineSelectableTextView(
+                                    text: plainText,
+                                    textColor: .label,
+                                    tintColor: .systemBlue,
+                                    onDismissOutside: onEndInlineSelect
                                 )
+                            } else {
+                                content
+                                    .environment(\.openURL, OpenURLAction { url in
+                                        guard url.scheme?.lowercased() == "file",
+                                              let client, let onPreviewFile else {
+                                            return .systemAction
+                                        }
+                                        let remotePath = url.path
+                                        guard !remotePath.isEmpty else { return .handled }
+                                        if let cached = client.cachedDownloadedFile(path: remotePath) {
+                                            onPreviewFile(cached)
+                                            return .handled
+                                        }
+                                        Task {
+                                            if let downloaded = try? await client.downloadRemoteFileToTemp(path: remotePath, onProgress: { _ in }) {
+                                                onPreviewFile(downloaded)
+                                            }
+                                        }
+                                        return .handled
+                                    })
+                            }
+                        }
+                        .modifier(
+                            AssistantBubbleBackground(
+                                isLong: plainText.count > 600
                             )
+                        )
+                        .onTapGesture(count: 2) {
+                            if !isInlineSelecting, !plainText.isEmpty {
+                                onBeginInlineSelect?()
+                            }
+                        }
                         Spacer(minLength: isTerminalScreenMessage ? 8 : 40)
+                    }
+                    if isInlineSelecting {
+                        Button {
+                            onEndInlineSelect?()
+                        } label: {
+                            Label("完成选择", systemImage: "checkmark.circle.fill")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        .buttonStyle(.borderless)
+                        .padding(.leading, 14)
                     }
                     if message["type"]?.string == "assistant", !isRunning, let client, let onPreviewFile {
                         let fileRefs = extractRemoteFileReferences(from: plainText)

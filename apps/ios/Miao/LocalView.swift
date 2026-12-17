@@ -38,6 +38,7 @@ struct LocalView: View {
     @State private var viewing: String?
     @State private var previewingLocalFile: RemoteDownloadedFile?
     @State private var selectingMessageText: String?
+    @State private var inlineSelectingRowID: String?
     @State private var activeLocalQuestion: QuestionPromptRequest?
     @State private var dismissedLocalQuestionID: String?
     @State private var localQuestionSubmitted = false
@@ -371,6 +372,7 @@ struct LocalView: View {
                 onConfigure: { configuring = true },
                 onFocusOpened: { focusPinToken &+= 1 },
                 onSend: { text, pendingAttachments in
+                    inlineSelectingRowID = nil
                     followsLatest = true
                     suppressUnpinUntil = Date().addingTimeInterval(0.75)
                     Task {
@@ -664,10 +666,20 @@ struct LocalView: View {
                         row: row,
                         isCopied: copiedMessageID == row.message.id,
                         isLastAssistant: row.message.id == lastAssistantID,
+                        isInlineSelecting: inlineSelectingRowID == row.id,
                         agent: agent,
                         onViewImage: { viewing = $0 },
                         onPreviewFile: { previewingLocalFile = $0 },
                         onSelectText: { selectingMessageText = $0 },
+                        onBeginInlineSelect: {
+                            dismissComposerToken &+= 1
+                            inlineSelectingRowID = row.id
+                        },
+                        onEndInlineSelect: {
+                            if inlineSelectingRowID == row.id {
+                                inlineSelectingRowID = nil
+                            }
+                        },
                         onCopy: { id, text in
                             UIPasteboard.general.string = text
                             copiedMessageID = id
@@ -764,6 +776,7 @@ struct LocalView: View {
             )
             .onChange(of: agent.currentID) { _, _ in
                 resetComposerToken &+= 1
+                inlineSelectingRowID = nil
                 liveAssistantIDs.removeAll()
                 liveUserIDs.removeAll()
                 userDragging = false
@@ -779,6 +792,7 @@ struct LocalView: View {
                 }
             }
             .onChange(of: focusPinToken) { _, _ in
+                inlineSelectingRowID = nil
                 followsLatest = true
                 schedulePin(proxy, followUp: true)
             }
@@ -967,10 +981,13 @@ private struct LocalTranscriptRowView: View, Equatable {
     let row: LocalTranscriptRow
     let isCopied: Bool
     let isLastAssistant: Bool
+    let isInlineSelecting: Bool
     let agent: LocalAgent
     let onViewImage: (String) -> Void
     let onPreviewFile: (RemoteDownloadedFile) -> Void
     let onSelectText: (String) -> Void
+    let onBeginInlineSelect: () -> Void
+    let onEndInlineSelect: () -> Void
     let onCopy: (UUID, String) -> Void
     let onEditAndResend: (LocalMessage) -> Void
     let onRetryLast: () -> Void
@@ -979,6 +996,7 @@ private struct LocalTranscriptRowView: View, Equatable {
         lhs.row == rhs.row
             && lhs.isCopied == rhs.isCopied
             && lhs.isLastAssistant == rhs.isLastAssistant
+            && lhs.isInlineSelecting == rhs.isInlineSelecting
     }
 
     var body: some View {
@@ -1006,12 +1024,24 @@ private struct LocalTranscriptRowView: View, Equatable {
                 if showDivider {
                     Divider().opacity(0.35).padding(.vertical, 6)
                 }
-                HStack {
-                    Spacer(minLength: 40)
-                    Text(chunk)
-                        .foregroundStyle(.white)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .trailing, spacing: 4) {
+                    HStack {
+                        Spacer(minLength: 40)
+                        Group {
+                            if isInlineSelecting {
+                                InlineSelectableTextView(
+                                    text: chunk,
+                                    textColor: .white,
+                                    tintColor: .white,
+                                    onDismissOutside: onEndInlineSelect
+                                )
+                            } else {
+                                Text(chunk)
+                                    .foregroundStyle(.white)
+                                    .textSelection(.enabled)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
                         .modifier(
                             UserBubbleSegmentBackground(
                                 position: position,
@@ -1019,6 +1049,11 @@ private struct LocalTranscriptRowView: View, Equatable {
                                 verticalPadding: 10
                             )
                         )
+                        .onTapGesture(count: 2) {
+                            if !isInlineSelecting {
+                                onBeginInlineSelect()
+                            }
+                        }
                         .contextMenu {
                             Button { UIPasteboard.general.string = row.message.text } label: {
                                 Label("复制", systemImage: "doc.on.doc")
@@ -1030,28 +1065,69 @@ private struct LocalTranscriptRowView: View, Equatable {
                                 onEditAndResend(row.message)
                             } label: { Label("编辑后重发", systemImage: "pencil") }
                         }
+                    }
+                    if isInlineSelecting {
+                        Button {
+                            onEndInlineSelect()
+                        } label: {
+                            Label("完成选择", systemImage: "checkmark.circle.fill")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        .buttonStyle(.borderless)
+                        .padding(.trailing, 8)
+                    }
                 }
             }
         case .assistantChunk(let chunk, let position, let isShortSingle):
-            HStack(alignment: .top, spacing: 0) {
-                MarkdownChunkView(text: chunk)
-                    .equatable()
-                    .environment(\.openURL, OpenURLAction { url in
-                        guard url.scheme?.lowercased() == "file" else {
-                            return .systemAction
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .top, spacing: 0) {
+                    Group {
+                        if isInlineSelecting {
+                            InlineSelectableTextView(
+                                text: chunk,
+                                textColor: .label,
+                                tintColor: .systemBlue,
+                                onDismissOutside: onEndInlineSelect
+                            )
+                        } else {
+                            MarkdownChunkView(text: chunk)
+                                .equatable()
+                                .environment(\.openURL, OpenURLAction { url in
+                                    guard url.scheme?.lowercased() == "file" else {
+                                        return .systemAction
+                                    }
+                                    if let local = agent.localDownloadedFile(for: url.path) {
+                                        onPreviewFile(local)
+                                    }
+                                    return .handled
+                                })
                         }
-                        if let local = agent.localDownloadedFile(for: url.path) {
-                            onPreviewFile(local)
-                        }
-                        return .handled
-                    })
+                    }
                     .modifier(
                         AssistantBubbleSegmentBackground(
                             position: position,
                             isShortSingle: isShortSingle
                         )
                     )
-                Spacer(minLength: 40)
+                    .onTapGesture(count: 2) {
+                        if !isInlineSelecting {
+                            onBeginInlineSelect()
+                        }
+                    }
+                    Spacer(minLength: 40)
+                }
+                if isInlineSelecting {
+                    Button {
+                        onEndInlineSelect()
+                    } label: {
+                        Label("完成选择", systemImage: "checkmark.circle.fill")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    .buttonStyle(.borderless)
+                    .padding(.leading, 14)
+                }
             }
             .contextMenu {
                 Button { UIPasteboard.general.string = row.message.text } label: {
@@ -3955,7 +4031,7 @@ struct UserGuideView: View {
                 icon: "paperplane.circle.fill",
                 color: .blue,
                 title: "立即发送与随时停止",
-                detail: "AI 运行中，点顶部右上角蓝色纸飞机可立即插队发送（等同 Alt+M）；点输入框右下角蓝色停止键可随时终止。"
+                detail: "AI 运行中，点输入框上方的蓝色「立即发送」按钮可立即插队发送（等同 Alt+M）；点输入框右下角蓝色停止键可随时终止。"
             )
         }
     }

@@ -705,6 +705,149 @@ struct SelectableTextView: UIViewRepresentable {
     }
 }
 
+/// Subclass of `UITextView` that attaches a passive simultaneous tap recognizer
+/// to the enclosing `UIScrollView` (e.g. `List`'s `UICollectionView`) so tapping
+/// any blank space outside the bubble immediately exits inline selection mode
+/// without interfering with internal drag handles or the iOS Copy/Lookup menu.
+final class DismissibleSelectableTextView: UITextView, UIGestureRecognizerDelegate {
+    var onDismissOutside: (() -> Void)?
+    private weak var observedScrollView: UIScrollView?
+    private var outsideTapRecognizer: UITapGestureRecognizer?
+    private let mountedAt = Date()
+
+    override func didMoveToSuperview() {
+        super.didMoveToSuperview()
+        if superview == nil {
+            detachOutsideTap()
+        } else {
+            attachOutsideTapIfNeeded()
+        }
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window == nil {
+            detachOutsideTap()
+        } else {
+            attachOutsideTapIfNeeded()
+        }
+    }
+
+    private func attachOutsideTapIfNeeded() {
+        var ancestor = superview
+        var targetScrollView: UIScrollView?
+        while let current = ancestor {
+            if let sv = current as? UIScrollView, sv !== self {
+                targetScrollView = sv
+                break
+            }
+            ancestor = current.superview
+        }
+        guard let targetScrollView else { return }
+        if observedScrollView === targetScrollView, outsideTapRecognizer != nil {
+            return
+        }
+        detachOutsideTap()
+        let tap = UITapGestureRecognizer(target: self, action: #selector(handleOutsideTap(_:)))
+        tap.cancelsTouchesInView = false
+        tap.delaysTouchesBegan = false
+        tap.delaysTouchesEnded = false
+        tap.delegate = self
+        targetScrollView.addGestureRecognizer(tap)
+        observedScrollView = targetScrollView
+        outsideTapRecognizer = tap
+    }
+
+    func detachOutsideTap() {
+        if let tap = outsideTapRecognizer, let sv = observedScrollView {
+            sv.removeGestureRecognizer(tap)
+        }
+        outsideTapRecognizer = nil
+        observedScrollView = nil
+    }
+
+    @objc private func handleOutsideTap(_ recognizer: UITapGestureRecognizer) {
+        guard recognizer.state == .ended else { return }
+        guard Date().timeIntervalSince(mountedAt) > 0.25 else { return }
+        let point = recognizer.location(in: self)
+        if !bounds.insetBy(dx: -18, dy: -18).contains(point) {
+            resignFirstResponder()
+            onDismissOutside?()
+        }
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        true
+    }
+}
+
+/// Inline non-scrolling UIKit text view used when the user double-taps a
+/// message bubble so native iOS blue drag-handle selection and system
+/// copy/lookup/translate menus appear directly inside the bubble. Tapping
+/// anywhere outside the bubble dismisses inline selection.
+struct InlineSelectableTextView: UIViewRepresentable {
+    let text: String
+    var textColor: UIColor = .label
+    var tintColor: UIColor = .systemBlue
+    var autoSelectAll: Bool = true
+    var onDismissOutside: (() -> Void)? = nil
+
+    func makeUIView(context: Context) -> DismissibleSelectableTextView {
+        let view = DismissibleSelectableTextView()
+        view.isEditable = false
+        view.isSelectable = true
+        view.isScrollEnabled = false
+        view.backgroundColor = .clear
+        view.font = UIFont.preferredFont(forTextStyle: .body)
+        view.adjustsFontForContentSizeCategory = true
+        view.textColor = textColor
+        view.tintColor = tintColor
+        view.dataDetectorTypes = [.link]
+        view.textContainerInset = .zero
+        view.textContainer.lineFragmentPadding = 0
+        view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        view.onDismissOutside = onDismissOutside
+        view.text = text
+        if autoSelectAll, !text.isEmpty {
+            Task { @MainActor in
+                guard view.window != nil else { return }
+                view.becomeFirstResponder()
+                if view.selectedRange.length == 0 {
+                    view.selectAll(nil)
+                }
+            }
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: DismissibleSelectableTextView, context: Context) {
+        uiView.onDismissOutside = onDismissOutside
+        if uiView.text != text {
+            uiView.text = text
+        }
+        if uiView.textColor != textColor {
+            uiView.textColor = textColor
+        }
+        if uiView.tintColor != tintColor {
+            uiView.tintColor = tintColor
+        }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: DismissibleSelectableTextView, context: Context) -> CGSize {
+        let proposedWidth = proposal.width ?? uiView.bounds.width
+        let maxWidth = proposedWidth > 0 ? proposedWidth : 280
+        let fitted = uiView.sizeThatFits(CGSize(width: maxWidth, height: .greatestFiniteMagnitude))
+        return CGSize(width: min(maxWidth, ceil(fitted.width)), height: ceil(fitted.height))
+    }
+
+    static func dismantleUIView(_ uiView: DismissibleSelectableTextView, coordinator: ()) {
+        uiView.detachOutsideTap()
+    }
+}
+
 struct SelectableTextSheet: View {
     let text: String
     @Environment(\.dismiss) private var dismiss
