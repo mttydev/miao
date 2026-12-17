@@ -1440,7 +1440,10 @@ struct SessionView: View {
     @State private var queue = false
     @State private var followsLatest = true
     @State private var userDragging = false
+    @State private var hasOverflowBelow = false
     @State private var suppressUnpinUntil: Date = .distantPast
+    @State private var streamingPinTask: Task<Void, Never>?
+    @State private var lastStreamingPinAt: CFAbsoluteTime = 0
     @State private var didInitialPin = false
     @State private var searchPresented = false
     @State private var jumpTarget: String?
@@ -1759,7 +1762,7 @@ struct SessionView: View {
                                 if copiedMessageID == key { copiedMessageID = nil }
                             }
                         },
-                        onRevealTick: { schedulePin(proxy) },
+                        onRevealTick: { scheduleStreamingPin(proxy) },
                         onRevealComplete: { session.markRevealComplete($0) }
                     )
                     .equatable()
@@ -1784,9 +1787,10 @@ struct SessionView: View {
                         animateStreaming: false,
                         client: client,
                         onPreviewFile: { previewingFile = $0 },
-                        onRevealTick: { schedulePin(proxy) },
+                        onRevealTick: { scheduleStreamingPin(proxy) },
                         onRevealComplete: { session.markRevealComplete(trailingLiveMessage.messageID) }
                     )
+                    .transaction { $0.animation = nil }
                     .listRowSeparator(.hidden)
                     .listRowBackground(Color.clear)
                     .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
@@ -1856,17 +1860,27 @@ struct SessionView: View {
                         if dragging {
                             suppressUnpinUntil = .distantPast
                             pinTask?.cancel()
+                            streamingPinTask?.cancel()
+                            streamingPinTask = nil
                         }
                     },
                     onUserScrolledUp: {
                         if followsLatest { followsLatest = false }
                         pinTask?.cancel()
+                        streamingPinTask?.cancel()
+                        streamingPinTask = nil
                     },
                     onNearBottomChanged: { nearBottom in
                         if nearBottom {
                             if !followsLatest { followsLatest = true }
                         } else if userDragging || (!session.loading && !session.loadingEarlier && Date() >= suppressUnpinUntil) {
                             if followsLatest { followsLatest = false }
+                        }
+                    },
+                    onOverflowBelowChanged: { overflow in
+                        hasOverflowBelow = overflow
+                        if overflow && followsLatest && !userDragging && (running || !session.streamingIDs.isEmpty) {
+                            scheduleStreamingPin(proxy)
                         }
                     }
                 )
@@ -1896,7 +1910,7 @@ struct SessionView: View {
                     schedulePin(proxy, followUp: true)
                 }
             }
-            .onChange(of: session.revision) { _, _ in schedulePin(proxy) }
+            .onChange(of: session.revision) { _, _ in scheduleStreamingPin(proxy) }
             .onChange(of: session.outbox.count) { _, _ in
                 followsLatest = true
                 schedulePin(proxy, followUp: true)
@@ -2681,6 +2695,27 @@ struct SessionView: View {
                 guard !Task.isCancelled else { return }
                 pin(proxy)
             }
+        }
+    }
+
+    private func scheduleStreamingPin(_ proxy: ScrollViewProxy, force: Bool = false) {
+        guard followsLatest, !userDragging else { return }
+        if !force, #available(iOS 18.0, *), !hasOverflowBelow {
+            return
+        }
+        suppressUnpinUntil = Date().addingTimeInterval(0.45)
+        guard streamingPinTask == nil else { return }
+        let elapsed = CFAbsoluteTimeGetCurrent() - lastStreamingPinAt
+        let waitMs = elapsed >= 0.22 ? 40 : max(40, Int(((0.22 - elapsed) * 1000).rounded()))
+        streamingPinTask = Task { @MainActor in
+            defer { streamingPinTask = nil }
+            try? await Task.sleep(for: .milliseconds(waitMs))
+            guard !Task.isCancelled, followsLatest, !userDragging else { return }
+            if !force, #available(iOS 18.0, *), !hasOverflowBelow {
+                return
+            }
+            lastStreamingPinAt = CFAbsoluteTimeGetCurrent()
+            pin(proxy)
         }
     }
 
@@ -4157,7 +4192,7 @@ struct StreamingMarkdown: View {
                 revealedCount = min(text.count, revealedCount + step)
                 StreamingRevealStore.shared.record(count: revealedCount, for: key)
                 tickCount += 1
-                if tickCount % 3 == 0 { onTick?() }
+                if tickCount % 5 == 0 { onTick?() }
                 try? await Task.sleep(for: .milliseconds(50))
             }
             if !Task.isCancelled {
@@ -5291,6 +5326,7 @@ struct MiaoSettingsView: View {
     @AppStorage("miao.fontScale") private var fontScale = 0
     @AppStorage("miao.keepAwake") private var keepAwake = false
     @AppStorage("miao.hapticsEnabled") private var hapticsEnabled = true
+    @AppStorage("miao.localSessionSortOrder") private var sessionSortOrderRaw = LocalSessionSortOrder.lastInput.rawValue
     @AppStorage("miao.remoteEnabled") private var remoteEnabled = false
     @AppStorage("miao.sidebar.collapsedGroups") private var collapsedGroupsRaw = ""
     @AppStorage("miao.sidebar.collapsedHosts") private var collapsedHostsRaw = ""
@@ -5497,6 +5533,15 @@ struct MiaoSettingsView: View {
             Toggle(isOn: $hapticsEnabled) {
                 settingsRowLabel("操作触感反馈", icon: "hand.tap.fill", color: .cyan)
             }
+
+            Picker(selection: $sessionSortOrderRaw) {
+                ForEach(LocalSessionSortOrder.allCases) { option in
+                    Text(option.label).tag(option.rawValue)
+                }
+            } label: {
+                settingsRowLabel("会话排序方式", icon: "arrow.up.arrow.down", color: .indigo)
+            }
+            .accessibilityIdentifier("sessionSortOrder")
 
             if showsArchived {
                 Toggle(isOn: $showArchived) {

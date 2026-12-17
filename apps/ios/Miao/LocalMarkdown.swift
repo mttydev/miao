@@ -46,80 +46,110 @@ struct LocalMarkdown: View, Equatable {
         }
     }
 
-    /// Splits an actively streaming Markdown buffer into settled ~600-char
-    /// paragraph chunks (skipped by SwiftUI `Equatable` once stable) plus the
-    /// currently growing tail paragraph (or unclosed fenced code block) rendered
-    /// with lightweight native `Text` so streaming stays 120fps on long articles.
+    /// Splits an actively streaming Markdown buffer into **immutable, append-only**
+    /// ~600-char settled chunks plus a single non-empty growing `liveTail`.
+    /// Because a chunk is only promoted once it reaches `targetChunkChars` at a safe
+    /// boundary (outside fences, display math, and tables) with non-empty text after
+    /// it, `settledChunks` never mutates on short dialogue `\n\n` breaks and the tail
+    /// row never flashes out/in — eliminating `UICollectionView` row-height jitter.
     nonisolated static func splitForStreaming(
         _ input: String,
-        targetChunkChars: Int = 600
+        targetChunkChars: Int = 600,
+        hardLineBreakChars: Int = 900
     ) -> (settledChunks: [String], liveTail: String) {
-        let splitRange: Range<String.Index>?
-        if let blankRange = input.range(of: "\n\n", options: .backwards) {
-            splitRange = blankRange
-        } else if input.count > 900, let newlineRange = input.range(of: "\n", options: .backwards) {
-            splitRange = newlineRange
-        } else {
-            splitRange = nil
-        }
-        guard let range = splitRange else {
+        guard input.count > targetChunkChars else {
             return ([], input)
         }
-        let prefix = String(input[..<range.lowerBound])
-        let tail = String(input[range.upperBound...])
-        let separator = String(input[range])
-        let lines = prefix.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let lines = input.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var settled: [String] = []
+        var buffer: [String] = []
+        var bufferChars = 0
         var activeFenceChar: Character?
         var activeFenceCount = 0
-        var fenceStartLine: Int?
         var activeMathDelimiter: String?
-        var mathStartLine: Int?
-        for (idx, line) in lines.enumerated() {
+
+        func hasRemainingContent(after idx: Int) -> Bool {
+            guard idx + 1 < lines.count else { return false }
+            for j in (idx + 1)..<lines.count {
+                if !lines[j].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return true
+                }
+            }
+            return false
+        }
+
+        for idx in lines.indices {
+            let line = lines[idx]
             let strippedIndent = line.drop(while: { $0 == " " })
             let indentCount = line.count - strippedIndent.count
+            var isOpeningFence = false
+            var nextFenceChar = activeFenceChar
+            var nextFenceCount = activeFenceCount
+
             if indentCount <= 3, let first = strippedIndent.first, first == "`" || first == "~" {
                 let runCount = strippedIndent.prefix(while: { $0 == first }).count
                 if runCount >= 3 {
                     if let current = activeFenceChar {
                         let rest = strippedIndent.dropFirst(runCount).trimmingCharacters(in: .whitespacesAndNewlines)
                         if first == current && runCount >= activeFenceCount && rest.isEmpty {
-                            activeFenceChar = nil
-                            activeFenceCount = 0
-                            fenceStartLine = nil
+                            nextFenceChar = nil
+                            nextFenceCount = 0
                         }
                     } else {
                         let info = strippedIndent.dropFirst(runCount)
                         if first == "~" || !info.contains("`") {
-                            activeFenceChar = first
-                            activeFenceCount = runCount
-                            fenceStartLine = idx
+                            isOpeningFence = true
+                            nextFenceChar = first
+                            nextFenceCount = runCount
                         }
                     }
                 }
             }
-            if activeFenceChar == nil {
-                let wasInMath = activeMathDelimiter != nil
-                updateDisplayMathState(for: line, activeDelimiter: &activeMathDelimiter)
-                if !wasInMath && activeMathDelimiter != nil {
-                    mathStartLine = idx
-                } else if activeMathDelimiter == nil {
-                    mathStartLine = nil
-                }
+
+            let inMathBeforeLine = activeMathDelimiter != nil
+            var nextMathDelimiter = activeMathDelimiter
+            if activeFenceChar == nil && !isOpeningFence {
+                updateDisplayMathState(for: line, activeDelimiter: &nextMathDelimiter)
             }
+            let inDisplayMath = inMathBeforeLine || nextMathDelimiter != nil
+
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            let isBlank = trimmed.isEmpty
+            let isTableLine = trimmed.hasPrefix("|")
+            let nextIsTable = (idx + 1 < lines.count) && lines[idx + 1].trimmingCharacters(in: .whitespaces).hasPrefix("|")
+            let prevIsTable = !buffer.isEmpty && (buffer.last?.trimmingCharacters(in: .whitespaces).hasPrefix("|") ?? false)
+
+            if activeFenceChar == nil && !isOpeningFence && !inDisplayMath && isBlank
+                && !nextIsTable && !prevIsTable && bufferChars >= targetChunkChars && hasRemainingContent(after: idx) {
+                let joined = buffer.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !joined.isEmpty {
+                    settled.append(sanitizeSingleTildes(joined))
+                }
+                buffer.removeAll(keepingCapacity: true)
+                bufferChars = 0
+                activeMathDelimiter = nextMathDelimiter
+                continue
+            }
+
+            if activeFenceChar == nil && !isOpeningFence && !inDisplayMath && !isTableLine
+                && !prevIsTable && bufferChars >= hardLineBreakChars {
+                let joined = buffer.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !joined.isEmpty {
+                    settled.append(sanitizeSingleTildes(joined))
+                }
+                buffer.removeAll(keepingCapacity: true)
+                bufferChars = 0
+            }
+
+            buffer.append(line)
+            bufferChars += line.count + 1
+            activeFenceChar = nextFenceChar
+            activeFenceCount = nextFenceCount
+            activeMathDelimiter = nextMathDelimiter
         }
-        if let start = fenceStartLine ?? mathStartLine {
-            let safePrefix = lines[..<start].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-            let fenceTail = lines[start...].joined(separator: "\n") + separator + tail
-            let chunks = safePrefix.isEmpty
-                ? []
-                : splitMarkdownChunks(sanitizeSingleTildes(safePrefix), targetChunkChars: targetChunkChars)
-            return (chunks, fenceTail)
-        }
-        let trimmedPrefix = prefix.trimmingCharacters(in: .whitespacesAndNewlines)
-        let chunks = trimmedPrefix.isEmpty
-            ? []
-            : splitMarkdownChunks(sanitizeSingleTildes(trimmedPrefix), targetChunkChars: targetChunkChars)
-        return (chunks, tail)
+
+        let liveTail = buffer.joined(separator: "\n").trimmingCharacters(in: .newlines)
+        return (settled, liveTail)
     }
 
     /// Splits long Markdown replies into bounded ~600–1400-char chunks so every
@@ -741,6 +771,11 @@ struct UserBubbleSegmentBackground: ViewModifier {
     }
 }
 
+private struct TranscriptScrollBottomState: Equatable {
+    let nearBottom: Bool
+    let hasOverflowBelow: Bool
+}
+
 /// Native scroll interaction & bottom-proximity tracker for `List`-backed chat
 /// transcripts. Uses iOS 18+'s zero-overhead `onScrollPhaseChange` and
 /// `onScrollGeometryChange` (only fires on boolean flips), with a lightweight
@@ -750,6 +785,7 @@ struct TranscriptScrollTrackingModifier: ViewModifier {
     let onDraggingChanged: (Bool) -> Void
     let onUserScrolledUp: () -> Void
     let onNearBottomChanged: (Bool) -> Void
+    var onOverflowBelowChanged: ((Bool) -> Void)? = nil
 
     func body(content: Content) -> some View {
         if #available(iOS 18.0, *) {
@@ -757,11 +793,22 @@ struct TranscriptScrollTrackingModifier: ViewModifier {
                 .onScrollPhaseChange { _, newPhase in
                     onDraggingChanged(newPhase == .interacting || newPhase == .decelerating)
                 }
-                .onScrollGeometryChange(for: Bool.self) { geo in
-                    guard geo.contentSize.height > 0 else { return true }
-                    return geo.visibleRect.maxY >= geo.contentSize.height - 64
-                } action: { _, nearBottom in
-                    onNearBottomChanged(nearBottom)
+                .onScrollGeometryChange(for: TranscriptScrollBottomState.self) { geo in
+                    guard geo.contentSize.height > 0 else {
+                        return TranscriptScrollBottomState(nearBottom: true, hasOverflowBelow: false)
+                    }
+                    let remaining = geo.contentSize.height - geo.visibleRect.maxY
+                    return TranscriptScrollBottomState(
+                        nearBottom: remaining <= 64,
+                        hasOverflowBelow: remaining > 8
+                    )
+                } action: { oldState, newState in
+                    if oldState.nearBottom != newState.nearBottom {
+                        onNearBottomChanged(newState.nearBottom)
+                    }
+                    if oldState.hasOverflowBelow != newState.hasOverflowBelow {
+                        onOverflowBelowChanged?(newState.hasOverflowBelow)
+                    }
                 }
         } else {
             content
