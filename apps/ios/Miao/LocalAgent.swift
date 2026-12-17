@@ -220,24 +220,67 @@ final class LocalAgent {
             }
         }
     }
-    private(set) var busy = false
-    /// Live streaming buffer kept separate from `sessions` so streaming deltas
-    /// never copy the session array or trigger SwiftUI re-evaluation of past messages.
-    private(set) var streamingSessionID: UUID?
-    private(set) var streamingText: String = ""
-    var error: String?
-    /// A tool the owner has not yet allowed. The run waits here.
-    private(set) var approval: LocalApproval?
-    /// An interactive question raised by the local model via `ask_question`.
-    private(set) var pendingQuestion: QuestionPromptRequest?
+    /// Per-session active run state so switching conversations or sending in
+    /// another window never cancels or truncates an in-flight local reply.
+    private(set) var runningSessionIDs: Set<UUID> = []
+    /// Per-session live streaming buffers kept separate from `sessions` so
+    /// streaming deltas never copy the session array or re-evaluate past messages.
+    private(set) var streamingTexts: [UUID: String] = [:]
+    private(set) var sessionErrors: [UUID: String] = [:]
+    private(set) var sessionApprovals: [UUID: LocalApproval] = [:]
+    private(set) var sessionPendingQuestions: [UUID: QuestionPromptRequest] = [:]
+    private var draftBusy = false
+    private var draftError: String?
+    private var draftPrepGeneration = 0
+
+    var busy: Bool {
+        if let id = currentID { return runningSessionIDs.contains(id) }
+        return draftBusy
+    }
+
+    func isSessionBusy(_ id: UUID) -> Bool {
+        runningSessionIDs.contains(id)
+    }
+
+    var streamingSessionID: UUID? {
+        guard let id = currentID, let text = streamingTexts[id], !text.isEmpty else { return nil }
+        return id
+    }
+
+    var streamingText: String {
+        guard let id = currentID else { return "" }
+        return streamingTexts[id] ?? ""
+    }
+
+    var error: String? {
+        get { currentID.flatMap { sessionErrors[$0] } ?? draftError }
+        set {
+            if let id = currentID {
+                sessionErrors[id] = newValue
+            } else {
+                draftError = newValue
+            }
+        }
+    }
+
+    /// A tool the owner has not yet allowed in the active session.
+    var approval: LocalApproval? {
+        currentID.flatMap { sessionApprovals[$0] }
+    }
+
+    /// An interactive question raised by the local model in the active session.
+    var pendingQuestion: QuestionPromptRequest? {
+        currentID.flatMap { sessionPendingQuestions[$0] }
+    }
+
     /// Tools run without asking by default — interruptions lose the task's
     /// momentum. Turn the toggle off to gate writes and network calls behind
     /// per-call approvals; they stay inside the sandbox either way.
     var autoAllowTools = (UserDefaults.standard.object(forKey: "localAutoAllowTools") as? Bool) ?? true {
         didSet { UserDefaults.standard.set(autoAllowTools, forKey: "localAutoAllowTools") }
     }
-    private var decision: CheckedContinuation<Bool, Never>?
-    private var questionContinuation: CheckedContinuation<String, Never>?
+    private var sessionDecisions: [UUID: CheckedContinuation<Bool, Never>] = [:]
+    private var sessionQuestionContinuations: [UUID: CheckedContinuation<String, Never>] = [:]
 
     /// The provider the next turn uses. Kept as a value so a partially filled
     /// row in the editor never becomes the active one by accident.
@@ -248,8 +291,8 @@ final class LocalAgent {
     /// Every tool resolves inside this directory, so a path from the model can
     /// never escape the app's own storage.
     let workspace: URL
-    private var task: Task<Void, Never>?
-    private var runGeneration = 0
+    private var sessionTasks: [UUID: Task<Void, Never>] = [:]
+    private var sessionGenerations: [UUID: Int] = [:]
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     /// Set when an existing on-disk file could not be read during startup (for
     /// example, iOS prewarming the app while the device is locked under the old
@@ -644,14 +687,12 @@ final class LocalAgent {
     }
 
     func newSession(in groupID: UUID? = nil) {
-        stop()
         draftGroupID = groupID.flatMap { id in groups.contains(where: { $0.id == id }) ? id : nil }
         currentID = nil
     }
 
     func selectSession(_ id: UUID) {
         guard sessions.contains(where: { $0.id == id }) else { return }
-        stop()
         draftGroupID = nil
         currentID = id
     }
@@ -663,7 +704,9 @@ final class LocalAgent {
     }
 
     func deleteSession(_ id: UUID) {
+        stop(sessionID: id)
         sessions.removeAll { $0.id == id }
+        sessionErrors.removeValue(forKey: id)
         if currentID == id {
             currentID = sessions.first?.id
             draftGroupID = nil
@@ -709,12 +752,17 @@ final class LocalAgent {
     }
 
     func clear() {
-        stop()
-        if let index = sessions.firstIndex(where: { $0.id == currentID }) {
-            draftGroupID = sessions[index].groupID
-            sessions.remove(at: index)
-            currentID = nil
-            persist()
+        if let id = currentID {
+            stop(sessionID: id)
+            sessionErrors.removeValue(forKey: id)
+            if let index = sessions.firstIndex(where: { $0.id == id }) {
+                draftGroupID = sessions[index].groupID
+                sessions.remove(at: index)
+                currentID = nil
+                persist()
+            }
+        } else {
+            stop()
         }
     }
 
@@ -723,31 +771,66 @@ final class LocalAgent {
     func send(_ text: String, images: [UIImage] = []) {
         let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard (!prompt.isEmpty || !images.isEmpty), !busy, ready else { return }
+        let targetID = currentID
+        let targetDraftGroupID = draftGroupID
         error = nil
         let maxEdge: CGFloat = images.count > 6 ? 768 : 1024
         let quality: CGFloat = images.count > 6 ? 0.65 : 0.72
         let encoded = images.compactMap { Self.jpeg($0, maxEdge: maxEdge, quality: quality) }
         let title = prompt.isEmpty ? "（\(max(1, encoded.count)) 张图片）" : prompt
         let userMessage = LocalMessage(role: .user, text: prompt.isEmpty ? title : prompt, images: encoded)
-        appendUserMessageAndRun(userMessage, title: title)
+        appendUserMessageAndRun(
+            userMessage,
+            title: title,
+            preferredSessionID: targetID,
+            preferredDraftGroupID: targetDraftGroupID
+        )
     }
 
     func send(_ text: String, attachments: [ComposerAttachment]) async {
         let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard (!prompt.isEmpty || !attachments.isEmpty), !busy, ready else { return }
+        let targetID = currentID
+        let targetDraftGroupID = draftGroupID
         error = nil
         if attachments.isEmpty {
             let userMessage = LocalMessage(role: .user, text: prompt)
-            appendUserMessageAndRun(userMessage, title: prompt)
+            appendUserMessageAndRun(
+                userMessage,
+                title: prompt,
+                preferredSessionID: targetID,
+                preferredDraftGroupID: targetDraftGroupID
+            )
             return
         }
-        runGeneration += 1
-        let prepGeneration = runGeneration
-        busy = true
+
+        let prepGeneration: Int
+        if let sid = targetID {
+            let nextGen = sessionGenerations[sid, default: 0] + 1
+            sessionGenerations[sid] = nextGen
+            prepGeneration = nextGen
+            runningSessionIDs.insert(sid)
+        } else {
+            draftPrepGeneration += 1
+            prepGeneration = draftPrepGeneration
+            draftBusy = true
+        }
+        beginBackgroundRun()
 
         let workspaceRoot = workspace
         let prepared = await Self.prepareAttachments(attachments, workspace: workspaceRoot)
-        guard runGeneration == prepGeneration, busy, !Task.isCancelled else { return }
+        if let sid = targetID {
+            guard sessionGenerations[sid] == prepGeneration, runningSessionIDs.contains(sid), !Task.isCancelled else {
+                endBackgroundRunIfIdle()
+                return
+            }
+        } else {
+            guard draftPrepGeneration == prepGeneration, draftBusy, !Task.isCancelled else {
+                endBackgroundRunIfIdle()
+                return
+            }
+            draftBusy = false
+        }
         let defaultLabel: String
         if !prompt.isEmpty {
             defaultLabel = prompt
@@ -767,12 +850,22 @@ final class LocalAgent {
             modelImages: prepared.modelImages,
             attachmentContext: prepared.context
         )
-        appendUserMessageAndRun(userMessage, title: defaultLabel)
+        appendUserMessageAndRun(
+            userMessage,
+            title: defaultLabel,
+            preferredSessionID: targetID,
+            preferredDraftGroupID: targetDraftGroupID
+        )
     }
 
-    private func appendUserMessageAndRun(_ userMessage: LocalMessage, title: String) {
+    private func appendUserMessageAndRun(
+        _ userMessage: LocalMessage,
+        title: String,
+        preferredSessionID: UUID?,
+        preferredDraftGroupID: UUID?
+    ) {
         let targetSessionID: UUID
-        if let index = sessions.firstIndex(where: { $0.id == currentID }) {
+        if let sid = preferredSessionID, let index = sessions.firstIndex(where: { $0.id == sid }) {
             sessions[index].messages.append(userMessage)
             sessions[index].updated = Date()
             if sessions[index].title.isEmpty {
@@ -782,29 +875,38 @@ final class LocalAgent {
         } else {
             let session = LocalSession(
                 title: String(title.prefix(30)),
-                groupID: draftGroupID,
+                groupID: preferredDraftGroupID,
                 messages: [userMessage]
             )
             sessions.insert(session, at: 0)
-            currentID = session.id
-            draftGroupID = nil
+            if currentID == nil {
+                currentID = session.id
+                draftGroupID = nil
+            }
             targetSessionID = session.id
         }
         persist()
         startRun(for: targetSessionID)
     }
 
+    private func isActiveRun(generation: Int, sessionID: UUID) -> Bool {
+        sessionGenerations[sessionID] == generation
+    }
+
     private func startRun(for sessionID: UUID) {
-        task?.cancel()
-        runGeneration += 1
-        let generation = runGeneration
-        busy = true
-        task = Task { [weak self] in
+        sessionTasks[sessionID]?.cancel()
+        let generation = sessionGenerations[sessionID, default: 0] + 1
+        sessionGenerations[sessionID] = generation
+        sessionErrors[sessionID] = nil
+        runningSessionIDs.insert(sessionID)
+        beginBackgroundRun()
+        sessionTasks[sessionID] = Task { [weak self] in
             guard let self else { return }
             await self.run(generation: generation, sessionID: sessionID)
-            if self.runGeneration == generation {
-                self.busy = false
-                self.task = nil
+            if self.sessionGenerations[sessionID] == generation {
+                self.runningSessionIDs.remove(sessionID)
+                self.sessionTasks.removeValue(forKey: sessionID)
+                self.endBackgroundRunIfIdle()
             }
         }
     }
@@ -819,7 +921,7 @@ final class LocalAgent {
         sessions[index].messages = list
         let targetSessionID = sessions[index].id
         persist()
-        error = nil
+        sessionErrors[targetSessionID] = nil
         startRun(for: targetSessionID)
     }
 
@@ -881,39 +983,39 @@ final class LocalAgent {
     }
 
     func stop() {
-        runGeneration += 1
-        commitStreamingDraftIfNeeded()
-        decision?.resume(returning: false)
-        decision = nil
-        approval = nil
-        questionContinuation?.resume(returning: "用户取消了当前任务。")
-        questionContinuation = nil
-        pendingQuestion = nil
-        task?.cancel()
-        task = nil
-        streamingSession.getAllTasks { tasks in
-            for item in tasks { item.cancel() }
+        if let id = currentID {
+            stop(sessionID: id)
+        } else {
+            draftPrepGeneration += 1
+            draftBusy = false
+            draftError = nil
+            endBackgroundRunIfIdle()
         }
-        error = nil
-        busy = false
-        endBackgroundRun()
+    }
+
+    func stop(sessionID: UUID) {
+        sessionGenerations[sessionID, default: 0] += 1
+        commitStreamingDraftIfNeeded(for: sessionID)
+        sessionDecisions.removeValue(forKey: sessionID)?.resume(returning: false)
+        sessionApprovals.removeValue(forKey: sessionID)
+        sessionQuestionContinuations.removeValue(forKey: sessionID)?.resume(returning: "用户取消了当前任务。")
+        sessionPendingQuestions.removeValue(forKey: sessionID)
+        sessionTasks.removeValue(forKey: sessionID)?.cancel()
+        sessionErrors.removeValue(forKey: sessionID)
+        runningSessionIDs.remove(sessionID)
+        endBackgroundRunIfIdle()
         persist()
     }
 
-    private func clearStreamingDraft() {
-        streamingSessionID = nil
-        streamingText = ""
+    private func clearStreamingDraft(for sessionID: UUID) {
+        streamingTexts.removeValue(forKey: sessionID)
     }
 
     @discardableResult
-    private func commitStreamingDraftIfNeeded(for expectedSessionID: UUID? = nil, files: [String] = []) -> Bool {
-        guard let sid = streamingSessionID else { return false }
-        if let expectedSessionID, sid != expectedSessionID { return false }
-        let draftText = streamingText
-        streamingSessionID = nil
-        streamingText = ""
+    private func commitStreamingDraftIfNeeded(for sessionID: UUID, files: [String] = []) -> Bool {
+        guard let draftText = streamingTexts.removeValue(forKey: sessionID) else { return false }
         guard !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !files.isEmpty,
-              let sIdx = sessions.firstIndex(where: { $0.id == sid }) else {
+              let sIdx = sessions.firstIndex(where: { $0.id == sessionID }) else {
             return false
         }
         sessions[sIdx].messages.append(LocalMessage(role: .assistant, text: draftText, files: files))
@@ -921,18 +1023,18 @@ final class LocalAgent {
         return true
     }
 
-    /// Answer the pending approval. Denying reports back to the model as a tool
-    /// failure instead of silently skipping the call.
+    /// Answer the pending approval for the active session. Denying reports back
+    /// to the model as a tool failure instead of silently skipping the call.
     func resolve(_ approved: Bool) {
-        approval = nil
-        decision?.resume(returning: approved)
-        decision = nil
+        guard let id = currentID else { return }
+        sessionApprovals.removeValue(forKey: id)
+        sessionDecisions.removeValue(forKey: id)?.resume(returning: approved)
     }
 
     /// Submit or skip an interactive `ask_question` prompt raised by the local model.
     func resolveQuestion(answers: [[String]], rejected: Bool) {
-        let request = pendingQuestion
-        pendingQuestion = nil
+        guard let id = currentID else { return }
+        let request = sessionPendingQuestions.removeValue(forKey: id)
         let formatted: String
         if rejected {
             formatted = "用户跳过了该提问。"
@@ -948,17 +1050,16 @@ final class LocalAgent {
         } else {
             formatted = "用户已回复提问。"
         }
-        questionContinuation?.resume(returning: formatted)
-        questionContinuation = nil
+        sessionQuestionContinuations.removeValue(forKey: id)?.resume(returning: formatted)
     }
 
-    private func allowed(_ call: ToolCall) async -> Bool {
+    private func allowed(_ call: ToolCall, sessionID: UUID) async -> Bool {
         if autoAllowTools { return true }
         // Reading the workspace or asking the user a structured question needs no approval gate.
         if call.name == "list_files" || call.name == "read_file" || call.name == "ask_question" { return true }
-        approval = LocalApproval(tool: call.name, detail: call.arguments)
+        sessionApprovals[sessionID] = LocalApproval(tool: call.name, detail: call.arguments)
         return await withCheckedContinuation { continuation in
-            decision = continuation
+            sessionDecisions[sessionID] = continuation
         }
     }
 
@@ -971,6 +1072,11 @@ final class LocalAgent {
         }
     }
 
+    private func endBackgroundRunIfIdle() {
+        guard runningSessionIDs.isEmpty && !draftBusy else { return }
+        endBackgroundRun()
+    }
+
     private func endBackgroundRun() {
         guard backgroundTaskID != .invalid else { return }
         let id = backgroundTaskID
@@ -980,36 +1086,31 @@ final class LocalAgent {
 
     private func run(generation: Int, sessionID: UUID) async {
         beginBackgroundRun()
-        defer {
-            if runGeneration == generation {
-                endBackgroundRun()
-            }
-        }
         var turnWrittenFiles: [String] = []
         // The loop is bounded so a model that keeps asking for tools cannot spin forever.
         for _ in 0..<12 {
-            guard runGeneration == generation, !Task.isCancelled else { return }
+            guard isActiveRun(generation: generation, sessionID: sessionID), !Task.isCancelled else { return }
             do {
                 let reply = try await completeWithRetry(generation: generation, sessionID: sessionID)
-                guard runGeneration == generation, !Task.isCancelled else { return }
+                guard isActiveRun(generation: generation, sessionID: sessionID), !Task.isCancelled else { return }
                 if !reply.tools.isEmpty {
                     if !reply.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        clearStreamingDraft()
+                        clearStreamingDraft(for: sessionID)
                         if let sIdx = sessions.firstIndex(where: { $0.id == sessionID }) {
                             sessions[sIdx].messages.append(LocalMessage(role: .assistant, text: reply.text))
                             sessions[sIdx].updated = Date()
                         }
                     } else {
-                        clearStreamingDraft()
+                        clearStreamingDraft(for: sessionID)
                     }
                     for call in reply.tools {
-                        guard runGeneration == generation, !Task.isCancelled else { return }
-                        if let written = try await perform(call), !turnWrittenFiles.contains(written) {
+                        guard isActiveRun(generation: generation, sessionID: sessionID), !Task.isCancelled else { return }
+                        if let written = try await perform(call, sessionID: sessionID), !turnWrittenFiles.contains(written) {
                             turnWrittenFiles.append(written)
                         }
                     }
                 } else {
-                    clearStreamingDraft()
+                    clearStreamingDraft(for: sessionID)
                     if let sIdx = sessions.firstIndex(where: { $0.id == sessionID }) {
                         sessions[sIdx].messages.append(LocalMessage(role: .assistant, text: reply.text, files: turnWrittenFiles))
                         sessions[sIdx].updated = Date()
@@ -1018,10 +1119,10 @@ final class LocalAgent {
                     return
                 }
             } catch {
-                // Swallow cancellation cleanly so tapping Stop or switching sessions
-                // never clobbers a newer turn or leaves a stale error banner behind.
-                if runGeneration != generation || Task.isCancelled || Self.isCancellationError(error) {
-                    if runGeneration == generation {
+                // Swallow cancellation cleanly so tapping Stop never clobbers a newer turn
+                // or leaves a stale error banner behind.
+                if !isActiveRun(generation: generation, sessionID: sessionID) || Task.isCancelled || Self.isCancellationError(error) {
+                    if isActiveRun(generation: generation, sessionID: sessionID) {
                         commitStreamingDraftIfNeeded(for: sessionID, files: turnWrittenFiles)
                     }
                     persist()
@@ -1029,11 +1130,12 @@ final class LocalAgent {
                 }
                 commitStreamingDraftIfNeeded(for: sessionID, files: turnWrittenFiles)
                 persist()
-                self.error = message(error)
+                sessionErrors[sessionID] = message(error)
                 return
             }
         }
-        if runGeneration == generation, let sIdx = sessions.firstIndex(where: { $0.id == sessionID }) {
+        if isActiveRun(generation: generation, sessionID: sessionID),
+           let sIdx = sessions.firstIndex(where: { $0.id == sessionID }) {
             sessions[sIdx].messages.append(LocalMessage(role: .assistant, text: "（工具调用次数达到上限，先停在这里）", files: turnWrittenFiles))
             sessions[sIdx].updated = Date()
             persist()
@@ -1054,18 +1156,18 @@ final class LocalAgent {
         let maxAttempts = 3
         var attempt = 0
         while true {
-            guard runGeneration == generation, !Task.isCancelled else { throw CancellationError() }
+            guard isActiveRun(generation: generation, sessionID: sessionID), !Task.isCancelled else { throw CancellationError() }
             let beforeCount = sessions.first(where: { $0.id == sessionID })?.messages.count ?? 0
             do {
                 return try await complete(generation: generation, sessionID: sessionID)
             } catch {
                 attempt += 1
                 let currentCount = sessions.first(where: { $0.id == sessionID })?.messages.count ?? 0
-                guard runGeneration == generation,
+                guard isActiveRun(generation: generation, sessionID: sessionID),
                       attempt < maxAttempts,
                       !Task.isCancelled,
                       !Self.isCancellationError(error),
-                      streamingText.isEmpty,
+                      (streamingTexts[sessionID] ?? "").isEmpty,
                       currentCount == beforeCount,
                       Self.isRetryableError(error)
                 else {
@@ -1095,9 +1197,8 @@ final class LocalAgent {
     }
 
     private func flushStreamedAssistantText(_ text: String, streamed: inout Bool, generation: Int, sessionID: UUID) {
-        guard runGeneration == generation else { return }
-        streamingSessionID = sessionID
-        streamingText = text
+        guard isActiveRun(generation: generation, sessionID: sessionID) else { return }
+        streamingTexts[sessionID] = text
         streamed = true
     }
 
@@ -1160,7 +1261,7 @@ final class LocalAgent {
 
         do {
             for try await line in bytes.lines {
-                if runGeneration != generation || Task.isCancelled { break }
+                if !isActiveRun(generation: generation, sessionID: sessionID) || Task.isCancelled { break }
                 guard line.hasPrefix("data:") else { continue }
                 let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
                 if payload == "[DONE]" { break }
@@ -1224,9 +1325,9 @@ final class LocalAgent {
                 arguments: trimmedArgs.isEmpty ? "{}" : trimmedArgs
             )
         }
-        if !tools.isEmpty, text.isEmpty, streamed, runGeneration == generation {
+        if !tools.isEmpty, text.isEmpty, streamed, isActiveRun(generation: generation, sessionID: sessionID) {
             // A turn that only calls a tool must not leave an empty streaming bubble behind.
-            clearStreamingDraft()
+            clearStreamingDraft(for: sessionID)
             streamed = false
         }
         if !tools.isEmpty {
@@ -1313,7 +1414,7 @@ final class LocalAgent {
 
         do {
             for try await line in bytes.lines {
-                if runGeneration != generation || Task.isCancelled { break }
+                if !isActiveRun(generation: generation, sessionID: sessionID) || Task.isCancelled { break }
                 guard line.hasPrefix("data:") else { continue }
                 let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
                 if payload == "[DONE]" {
@@ -1415,8 +1516,8 @@ final class LocalAgent {
             let trimmedArgs = entry.arguments.trimmingCharacters(in: .whitespacesAndNewlines)
             return ToolCall(id: entry.callID, name: entry.name, arguments: trimmedArgs.isEmpty ? "{}" : trimmedArgs)
         }
-        if !tools.isEmpty, text.isEmpty, streamed, runGeneration == generation {
-            clearStreamingDraft()
+        if !tools.isEmpty, text.isEmpty, streamed, isActiveRun(generation: generation, sessionID: sessionID) {
+            clearStreamingDraft(for: sessionID)
             streamed = false
         }
         if !tools.isEmpty {
@@ -2194,8 +2295,14 @@ final class LocalAgent {
         ]
     }
 
+    private func appendToolMessage(_ message: LocalMessage, to sessionID: UUID) {
+        guard let sIdx = sessions.firstIndex(where: { $0.id == sessionID }) else { return }
+        sessions[sIdx].messages.append(message)
+        sessions[sIdx].updated = Date()
+    }
+
     @discardableResult
-    private func perform(_ call: ToolCall) async throws -> String? {
+    private func perform(_ call: ToolCall, sessionID: UUID) async throws -> String? {
         let arguments = (try? JSONSerialization.jsonObject(with: Data(call.arguments.utf8))) as? [String: Any] ?? [:]
         let summary: String
         if call.name == "web_search", let query = arguments["query"] as? String, !query.isEmpty {
@@ -2212,14 +2319,14 @@ final class LocalAgent {
         } else {
             summary = "调用 \(call.name)"
         }
-        messages.append(LocalMessage(role: .tool, text: summary, toolName: call.name))
+        appendToolMessage(LocalMessage(role: .tool, text: summary, toolName: call.name), to: sessionID)
         persist()
         let result: String
         var writtenPath: String?
         do {
-            if !(await allowed(call)) {
+            if !(await allowed(call, sessionID: sessionID)) {
                 result = "用户拒绝了这次操作。"
-                messages.append(LocalMessage(role: .tool, text: result, toolName: call.name))
+                appendToolMessage(LocalMessage(role: .tool, text: result, toolName: call.name), to: sessionID)
                 persist()
                 return nil
             }
@@ -2252,19 +2359,19 @@ final class LocalAgent {
                     result = outcome.summary
                     writtenPath = outcome.relativePath
                 case "fetch_url": result = try await fetch(arguments["url"] as? String ?? "")
-                case "ask_question": result = await askUserQuestion(arguments)
+                case "ask_question": result = await askUserQuestion(arguments, sessionID: sessionID)
                 default: result = "未知工具：\(call.name)"
                 }
             }
         } catch {
             result = "失败：\(message(error))"
         }
-        messages.append(LocalMessage(role: .tool, text: result, toolName: call.name))
+        appendToolMessage(LocalMessage(role: .tool, text: result, toolName: call.name), to: sessionID)
         persist()
         return writtenPath
     }
 
-    private func askUserQuestion(_ arguments: [String: Any]) async -> String {
+    private func askUserQuestion(_ arguments: [String: Any], sessionID: UUID) async -> String {
         var rawItems: [[String: Any]] = []
         if let list = arguments["questions"] as? [[String: Any]] {
             rawItems = list
@@ -2310,11 +2417,10 @@ final class LocalAgent {
             return "提问参数缺少有效的问题内容。"
         }
 
-        questionContinuation?.resume(returning: "提问已被新的提问替换。")
-        questionContinuation = nil
-        pendingQuestion = QuestionPromptRequest(id: UUID().uuidString, questions: items)
+        sessionQuestionContinuations.removeValue(forKey: sessionID)?.resume(returning: "提问已被新的提问替换。")
+        sessionPendingQuestions[sessionID] = QuestionPromptRequest(id: UUID().uuidString, questions: items)
         return await withCheckedContinuation { continuation in
-            questionContinuation = continuation
+            sessionQuestionContinuations[sessionID] = continuation
         }
     }
 
