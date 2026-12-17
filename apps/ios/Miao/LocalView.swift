@@ -735,15 +735,25 @@ struct LocalView: View {
                     onGrow: { scheduleStreamingPin(proxy) }
                 )
                 if let error = agent.error {
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 8) {
                         Text(error).font(.footnote).foregroundStyle(.red).textSelection(.enabled)
-                        Button { agent.retryLast() } label: {
-                            Label("重试", systemImage: "arrow.clockwise").font(.footnote)
+                        HStack(spacing: 16) {
+                            if agent.canContinueLast {
+                                Button { agent.continueLast() } label: {
+                                    Label("继续生成", systemImage: "play.fill").font(.footnote.weight(.medium))
+                                }
+                                .buttonStyle(.borderless)
+                                .disabled(agent.busy)
+                            }
+                            Button { agent.retryLast() } label: {
+                                Label(agent.canContinueLast ? "重新生成" : "重试", systemImage: "arrow.clockwise")
+                                    .font(.footnote)
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(agent.busy)
                         }
-                        .buttonStyle(.borderless)
-                        .disabled(agent.busy)
                     }
-                    .padding(8)
+                    .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
                     .listRowSeparator(.hidden)
@@ -853,6 +863,9 @@ struct LocalView: View {
     }
 
     private var localBusyLabel: String {
+        if let transient = agent.transientStatus, !transient.isEmpty {
+            return transient
+        }
         if let lastTool = agent.messages.last, lastTool.role == .tool {
             let name = lastTool.toolName ?? ""
             return name.isEmpty ? "正在处理中…" : "正在调用 \(name)…"
@@ -2470,6 +2483,22 @@ private struct LocalStreamingRows: View {
                         onGrow()
                     }
                 }
+            }
+            if let status = agent.transientStatus, !status.isEmpty {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.mini)
+                    Text(status)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(.ultraThinMaterial, in: Capsule())
+                .id("local-stream-status")
+                .listRowSeparator(.hidden)
+                .listRowBackground(Color.clear)
+                .listRowInsets(EdgeInsets(top: 4, leading: 20, bottom: 4, trailing: 16))
             }
         } else if agent.busy {
             HStack(alignment: .top, spacing: 0) {
