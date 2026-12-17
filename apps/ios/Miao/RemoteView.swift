@@ -3186,7 +3186,6 @@ private struct MessageView: View, Equatable {
     var onRevealComplete: (() -> Void)? = nil
     @State private var copied = false
     @State private var selectingText = false
-    @State private var inlineSelecting = false
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.sessionID == rhs.sessionID && lhs.message == rhs.message && lhs.animateStreaming == rhs.animateStreaming
@@ -3229,24 +3228,7 @@ private struct MessageView: View, Equatable {
                             userContent(displayText: cleanedText)
                                 .foregroundStyle(.white)
                                 .modifier(UserBubbleBackground(isLong: cleanedText.count > 800, verticalPadding: 12))
-                                .contentShape(Rectangle())
-                                .onTapGesture(count: 2) {
-                                    if !inlineSelecting && !cleanedText.isEmpty {
-                                        inlineSelecting = true
-                                    }
-                                }
                         }
-                    }
-                    if inlineSelecting {
-                        Button {
-                            inlineSelecting = false
-                        } label: {
-                            Label("完成选择", systemImage: "checkmark.circle.fill")
-                        }
-                        .font(.caption)
-                        .foregroundStyle(.blue)
-                        .buttonStyle(.plain)
-                        .padding(.trailing, 10)
                     }
                 }
             } else if isLiveOnly {
@@ -3269,43 +3251,31 @@ private struct MessageView: View, Equatable {
             } else {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(alignment: .top, spacing: 0) {
-                        Group {
-                            if inlineSelecting {
-                                InlineSelectableTextView(text: plainText)
-                            } else {
-                                content
-                                    .environment(\.openURL, OpenURLAction { url in
-                                        guard url.scheme?.lowercased() == "file",
-                                              let client, let onPreviewFile else {
-                                            return .systemAction
-                                        }
-                                        let remotePath = url.path
-                                        guard !remotePath.isEmpty else { return .handled }
-                                        if let cached = client.cachedDownloadedFile(path: remotePath) {
-                                            onPreviewFile(cached)
-                                            return .handled
-                                        }
-                                        Task {
-                                            if let downloaded = try? await client.downloadRemoteFileToTemp(path: remotePath, onProgress: { _ in }) {
-                                                onPreviewFile(downloaded)
-                                            }
-                                        }
-                                        return .handled
-                                    })
-                                    .contentShape(Rectangle())
-                                    .onTapGesture(count: 2) {
-                                        if !isRunning && !plainText.isEmpty {
-                                            inlineSelecting = true
-                                        }
+                        content
+                            .environment(\.openURL, OpenURLAction { url in
+                                guard url.scheme?.lowercased() == "file",
+                                      let client, let onPreviewFile else {
+                                    return .systemAction
+                                }
+                                let remotePath = url.path
+                                guard !remotePath.isEmpty else { return .handled }
+                                if let cached = client.cachedDownloadedFile(path: remotePath) {
+                                    onPreviewFile(cached)
+                                    return .handled
+                                }
+                                Task {
+                                    if let downloaded = try? await client.downloadRemoteFileToTemp(path: remotePath, onProgress: { _ in }) {
+                                        onPreviewFile(downloaded)
                                     }
-                            }
-                        }
-                        .modifier(
-                            AssistantBubbleBackground(
-                                isLong: plainText.count > 800,
-                                highlighted: inlineSelecting
+                                }
+                                return .handled
+                            })
+                            .modifier(
+                                AssistantBubbleBackground(
+                                    isLong: plainText.count > 800,
+                                    highlighted: false
+                                )
                             )
-                        )
                         Spacer(minLength: isTerminalScreenMessage ? 8 : 40)
                     }
                     if message["type"]?.string == "assistant", !isRunning, let client, let onPreviewFile {
@@ -3334,19 +3304,10 @@ private struct MessageView: View, Equatable {
                             } label: {
                                 Label(copied ? "已复制" : "复制", systemImage: copied ? "checkmark" : "doc.on.doc")
                             }
-                            if inlineSelecting {
-                                Button {
-                                    inlineSelecting = false
-                                } label: {
-                                    Label("完成选择", systemImage: "checkmark.circle.fill")
-                                        .foregroundStyle(.blue)
-                                }
-                            } else {
-                                Button {
-                                    selectingText = true
-                                } label: {
-                                    Label("选择文本", systemImage: "text.cursor")
-                                }
+                            Button {
+                                selectingText = true
+                            } label: {
+                                Label("选择文本", systemImage: "text.cursor")
                             }
                         }
                         .font(.caption)
@@ -3493,17 +3454,9 @@ private struct MessageView: View, Equatable {
                 AttachmentStrip(attachments: attachments)
             }
             if !displayText.isEmpty {
-                if inlineSelecting {
-                    InlineSelectableTextView(
-                        text: displayText,
-                        textColor: .white,
-                        tintColor: .white
-                    )
-                } else {
-                    Text(displayText)
-                        .foregroundStyle(.white)
-                        .textSelection(.enabled)
-                }
+                Text(displayText)
+                    .foregroundStyle(.white)
+                    .textSelection(.enabled)
             }
         }
     }

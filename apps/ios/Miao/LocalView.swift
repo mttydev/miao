@@ -37,7 +37,6 @@ struct LocalView: View {
     @State private var viewing: String?
     @State private var previewingLocalFile: RemoteDownloadedFile?
     @State private var selectingMessageText: String?
-    @State private var inlineSelectingID: UUID? = nil
     @State private var activeLocalQuestion: QuestionPromptRequest?
     @State private var dismissedLocalQuestionID: String?
     @State private var localQuestionSubmitted = false
@@ -641,14 +640,12 @@ struct LocalView: View {
                     }
                     LocalMessagesList(
                         messages: windowedMessages,
-                        inlineSelectingID: inlineSelectingID,
                         copiedMessageID: copiedMessageID,
                         lastAssistantID: lastAssistantID,
                         agent: agent,
                         onViewImage: { viewing = $0 },
                         onPreviewFile: { previewingLocalFile = $0 },
                         onSelectText: { selectingMessageText = $0 },
-                        onSetInlineSelecting: { inlineSelectingID = $0 },
                         onCopy: { id, text in
                             UIPasteboard.general.string = text
                             copiedMessageID = id
@@ -840,7 +837,6 @@ struct LocalView: View {
 
     private func editAndResend(_ message: LocalMessage) {
         resetComposerToken &+= 1
-        inlineSelectingID = nil
         tap()
         let targetID = message.id
         // Wait briefly for the UIKit context menu to dismiss before removing its
@@ -867,21 +863,18 @@ private struct LocalEditDraftRequest: Equatable {
 @MainActor
 private struct LocalMessagesList: View, Equatable {
     let messages: [LocalMessage]
-    let inlineSelectingID: UUID?
     let copiedMessageID: UUID?
     let lastAssistantID: UUID?
     let agent: LocalAgent
     let onViewImage: (String) -> Void
     let onPreviewFile: (RemoteDownloadedFile) -> Void
     let onSelectText: (String) -> Void
-    let onSetInlineSelecting: (UUID?) -> Void
     let onCopy: (UUID, String) -> Void
     let onEditAndResend: (LocalMessage) -> Void
     let onRetryLast: () -> Void
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.messages == rhs.messages
-            && lhs.inlineSelectingID == rhs.inlineSelectingID
             && lhs.copiedMessageID == rhs.copiedMessageID
             && lhs.lastAssistantID == rhs.lastAssistantID
     }
@@ -938,45 +931,21 @@ private struct LocalMessagesList: View, Equatable {
                             .frame(maxWidth: 270, alignment: .trailing)
                     }
                     if !message.text.isEmpty {
-                        Group {
-                            if inlineSelectingID == message.id {
-                                InlineSelectableTextView(
-                                    text: message.text,
-                                    textColor: .white,
-                                    tintColor: .white
-                                )
-                            } else {
-                                Text(message.text)
-                                    .foregroundStyle(.white)
-                                    .contentShape(Rectangle())
-                                    .onTapGesture(count: 2) {
-                                        onSetInlineSelecting(message.id)
-                                    }
+                        Text(message.text)
+                            .foregroundStyle(.white)
+                            .textSelection(.enabled)
+                            .modifier(UserBubbleBackground(isLong: message.text.count > 800, verticalPadding: 10))
+                            .contextMenu {
+                                Button { UIPasteboard.general.string = message.text } label: {
+                                    Label("复制", systemImage: "doc.on.doc")
+                                }
+                                Button { onSelectText(message.text) } label: {
+                                    Label("选择文本", systemImage: "text.cursor")
+                                }
+                                Button {
+                                    onEditAndResend(message)
+                                } label: { Label("编辑后重发", systemImage: "pencil") }
                             }
-                        }
-                        .modifier(UserBubbleBackground(isLong: message.text.count > 800, verticalPadding: 10))
-                        .contextMenu {
-                            Button { UIPasteboard.general.string = message.text } label: {
-                                Label("复制", systemImage: "doc.on.doc")
-                            }
-                            Button { onSelectText(message.text) } label: {
-                                Label("选择文本", systemImage: "text.cursor")
-                            }
-                            Button {
-                                onEditAndResend(message)
-                            } label: { Label("编辑后重发", systemImage: "pencil") }
-                        }
-                        if inlineSelectingID == message.id {
-                            Button {
-                                onSetInlineSelecting(nil)
-                            } label: {
-                                Label("完成选择", systemImage: "checkmark.circle.fill")
-                            }
-                            .font(.caption)
-                            .foregroundStyle(.blue)
-                            .buttonStyle(.plain)
-                            .padding(.trailing, 10)
-                        }
                     }
                 }
             }
@@ -984,35 +953,23 @@ private struct LocalMessagesList: View, Equatable {
         case .assistant:
             VStack(alignment: .leading, spacing: 6) {
                 HStack(alignment: .top, spacing: 0) {
-                    Group {
-                        if inlineSelectingID == message.id {
-                            InlineSelectableTextView(text: message.text)
-                        } else {
-                            LocalMarkdown(text: message.text)
-                                .equatable()
-                                .environment(\.openURL, OpenURLAction { url in
-                                    guard url.scheme?.lowercased() == "file" else {
-                                        return .systemAction
-                                    }
-                                    if let local = agent.localDownloadedFile(for: url.path) {
-                                        onPreviewFile(local)
-                                    }
-                                    return .handled
-                                })
-                                .contentShape(Rectangle())
-                                .onTapGesture(count: 2) {
-                                    if !message.text.isEmpty {
-                                        onSetInlineSelecting(message.id)
-                                    }
-                                }
-                        }
-                    }
-                    .modifier(
-                        AssistantBubbleBackground(
-                            isLong: message.text.count > 800,
-                            highlighted: inlineSelectingID == message.id
+                    LocalMarkdown(text: message.text)
+                        .equatable()
+                        .environment(\.openURL, OpenURLAction { url in
+                            guard url.scheme?.lowercased() == "file" else {
+                                return .systemAction
+                            }
+                            if let local = agent.localDownloadedFile(for: url.path) {
+                                onPreviewFile(local)
+                            }
+                            return .handled
+                        })
+                        .modifier(
+                            AssistantBubbleBackground(
+                                isLong: message.text.count > 800,
+                                highlighted: false
+                            )
                         )
-                    )
                     Spacer(minLength: 40)
                 }
                 let generatedFiles = agent.generatedFiles(for: message)
@@ -1033,19 +990,10 @@ private struct LocalMessagesList: View, Equatable {
                                 systemImage: copiedMessageID == message.id ? "checkmark" : "doc.on.doc"
                             )
                         }
-                        if inlineSelectingID == message.id {
-                            Button {
-                                onSetInlineSelecting(nil)
-                            } label: {
-                                Label("完成选择", systemImage: "checkmark.circle.fill")
-                                    .foregroundStyle(.blue)
-                            }
-                        } else {
-                            Button {
-                                onSelectText(message.text)
-                            } label: {
-                                Label("选择文本", systemImage: "text.cursor")
-                            }
+                        Button {
+                            onSelectText(message.text)
+                        } label: {
+                            Label("选择文本", systemImage: "text.cursor")
                         }
                     }
                     .font(.caption)
