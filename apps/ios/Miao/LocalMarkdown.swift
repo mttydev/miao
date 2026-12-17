@@ -18,12 +18,13 @@ struct LocalMarkdown: View, Equatable {
     var body: some View {
         if isStreaming {
             let split = Self.splitForStreaming(text)
+            let tailChunks = split.liveTail.isEmpty ? [] : Self.splitPlainTextChunks(split.liveTail)
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(Array(split.settledChunks.enumerated()), id: \.offset) { _, chunk in
                     MarkdownChunkView(text: chunk).equatable()
                 }
-                if !split.liveTail.isEmpty {
-                    Text(split.liveTail)
+                ForEach(Array(tailChunks.enumerated()), id: \.offset) { _, chunk in
+                    Text(chunk)
                         .font(.system(size: 16))
                         .foregroundStyle(.primary)
                         .textSelection(.enabled)
@@ -34,7 +35,7 @@ struct LocalMarkdown: View, Equatable {
             let sanitized = Self.sanitizeSingleTildes(text)
             let chunks = Self.splitMarkdownChunks(sanitized)
             if chunks.count <= 1 {
-                MarkdownChunkView(text: sanitized).equatable()
+                MarkdownChunkView(text: chunks.first ?? sanitized).equatable()
             } else {
                 VStack(alignment: .leading, spacing: 10) {
                     ForEach(Array(chunks.enumerated()), id: \.offset) { _, chunk in
@@ -45,16 +46,28 @@ struct LocalMarkdown: View, Equatable {
         }
     }
 
-    /// Splits an actively streaming Markdown buffer into settled ~1,400-char
+    /// Splits an actively streaming Markdown buffer into settled ~600-char
     /// paragraph chunks (skipped by SwiftUI `Equatable` once stable) plus the
     /// currently growing tail paragraph (or unclosed fenced code block) rendered
     /// with lightweight native `Text` so streaming stays 120fps on long articles.
-    nonisolated static func splitForStreaming(_ input: String) -> (settledChunks: [String], liveTail: String) {
-        guard let range = input.range(of: "\n\n", options: .backwards) else {
+    nonisolated static func splitForStreaming(
+        _ input: String,
+        targetChunkChars: Int = 600
+    ) -> (settledChunks: [String], liveTail: String) {
+        let splitRange: Range<String.Index>?
+        if let blankRange = input.range(of: "\n\n", options: .backwards) {
+            splitRange = blankRange
+        } else if input.count > 900, let newlineRange = input.range(of: "\n", options: .backwards) {
+            splitRange = newlineRange
+        } else {
+            splitRange = nil
+        }
+        guard let range = splitRange else {
             return ([], input)
         }
         let prefix = String(input[..<range.lowerBound])
         let tail = String(input[range.upperBound...])
+        let separator = String(input[range])
         let lines = prefix.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         var activeFenceChar: Character?
         var activeFenceCount = 0
@@ -85,19 +98,29 @@ struct LocalMarkdown: View, Equatable {
         }
         if let start = fenceStartLine {
             let safePrefix = lines[..<start].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-            let fenceTail = lines[start...].joined(separator: "\n") + "\n\n" + tail
-            let chunks = safePrefix.isEmpty ? [] : splitMarkdownChunks(sanitizeSingleTildes(safePrefix))
+            let fenceTail = lines[start...].joined(separator: "\n") + separator + tail
+            let chunks = safePrefix.isEmpty
+                ? []
+                : splitMarkdownChunks(sanitizeSingleTildes(safePrefix), targetChunkChars: targetChunkChars)
             return (chunks, fenceTail)
         }
         let trimmedPrefix = prefix.trimmingCharacters(in: .whitespacesAndNewlines)
-        let chunks = trimmedPrefix.isEmpty ? [] : splitMarkdownChunks(sanitizeSingleTildes(trimmedPrefix))
+        let chunks = trimmedPrefix.isEmpty
+            ? []
+            : splitMarkdownChunks(sanitizeSingleTildes(trimmedPrefix), targetChunkChars: targetChunkChars)
         return (chunks, tail)
     }
 
-    /// Splits very long Markdown replies along blank-line paragraph boundaries
-    /// (never inside fenced code blocks or pipe tables) so no single MarkdownUI
-    /// backing layer exceeds iOS's 8192px Metal texture limit on long articles.
-    nonisolated static func splitMarkdownChunks(_ input: String, targetChunkChars: Int = 1400) -> [String] {
+    /// Splits long Markdown replies into bounded ~600–1400-char chunks so every
+    /// `UICollectionViewCell` / `MarkdownUI` backing layer stays well below iOS's
+    /// 8192px Metal texture limit—even for single-newline Chinese novels, long
+    /// fenced code blocks, or walls of text with no newlines.
+    nonisolated static func splitMarkdownChunks(
+        _ input: String,
+        targetChunkChars: Int = 600,
+        hardLineBreakChars: Int = 900,
+        hardCharLimit: Int = 1400
+    ) -> [String] {
         guard input.count > targetChunkChars else { return [input] }
         let lines = input.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         var chunks: [String] = []
@@ -105,53 +128,183 @@ struct LocalMarkdown: View, Equatable {
         var bufferChars = 0
         var activeFenceChar: Character?
         var activeFenceCount = 0
+        var activeFenceOpenLine: String?
+
+        func flushBuffer() {
+            let joined = buffer.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !joined.isEmpty {
+                chunks.append(joined)
+            }
+            buffer.removeAll(keepingCapacity: true)
+            bufferChars = 0
+        }
 
         for idx in lines.indices {
             let line = lines[idx]
             let strippedIndent = line.drop(while: { $0 == " " })
             let indentCount = line.count - strippedIndent.count
+            var isClosingFence = false
+            var isOpeningFence = false
+            var nextFenceChar = activeFenceChar
+            var nextFenceCount = activeFenceCount
+            var nextFenceOpenLine = activeFenceOpenLine
+
             if indentCount <= 3, let first = strippedIndent.first, first == "`" || first == "~" {
                 let runCount = strippedIndent.prefix(while: { $0 == first }).count
                 if runCount >= 3 {
                     if let current = activeFenceChar {
                         let rest = strippedIndent.dropFirst(runCount).trimmingCharacters(in: .whitespacesAndNewlines)
                         if first == current && runCount >= activeFenceCount && rest.isEmpty {
-                            activeFenceChar = nil
-                            activeFenceCount = 0
+                            isClosingFence = true
+                            nextFenceChar = nil
+                            nextFenceCount = 0
+                            nextFenceOpenLine = nil
                         }
                     } else {
                         let info = strippedIndent.dropFirst(runCount)
                         if first == "~" || !info.contains("`") {
-                            activeFenceChar = first
-                            activeFenceCount = runCount
+                            isOpeningFence = true
+                            nextFenceChar = first
+                            nextFenceCount = runCount
+                            nextFenceOpenLine = line
                         }
                     }
                 }
             }
 
-            let isBlank = line.trimmingCharacters(in: .whitespaces).isEmpty
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            let isBlank = trimmed.isEmpty
+            let isTableLine = trimmed.hasPrefix("|")
             let nextIsTable = (idx + 1 < lines.count) && lines[idx + 1].trimmingCharacters(in: .whitespaces).hasPrefix("|")
             let prevIsTable = !buffer.isEmpty && (buffer.last?.trimmingCharacters(in: .whitespaces).hasPrefix("|") ?? false)
 
-            if activeFenceChar == nil && isBlank && !nextIsTable && !prevIsTable && bufferChars >= targetChunkChars {
-                let joined = buffer.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-                if !joined.isEmpty {
-                    chunks.append(joined)
+            // 1) Preferred split: blank line outside fences and tables once past target size.
+            if activeFenceChar == nil && !isOpeningFence && isBlank && !nextIsTable && !prevIsTable && bufferChars >= targetChunkChars {
+                flushBuffer()
+                continue
+            }
+
+            // 2) Fallback split for single-newline prose (e.g. Chinese novels without blank lines):
+            // split cleanly between lines outside fences and tables.
+            if activeFenceChar == nil && !isOpeningFence && !isTableLine && !prevIsTable && bufferChars >= hardLineBreakChars {
+                flushBuffer()
+            }
+
+            // 3) Hard cap inside oversized fenced code blocks: close fence, flush, reopen fence.
+            if let fenceChar = activeFenceChar, !isClosingFence, bufferChars >= hardCharLimit {
+                buffer.append(String(repeating: fenceChar, count: activeFenceCount))
+                flushBuffer()
+                if let reopen = activeFenceOpenLine {
+                    buffer.append(reopen)
+                    bufferChars = reopen.count + 1
                 }
-                buffer.removeAll(keepingCapacity: true)
-                bufferChars = 0
+            }
+
+            // 4) Single ultra-long prose line with no newlines: split on sentence punctuation.
+            if activeFenceChar == nil && !isOpeningFence && !isTableLine && line.count > hardCharLimit {
+                if !buffer.isEmpty {
+                    flushBuffer()
+                }
+                let pieces = splitLongLine(line, targetChars: targetChunkChars, hardLimit: hardCharLimit)
+                chunks.append(contentsOf: pieces)
+                activeFenceChar = nextFenceChar
+                activeFenceCount = nextFenceCount
+                activeFenceOpenLine = nextFenceOpenLine
                 continue
             }
 
             buffer.append(line)
             bufferChars += line.count + 1
+            activeFenceChar = nextFenceChar
+            activeFenceCount = nextFenceCount
+            activeFenceOpenLine = nextFenceOpenLine
         }
 
-        let tail = buffer.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-        if !tail.isEmpty {
-            chunks.append(tail)
-        }
+        flushBuffer()
         return chunks.isEmpty ? [input] : chunks
+    }
+
+    /// Splits plain text (long user messages or actively streaming live tails)
+    /// into bounded chunks so no single SwiftUI `Text` exceeds iOS backing limits.
+    nonisolated static func splitPlainTextChunks(
+        _ input: String,
+        targetChunkChars: Int = 650,
+        hardCharLimit: Int = 1000
+    ) -> [String] {
+        guard input.count > hardCharLimit else { return [input] }
+        let lines = input.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var chunks: [String] = []
+        var buffer: [String] = []
+        var bufferChars = 0
+
+        func flushBuffer() {
+            let joined = buffer.joined(separator: "\n")
+            if !joined.isEmpty {
+                chunks.append(joined)
+            }
+            buffer.removeAll(keepingCapacity: true)
+            bufferChars = 0
+        }
+
+        for line in lines {
+            let isBlank = line.trimmingCharacters(in: .whitespaces).isEmpty
+            if isBlank && bufferChars >= targetChunkChars {
+                flushBuffer()
+                continue
+            }
+            if bufferChars >= hardCharLimit {
+                flushBuffer()
+            }
+            if line.count > hardCharLimit {
+                if !buffer.isEmpty { flushBuffer() }
+                chunks.append(contentsOf: splitLongLine(line, targetChars: targetChunkChars, hardLimit: hardCharLimit))
+                continue
+            }
+            buffer.append(line)
+            bufferChars += line.count + 1
+        }
+        flushBuffer()
+        return chunks.isEmpty ? [input] : chunks
+    }
+
+    private nonisolated static func splitLongLine(_ line: String, targetChars: Int, hardLimit: Int) -> [String] {
+        guard line.count > hardLimit else { return [line] }
+        let chars = Array(line)
+        var pieces: [String] = []
+        var start = 0
+        let sentenceBreaks: Set<Character> = ["。", "！", "？", "；", ".", "!", "?", ";"]
+        let softBreaks: Set<Character> = ["，", "、", ",", " ", "\t"]
+
+        while start < chars.count {
+            let remaining = chars.count - start
+            if remaining <= hardLimit {
+                let tail = String(chars[start..<chars.count]).trimmingCharacters(in: .whitespaces)
+                if !tail.isEmpty { pieces.append(tail) }
+                break
+            }
+            let minSplit = min(chars.count, start + max(200, targetChars / 2))
+            let maxSplit = min(chars.count, start + hardLimit)
+            var chosen: Int?
+            for i in stride(from: maxSplit - 1, through: minSplit, by: -1) {
+                if sentenceBreaks.contains(chars[i]) {
+                    chosen = i + 1
+                    break
+                }
+            }
+            if chosen == nil {
+                for i in stride(from: maxSplit - 1, through: minSplit, by: -1) {
+                    if softBreaks.contains(chars[i]) {
+                        chosen = i + 1
+                        break
+                    }
+                }
+            }
+            let end = chosen ?? maxSplit
+            let piece = String(chars[start..<end]).trimmingCharacters(in: .whitespaces)
+            if !piece.isEmpty { pieces.append(piece) }
+            start = end
+        }
+        return pieces.isEmpty ? [line] : pieces
     }
 
     /// Escapes lone ASCII `~` outside fenced code blocks and inline code spans
@@ -277,7 +430,7 @@ struct LocalMarkdown: View, Equatable {
 
 /// Isolated `Equatable` Markdown block so SwiftUI skips `cmark-gfm` re-parsing
 /// for every completed paragraph chunk while newer chunks stream below it.
-private struct MarkdownChunkView: View, Equatable {
+struct MarkdownChunkView: View, Equatable {
     let text: String
 
     private static let theme: Theme = Theme.gitHub.text {
@@ -293,6 +446,235 @@ private struct MarkdownChunkView: View, Equatable {
         Markdown(text)
             .markdownTheme(Self.theme)
             .textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// Bounded LRU cache for sanitized + chunked message strings so repeated SwiftUI
+/// `body` evaluations on long chats never re-scan tens of thousands of characters.
+@MainActor
+final class MarkdownChunkCache {
+    static let shared = MarkdownChunkCache()
+
+    private var markdownEntries: [String: [String]] = [:]
+    private var markdownOrder: [String] = []
+    private var plainEntries: [String: [String]] = [:]
+    private var plainOrder: [String] = []
+    private let capacity = 512
+
+    func markdownChunks(for rawText: String) -> [String] {
+        if let cached = markdownEntries[rawText] {
+            return cached
+        }
+        let sanitized = LocalMarkdown.sanitizeSingleTildes(rawText)
+        let chunks = LocalMarkdown.splitMarkdownChunks(sanitized)
+        markdownEntries[rawText] = chunks
+        markdownOrder.append(rawText)
+        if markdownOrder.count > capacity {
+            let evicted = markdownOrder.removeFirst()
+            markdownEntries.removeValue(forKey: evicted)
+        }
+        return chunks
+    }
+
+    func plainTextChunks(for rawText: String) -> [String] {
+        if let cached = plainEntries[rawText] {
+            return cached
+        }
+        let chunks = LocalMarkdown.splitPlainTextChunks(rawText)
+        plainEntries[rawText] = chunks
+        plainOrder.append(rawText)
+        if plainOrder.count > capacity {
+            let evicted = plainOrder.removeFirst()
+            plainEntries.removeValue(forKey: evicted)
+        }
+        return chunks
+    }
+}
+
+/// Position of a chunk cell inside a multi-cell chat bubble so adjacent `List`
+/// cells connect seamlessly into one visual bubble without ever creating a tall
+/// `CALayer` or exceeding iOS's Metal texture size limit.
+enum BubbleSegmentPosition: Equatable {
+    case single
+    case top
+    case middle
+    case bottom
+
+    static func position(at index: Int, count: Int) -> BubbleSegmentPosition {
+        guard count > 1 else { return .single }
+        if index == 0 { return .top }
+        if index == count - 1 { return .bottom }
+        return .middle
+    }
+}
+
+struct AssistantBubbleSegmentBackground: ViewModifier {
+    let position: BubbleSegmentPosition
+    let isShortSingle: Bool
+
+    func body(content: Content) -> some View {
+        switch position {
+        case .single:
+            if isShortSingle {
+                content
+                    .padding(.leading, 18)
+                    .padding(.trailing, 12)
+                    .padding(.vertical, 12)
+                    .background(
+                        Color.secondary.opacity(0.10),
+                        in: ChatBubbleShape(isFromCurrentUser: false)
+                    )
+            } else {
+                content
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                    .background(
+                        Color.secondary.opacity(0.10),
+                        in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    )
+            }
+        case .top:
+            content
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 14)
+                .padding(.top, 12)
+                .padding(.bottom, 5)
+                .background(
+                    Color.secondary.opacity(0.10),
+                    in: UnevenRoundedRectangle(
+                        topLeadingRadius: 18,
+                        bottomLeadingRadius: 0,
+                        bottomTrailingRadius: 0,
+                        topTrailingRadius: 18,
+                        style: .continuous
+                    )
+                )
+        case .middle:
+            content
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 5)
+                .background(Color.secondary.opacity(0.10))
+        case .bottom:
+            content
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 14)
+                .padding(.top, 5)
+                .padding(.bottom, 12)
+                .background(
+                    Color.secondary.opacity(0.10),
+                    in: UnevenRoundedRectangle(
+                        topLeadingRadius: 0,
+                        bottomLeadingRadius: 18,
+                        bottomTrailingRadius: 18,
+                        topTrailingRadius: 0,
+                        style: .continuous
+                    )
+                )
+        }
+    }
+}
+
+struct UserBubbleSegmentBackground: ViewModifier {
+    let position: BubbleSegmentPosition
+    let isShortSingle: Bool
+    var verticalPadding: CGFloat = 12
+
+    func body(content: Content) -> some View {
+        switch position {
+        case .single:
+            if isShortSingle {
+                content
+                    .padding(.leading, 12)
+                    .padding(.trailing, 18)
+                    .padding(.vertical, verticalPadding)
+                    .background(Color.blue, in: ChatBubbleShape(isFromCurrentUser: true))
+            } else {
+                content
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, verticalPadding)
+                    .background(Color.blue, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            }
+        case .top:
+            content
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 14)
+                .padding(.top, verticalPadding)
+                .padding(.bottom, 5)
+                .background(
+                    Color.blue,
+                    in: UnevenRoundedRectangle(
+                        topLeadingRadius: 18,
+                        bottomLeadingRadius: 0,
+                        bottomTrailingRadius: 0,
+                        topTrailingRadius: 18,
+                        style: .continuous
+                    )
+                )
+        case .middle:
+            content
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 5)
+                .background(Color.blue)
+        case .bottom:
+            content
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 14)
+                .padding(.top, 5)
+                .padding(.bottom, verticalPadding)
+                .background(
+                    Color.blue,
+                    in: UnevenRoundedRectangle(
+                        topLeadingRadius: 0,
+                        bottomLeadingRadius: 18,
+                        bottomTrailingRadius: 18,
+                        topTrailingRadius: 0,
+                        style: .continuous
+                    )
+                )
+        }
+    }
+}
+
+/// Native scroll interaction & bottom-proximity tracker for `List`-backed chat
+/// transcripts. Uses iOS 18+'s zero-overhead `onScrollPhaseChange` and
+/// `onScrollGeometryChange` (only fires on boolean flips), with a lightweight
+/// drag fallback on iOS 17.
+@MainActor
+struct TranscriptScrollTrackingModifier: ViewModifier {
+    let onDraggingChanged: (Bool) -> Void
+    let onUserScrolledUp: () -> Void
+    let onNearBottomChanged: (Bool) -> Void
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content
+                .onScrollPhaseChange { _, newPhase in
+                    onDraggingChanged(newPhase == .interacting || newPhase == .decelerating)
+                }
+                .onScrollGeometryChange(for: Bool.self) { geo in
+                    guard geo.contentSize.height > 0 else { return true }
+                    return geo.visibleRect.maxY >= geo.contentSize.height - 64
+                } action: { _, nearBottom in
+                    onNearBottomChanged(nearBottom)
+                }
+        } else {
+            content
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 6)
+                        .onChanged { value in
+                            onDraggingChanged(true)
+                            if value.translation.height > 10 {
+                                onUserScrolledUp()
+                            }
+                        }
+                        .onEnded { _ in
+                            onDraggingChanged(false)
+                        }
+                )
+        }
     }
 }
 
@@ -320,6 +702,149 @@ struct SelectableTextView: UIViewRepresentable {
         if uiView.text != text {
             uiView.text = text
         }
+    }
+}
+
+/// Subclass of `UITextView` that attaches a passive simultaneous tap recognizer
+/// to the enclosing `UIScrollView` (e.g. `List`'s `UICollectionView`) so tapping
+/// any blank space outside the bubble immediately exits inline selection mode
+/// without interfering with internal drag handles or the iOS Copy/Lookup menu.
+final class DismissibleSelectableTextView: UITextView, UIGestureRecognizerDelegate {
+    var onDismissOutside: (() -> Void)?
+    private weak var observedScrollView: UIScrollView?
+    private var outsideTapRecognizer: UITapGestureRecognizer?
+    private let mountedAt = Date()
+
+    override func didMoveToSuperview() {
+        super.didMoveToSuperview()
+        if superview == nil {
+            detachOutsideTap()
+        } else {
+            attachOutsideTapIfNeeded()
+        }
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window == nil {
+            detachOutsideTap()
+        } else {
+            attachOutsideTapIfNeeded()
+        }
+    }
+
+    private func attachOutsideTapIfNeeded() {
+        var ancestor = superview
+        var targetScrollView: UIScrollView?
+        while let current = ancestor {
+            if let sv = current as? UIScrollView, sv !== self {
+                targetScrollView = sv
+                break
+            }
+            ancestor = current.superview
+        }
+        guard let targetScrollView else { return }
+        if observedScrollView === targetScrollView, outsideTapRecognizer != nil {
+            return
+        }
+        detachOutsideTap()
+        let tap = UITapGestureRecognizer(target: self, action: #selector(handleOutsideTap(_:)))
+        tap.cancelsTouchesInView = false
+        tap.delaysTouchesBegan = false
+        tap.delaysTouchesEnded = false
+        tap.delegate = self
+        targetScrollView.addGestureRecognizer(tap)
+        observedScrollView = targetScrollView
+        outsideTapRecognizer = tap
+    }
+
+    func detachOutsideTap() {
+        if let tap = outsideTapRecognizer, let sv = observedScrollView {
+            sv.removeGestureRecognizer(tap)
+        }
+        outsideTapRecognizer = nil
+        observedScrollView = nil
+    }
+
+    @objc private func handleOutsideTap(_ recognizer: UITapGestureRecognizer) {
+        guard recognizer.state == .ended else { return }
+        guard Date().timeIntervalSince(mountedAt) > 0.25 else { return }
+        let point = recognizer.location(in: self)
+        if !bounds.insetBy(dx: -18, dy: -18).contains(point) {
+            resignFirstResponder()
+            onDismissOutside?()
+        }
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        true
+    }
+}
+
+/// Inline non-scrolling UIKit text view used when the user double-taps a
+/// message bubble so native iOS blue drag-handle selection and system
+/// copy/lookup/translate menus appear directly inside the bubble. Tapping
+/// anywhere outside the bubble dismisses inline selection.
+struct InlineSelectableTextView: UIViewRepresentable {
+    let text: String
+    var textColor: UIColor = .label
+    var tintColor: UIColor = .systemBlue
+    var autoSelectAll: Bool = true
+    var onDismissOutside: (() -> Void)? = nil
+
+    func makeUIView(context: Context) -> DismissibleSelectableTextView {
+        let view = DismissibleSelectableTextView()
+        view.isEditable = false
+        view.isSelectable = true
+        view.isScrollEnabled = false
+        view.backgroundColor = .clear
+        view.font = UIFont.preferredFont(forTextStyle: .body)
+        view.adjustsFontForContentSizeCategory = true
+        view.textColor = textColor
+        view.tintColor = tintColor
+        view.dataDetectorTypes = [.link]
+        view.textContainerInset = .zero
+        view.textContainer.lineFragmentPadding = 0
+        view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        view.onDismissOutside = onDismissOutside
+        view.text = text
+        if autoSelectAll, !text.isEmpty {
+            Task { @MainActor in
+                guard view.window != nil else { return }
+                view.becomeFirstResponder()
+                if view.selectedRange.length == 0 {
+                    view.selectAll(nil)
+                }
+            }
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: DismissibleSelectableTextView, context: Context) {
+        uiView.onDismissOutside = onDismissOutside
+        if uiView.text != text {
+            uiView.text = text
+        }
+        if uiView.textColor != textColor {
+            uiView.textColor = textColor
+        }
+        if uiView.tintColor != tintColor {
+            uiView.tintColor = tintColor
+        }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: DismissibleSelectableTextView, context: Context) -> CGSize {
+        let proposedWidth = proposal.width ?? uiView.bounds.width
+        let maxWidth = proposedWidth > 0 ? proposedWidth : 280
+        let fitted = uiView.sizeThatFits(CGSize(width: maxWidth, height: .greatestFiniteMagnitude))
+        return CGSize(width: min(maxWidth, ceil(fitted.width)), height: ceil(fitted.height))
+    }
+
+    static func dismantleUIView(_ uiView: DismissibleSelectableTextView, coordinator: ()) {
+        uiView.detachOutsideTap()
     }
 }
 

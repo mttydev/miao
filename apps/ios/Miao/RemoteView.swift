@@ -1440,8 +1440,8 @@ struct SessionView: View {
     @State private var queue = false
     @State private var followsLatest = true
     @State private var userDragging = false
+    @State private var suppressUnpinUntil: Date = .distantPast
     @State private var didInitialPin = false
-    @State private var viewport: CGFloat = 0
     @State private var searchPresented = false
     @State private var jumpTarget: String?
     @State private var commandInspection: CommandInspectionState?
@@ -1456,7 +1456,9 @@ struct SessionView: View {
     @State private var questionError: String?
     @State private var previewingFile: RemoteDownloadedFile?
     @State private var pinTask: Task<Void, Never>?
-    @State private var extraRows = 0
+    @State private var selectingMessageText: String?
+    @State private var inlineSelectingRowID: String?
+    @State private var copiedMessageID: String?
     private let bottomID = "session-bottom"
     /// Queueing is only meaningful while a turn is running.
     private var running: Bool { session.pending["execution"]?["type"]?.string == "running" }
@@ -1491,31 +1493,100 @@ struct SessionView: View {
         let message: JSONValue
     }
 
-    private static func estimatedCharCount(of message: JSONValue) -> Int {
-        var total = (message["text"]?.string?.count ?? 0) + (message["summary"]?.string?.count ?? 0)
-        if let parts = message["content"]?.array {
-            for part in parts {
-                total += (part["text"]?.string?.count ?? 0)
+    private struct RemoteTranscriptRow: Identifiable, Equatable {
+        let id: String
+        let messageKey: String
+        let kind: Kind
+
+        enum Kind: Equatable {
+            case standard(row: IndexedMessageRow, showDivider: Bool, animateStreaming: Bool)
+            case userChunk(chunk: String, position: BubbleSegmentPosition, fullText: String, showDivider: Bool)
+            case assistantChunk(chunk: String, position: BubbleSegmentPosition, fullText: String)
+            case assistantFooter(fullText: String, message: JSONValue)
+        }
+
+        var rowInsets: EdgeInsets {
+            switch kind {
+            case .standard:
+                return EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16)
+            case .userChunk(_, let position, _, let showDivider):
+                switch position {
+                case .single:
+                    return EdgeInsets(top: showDivider ? 12 : 10, leading: 16, bottom: 10, trailing: 16)
+                case .top:
+                    return EdgeInsets(top: showDivider ? 12 : 10, leading: 16, bottom: 0, trailing: 16)
+                case .middle:
+                    return EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16)
+                case .bottom:
+                    return EdgeInsets(top: 0, leading: 16, bottom: 10, trailing: 16)
+                }
+            case .assistantChunk(_, let position, _):
+                switch position {
+                case .single:
+                    return EdgeInsets(top: 10, leading: 16, bottom: 4, trailing: 16)
+                case .top:
+                    return EdgeInsets(top: 10, leading: 16, bottom: 0, trailing: 16)
+                case .middle:
+                    return EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16)
+                case .bottom:
+                    return EdgeInsets(top: 0, leading: 16, bottom: 4, trailing: 16)
+                }
+            case .assistantFooter:
+                return EdgeInsets(top: 2, leading: 16, bottom: 10, trailing: 16)
             }
         }
-        return total
     }
 
-    private static func smartVisibleRowCount(for rows: [IndexedMessageRow], extraRows: Int) -> Int {
-        guard !rows.isEmpty else { return 0 }
-        let minBase = 4
-        let maxBase = 24
-        let charBudget = 16_000
-        var baseCount = 0
-        var chars = 0
-        for row in rows.reversed() {
-            if baseCount >= maxBase { break }
-            let len = estimatedCharCount(of: row.message)
-            if baseCount >= minBase && chars + len > charBudget { break }
-            baseCount += 1
-            chars += len
+    private static func flattenableAssistantText(_ message: JSONValue, animateStreaming: Bool) -> String? {
+        guard !animateStreaming,
+              message["type"]?.string == "assistant",
+              !MessageView.isRunning(message),
+              !message.messageID.hasPrefix("mtty_screen_"),
+              (message["attachments"]?.array?.isEmpty ?? true),
+              message["command"] == nil,
+              message["output"] == nil,
+              message["error"] == nil else {
+            return nil
         }
-        return min(rows.count, baseCount + max(0, extraRows))
+        let parts = message["content"]?.array ?? []
+        for part in parts {
+            let type = part["type"]?.string ?? ""
+            if part["id"]?.string == "screen" { return nil }
+            if type == "tool", part["state"]?["status"]?.string == "error" { return nil }
+        }
+        var segments: [String] = []
+        if let text = message["text"]?.string, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            segments.append(text)
+        }
+        if let summary = message["summary"]?.string, !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            segments.append(summary)
+        }
+        for part in parts {
+            if part["type"]?.string == "text",
+               let text = part["text"]?.string,
+               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                segments.append(text)
+            }
+        }
+        let combined = segments.joined(separator: "\n\n")
+        return combined.count > 600 ? combined : nil
+    }
+
+    private static func flattenableUserText(_ message: JSONValue) -> String? {
+        guard message["type"]?.string == "user",
+              (message["attachments"]?.array?.isEmpty ?? true) else {
+            return nil
+        }
+        let raw: String
+        if let direct = message["text"]?.string, !direct.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            raw = direct
+        } else {
+            raw = (message["content"]?.array ?? []).compactMap { $0["text"]?.string }.joined(separator: "\n")
+        }
+        guard raw.count > 650, extractSentAttachmentRefs(from: raw).isEmpty else {
+            return nil
+        }
+        return raw
     }
 
     private func indexedRows(from messages: [JSONValue]) -> [IndexedMessageRow] {
@@ -1530,6 +1601,59 @@ struct SessionView: View {
         }
     }
 
+    private func flattenedRemoteRows(from rows: [IndexedMessageRow]) -> [RemoteTranscriptRow] {
+        var result: [RemoteTranscriptRow] = []
+        result.reserveCapacity(rows.count * 2)
+        for row in rows {
+            let showDivider = row.index > 0 && row.message["type"]?.string == "user"
+            let animateStreaming = session.streamingIDs.contains(row.message.messageID)
+            if let longAssistant = Self.flattenableAssistantText(row.message, animateStreaming: animateStreaming) {
+                let chunks = MarkdownChunkCache.shared.markdownChunks(for: longAssistant)
+                if chunks.count > 1 {
+                    for (chunkIdx, chunk) in chunks.enumerated() {
+                        let position = BubbleSegmentPosition.position(at: chunkIdx, count: chunks.count)
+                        result.append(RemoteTranscriptRow(
+                            id: chunkIdx == 0 ? row.id : "\(row.id)#c\(chunkIdx)",
+                            messageKey: row.id,
+                            kind: .assistantChunk(chunk: chunk, position: position, fullText: longAssistant)
+                        ))
+                    }
+                    result.append(RemoteTranscriptRow(
+                        id: "\(row.id)#af",
+                        messageKey: row.id,
+                        kind: .assistantFooter(fullText: longAssistant, message: row.message)
+                    ))
+                    continue
+                }
+            }
+            if let longUser = Self.flattenableUserText(row.message) {
+                let chunks = MarkdownChunkCache.shared.plainTextChunks(for: longUser)
+                if chunks.count > 1 {
+                    for (chunkIdx, chunk) in chunks.enumerated() {
+                        let position = BubbleSegmentPosition.position(at: chunkIdx, count: chunks.count)
+                        result.append(RemoteTranscriptRow(
+                            id: chunkIdx == 0 ? row.id : "\(row.id)#uc\(chunkIdx)",
+                            messageKey: row.id,
+                            kind: .userChunk(
+                                chunk: chunk,
+                                position: position,
+                                fullText: longUser,
+                                showDivider: showDivider && chunkIdx == 0
+                            )
+                        ))
+                    }
+                    continue
+                }
+            }
+            result.append(RemoteTranscriptRow(
+                id: row.id,
+                messageKey: row.id,
+                kind: .standard(row: row, showDivider: showDivider, animateStreaming: animateStreaming)
+            ))
+        }
+        return result
+    }
+
     var body: some View {
         let visibleMessages = session.displayed.filter(MessageView.isVisible)
         let trailingLiveMessage: JSONValue? = {
@@ -1540,127 +1664,149 @@ struct SessionView: View {
         }()
         let mainMessages = trailingLiveMessage == nil ? visibleMessages : Array(visibleMessages.dropLast())
         let mainRows = indexedRows(from: mainMessages)
-        let keepCount = Self.smartVisibleRowCount(for: mainRows, extraRows: extraRows)
-        let windowedRows = Array(mainRows.suffix(keepCount))
-        let hiddenCachedCount = max(0, mainRows.count - windowedRows.count)
+        let transcriptRows = flattenedRemoteRows(from: mainRows)
+        let hasLiveAssistantBubble = mainMessages.last.map { MessageView.isRunning($0) } ?? false
+        let hasActiveOutgoingPrompt = session.outbox.contains { item in
+            !item.queued && (item.status == .accepted || (item.status == .sending && item.detail == nil))
+        }
         ScrollViewReader { proxy in
-            ScrollView {
-                // Plain VStack + character-budgeted display window avoids iOS 18/26 LazyVStack
-                // virtualization culling while keeping scrolling light on long conversations.
-                VStack(alignment: .leading, spacing: 20) {
-                    if !visibleMessages.isEmpty && session.loading {
-                        HStack(spacing: 6) {
-                            ProgressView().controlSize(.mini)
-                            Text("正在同步最新会话…")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.bottom, 2)
+            List {
+                if !visibleMessages.isEmpty && session.loading {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.mini)
+                        Text("正在同步最新会话…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
-                    if session.loadingEarlier {
-                        HStack(spacing: 6) {
-                            ProgressView().controlSize(.mini)
-                            Text("正在加载更早记录…")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.bottom, 4)
-                    } else if hiddenCachedCount > 0 || session.hasEarlierHistory {
-                        HStack {
-                            Spacer()
-                            Button {
-                                let anchorID = windowedRows.first?.id
-                                followsLatest = false
-                                if hiddenCachedCount > 0 {
-                                    extraRows += 12
-                                    if let anchorID {
-                                        Task { @MainActor in
-                                            try? await Task.sleep(for: .milliseconds(30))
-                                            var transaction = Transaction()
-                                            transaction.disablesAnimations = true
-                                            withTransaction(transaction) {
-                                                proxy.scrollTo(anchorID, anchor: .top)
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    extraRows += 100
-                                    Task {
-                                        await session.loadEarlier()
-                                        if let anchorID {
-                                            try? await Task.sleep(for: .milliseconds(30))
-                                            var transaction = Transaction()
-                                            transaction.disablesAnimations = true
-                                            withTransaction(transaction) {
-                                                proxy.scrollTo(anchorID, anchor: .top)
-                                            }
-                                        }
+                    .frame(maxWidth: .infinity)
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 4, trailing: 16))
+                }
+                if session.loadingEarlier {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.mini)
+                        Text("正在加载更早记录…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 4, trailing: 16))
+                } else if session.hasEarlierHistory {
+                    HStack {
+                        Spacer()
+                        Button {
+                            let anchorID = transcriptRows.first?.id
+                            followsLatest = false
+                            Task {
+                                await session.loadEarlier()
+                                if let anchorID {
+                                    try? await Task.sleep(for: .milliseconds(40))
+                                    var transaction = Transaction()
+                                    transaction.disablesAnimations = true
+                                    withTransaction(transaction) {
+                                        proxy.scrollTo(anchorID, anchor: .top)
                                     }
                                 }
-                            } label: {
-                                Label(
-                                    hiddenCachedCount > 0 ? "显示更早记录（剩余 \(hiddenCachedCount) 条）" : "加载更早记录",
-                                    systemImage: "clock.arrow.circlepath"
-                                )
-                                    .font(.caption.weight(.medium))
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 6)
-                                    .background(.thinMaterial, in: Capsule())
                             }
-                            .buttonStyle(.plain)
-                            .disabled(hiddenCachedCount == 0 && !client.ready)
-                            Spacer()
+                        } label: {
+                            Label("加载更早记录", systemImage: "clock.arrow.circlepath")
+                                .font(.caption.weight(.medium))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(.thinMaterial, in: Capsule())
                         }
-                        .padding(.bottom, 4)
+                        .buttonStyle(.borderless)
+                        .disabled(!client.ready)
+                        Spacer()
                     }
-                    if session.timeline.revert != nil { Label("电脑上有待确认的回退操作", systemImage: "arrow.uturn.backward").font(.footnote) }
-                    RemoteMessagesList(
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 6, trailing: 16))
+                }
+                if session.timeline.revert != nil {
+                    Label("电脑上有待确认的回退操作", systemImage: "arrow.uturn.backward")
+                        .font(.footnote)
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                }
+                ForEach(transcriptRows) { row in
+                    RemoteTranscriptRowView(
                         sessionID: session.summary.id,
-                        rows: windowedRows,
-                        streamingIDs: session.streamingIDs,
+                        row: row,
+                        isCopied: copiedMessageID == row.messageKey,
+                        isInlineSelecting: inlineSelectingRowID == row.id,
                         client: client,
                         onPreviewFile: { previewingFile = $0 },
+                        onSelectText: { selectingMessageText = $0 },
+                        onBeginInlineSelect: {
+                            composing = false
+                            inlineSelectingRowID = row.id
+                        },
+                        onEndInlineSelect: {
+                            if inlineSelectingRowID == row.id {
+                                inlineSelectingRowID = nil
+                            }
+                        },
+                        onCopy: { key, text in
+                            UIPasteboard.general.string = text
+                            copiedMessageID = key
+                            Task {
+                                try? await Task.sleep(for: .seconds(1.5))
+                                if copiedMessageID == key { copiedMessageID = nil }
+                            }
+                        },
                         onRevealTick: { schedulePin(proxy) },
                         onRevealComplete: { session.markRevealComplete($0) }
                     )
                     .equatable()
-                    ForEach(session.outbox) { item in
-                        OutboxView(item: item,
-                            retry: { Task { await session.retry(item) } },
-                            reconcile: { Task { await session.reconcile(item) } },
-                            dismiss: { session.dismissOutbox(item.id) })
-                    }
-                    if let trailingLiveMessage {
-                        MessageView(
-                            sessionID: session.summary.id,
-                            message: trailingLiveMessage,
-                            animateStreaming: false,
-                            client: client,
-                            onPreviewFile: { previewingFile = $0 },
-                            onRevealTick: { schedulePin(proxy) },
-                            onRevealComplete: { session.markRevealComplete(trailingLiveMessage.messageID) }
-                        )
-                    } else {
-                        let hasLiveAssistantBubble = mainMessages.last.map { MessageView.isRunning($0) } ?? false
-                        let hasActiveOutgoingPrompt = session.outbox.contains { item in
-                            !item.queued && (item.status == .accepted || (item.status == .sending && item.detail == nil))
+                    .id(row.id)
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(row.rowInsets)
+                }
+                ForEach(session.outbox) { item in
+                    OutboxView(item: item,
+                        retry: { Task { await session.retry(item) } },
+                        reconcile: { Task { await session.reconcile(item) } },
+                        dismiss: { session.dismissOutbox(item.id) })
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
+                }
+                if let trailingLiveMessage {
+                    MessageView(
+                        sessionID: session.summary.id,
+                        message: trailingLiveMessage,
+                        animateStreaming: false,
+                        client: client,
+                        onPreviewFile: { previewingFile = $0 },
+                        onRevealTick: { schedulePin(proxy) },
+                        onRevealComplete: { session.markRevealComplete(trailingLiveMessage.messageID) }
+                    )
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
+                } else if (hasActiveOutgoingPrompt || running) && !hasLiveAssistantBubble && activePendingQuestion == nil {
+                    HStack(alignment: .top, spacing: 0) {
+                        HStack(alignment: .center, spacing: 8) {
+                            TypingDotsView()
                         }
-                        if (hasActiveOutgoingPrompt || running) && !hasLiveAssistantBubble && activePendingQuestion == nil {
-                            HStack(alignment: .top, spacing: 0) {
-                                HStack(alignment: .center, spacing: 8) {
-                                    TypingDotsView()
-                                }
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 13)
-                                .background(Color.secondary.opacity(0.10), in: ChatBubbleShape(isFromCurrentUser: false))
-                                Spacer(minLength: 40)
-                            }
-                            .accessibilityIdentifier("remotePendingTypingDots")
-                            .accessibilityLabel("电脑正在处理")
-                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 13)
+                        .background(Color.secondary.opacity(0.10), in: ChatBubbleShape(isFromCurrentUser: false))
+                        Spacer(minLength: 40)
                     }
+                    .accessibilityIdentifier("remotePendingTypingDots")
+                    .accessibilityLabel("电脑正在处理")
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
+                }
+                if hasPendingContent {
                     PendingView(
                         client: client,
                         session: session,
@@ -1668,41 +1814,62 @@ struct SessionView: View {
                             questionError = nil
                             activeQuestionSheet = request
                         }
-                    ).id("pending-requests")
-                    // A real anchor at the end scrolls past the last bubble, which
-                    // anchoring to a message cannot do while it grows.
-                    Color.clear.frame(height: 1).id(bottomID)
-                        .background(GeometryReader { geo in
-                            Color.clear.onChange(of: geo.frame(in: .named("session")).minY) { _, y in
-                                guard viewport > 0 else { return }
-                                // Allow active user drags to update pinning immediately (even during backfill),
-                                // while ignoring layout height shifts caused solely by loading/backfill.
-                                if userDragging || (!session.loading && !session.loadingEarlier) {
-                                    let next = y <= viewport + 24
-                                    if followsLatest != next {
-                                        followsLatest = next
-                                    }
-                                }
-                            }
-                        })
-                }.padding()
-            }
-            .coordinateSpace(name: "session")
-            .scrollDismissesKeyboard(.interactively)
-            .simultaneousGesture(TapGesture().onEnded { if composing { composing = false } })
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 6)
-                    .onChanged { value in
-                        userDragging = true
-                        session.isUserDragging = true
-                        if value.translation.height > 10 {
-                            followsLatest = false
+                    )
+                    .id("pending-requests")
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
+                }
+                // A real anchor at the end scrolls past the last bubble, which
+                // anchoring to a message cannot do while it grows.
+                Color.clear
+                    .frame(height: 1)
+                    .id(bottomID)
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 10, trailing: 0))
+                    .onAppear {
+                        if #unavailable(iOS 18.0) {
+                            if !followsLatest { followsLatest = true }
                         }
                     }
-                    .onEnded { _ in
-                        userDragging = false
-                        session.isUserDragging = false
+                    .onDisappear {
+                        if #unavailable(iOS 18.0) {
+                            if userDragging || (!session.loading && !session.loadingEarlier && Date() >= suppressUnpinUntil) {
+                                if followsLatest { followsLatest = false }
+                            }
+                        }
                     }
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .listSectionSpacing(0)
+            .environment(\.defaultMinListRowHeight, 1)
+            .background(Color(.systemBackground))
+            .scrollDismissesKeyboard(.interactively)
+            .simultaneousGesture(TapGesture().onEnded { if composing { composing = false } })
+            .modifier(
+                TranscriptScrollTrackingModifier(
+                    onDraggingChanged: { dragging in
+                        userDragging = dragging
+                        session.isUserDragging = dragging
+                        if dragging {
+                            suppressUnpinUntil = .distantPast
+                            pinTask?.cancel()
+                        }
+                    },
+                    onUserScrolledUp: {
+                        if followsLatest { followsLatest = false }
+                        pinTask?.cancel()
+                    },
+                    onNearBottomChanged: { nearBottom in
+                        if nearBottom {
+                            if !followsLatest { followsLatest = true }
+                        } else if userDragging || (!session.loading && !session.loadingEarlier && Date() >= suppressUnpinUntil) {
+                            if followsLatest { followsLatest = false }
+                        }
+                    }
+                )
             )
             .refreshable { await session.refresh() }
             .onChange(of: session.summary.id) { _, _ in
@@ -1710,12 +1877,14 @@ struct SessionView: View {
                 followsLatest = true
                 userDragging = false
                 session.isUserDragging = false
-                extraRows = 0
+                inlineSelectingRowID = nil
+                schedulePin(proxy, followUp: true)
             }
             .onChange(of: composing) { _, active in
                 if active {
+                    inlineSelectingRowID = nil
                     followsLatest = true
-                    schedulePin(proxy)
+                    schedulePin(proxy, followUp: true)
                 }
             }
             .onChange(of: session.loading) { wasLoading, isLoading in
@@ -1724,29 +1893,19 @@ struct SessionView: View {
                     didInitialPin = true
                     guard shouldPin, !userDragging else { return }
                     followsLatest = true
-                    schedulePin(proxy)
-                    Task { @MainActor in
-                        try? await Task.sleep(for: .milliseconds(120))
-                        if followsLatest && !userDragging { pin(proxy) }
-                    }
+                    schedulePin(proxy, followUp: true)
                 }
             }
             .onChange(of: session.revision) { _, _ in schedulePin(proxy) }
             .onChange(of: session.outbox.count) { _, _ in
                 followsLatest = true
-                schedulePin(proxy)
+                schedulePin(proxy, followUp: true)
             }
-            .onAppear { schedulePin(proxy) }
+            .onAppear { schedulePin(proxy, followUp: true) }
             .onChange(of: jumpTarget) { _, target in
                 guard let target else { return }
                 jumpTarget = nil
                 followsLatest = false
-                if let idx = mainRows.firstIndex(where: { $0.id == target || $0.message.messageID == target }) {
-                    let needed = mainRows.count - idx
-                    if needed > keepCount {
-                        extraRows += needed - keepCount
-                    }
-                }
                 jump(proxy, to: target)
             }
             .overlay {
@@ -1765,6 +1924,7 @@ struct SessionView: View {
             .overlay(alignment: .bottomTrailing) {
                 if !followsLatest {
                     Button {
+                        userDragging = false
                         followsLatest = true
                         pin(proxy)
                     } label: {
@@ -1776,11 +1936,15 @@ struct SessionView: View {
                     .accessibilityIdentifier("jumpLatest")
                 }
             }
-            .background(GeometryReader { geo in
-                Color.clear.onAppear { viewport = geo.size.height }
-                    .onChange(of: geo.size.height) { _, value in viewport = value }
-            })
             .safeAreaInset(edge: .top) { sessionBanner(proxy) }
+        }
+        .sheet(isPresented: Binding(
+            get: { selectingMessageText != nil },
+            set: { if !$0 { selectingMessageText = nil } }
+        )) {
+            if let text = selectingMessageText {
+                SelectableTextSheet(text: text)
+            }
         }
         .safeAreaInset(edge: .bottom) { composer }
         .navigationTitle(session.timeline.title.isEmpty ? session.summary.title : session.timeline.title)
@@ -1790,19 +1954,6 @@ struct SessionView: View {
                 ToolbarItem(placement: .topBarLeading) {
                     Button(action: onSidebar) { Image(systemName: "list.bullet") }
                         .accessibilityLabel("会话侧栏").accessibilityIdentifier("sessionSidebar")
-                }
-            }
-            if executionID != nil {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        sendImmediately()
-                    } label: {
-                        Image(systemName: "paperplane.circle.fill")
-                            .foregroundStyle(Color.accentColor)
-                    }
-                    .accessibilityIdentifier("immediateSend")
-                    .accessibilityLabel("立即发送")
-                    .disabled(!client.ready || client.sending(session.summary.id) || loadingMedia)
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {
@@ -2283,48 +2434,227 @@ struct SessionView: View {
         .buttonStyle(.plain)
     }
 
+    private var hasPendingContent: Bool {
+        if session.pending["execution"]?["type"]?.string == "running" { return true }
+        if !(session.pending["permissions"]?.array?.isEmpty ?? true) { return true }
+        if !(session.pending["inputs"]?["data"]?.array?.isEmpty ?? true) { return true }
+        return false
+    }
+
     @MainActor
-    private struct RemoteMessagesList: View, Equatable {
+    private struct RemoteTranscriptRowView: View, Equatable {
         let sessionID: String
-        let rows: [IndexedMessageRow]
-        let streamingIDs: Set<String>
+        let row: RemoteTranscriptRow
+        let isCopied: Bool
+        let isInlineSelecting: Bool
         let client: HostClient
         let onPreviewFile: (RemoteDownloadedFile) -> Void
+        let onSelectText: (String) -> Void
+        let onBeginInlineSelect: () -> Void
+        let onEndInlineSelect: () -> Void
+        let onCopy: (String, String) -> Void
         let onRevealTick: () -> Void
         let onRevealComplete: (String) -> Void
 
         nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
             lhs.sessionID == rhs.sessionID
-                && lhs.rows == rhs.rows
-                && lhs.streamingIDs == rhs.streamingIDs
+                && lhs.row == rhs.row
+                && lhs.isCopied == rhs.isCopied
+                && lhs.isInlineSelecting == rhs.isInlineSelecting
         }
 
         var body: some View {
-            ForEach(rows) { row in
+            switch row.kind {
+            case .standard(let indexed, let showDivider, let animateStreaming):
                 VStack(alignment: .leading, spacing: 12) {
-                    if row.index > 0 && row.message["type"]?.string == "user" {
+                    if showDivider {
                         Divider()
                             .opacity(0.35)
                             .padding(.vertical, 6)
                     }
                     MessageView(
                         sessionID: sessionID,
-                        message: row.message,
-                        animateStreaming: streamingIDs.contains(row.message.messageID),
+                        message: indexed.message,
+                        animateStreaming: animateStreaming,
+                        isInlineSelecting: isInlineSelecting,
                         client: client,
                         onPreviewFile: onPreviewFile,
+                        onBeginInlineSelect: onBeginInlineSelect,
+                        onEndInlineSelect: onEndInlineSelect,
                         onRevealTick: onRevealTick,
-                        onRevealComplete: { onRevealComplete(row.message.messageID) }
+                        onRevealComplete: { onRevealComplete(indexed.message.messageID) }
                     )
                     .equatable()
                 }
-                .id(row.id)
+            case .userChunk(let chunk, let position, let fullText, let showDivider):
+                VStack(alignment: .leading, spacing: 12) {
+                    if showDivider {
+                        Divider()
+                            .opacity(0.35)
+                            .padding(.vertical, 6)
+                    }
+                    VStack(alignment: .trailing, spacing: 4) {
+                        HStack(alignment: .bottom) {
+                            Spacer(minLength: 56)
+                            Group {
+                                if isInlineSelecting {
+                                    InlineSelectableTextView(
+                                        text: chunk,
+                                        textColor: .white,
+                                        tintColor: .white,
+                                        onDismissOutside: onEndInlineSelect
+                                    )
+                                } else {
+                                    Text(chunk)
+                                        .foregroundStyle(.white)
+                                        .textSelection(.enabled)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            .modifier(
+                                UserBubbleSegmentBackground(
+                                    position: position,
+                                    isShortSingle: false,
+                                    verticalPadding: 12
+                                )
+                            )
+                            .onTapGesture(count: 2) {
+                                if !isInlineSelecting {
+                                    onBeginInlineSelect()
+                                }
+                            }
+                        }
+                        if isInlineSelecting {
+                            Button {
+                                onEndInlineSelect()
+                            } label: {
+                                Label("完成选择", systemImage: "checkmark.circle.fill")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                            .buttonStyle(.borderless)
+                            .padding(.trailing, 8)
+                        }
+                    }
+                }
+                .contextMenu {
+                    Button { UIPasteboard.general.string = fullText } label: {
+                        Label("复制", systemImage: "doc.on.doc")
+                    }
+                    Button { onSelectText(fullText) } label: {
+                        Label("选择文本", systemImage: "text.cursor")
+                    }
+                }
+            case .assistantChunk(let chunk, let position, let fullText):
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(alignment: .top, spacing: 0) {
+                        Group {
+                            if isInlineSelecting {
+                                InlineSelectableTextView(
+                                    text: chunk,
+                                    textColor: .label,
+                                    tintColor: .systemBlue,
+                                    onDismissOutside: onEndInlineSelect
+                                )
+                            } else {
+                                MarkdownChunkView(text: chunk)
+                                    .equatable()
+                                    .environment(\.openURL, OpenURLAction { url in
+                                        guard url.scheme?.lowercased() == "file" else {
+                                            return .systemAction
+                                        }
+                                        let remotePath = url.path
+                                        guard !remotePath.isEmpty else { return .handled }
+                                        if let cached = client.cachedDownloadedFile(path: remotePath) {
+                                            onPreviewFile(cached)
+                                            return .handled
+                                        }
+                                        Task {
+                                            if let downloaded = try? await client.downloadRemoteFileToTemp(path: remotePath, onProgress: { _ in }) {
+                                                onPreviewFile(downloaded)
+                                            }
+                                        }
+                                        return .handled
+                                    })
+                            }
+                        }
+                        .modifier(
+                            AssistantBubbleSegmentBackground(
+                                position: position,
+                                isShortSingle: false
+                            )
+                        )
+                        .onTapGesture(count: 2) {
+                            if !isInlineSelecting {
+                                onBeginInlineSelect()
+                            }
+                        }
+                        Spacer(minLength: 40)
+                    }
+                    if isInlineSelecting {
+                        Button {
+                            onEndInlineSelect()
+                        } label: {
+                            Label("完成选择", systemImage: "checkmark.circle.fill")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        .buttonStyle(.borderless)
+                        .padding(.leading, 14)
+                    }
+                }
+                .contextMenu {
+                    Button { UIPasteboard.general.string = fullText } label: {
+                        Label("复制", systemImage: "doc.on.doc")
+                    }
+                    Button { onSelectText(fullText) } label: {
+                        Label("选择文本", systemImage: "text.cursor")
+                    }
+                }
+            case .assistantFooter(let fullText, let message):
+                VStack(alignment: .leading, spacing: 6) {
+                    let fileRefs = extractRemoteFileReferences(from: fullText)
+                    if !fileRefs.isEmpty {
+                        HStack(alignment: .top, spacing: 0) {
+                            RemoteFileCardList(
+                                references: fileRefs,
+                                client: client,
+                                onPreview: onPreviewFile
+                            )
+                            .padding(.leading, 8)
+                            Spacer(minLength: 40)
+                        }
+                    }
+                    AssistantMetrics(message: message)
+                        .padding(.leading, 14)
+                    HStack(spacing: 14) {
+                        Button {
+                            onCopy(row.messageKey, fullText)
+                        } label: {
+                            Label(
+                                isCopied ? "已复制" : "复制",
+                                systemImage: isCopied ? "checkmark" : "doc.on.doc"
+                            )
+                        }
+                        .buttonStyle(.borderless)
+                        Button {
+                            onSelectText(fullText)
+                        } label: {
+                            Label("选择文本", systemImage: "text.cursor")
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, 14)
+                }
             }
         }
     }
 
     private func pin(_ proxy: ScrollViewProxy) {
         guard followsLatest, !userDragging else { return }
+        suppressUnpinUntil = Date().addingTimeInterval(0.45)
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
@@ -2332,13 +2662,19 @@ struct SessionView: View {
         }
     }
 
-    private func schedulePin(_ proxy: ScrollViewProxy) {
+    private func schedulePin(_ proxy: ScrollViewProxy, followUp: Bool = false) {
         guard followsLatest, !userDragging else { return }
+        suppressUnpinUntil = Date().addingTimeInterval(followUp ? 0.75 : 0.45)
         pinTask?.cancel()
         pinTask = Task { @MainActor in
             await Task.yield()
             guard !Task.isCancelled else { return }
             pin(proxy)
+            if followUp {
+                try? await Task.sleep(for: .milliseconds(100))
+                guard !Task.isCancelled else { return }
+                pin(proxy)
+            }
         }
     }
 
@@ -2400,6 +2736,36 @@ struct SessionView: View {
                 remotePendingQuestionBar(pending)
             }
             if client.record.grant.permissions.contains(.prompt) {
+                if executionID != nil, !speech.active {
+                    let immediateDisabled = !client.ready || client.sending(session.summary.id) || loadingMedia
+                    HStack(spacing: 8) {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.mini)
+                            Text("电脑正在执行")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 4)
+                        Button {
+                            sendImmediately()
+                        } label: {
+                            Label("立即发送", systemImage: "paperplane.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(
+                                    immediateDisabled ? Color.secondary.opacity(0.35) : Color.accentColor,
+                                    in: Capsule()
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("immediateSend")
+                        .accessibilityLabel("立即发送")
+                        .disabled(immediateDisabled)
+                    }
+                    .padding(.horizontal, 4)
+                }
                 if !attachments.isEmpty || loadingMedia {
                     composerAttachmentStrip
                 }
@@ -3134,11 +3500,9 @@ private struct OutboxView: View {
             Spacer(minLength: 56)
             VStack(alignment: .trailing, spacing: 4) {
                 Text(item.text)
-                    .padding(.leading, 12)
-                    .padding(.trailing, 18)
-                    .padding(.vertical, 12)
                     .foregroundStyle(.white)
-                    .background(Color.blue, in: ChatBubbleShape(isFromCurrentUser: true))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .modifier(UserBubbleBackground(isLong: item.text.count > 600, verticalPadding: 12))
                 HStack(spacing: 8) {
                     switch item.status {
                     case .sending:
@@ -3154,13 +3518,13 @@ private struct OutboxView: View {
                     case .failed:
                         Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.red)
                         Text("发送失败").foregroundStyle(.red)
-                        if item.retryable { Button("重试", action: retry) }
-                        Button("删除", role: .destructive, action: dismiss)
+                        if item.retryable { Button("重试", action: retry).buttonStyle(.borderless) }
+                        Button("删除", role: .destructive, action: dismiss).buttonStyle(.borderless)
                     case .uncertain:
                         Image(systemName: "questionmark.circle.fill").foregroundStyle(.orange)
                         Text("结果待核对").foregroundStyle(.orange)
-                        Button("核对", action: reconcile)
-                        Button("删除", role: .destructive, action: dismiss)
+                        Button("核对", action: reconcile).buttonStyle(.borderless)
+                        Button("删除", role: .destructive, action: dismiss).buttonStyle(.borderless)
                     }
                 }
                 .font(.caption)
@@ -3180,15 +3544,21 @@ private struct MessageView: View, Equatable {
     let sessionID: String
     let message: JSONValue
     var animateStreaming: Bool = false
+    var isInlineSelecting: Bool = false
     var client: HostClient? = nil
     var onPreviewFile: ((RemoteDownloadedFile) -> Void)? = nil
+    var onBeginInlineSelect: (() -> Void)? = nil
+    var onEndInlineSelect: (() -> Void)? = nil
     var onRevealTick: (() -> Void)? = nil
     var onRevealComplete: (() -> Void)? = nil
     @State private var copied = false
     @State private var selectingText = false
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.sessionID == rhs.sessionID && lhs.message == rhs.message && lhs.animateStreaming == rhs.animateStreaming
+        lhs.sessionID == rhs.sessionID
+            && lhs.message == rhs.message
+            && lhs.animateStreaming == rhs.animateStreaming
+            && lhs.isInlineSelecting == rhs.isInlineSelecting
     }
 
     var body: some View {
@@ -3223,11 +3593,40 @@ private struct MessageView: View, Equatable {
                         }
                     }
                     if !cleanedText.isEmpty || hasInlineAttachments {
-                        HStack(alignment: .bottom) {
-                            Spacer(minLength: 56)
-                            userContent(displayText: cleanedText)
-                                .foregroundStyle(.white)
-                                .modifier(UserBubbleBackground(isLong: cleanedText.count > 800, verticalPadding: 12))
+                        VStack(alignment: .trailing, spacing: 4) {
+                            HStack(alignment: .bottom) {
+                                Spacer(minLength: 56)
+                                Group {
+                                    if isInlineSelecting, !cleanedText.isEmpty {
+                                        InlineSelectableTextView(
+                                            text: cleanedText,
+                                            textColor: .white,
+                                            tintColor: .white,
+                                            onDismissOutside: onEndInlineSelect
+                                        )
+                                    } else {
+                                        userContent(displayText: cleanedText)
+                                            .foregroundStyle(.white)
+                                    }
+                                }
+                                .modifier(UserBubbleBackground(isLong: cleanedText.count > 600, verticalPadding: 12))
+                                .onTapGesture(count: 2) {
+                                    if !isInlineSelecting, !cleanedText.isEmpty {
+                                        onBeginInlineSelect?()
+                                    }
+                                }
+                            }
+                            if isInlineSelecting {
+                                Button {
+                                    onEndInlineSelect?()
+                                } label: {
+                                    Label("完成选择", systemImage: "checkmark.circle.fill")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(Color.accentColor)
+                                }
+                                .buttonStyle(.borderless)
+                                .padding(.trailing, 8)
+                            }
                         }
                     }
                 }
@@ -3251,32 +3650,58 @@ private struct MessageView: View, Equatable {
             } else {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(alignment: .top, spacing: 0) {
-                        content
-                            .environment(\.openURL, OpenURLAction { url in
-                                guard url.scheme?.lowercased() == "file",
-                                      let client, let onPreviewFile else {
-                                    return .systemAction
-                                }
-                                let remotePath = url.path
-                                guard !remotePath.isEmpty else { return .handled }
-                                if let cached = client.cachedDownloadedFile(path: remotePath) {
-                                    onPreviewFile(cached)
-                                    return .handled
-                                }
-                                Task {
-                                    if let downloaded = try? await client.downloadRemoteFileToTemp(path: remotePath, onProgress: { _ in }) {
-                                        onPreviewFile(downloaded)
-                                    }
-                                }
-                                return .handled
-                            })
-                            .modifier(
-                                AssistantBubbleBackground(
-                                    isLong: plainText.count > 800,
-                                    highlighted: false
+                        Group {
+                            if isInlineSelecting, !plainText.isEmpty {
+                                InlineSelectableTextView(
+                                    text: plainText,
+                                    textColor: .label,
+                                    tintColor: .systemBlue,
+                                    onDismissOutside: onEndInlineSelect
                                 )
+                            } else {
+                                content
+                                    .environment(\.openURL, OpenURLAction { url in
+                                        guard url.scheme?.lowercased() == "file",
+                                              let client, let onPreviewFile else {
+                                            return .systemAction
+                                        }
+                                        let remotePath = url.path
+                                        guard !remotePath.isEmpty else { return .handled }
+                                        if let cached = client.cachedDownloadedFile(path: remotePath) {
+                                            onPreviewFile(cached)
+                                            return .handled
+                                        }
+                                        Task {
+                                            if let downloaded = try? await client.downloadRemoteFileToTemp(path: remotePath, onProgress: { _ in }) {
+                                                onPreviewFile(downloaded)
+                                            }
+                                        }
+                                        return .handled
+                                    })
+                            }
+                        }
+                        .modifier(
+                            AssistantBubbleBackground(
+                                isLong: plainText.count > 600
                             )
+                        )
+                        .onTapGesture(count: 2) {
+                            if !isInlineSelecting, !plainText.isEmpty {
+                                onBeginInlineSelect?()
+                            }
+                        }
                         Spacer(minLength: isTerminalScreenMessage ? 8 : 40)
+                    }
+                    if isInlineSelecting {
+                        Button {
+                            onEndInlineSelect?()
+                        } label: {
+                            Label("完成选择", systemImage: "checkmark.circle.fill")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        .buttonStyle(.borderless)
+                        .padding(.leading, 14)
                     }
                     if message["type"]?.string == "assistant", !isRunning, let client, let onPreviewFile {
                         let fileRefs = extractRemoteFileReferences(from: plainText)
@@ -3304,15 +3729,16 @@ private struct MessageView: View, Equatable {
                             } label: {
                                 Label(copied ? "已复制" : "复制", systemImage: copied ? "checkmark" : "doc.on.doc")
                             }
+                            .buttonStyle(.borderless)
                             Button {
                                 selectingText = true
                             } label: {
                                 Label("选择文本", systemImage: "text.cursor")
                             }
+                            .buttonStyle(.borderless)
                         }
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .buttonStyle(.plain)
                         .padding(.leading, 14)
                     }
                 }
@@ -4093,6 +4519,7 @@ private struct PendingView: View {
                 HStack { ProgressView(); Text("电脑正在执行"); Spacer()
                     if client.record.grant.permissions.contains(.interrupt) {
                         Button("停止", role: .destructive) { Task { _ = await session.command(.sessionInterrupt, kind: .interrupt, payload: .object(["executionID": .string(executionID)])) } }
+                            .buttonStyle(.borderless)
                             .disabled(!client.ready || client.sending(session.summary.id))
                     }
                 }
@@ -6099,7 +6526,7 @@ private struct RemoteFileCard: View {
                         .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
                 )
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.borderless)
             .disabled(downloading || !client.ready)
 
             if let errorText {
