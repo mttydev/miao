@@ -162,12 +162,36 @@ struct LocalSessionGroup: Codable, Sendable, Equatable, Identifiable {
     var created = Date()
 }
 
+/// User-selectable ordering for conversation lists in the iOS sidebar.
+/// Defaults to `.lastInput` so whichever session the user last sent a message in
+/// automatically floats to the top.
+enum LocalSessionSortOrder: String, CaseIterable, Identifiable, Sendable {
+    case lastInput
+    case created
+    case title
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .lastInput: return "最后输入"
+        case .created: return "创建时间"
+        case .title: return "名称排序"
+        }
+    }
+}
+
 struct LocalSession: Codable, Sendable, Equatable, Identifiable {
     var id = UUID()
     var title = ""
     var groupID: UUID?
     var messages: [LocalMessage] = []
     var updated = Date()
+    var created: Date? = nil
+    var lastInputAt: Date? = nil
+
+    var effectiveLastInput: Date { lastInputAt ?? updated }
+    var effectiveCreated: Date { created ?? updated }
 }
 
 struct LocalApproval: Identifiable, Sendable, Equatable {
@@ -864,10 +888,12 @@ final class LocalAgent {
         preferredSessionID: UUID?,
         preferredDraftGroupID: UUID?
     ) {
+        let now = Date()
         let targetSessionID: UUID
         if let sid = preferredSessionID, let index = sessions.firstIndex(where: { $0.id == sid }) {
             sessions[index].messages.append(userMessage)
-            sessions[index].updated = Date()
+            sessions[index].lastInputAt = now
+            sessions[index].updated = now
             if sessions[index].title.isEmpty {
                 sessions[index].title = String(title.prefix(30))
             }
@@ -876,7 +902,10 @@ final class LocalAgent {
             let session = LocalSession(
                 title: String(title.prefix(30)),
                 groupID: preferredDraftGroupID,
-                messages: [userMessage]
+                messages: [userMessage],
+                updated: now,
+                created: now,
+                lastInputAt: now
             )
             sessions.insert(session, at: 0)
             if currentID == nil {

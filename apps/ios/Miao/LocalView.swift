@@ -27,7 +27,10 @@ struct LocalView: View {
     /// yank the transcript back down.
     @State private var followsLatest = true
     @State private var userDragging = false
+    @State private var hasOverflowBelow = false
     @State private var suppressUnpinUntil: Date = .distantPast
+    @State private var streamingPinTask: Task<Void, Never>?
+    @State private var lastStreamingPinAt: CFAbsoluteTime = 0
     @State private var appearance = false
     @State private var settingsPresented = false
     @State private var guidePresented = false
@@ -562,6 +565,30 @@ struct LocalView: View {
         }
     }
 
+    /// Coalesced streaming auto-scroll: skips `scrollTo` completely when the bottom
+    /// is already visible on screen (avoiding 10Hz `UICollectionView` self-sizing
+    /// jitter), and throttles pins to at most once every 220ms when a new line wraps.
+    private func scheduleStreamingPin(_ proxy: ScrollViewProxy, force: Bool = false) {
+        guard followsLatest, !userDragging else { return }
+        if !force, #available(iOS 18.0, *), !hasOverflowBelow {
+            return
+        }
+        suppressUnpinUntil = Date().addingTimeInterval(0.45)
+        guard streamingPinTask == nil else { return }
+        let elapsed = CFAbsoluteTimeGetCurrent() - lastStreamingPinAt
+        let waitMs = elapsed >= 0.22 ? 40 : max(40, Int(((0.22 - elapsed) * 1000).rounded()))
+        streamingPinTask = Task { @MainActor in
+            defer { streamingPinTask = nil }
+            try? await Task.sleep(for: .milliseconds(waitMs))
+            guard !Task.isCancelled, followsLatest, !userDragging else { return }
+            if !force, #available(iOS 18.0, *), !hasOverflowBelow {
+                return
+            }
+            lastStreamingPinAt = CFAbsoluteTimeGetCurrent()
+            pin(proxy)
+        }
+    }
+
     private func open() { withAnimation(drawerAnimation) { sidebarVisible = true } }
     private func close() { withAnimation(drawerAnimation) { sidebarVisible = false } }
 
@@ -705,7 +732,7 @@ struct LocalView: View {
                             previewingLocalFile = local
                         }
                     },
-                    onGrow: { schedulePin(proxy) }
+                    onGrow: { scheduleStreamingPin(proxy) }
                 )
                 if let error = agent.error {
                     VStack(alignment: .leading, spacing: 6) {
@@ -759,17 +786,27 @@ struct LocalView: View {
                         if dragging {
                             suppressUnpinUntil = .distantPast
                             pinTask?.cancel()
+                            streamingPinTask?.cancel()
+                            streamingPinTask = nil
                         }
                     },
                     onUserScrolledUp: {
                         if followsLatest { followsLatest = false }
                         pinTask?.cancel()
+                        streamingPinTask?.cancel()
+                        streamingPinTask = nil
                     },
                     onNearBottomChanged: { nearBottom in
                         if nearBottom {
                             if !followsLatest { followsLatest = true }
                         } else if userDragging || Date() >= suppressUnpinUntil {
                             if followsLatest { followsLatest = false }
+                        }
+                    },
+                    onOverflowBelowChanged: { overflow in
+                        hasOverflowBelow = overflow
+                        if overflow && followsLatest && !userDragging && agent.busy {
+                            scheduleStreamingPin(proxy)
                         }
                     }
                 )
@@ -2427,6 +2464,7 @@ private struct LocalStreamingRows: View {
                 .listRowSeparator(.hidden)
                 .listRowBackground(Color.clear)
                 .listRowInsets(Self.insets(for: position))
+                .transaction { $0.animation = nil }
                 .onChange(of: agent.streamingText.count) { _, _ in
                     if idx == tailChunks.count - 1 {
                         onGrow()
@@ -2616,6 +2654,7 @@ private struct SessionDrawer: View {
     @AppStorage("miao.sidebar.collapsedGroups") private var collapsedGroupsRaw = ""
     @AppStorage("miao.sidebar.collapsedHosts") private var collapsedHostsRaw = ""
     @AppStorage("miao.sidebar.collapsedClosedHosts") private var collapsedClosedHostsRaw = ""
+    @AppStorage("miao.localSessionSortOrder") private var sessionSortOrderRaw = LocalSessionSortOrder.lastInput.rawValue
     @State private var query = ""
     @State private var searching = false
 
@@ -2694,10 +2733,44 @@ private struct SessionDrawer: View {
         query.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private var sortOrder: LocalSessionSortOrder {
+        LocalSessionSortOrder(rawValue: sessionSortOrderRaw) ?? .lastInput
+    }
+
+    private func sortedLocalSessions(_ list: [LocalSession]) -> [LocalSession] {
+        switch sortOrder {
+        case .lastInput:
+            return list.sorted { lhs, rhs in
+                if lhs.effectiveLastInput != rhs.effectiveLastInput {
+                    return lhs.effectiveLastInput > rhs.effectiveLastInput
+                }
+                return lhs.updated > rhs.updated
+            }
+        case .created:
+            // Preserve array order (newest created first) when legacy entries lack `created`.
+            let indexed = Array(list.enumerated())
+            return indexed.sorted { lhs, rhs in
+                if let lc = lhs.element.created, let rc = rhs.element.created, lc != rc {
+                    return lc > rc
+                }
+                return lhs.offset < rhs.offset
+            }.map(\.element)
+        case .title:
+            return list.sorted { lhs, rhs in
+                let lt = lhs.title.isEmpty ? "新会话" : lhs.title
+                let rt = rhs.title.isEmpty ? "新会话" : rhs.title
+                let cmp = lt.localizedStandardCompare(rt)
+                if cmp != .orderedSame { return cmp == .orderedAscending }
+                return lhs.effectiveLastInput > rhs.effectiveLastInput
+            }
+        }
+    }
+
     private var shown: [LocalSession] {
-        guard !trimmedQuery.isEmpty else { return agent.sessions }
+        let base = sortedLocalSessions(agent.sessions)
+        guard !trimmedQuery.isEmpty else { return base }
         let groupNames = Dictionary(uniqueKeysWithValues: agent.groups.map { ($0.id, $0.name) })
-        return agent.sessions.filter { session in
+        return base.filter { session in
             session.title.localizedCaseInsensitiveContains(trimmedQuery)
                 || session.messages.contains { $0.text.localizedCaseInsensitiveContains(trimmedQuery) }
                 || (session.groupID.flatMap { groupNames[$0] }?.localizedCaseInsensitiveContains(trimmedQuery) ?? false)
@@ -2718,9 +2791,22 @@ private struct SessionDrawer: View {
         }
         all.sort { lhs, rhs in
             if lhs.pinned != rhs.pinned { return lhs.pinned }
-            let lDate = lhs.updated ?? lhs.created ?? .distantPast
-            let rDate = rhs.updated ?? rhs.created ?? .distantPast
-            return lDate > rDate
+            switch sortOrder {
+            case .lastInput:
+                let lDate = lhs.updated ?? lhs.created ?? .distantPast
+                let rDate = rhs.updated ?? rhs.created ?? .distantPast
+                return lDate > rDate
+            case .created:
+                let lDate = lhs.created ?? lhs.updated ?? .distantPast
+                let rDate = rhs.created ?? rhs.updated ?? .distantPast
+                return lDate > rDate
+            case .title:
+                let cmp = lhs.title.localizedStandardCompare(rhs.title)
+                if cmp != .orderedSame { return cmp == .orderedAscending }
+                let lDate = lhs.updated ?? lhs.created ?? .distantPast
+                let rDate = rhs.updated ?? rhs.created ?? .distantPast
+                return lDate > rDate
+            }
         }
         guard !trimmedQuery.isEmpty else { return all }
         return all.filter { $0.title.localizedCaseInsensitiveContains(trimmedQuery) }
