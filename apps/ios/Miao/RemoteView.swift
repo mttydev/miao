@@ -2500,10 +2500,13 @@ struct SessionView: View {
                                 if isInlineSelecting {
                                     InlineSelectableTextView(
                                         text: chunk,
+                                        font: .preferredFont(forTextStyle: .body),
+                                        scalesWithDynamicType: true,
                                         textColor: .white,
                                         tintColor: .white,
                                         onDismissOutside: onEndInlineSelect
                                     )
+                                    .fixedSize(horizontal: false, vertical: true)
                                 } else {
                                     Text(chunk)
                                         .foregroundStyle(.white)
@@ -2552,10 +2555,13 @@ struct SessionView: View {
                             if isInlineSelecting {
                                 InlineSelectableTextView(
                                     text: chunk,
+                                    font: .systemFont(ofSize: 16),
+                                    scalesWithDynamicType: false,
                                     textColor: .label,
                                     tintColor: .systemBlue,
                                     onDismissOutside: onEndInlineSelect
                                 )
+                                .fixedSize(horizontal: false, vertical: true)
                             } else {
                                 MarkdownChunkView(text: chunk)
                                     .equatable()
@@ -3600,10 +3606,13 @@ private struct MessageView: View, Equatable {
                                     if isInlineSelecting, !cleanedText.isEmpty {
                                         InlineSelectableTextView(
                                             text: cleanedText,
+                                            font: .preferredFont(forTextStyle: .body),
+                                            scalesWithDynamicType: true,
                                             textColor: .white,
                                             tintColor: .white,
                                             onDismissOutside: onEndInlineSelect
                                         )
+                                        .fixedSize(horizontal: false, vertical: true)
                                     } else {
                                         userContent(displayText: cleanedText)
                                             .foregroundStyle(.white)
@@ -3654,10 +3663,13 @@ private struct MessageView: View, Equatable {
                             if isInlineSelecting, !plainText.isEmpty {
                                 InlineSelectableTextView(
                                     text: plainText,
+                                    font: .systemFont(ofSize: 16),
+                                    scalesWithDynamicType: false,
                                     textColor: .label,
                                     tintColor: .systemBlue,
                                     onDismissOutside: onEndInlineSelect
                                 )
+                                .fixedSize(horizontal: false, vertical: true)
                             } else {
                                 content
                                     .environment(\.openURL, OpenURLAction { url in

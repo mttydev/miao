@@ -705,15 +705,72 @@ struct SelectableTextView: UIViewRepresentable {
     }
 }
 
-/// Subclass of `UITextView` that attaches a passive simultaneous tap recognizer
-/// to the enclosing `UIScrollView` (e.g. `List`'s `UICollectionView`) so tapping
-/// any blank space outside the bubble immediately exits inline selection mode
-/// without interfering with internal drag handles or the iOS Copy/Lookup menu.
+/// TextKit 1 `UITextView` subclass used for inline bubble selection.
+/// - Uses TextKit 1 (`NSLayoutManager`) for deterministic, exact height
+///   measurement so the last lines are never clipped inside `List` cells.
+/// - Attaches a passive simultaneous tap recognizer to the enclosing
+///   `UIScrollView` (`UICollectionView`) so tapping any blank space outside
+///   the bubble exits inline selection cleanly.
+/// - Prompts the enclosing `UICollectionView` to re-run self-sizing on mount
+///   and unmount so rows below reflow immediately without overlapping or
+///   swallowing text.
 final class DismissibleSelectableTextView: UITextView, UIGestureRecognizerDelegate {
     var onDismissOutside: (() -> Void)?
     private weak var observedScrollView: UIScrollView?
     private var outsideTapRecognizer: UITapGestureRecognizer?
     private let mountedAt = Date()
+    private var lastMeasuredWidth: CGFloat = 0
+
+    init() {
+        let storage = NSTextStorage()
+        let manager = NSLayoutManager()
+        let container = NSTextContainer(size: CGSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
+        container.widthTracksTextView = true
+        container.lineFragmentPadding = 0
+        manager.addTextContainer(container)
+        storage.addLayoutManager(manager)
+        super.init(frame: .zero, textContainer: container)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var intrinsicContentSize: CGSize {
+        let width = bounds.width > 0 ? bounds.width : lastMeasuredWidth
+        guard width > 0 else { return super.intrinsicContentSize }
+        let height = exactHeight(forWidth: width)
+        return CGSize(width: UIView.noIntrinsicMetric, height: height)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if bounds.width > 0, abs(bounds.width - lastMeasuredWidth) > 0.5 {
+            lastMeasuredWidth = bounds.width
+            invalidateIntrinsicContentSize()
+            requestCollectionViewResizing(observedScrollView)
+        }
+    }
+
+    func exactSize(forMaxWidth maxWidth: CGFloat) -> CGSize {
+        let width = max(1, maxWidth)
+        let savedSize = textContainer.size
+        textContainer.size = CGSize(width: width, height: .greatestFiniteMagnitude)
+        layoutManager.ensureLayout(for: textContainer)
+        let used = layoutManager.usedRect(for: textContainer)
+        let fitted = sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
+        if savedSize.width > 0 {
+            textContainer.size = savedSize
+        }
+        let measuredHeight = ceil(max(used.height, fitted.height)) + textContainerInset.top + textContainerInset.bottom + 4
+        let measuredWidth = min(width, ceil(max(used.width, fitted.width)))
+        return CGSize(width: max(1, measuredWidth), height: max(20, measuredHeight))
+    }
+
+    private func exactHeight(forWidth width: CGFloat) -> CGFloat {
+        exactSize(forMaxWidth: width).height
+    }
 
     override func didMoveToSuperview() {
         super.didMoveToSuperview()
@@ -747,7 +804,7 @@ final class DismissibleSelectableTextView: UITextView, UIGestureRecognizerDelega
         if observedScrollView === targetScrollView, outsideTapRecognizer != nil {
             return
         }
-        detachOutsideTap()
+        detachOutsideTap(notifyCollectionView: false)
         let tap = UITapGestureRecognizer(target: self, action: #selector(handleOutsideTap(_:)))
         tap.cancelsTouchesInView = false
         tap.delaysTouchesBegan = false
@@ -756,14 +813,38 @@ final class DismissibleSelectableTextView: UITextView, UIGestureRecognizerDelega
         targetScrollView.addGestureRecognizer(tap)
         observedScrollView = targetScrollView
         outsideTapRecognizer = tap
+        invalidateIntrinsicContentSize()
+        requestCollectionViewResizing(targetScrollView)
     }
 
-    func detachOutsideTap() {
+    func detachOutsideTap(notifyCollectionView: Bool = true) {
+        let previousScrollView = observedScrollView
         if let tap = outsideTapRecognizer, let sv = observedScrollView {
             sv.removeGestureRecognizer(tap)
         }
         outsideTapRecognizer = nil
         observedScrollView = nil
+        if notifyCollectionView {
+            requestCollectionViewResizing(previousScrollView)
+        }
+    }
+
+    private func requestCollectionViewResizing(_ scrollView: UIScrollView?) {
+        guard let collectionView = scrollView as? UICollectionView else { return }
+        Task { @MainActor [weak collectionView] in
+            await Task.yield()
+            if let collectionView, collectionView.window != nil {
+                UIView.performWithoutAnimation {
+                    collectionView.performBatchUpdates(nil)
+                }
+            }
+            try? await Task.sleep(for: .milliseconds(60))
+            if let collectionView, collectionView.window != nil {
+                UIView.performWithoutAnimation {
+                    collectionView.performBatchUpdates(nil)
+                }
+            }
+        }
     }
 
     @objc private func handleOutsideTap(_ recognizer: UITapGestureRecognizer) {
@@ -786,10 +867,13 @@ final class DismissibleSelectableTextView: UITextView, UIGestureRecognizerDelega
 
 /// Inline non-scrolling UIKit text view used when the user double-taps a
 /// message bubble so native iOS blue drag-handle selection and system
-/// copy/lookup/translate menus appear directly inside the bubble. Tapping
-/// anywhere outside the bubble dismisses inline selection.
+/// copy/lookup/translate menus appear directly inside the bubble. Matches
+/// the bubble's exact font size (`16pt` for Markdown assistant chunks, `.body`
+/// for user bubbles) and re-measures cleanly so text is never enlarged or clipped.
 struct InlineSelectableTextView: UIViewRepresentable {
     let text: String
+    var font: UIFont = .systemFont(ofSize: 16)
+    var scalesWithDynamicType: Bool = false
     var textColor: UIColor = .label
     var tintColor: UIColor = .systemBlue
     var autoSelectAll: Bool = true
@@ -801,14 +885,16 @@ struct InlineSelectableTextView: UIViewRepresentable {
         view.isSelectable = true
         view.isScrollEnabled = false
         view.backgroundColor = .clear
-        view.font = UIFont.preferredFont(forTextStyle: .body)
-        view.adjustsFontForContentSizeCategory = true
+        view.font = font
+        view.adjustsFontForContentSizeCategory = scalesWithDynamicType
         view.textColor = textColor
         view.tintColor = tintColor
         view.dataDetectorTypes = [.link]
         view.textContainerInset = .zero
         view.textContainer.lineFragmentPadding = 0
         view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        view.setContentCompressionResistancePriority(.required, for: .vertical)
+        view.setContentHuggingPriority(.required, for: .vertical)
         view.onDismissOutside = onDismissOutside
         view.text = text
         if autoSelectAll, !text.isEmpty {
@@ -825,8 +911,18 @@ struct InlineSelectableTextView: UIViewRepresentable {
 
     func updateUIView(_ uiView: DismissibleSelectableTextView, context: Context) {
         uiView.onDismissOutside = onDismissOutside
+        var needsResize = false
         if uiView.text != text {
             uiView.text = text
+            needsResize = true
+        }
+        if uiView.font != font {
+            uiView.font = font
+            needsResize = true
+        }
+        if uiView.adjustsFontForContentSizeCategory != scalesWithDynamicType {
+            uiView.adjustsFontForContentSizeCategory = scalesWithDynamicType
+            needsResize = true
         }
         if uiView.textColor != textColor {
             uiView.textColor = textColor
@@ -834,13 +930,21 @@ struct InlineSelectableTextView: UIViewRepresentable {
         if uiView.tintColor != tintColor {
             uiView.tintColor = tintColor
         }
+        if needsResize {
+            uiView.invalidateIntrinsicContentSize()
+        }
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: DismissibleSelectableTextView, context: Context) -> CGSize {
-        let proposedWidth = proposal.width ?? uiView.bounds.width
-        let maxWidth = proposedWidth > 0 ? proposedWidth : 280
-        let fitted = uiView.sizeThatFits(CGSize(width: maxWidth, height: .greatestFiniteMagnitude))
-        return CGSize(width: min(maxWidth, ceil(fitted.width)), height: ceil(fitted.height))
+        let maxWidth: CGFloat
+        if let w = proposal.width, w.isFinite, w > 0 {
+            maxWidth = w
+        } else if uiView.bounds.width > 0 {
+            maxWidth = uiView.bounds.width
+        } else {
+            maxWidth = 280
+        }
+        return uiView.exactSize(forMaxWidth: maxWidth)
     }
 
     static func dismantleUIView(_ uiView: DismissibleSelectableTextView, coordinator: ()) {
