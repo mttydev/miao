@@ -57,5 +57,6 @@ export {
   type EngineVcsDiff,
   type EngineVcsFile,
   type EngineVcsStatus,
+  type EngineWorktree,
 } from "./utils/engine-reader"
 export { appendEvents, summarizeEvent, type TranscriptRow } from "./utils/engine-transcript"

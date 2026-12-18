@@ -85,6 +85,13 @@ export type EngineVcsDiff = {
   repository?: boolean
 }
 
+export type EngineWorktree = {
+  name: string
+  path: string
+  branch?: string
+  main: boolean
+}
+
 export type EngineTodoItem = {
   id?: string
   content: string
@@ -289,6 +296,28 @@ export function createEngineReader(input: {
     /** Read working-tree unified diff against HEAD for one path. */
     async vcsDiff(sessionID: string, path: string) {
       return (await transport.request("vcs_diff", { session_id: sessionID, path })) as EngineVcsDiff
+    },
+    /** List Git worktrees for a repository checkout. */
+    async worktrees(root: string) {
+      return (await transport.request("worktrees", { root })) as EngineWorktree[]
+    },
+    /** Create an isolated Git worktree under `<root>/.miao-worktrees/<name>`. */
+    async worktreeCreate(root: string, name: string) {
+      return (await transport.request("worktree_create", { root, name })) as EngineWorktree
+    },
+    /** Remove an isolated Git worktree by name. */
+    async worktreeRemove(root: string, name: string, force = false) {
+      return (await transport.request("worktree_remove", { root, name, force })) as {
+        removed: string
+        migrated: number
+      }
+    },
+    /** Move an idle Session's workspace Location to another directory or worktree. */
+    async moveSession(sessionID: string, targetDirectory: string) {
+      return transport.request("move_session", {
+        session_id: sessionID,
+        target_directory: targetDirectory,
+      })
     },
     /** Read token & cost usage report for this Session. */
     async usage(sessionID: string) {

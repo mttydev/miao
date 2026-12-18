@@ -8,6 +8,7 @@ import type {
 } from "@miao/app"
 import { For, Show, createMemo, createSignal } from "solid-js"
 import type { SessionArtifact, SessionContextUsage } from "./events"
+import { buildGitCommitCommand, extractPrUrl } from "./git-workflow"
 import { useDesktopText } from "./i18n"
 import {
   extractSessionTodos,
@@ -173,6 +174,39 @@ export function InspectorPanel(props: InspectorProps) {
   const [shellRunning, setShellRunning] = createSignal(false)
   const [shellLog, setShellLog] = createSignal<Array<{ cmd: string; out: string; exitCode?: number; durationMs?: number }>>([])
   const [copiedDiff, setCopiedDiff] = createSignal(false)
+  const [commitMessage, setCommitMessage] = createSignal("")
+  const [gitBusy, setGitBusy] = createSignal<"commit" | "push" | "pr" | undefined>()
+  const [gitNotice, setGitNotice] = createSignal<{ ok: boolean; text: string; url?: string } | undefined>()
+
+  const runGitAction = async (kind: "commit" | "push" | "pr") => {
+    if (gitBusy()) return
+    const command =
+      kind === "commit"
+        ? buildGitCommitCommand(commitMessage())
+        : kind === "push"
+          ? "git push -u origin HEAD"
+          : "gh pr create --fill"
+    if (!command) return
+    setGitBusy(kind)
+    setGitNotice(undefined)
+    try {
+      const res = await props.onRunShell(command)
+      const ok = res.exitCode === 0
+      const url = extractPrUrl(res.output)
+      const firstLine =
+        res.output
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .find(Boolean) ?? (ok ? "OK" : "Failed")
+      setGitNotice({ ok, text: firstLine, url })
+      if (ok && kind === "commit") setCommitMessage("")
+      props.onRefreshVcs()
+    } catch (cause) {
+      setGitNotice({ ok: false, text: cause instanceof Error ? cause.message : String(cause) })
+    } finally {
+      setGitBusy(undefined)
+    }
+  }
 
   const todos = createMemo(() => extractSessionTodos(props.sessionState))
   const completedTodos = createMemo(() => todos().filter((item) => item.status === "completed").length)
@@ -1051,14 +1085,27 @@ export function InspectorPanel(props: InspectorProps) {
                     <span class="rounded bg-v2-background-bg-layer-02 px-1 font-mono text-[11px]">↓{props.vcsStatus?.behind}</span>
                   </Show>
                 </div>
-                <button
-                  type="button"
-                  class="miao-press inline-flex size-6 items-center justify-center rounded-md text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
-                  title="Refresh Git status"
-                  onClick={props.onRefreshVcs}
-                >
-                  <RefreshIcon class={`size-3.5 ${props.vcsLoading ? "animate-spin" : ""}`} />
-                </button>
+                <div class="flex shrink-0 items-center gap-1">
+                  <Show when={props.workspace}>
+                    <button
+                      type="button"
+                      class="miao-press inline-flex h-6 items-center gap-1 rounded-md border border-v2-border-border-muted/75 px-1.5 text-[11px] text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                      title={desktop.t("git.openEditor")}
+                      onClick={() => void props.onRunShell("code .")}
+                    >
+                      <ExternalLinkIcon class="size-3" />
+                      <span>{desktop.t("git.openEditor")}</span>
+                    </button>
+                  </Show>
+                  <button
+                    type="button"
+                    class="miao-press inline-flex size-6 items-center justify-center rounded-md text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                    title="Refresh Git status"
+                    onClick={props.onRefreshVcs}
+                  >
+                    <RefreshIcon class={`size-3.5 ${props.vcsLoading ? "animate-spin" : ""}`} />
+                  </button>
+                </div>
               </div>
 
               <Show
@@ -1073,6 +1120,92 @@ export function InspectorPanel(props: InspectorProps) {
                   </div>
                 }
               >
+                {/* T3-style One-Click Git Workflow Bar (Commit / Push / Create PR) */}
+                <div class="flex flex-col gap-2 rounded-2xl border border-v2-border-border-muted/75 bg-v2-background-bg-base p-3">
+                  <div class="flex items-center justify-between gap-2">
+                    <div class="flex items-center gap-1.5">
+                      <GitBranchIcon class="size-3.5 shrink-0 miao-accent-text" />
+                      <span class="miao-kicker text-v2-text-text-faint">{desktop.t("git.actionsTitle")}</span>
+                    </div>
+                    <Show when={files().length > 0}>
+                      <span class="miao-accent-pill rounded-full px-1.5 py-0.5 font-mono text-[11px]">
+                        {files().length}
+                      </span>
+                    </Show>
+                  </div>
+                  <Show when={files().length > 0}>
+                    <div class="flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        class="min-w-0 flex-1 rounded-xl border border-v2-border-border-muted bg-v2-background-bg-deep px-2.5 py-1.5 text-[11.5px] outline-none placeholder:text-v2-text-text-faint focus:border-v2-border-border-strong"
+                        placeholder={desktop.t("git.commitPlaceholder")}
+                        value={commitMessage()}
+                        disabled={Boolean(gitBusy())}
+                        onInput={(event) => setCommitMessage(event.currentTarget.value)}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter" && commitMessage().trim()) {
+                            event.preventDefault()
+                            void runGitAction("commit")
+                          }
+                        }}
+                      />
+                      <button
+                        type="button"
+                        disabled={Boolean(gitBusy()) || !commitMessage().trim()}
+                        class="miao-press shrink-0 rounded-xl bg-v2-text-text-base px-2.5 py-1.5 text-[11.5px] font-medium text-v2-background-bg-base hover:opacity-90 disabled:opacity-35"
+                        onClick={() => void runGitAction("commit")}
+                      >
+                        {gitBusy() === "commit" ? desktop.t("git.committing") : desktop.t("git.commit")}
+                      </button>
+                    </div>
+                  </Show>
+                  <div class="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={Boolean(gitBusy())}
+                      class="miao-press inline-flex h-7 flex-1 items-center justify-center gap-1 rounded-xl border border-v2-border-border-muted/80 bg-v2-background-bg-deep/70 px-2 text-[11.5px] font-medium text-v2-text-text-base hover:border-v2-border-border-strong hover:bg-v2-background-bg-layer-01 disabled:opacity-40"
+                      onClick={() => void runGitAction("push")}
+                    >
+                      <ArrowUpRightIcon class="size-3 shrink-0" />
+                      <span>{gitBusy() === "push" ? desktop.t("git.pushing") : desktop.t("git.push")}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={Boolean(gitBusy())}
+                      class="miao-press inline-flex h-7 flex-1 items-center justify-center gap-1 rounded-xl border miao-accent-border miao-accent-pill px-2 text-[11.5px] font-medium hover:opacity-90 disabled:opacity-40"
+                      onClick={() => void runGitAction("pr")}
+                    >
+                      <GitBranchIcon class="size-3 shrink-0" />
+                      <span>{gitBusy() === "pr" ? desktop.t("git.creatingPr") : desktop.t("git.createPr")}</span>
+                    </button>
+                  </div>
+                  <Show when={gitNotice()}>
+                    {(notice) => (
+                      <div
+                        class="flex items-center justify-between gap-2 rounded-xl border px-2.5 py-1.5 text-[11px]"
+                        classList={{
+                          "miao-accent-surface text-v2-text-text-base": notice().ok,
+                          "miao-rust-surface": !notice().ok,
+                        }}
+                      >
+                        <span class="min-w-0 truncate font-mono" title={notice().text}>
+                          {notice().text}
+                        </span>
+                        <Show when={notice().url}>
+                          {(url) => (
+                            <button
+                              type="button"
+                              class="miao-press shrink-0 font-medium miao-accent-text hover:underline"
+                              onClick={() => props.onOpenPath(url())}
+                            >
+                              {desktop.t("git.openPr")}
+                            </button>
+                          )}
+                        </Show>
+                      </div>
+                    )}
+                  </Show>
+                </div>
                 <Show
                   when={files().length > 0}
                   fallback={

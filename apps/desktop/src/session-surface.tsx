@@ -9,6 +9,7 @@ import {
   type EngineSessionSummary,
   type EngineVcsDiff,
   type EngineVcsStatus,
+  type EngineWorktree,
   progressDeltaText,
   progressReasoningDeltaText,
   useLanguage,
@@ -25,6 +26,7 @@ import {
   type PendingQuestion,
   type ToolCallEntry,
 } from "./events"
+import { normalizeWorktreeName } from "./git-workflow"
 import { useDesktopText, type DesktopTextKey } from "./i18n"
 import {
   AlertCircleIcon,
@@ -56,6 +58,7 @@ import {
   StopIcon,
   SunIcon,
   TerminalIcon,
+  TrashIcon,
   WrenchIcon,
 } from "./icons"
 import { createImeGuard } from "./ime"
@@ -502,6 +505,59 @@ export function SessionSurface(props: {
   >()
   const [draggingSessionId, setDraggingSessionId] = createSignal<string>()
   const [dropTargetKey, setDropTargetKey] = createSignal<string>()
+  const [worktrees, setWorktrees] = createSignal<EngineWorktree[]>([])
+  const [worktreeDraft, setWorktreeDraft] = createSignal("")
+  const [worktreeBusy, setWorktreeBusy] = createSignal(false)
+  const [worktreeError, setWorktreeError] = createSignal<string>()
+
+  const refreshWorktrees = async () => {
+    const root = vcsStatus()?.root ?? props.workspace
+    if (!root) {
+      setWorktrees([])
+      return
+    }
+    try {
+      const list = await reader.worktrees(root)
+      setWorktrees(Array.isArray(list) ? list : [])
+      setWorktreeError(undefined)
+    } catch {
+      setWorktrees([])
+    }
+  }
+
+  const createAndSwitchWorktree = async () => {
+    const root = vcsStatus()?.root ?? props.workspace
+    const name = normalizeWorktreeName(worktreeDraft())
+    if (!root || !name || worktreeBusy()) return
+    setWorktreeBusy(true)
+    setWorktreeError(undefined)
+    try {
+      const created = await reader.worktreeCreate(root, name)
+      setWorktreeDraft("")
+      setWorkspaceMenuOpen(false)
+      await refreshWorktrees()
+      props.onSelectWorkspace(created.path, selected())
+    } catch (cause) {
+      setWorktreeError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setWorktreeBusy(false)
+    }
+  }
+
+  const removeWorktreeByName = async (name: string) => {
+    const root = vcsStatus()?.root ?? props.workspace
+    if (!root || worktreeBusy()) return
+    setWorktreeBusy(true)
+    setWorktreeError(undefined)
+    try {
+      await reader.worktreeRemove(root, name, false)
+      await refreshWorktrees()
+    } catch (cause) {
+      setWorktreeError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setWorktreeBusy(false)
+    }
+  }
 
   const updateGroupState = (updater: (prev: SessionGroupState) => SessionGroupState) => {
     setGroupStateRaw((prev) => {
@@ -1620,7 +1676,11 @@ export function SessionSurface(props: {
               disabled={props.switchingWorkspace || view().running}
               aria-expanded={workspaceMenuOpen()}
               aria-haspopup="menu"
-              onClick={() => setWorkspaceMenuOpen((open) => !open)}
+              onClick={() => {
+                const next = !workspaceMenuOpen()
+                setWorkspaceMenuOpen(next)
+                if (next) void refreshWorktrees()
+              }}
             >
               <FolderIcon class="size-3.5 shrink-0 text-v2-text-text-muted" />
               <span class="truncate">
@@ -1672,6 +1732,96 @@ export function SessionSurface(props: {
                 >
                   <span class="truncate">{desktop.t("workspace.default")}</span>
                 </button>
+                <Show when={vcsStatus()?.repository || worktrees().length > 0}>
+                  <div class="my-1 border-t border-v2-border-border-muted" />
+                  <div class="flex items-center justify-between px-2.5 py-1">
+                    <span class="inline-flex items-center gap-1.5 text-[10px] font-medium uppercase tracking-wide text-v2-text-text-faint">
+                      <GitBranchIcon class="size-3 miao-accent-text" />
+                      <span>{desktop.t("worktree.section")}</span>
+                    </span>
+                  </div>
+                  <div class="max-h-40 overflow-y-auto">
+                    <For each={worktrees()}>
+                      {(tree) => {
+                        const isCurrent = () => sameWorkspacePath(tree.path, props.workspace)
+                        return (
+                          <div
+                            class="group flex items-center justify-between gap-1.5 rounded-lg px-2.5 py-1.5 transition-colors hover:bg-v2-background-bg-layer-01"
+                            classList={{ "bg-v2-background-bg-layer-01": isCurrent() }}
+                          >
+                            <button
+                              type="button"
+                              role="menuitem"
+                              class="min-w-0 flex-1 text-left"
+                              onClick={() => {
+                                setWorkspaceMenuOpen(false)
+                                if (!isCurrent()) props.onSelectWorkspace(tree.path, selected())
+                              }}
+                            >
+                              <div class="flex items-center gap-1.5">
+                                <span class="truncate text-12-medium text-v2-text-text-base">{tree.branch || tree.name}</span>
+                                <Show when={tree.main}>
+                                  <span class="shrink-0 rounded bg-v2-background-bg-layer-02 px-1 py-0.5 text-[10px] text-v2-text-text-muted">
+                                    {desktop.t("worktree.main")}
+                                  </span>
+                                </Show>
+                              </div>
+                              <div class="truncate font-mono text-[10px] text-v2-text-text-faint">{tree.name}</div>
+                            </button>
+                            <Show when={isCurrent()}>
+                              <CheckCircleIcon class="size-3.5 shrink-0 miao-accent-text" />
+                            </Show>
+                            <Show when={!tree.main && !isCurrent()}>
+                              <button
+                                type="button"
+                                class="inline-flex size-5 shrink-0 items-center justify-center rounded text-v2-text-text-faint opacity-0 transition-opacity hover:bg-v2-background-bg-layer-02 hover:text-v2-text-text-base group-hover:opacity-100"
+                                title={desktop.t("worktree.remove")}
+                                disabled={worktreeBusy()}
+                                onClick={(event) => {
+                                  event.stopPropagation()
+                                  void removeWorktreeByName(tree.name)
+                                }}
+                              >
+                                <TrashIcon class="size-3" />
+                              </button>
+                            </Show>
+                          </div>
+                        )
+                      }}
+                    </For>
+                  </div>
+                  <form
+                    class="mt-1 flex items-center gap-1 px-1.5 pb-1"
+                    onSubmit={(event) => {
+                      event.preventDefault()
+                      void createAndSwitchWorktree()
+                    }}
+                  >
+                    <input
+                      type="text"
+                      class="min-w-0 flex-1 rounded-lg border border-v2-border-border-muted bg-v2-background-bg-deep px-2 py-1 text-[11px] outline-none placeholder:text-v2-text-text-faint focus:border-v2-border-border-strong"
+                      placeholder={desktop.t("worktree.placeholder")}
+                      value={worktreeDraft()}
+                      disabled={worktreeBusy()}
+                      onInput={(event) => setWorktreeDraft(event.currentTarget.value)}
+                    />
+                    <button
+                      type="submit"
+                      disabled={worktreeBusy() || !normalizeWorktreeName(worktreeDraft())}
+                      class="miao-press shrink-0 rounded-lg miao-accent-bg px-2 py-1 text-[11px] font-medium text-white hover:opacity-90 disabled:opacity-35"
+                    >
+                      {worktreeBusy() ? desktop.t("worktree.creating") : desktop.t("worktree.new")}
+                    </button>
+                  </form>
+                  <Show when={worktreeError()}>
+                    {(msg) => (
+                      <div class="mx-1.5 mb-1 rounded-lg miao-rust-surface border px-2 py-1 text-[10.5px]">
+                        {msg()}
+                      </div>
+                    )}
+                  </Show>
+                </Show>
+
                 <Show when={recentWorkspaces().length > 0}>
                   <div class="my-1 border-t border-v2-border-border-muted" />
                   <div class="px-2.5 py-1 text-[10px] font-medium uppercase tracking-wide text-v2-text-text-faint">
