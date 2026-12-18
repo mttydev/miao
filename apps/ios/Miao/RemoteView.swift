@@ -2446,7 +2446,6 @@ struct SessionView: View {
     }
 
     private var hasPendingContent: Bool {
-        if session.pending["execution"]?["type"]?.string == "running" { return true }
         if !(session.pending["permissions"]?.array?.isEmpty ?? true) { return true }
         if !(session.pending["inputs"]?["data"]?.array?.isEmpty ?? true) { return true }
         return false
@@ -4558,16 +4557,6 @@ private struct PendingView: View {
     var onOpenQuestion: ((QuestionPromptRequest) -> Void)? = nil
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if let executionID = session.pending["execution"]?["executionID"]?.string,
-               session.pending["execution"]?["type"]?.string == "running" {
-                HStack { ProgressView(); Text("电脑正在执行"); Spacer()
-                    if client.record.grant.permissions.contains(.interrupt) {
-                        Button("停止", role: .destructive) { Task { _ = await session.command(.sessionInterrupt, kind: .interrupt, payload: .object(["executionID": .string(executionID)])) } }
-                            .buttonStyle(.borderless)
-                            .disabled(!client.ready || client.sending(session.summary.id))
-                    }
-                }
-            }
             ForEach(Array((session.pending["permissions"]?.array ?? []).enumerated()), id: \.offset) { _, request in
                 if let id = request["id"]?.string {
                     VStack(alignment: .leading, spacing: 8) {
