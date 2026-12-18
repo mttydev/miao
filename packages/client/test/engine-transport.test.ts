@@ -118,4 +118,41 @@ describe("engine HTTP attachment", () => {
       fake.stop()
     }
   })
+
+  test("unsubscribing closes the SSE stream without poisoning subsequent RPC requests", async () => {
+    let streamOpens = 0
+    const fake = engine(async (request) => {
+      const url = new URL(request.url)
+      if (url.pathname === "/events") {
+        streamOpens += 1
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            const encoder = new TextEncoder()
+            const frame = { session_id: "ses_1", seq: streamOpens, kind: "message.updated", data: {} }
+            controller.enqueue(encoder.encode(`event: event\ndata: ${JSON.stringify(frame)}\n\n`))
+          },
+        })
+        return new Response(body, { headers })
+      }
+      const body = (await request.json()) as { id: number }
+      return Response.json({ id: body.id, result: { ok: true } }, { headers })
+    })
+    const client = new EngineHttpClient({ url: fake.url, token })
+    const seqs: number[] = []
+    client.onEvent((event) => seqs.push(event.seq))
+    try {
+      await client.subscribe("ses_1", 0)
+      for (let i = 0; i < 50 && seqs.length < 1; i++) await Bun.sleep(10)
+      client.unsubscribe("ses_1")
+      await Bun.sleep(20)
+      expect(await client.request("ping")).toEqual({ ok: true })
+      await client.subscribe("ses_1", 1)
+      for (let i = 0; i < 50 && seqs.length < 2; i++) await Bun.sleep(10)
+      expect(streamOpens).toBe(2)
+      expect(seqs).toEqual([1, 2])
+    } finally {
+      await client.close()
+      fake.stop()
+    }
+  })
 })

@@ -37,6 +37,7 @@ const snapshot = {
 function transport(result: Record<string, unknown>) {
   const calls: Array<{ method: string; params?: unknown }> = []
   const subscribed: string[] = []
+  const unsubscribed: string[] = []
   let onEvent: ((event: EngineEvent) => void) | undefined
   let onProgress: ((event: EngineProgress) => void) | undefined
   const fake: EngineTransport = {
@@ -47,6 +48,9 @@ function transport(result: Record<string, unknown>) {
     },
     subscribe: async (session) => {
       subscribed.push(session)
+    },
+    unsubscribe: (session) => {
+      unsubscribed.push(session)
     },
     onEvent: (handler) => {
       onEvent = handler
@@ -60,6 +64,7 @@ function transport(result: Record<string, unknown>) {
     fake,
     calls,
     subscribed,
+    unsubscribed,
     emit: (event: EngineEvent) => onEvent?.(event),
     emitProgress: (event: EngineProgress) => onProgress?.(event),
   }
@@ -165,16 +170,16 @@ describe("engine reader", () => {
     }
   })
 
-  test("opens one stream per Session and fans events out to its subscribers", async () => {
-    const { fake, subscribed, emit } = transport({})
+  test("opens one stream per Session, fans events out, and releases the stream when the last subscriber detaches", async () => {
+    const { fake, subscribed, unsubscribed, emit } = transport({})
     const reader = createEngineReader({ url: "http://127.0.0.1:4096", token: "t", transport: fake })
     const first: number[] = []
     const second: number[] = []
     const other: number[] = []
     try {
-      const off = await reader.subscribe("ses_b", (event) => first.push(event.seq))
-      await reader.subscribe("ses_b", (event) => second.push(event.seq))
-      await reader.subscribe("ses_a", (event) => other.push(event.seq))
+      const offFirst = await reader.subscribe("ses_b", (event) => first.push(event.seq))
+      const offSecond = await reader.subscribe("ses_b", (event) => second.push(event.seq))
+      const offOther = await reader.subscribe("ses_a", (event) => other.push(event.seq))
       expect(subscribed).toEqual(["ses_b", "ses_a"])
 
       emit({ session_id: "ses_b", seq: 1, kind: "message.updated", data: {} })
@@ -184,10 +189,20 @@ describe("engine reader", () => {
       expect(second).toEqual([1, 2])
       expect(other).toEqual([9])
 
-      off()
+      offFirst()
+      expect(unsubscribed).toEqual([])
       emit({ session_id: "ses_b", seq: 3, kind: "message.updated", data: {} })
       expect(first).toEqual([1, 2])
       expect(second).toEqual([1, 2, 3])
+
+      offSecond()
+      expect(unsubscribed).toEqual(["ses_b"])
+
+      // Re-subscribing after release opens a fresh stream.
+      await reader.subscribe("ses_b", (event) => first.push(event.seq))
+      expect(subscribed).toEqual(["ses_b", "ses_a", "ses_b"])
+      offOther()
+      expect(unsubscribed).toEqual(["ses_b", "ses_a"])
     } finally {
       await reader.close()
     }

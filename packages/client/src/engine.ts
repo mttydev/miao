@@ -140,6 +140,13 @@ export class EngineHttpClient {
     }
   }
 
+  unsubscribe(session: string) {
+    const controller = this.subscriptions.get(session)
+    if (!controller) return
+    this.subscriptions.delete(session)
+    controller.abort()
+  }
+
   admit(input: EngineAdmitInput, resume = true, attachments: unknown[] = []) {
     return this.request("admit", { input, resume, ...(attachments.length ? { attachments } : {}) })
   }

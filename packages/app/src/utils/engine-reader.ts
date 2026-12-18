@@ -175,6 +175,8 @@ export type EnginePlanQuota = {
 export type EngineTransport = {
   request(method: string, params?: unknown): Promise<unknown>
   subscribe(session: string, after?: number): Promise<void>
+  /** Optional: release the underlying per-Session event stream once no listeners remain. */
+  unsubscribe?(session: string): void
   onEvent(handler: (event: EngineEvent) => void): void
   /** Optional: older transports carry committed events only. */
   onProgress?(handler: (event: EngineProgress) => void): void
@@ -372,11 +374,28 @@ export function createEngineReader(input: {
       listeners.set(sessionID, set)
       set.add(handler)
       // One transport stream per Session; later subscribers join the fan-out.
+      // Release the underlying SSE connection when the last subscriber detaches
+      // so browsers/WebView2 never exhaust their 6-connection HTTP/1.1 pool.
       if (!forwarded.has(sessionID)) {
         forwarded.add(sessionID)
-        await transport.subscribe(sessionID, after)
+        try {
+          await transport.subscribe(sessionID, after)
+        } catch (error) {
+          set.delete(handler)
+          if (set.size === 0) {
+            listeners.delete(sessionID)
+            forwarded.delete(sessionID)
+          }
+          throw error
+        }
       }
-      return () => set.delete(handler)
+      return () => {
+        set.delete(handler)
+        if (set.size > 0) return
+        listeners.delete(sessionID)
+        if (!forwarded.delete(sessionID)) return
+        transport.unsubscribe?.(sessionID)
+      }
     },
     /**
      * One Session's committed events from `after`, paged to the end.
