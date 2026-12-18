@@ -95,9 +95,9 @@ body {
 }
 
 .miao-kicker {
-  font-size: 10px;
-  font-weight: 500;
-  letter-spacing: 0.14em;
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
   text-transform: uppercase;
 }
 
@@ -135,7 +135,7 @@ body {
   box-shadow: var(--miao-modal-shadow);
 }
 
-/* Smooth GPU-composited collapsible sidebars */
+/* Collapsible sidebars: release GPU layer at rest so Windows DirectWrite text stays crisp */
 .miao-rail {
   flex-shrink: 0;
   overflow: hidden;
@@ -143,7 +143,6 @@ body {
     width 280ms var(--miao-ease),
     opacity 220ms var(--miao-ease),
     border-color 220ms var(--miao-ease);
-  will-change: width, opacity;
 }
 
 .miao-rail-left[data-open="true"] {
@@ -173,7 +172,6 @@ body {
 .miao-rail-inner {
   height: 100%;
   transition: transform 280ms var(--miao-ease);
-  will-change: transform;
 }
 
 .miao-rail-left[data-open="false"] > .miao-rail-inner {
@@ -185,7 +183,7 @@ body {
 }
 
 .miao-rail[data-open="true"] > .miao-rail-inner {
-  transform: translateX(0);
+  transform: none;
 }
 
 /* Tactile button and card motion */
@@ -276,35 +274,35 @@ body {
 }
 
 .miao-backdrop-enter {
-  animation: miao-fade-in 180ms var(--miao-ease) both;
+  animation: miao-fade-in 180ms var(--miao-ease) backwards;
 }
 
 .miao-modal-enter {
-  animation: miao-modal-in 240ms var(--miao-ease) both;
+  animation: miao-modal-in 240ms var(--miao-ease) backwards;
 }
 
 .miao-menu-enter {
-  animation: miao-menu-in 180ms var(--miao-ease) both;
+  animation: miao-menu-in 180ms var(--miao-ease) backwards;
 }
 
 .miao-hero-enter {
-  animation: miao-rise-in 460ms var(--miao-ease) both;
+  animation: miao-rise-in 460ms var(--miao-ease) backwards;
 }
 
 .miao-hero-delay-1 {
-  animation: miao-rise-in 480ms var(--miao-ease) 55ms both;
+  animation: miao-rise-in 480ms var(--miao-ease) 55ms backwards;
 }
 
 .miao-hero-delay-2 {
-  animation: miao-rise-in 500ms var(--miao-ease) 110ms both;
+  animation: miao-rise-in 500ms var(--miao-ease) 110ms backwards;
 }
 
 .miao-tab-enter {
-  animation: miao-tab-in 220ms var(--miao-ease) both;
+  animation: miao-tab-in 220ms var(--miao-ease) backwards;
 }
 
 .miao-msg-enter {
-  animation: miao-rise-in 240ms var(--miao-ease) both;
+  animation: miao-rise-in 240ms var(--miao-ease) backwards;
 }
 
 .miao-bar-grow {

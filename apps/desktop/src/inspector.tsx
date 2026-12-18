@@ -18,16 +18,30 @@ import {
 } from "./inspector-usage"
 import {
   AlertCircleIcon,
+  ArrowDownLeftIcon,
+  ArrowUpRightIcon,
+  BarChartIcon,
+  BrainIcon,
   CheckCircleIcon,
   ClockIcon,
+  CoinsIcon,
+  CpuIcon,
   DiffIcon,
   ExternalLinkIcon,
   FileCodeIcon,
+  GaugeIcon,
   GitBranchIcon,
   LayersIcon,
+  ListChecksIcon,
   RefreshIcon,
+  RepeatIcon,
+  SparklesIcon,
+  TargetIcon,
   TerminalIcon,
+  WalletIcon,
+  WrenchIcon,
   XIcon,
+  ZapIcon,
 } from "./icons"
 
 export type InspectorTab = "usage" | "plan" | "changes" | "activity"
@@ -229,25 +243,35 @@ export function InspectorPanel(props: InspectorProps) {
     return { costs, pricedTurns, unpricedTurns, turns, budget }
   })
 
+  type MetricKind = "turns" | "tools" | "input" | "output" | "reasoning" | "cache"
+  const metricIcon = (kind: MetricKind) => {
+    if (kind === "turns") return <RepeatIcon class="size-3 shrink-0 text-v2-text-text-faint" />
+    if (kind === "tools") return <WrenchIcon class="size-3 shrink-0 text-v2-text-text-faint" />
+    if (kind === "input") return <ArrowDownLeftIcon class="size-3 shrink-0 text-v2-text-text-faint" />
+    if (kind === "output") return <ArrowUpRightIcon class="size-3 shrink-0 text-v2-text-text-faint" />
+    if (kind === "reasoning") return <BrainIcon class="size-3 shrink-0 text-v2-text-text-faint" />
+    return <ZapIcon class="size-3 shrink-0 miao-accent-text opacity-80" />
+  }
+
   const sessionMetrics = createMemo(() => {
     const raw = props.usage
     if (!raw || typeof raw !== "object") return []
-    const out: Array<{ label: string; value: string }> = []
+    const out: Array<{ kind: MetricKind; label: string; value: string }> = []
     const tokens = (raw.tokens ?? {}) as Record<string, unknown>
     const tools = (raw.tools ?? {}) as Record<string, unknown>
 
-    if (typeof raw.turns === "number") out.push({ label: desktop.isZh() ? "轮次" : "Turns", value: raw.turns.toLocaleString() })
+    if (typeof raw.turns === "number") out.push({ kind: "turns", label: desktop.isZh() ? "轮次" : "Turns", value: raw.turns.toLocaleString() })
     if (typeof tools.calls === "number") {
       const failSuffix = typeof tools.failures === "number" && tools.failures > 0 ? ` (${tools.failures} err)` : ""
-      out.push({ label: desktop.isZh() ? "工具调用" : "Tools", value: `${tools.calls.toLocaleString()}${failSuffix}` })
+      out.push({ kind: "tools", label: desktop.isZh() ? "工具调用" : "Tools", value: `${tools.calls.toLocaleString()}${failSuffix}` })
     }
-    if (typeof tokens.input === "number") out.push({ label: desktop.isZh() ? "输入" : "Input", value: compactTokens(tokens.input) })
-    if (typeof tokens.output === "number") out.push({ label: desktop.isZh() ? "输出" : "Output", value: compactTokens(tokens.output) })
+    if (typeof tokens.input === "number") out.push({ kind: "input", label: desktop.isZh() ? "输入" : "Input", value: compactTokens(tokens.input) })
+    if (typeof tokens.output === "number") out.push({ kind: "output", label: desktop.isZh() ? "输出" : "Output", value: compactTokens(tokens.output) })
     if (typeof tokens.reasoning === "number" && tokens.reasoning > 0) {
-      out.push({ label: desktop.isZh() ? "推理" : "Reasoning", value: compactTokens(tokens.reasoning) })
+      out.push({ kind: "reasoning", label: desktop.isZh() ? "推理" : "Reasoning", value: compactTokens(tokens.reasoning) })
     }
     if (typeof tokens.cacheRead === "number" && tokens.cacheRead > 0) {
-      out.push({ label: desktop.isZh() ? "缓存读取" : "Cache Read", value: compactTokens(tokens.cacheRead) })
+      out.push({ kind: "cache", label: desktop.isZh() ? "缓存读取" : "Cache Read", value: compactTokens(tokens.cacheRead) })
     }
     return out
   })
@@ -379,6 +403,13 @@ export function InspectorPanel(props: InspectorProps) {
     }
   }
 
+  const tabIcon = (id: InspectorTab) => {
+    if (id === "usage") return <BarChartIcon class="size-3.5 shrink-0" />
+    if (id === "plan") return <ListChecksIcon class="size-3.5 shrink-0" />
+    if (id === "changes") return <GitBranchIcon class="size-3.5 shrink-0" />
+    return <TerminalIcon class="size-3.5 shrink-0" />
+  }
+
   const tabs: Array<{ id: InspectorTab; label: () => string; badge?: () => number }> = [
     { id: "usage", label: () => desktop.t("inspector.usageTab") },
     { id: "plan", label: () => desktop.t("inspector.plan"), badge: () => todos().length },
@@ -403,16 +434,17 @@ export function InspectorPanel(props: InspectorProps) {
               return (
                 <button
                   type="button"
-                  class="miao-press inline-flex h-7 flex-1 items-center justify-center gap-1 rounded-lg px-1.5 text-11-medium"
+                  class="miao-press inline-flex h-7 flex-1 items-center justify-center gap-1 rounded-lg px-1.5 text-[12px] font-medium"
                   classList={{
                     "bg-v2-background-bg-base text-v2-text-text-base shadow-xs": active(),
                     "text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base": !active(),
                   }}
                   onClick={() => props.onTabChange(item.id)}
                 >
+                  {tabIcon(item.id)}
                   <span>{item.label()}</span>
                   <Show when={count() > 0}>
-                    <span class="rounded-full bg-v2-background-bg-layer-02 px-1 text-[10px] text-v2-text-text-muted">
+                    <span class="rounded-full bg-v2-background-bg-layer-02 px-1 text-[11px] text-v2-text-text-muted">
                       {count()}
                     </span>
                   </Show>
@@ -437,7 +469,10 @@ export function InspectorPanel(props: InspectorProps) {
               {/* 1. Context Window Card */}
               <div class="rounded-2xl border border-v2-border-border-muted/75 bg-v2-background-bg-base p-3.5">
                 <div class="flex items-center justify-between gap-2">
-                  <span class="miao-kicker text-v2-text-text-faint">{desktop.t("inspector.context")}</span>
+                  <div class="flex items-center gap-1.5">
+                    <GaugeIcon class="size-3.5 shrink-0 miao-accent-text opacity-85" />
+                    <span class="miao-kicker text-v2-text-text-faint">{desktop.t("inspector.context")}</span>
+                  </div>
                   <button
                     type="button"
                     class="miao-press inline-flex size-6 items-center justify-center rounded-md text-v2-text-text-faint hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
@@ -481,7 +516,7 @@ export function InspectorPanel(props: InspectorProps) {
                           />
                         </div>
                       </Show>
-                      <div class="flex flex-wrap items-center gap-1.5 pt-0.5 text-[10px] text-v2-text-text-faint">
+                      <div class="flex flex-wrap items-center gap-1.5 pt-0.5 text-[11px] text-v2-text-text-faint">
                         <Show when={ctx().cacheHitRatio !== undefined}>
                           <span class="miao-accent-pill rounded-md px-1.5 py-0.5 font-mono font-medium">
                             {desktop.t("inspector.cacheHit")} {Math.round(ctx().cacheHitRatio! * 100)}%
@@ -504,9 +539,12 @@ export function InspectorPanel(props: InspectorProps) {
               <Show when={showPlanQuotaCard()}>
                 <div class="rounded-2xl border border-v2-border-border-muted/75 bg-v2-background-bg-base p-3.5">
                   <div class="flex items-center justify-between gap-2">
-                    <span class="miao-kicker text-v2-text-text-faint">{desktop.t("inspector.quota")}</span>
+                    <div class="flex items-center gap-1.5">
+                      <SparklesIcon class="size-3.5 shrink-0 miao-accent-text opacity-85" />
+                      <span class="miao-kicker text-v2-text-text-faint">{desktop.t("inspector.quota")}</span>
+                    </div>
                     <Show when={activeProviderId()}>
-                      <span class="rounded-md bg-v2-background-bg-layer-01 px-1.5 py-0.5 font-mono text-[10px] text-v2-text-text-muted">
+                      <span class="rounded-md bg-v2-background-bg-layer-01 px-1.5 py-0.5 font-mono text-[11px] text-v2-text-text-muted">
                         {desktop.t("inspector.planTag")}
                       </span>
                     </Show>
@@ -526,7 +564,7 @@ export function InspectorPanel(props: InspectorProps) {
                             <div class="flex items-center justify-between gap-2 text-11-medium text-v2-text-text-base">
                               <span class="truncate font-mono">{formatQuotaProviderTitle(provider)}</span>
                               <Show when={provider.plan}>
-                                <span class="shrink-0 rounded-md bg-v2-background-bg-layer-01 px-1.5 py-0.5 font-mono text-[10px] text-v2-text-text-muted">
+                                <span class="shrink-0 rounded-md bg-v2-background-bg-layer-01 px-1.5 py-0.5 font-mono text-[11px] text-v2-text-text-muted">
                                   {provider.plan}
                                 </span>
                               </Show>
@@ -540,7 +578,7 @@ export function InspectorPanel(props: InspectorProps) {
                                 const warning = () => !exhausted() && (win.status === "warning" || pct() >= 80)
                                 return (
                                   <div class="flex flex-col gap-1">
-                                    <div class="flex items-center justify-between gap-2 text-[10px] text-v2-text-text-faint">
+                                    <div class="flex items-center justify-between gap-2 text-[11px] text-v2-text-text-faint">
                                       <span class="truncate">{win.label ?? "Quota"}</span>
                                       <span class="shrink-0 font-mono">
                                         {pct().toFixed(0)}%
@@ -575,12 +613,18 @@ export function InspectorPanel(props: InspectorProps) {
               <div class="rounded-2xl border border-v2-border-border-muted/75 bg-v2-background-bg-base p-3.5">
                 <div class="flex items-start justify-between gap-2">
                   <div class="flex min-w-0 items-center gap-1.5">
+                    <Show
+                      when={isPlanProvider()}
+                      fallback={<CoinsIcon class="size-3.5 shrink-0 text-v2-text-text-muted" />}
+                    >
+                      <ZapIcon class="size-3.5 shrink-0 miao-accent-text opacity-85" />
+                    </Show>
                     <span class="miao-kicker text-v2-text-text-faint">
                       {isPlanProvider() ? desktop.t("inspector.sessionUsage") : desktop.t("inspector.sessionSpend")}
                     </span>
                     <Show when={!isPlanProvider() && activeProviderId()}>
                       {(providerId) => (
-                        <span class="truncate rounded-md bg-v2-background-bg-layer-01 px-1.5 py-0.5 font-mono text-[10px] text-v2-text-text-muted">
+                        <span class="truncate rounded-md bg-v2-background-bg-layer-01 px-1.5 py-0.5 font-mono text-[11px] text-v2-text-text-muted">
                           {providerId()}
                         </span>
                       )}
@@ -594,7 +638,7 @@ export function InspectorPanel(props: InspectorProps) {
                         </For>
                       </div>
                       <Show when={sessionBilling().pricedTurns > 0 && sessionBilling().costs.length === 1}>
-                        <span class="text-[10px] text-v2-text-text-faint">
+                        <span class="text-[11px] text-v2-text-text-faint">
                           {desktop.t("inspector.avgPerTurn", {
                             amount: formatMoney(
                               sessionBilling().costs[0].amount / sessionBilling().pricedTurns,
@@ -613,23 +657,29 @@ export function InspectorPanel(props: InspectorProps) {
                     when={matchingBalanceProviders().length > 0}
                     fallback={
                       <Show when={!sessionBilling().budget?.limit}>
-                        <div class="mt-2 flex items-center justify-between gap-2 rounded-xl bg-v2-background-bg-deep/70 px-2.5 py-1.5 text-[10.5px] text-v2-text-text-faint">
-                          <span>{desktop.t("inspector.accountBalance")}</span>
+                        <div class="mt-2 flex items-center justify-between gap-2 rounded-xl bg-v2-background-bg-deep/70 px-2.5 py-1.5 text-[11.5px] text-v2-text-text-faint">
+                          <span class="inline-flex shrink-0 items-center gap-1.5">
+                            <WalletIcon class="size-3.5 shrink-0" />
+                            <span>{desktop.t("inspector.accountBalance")}</span>
+                          </span>
                           <span class="truncate text-right">{desktop.t("inspector.balanceUnavailable")}</span>
                         </div>
                       </Show>
                     }
                   >
                     <div class="mt-2.5 flex flex-col gap-1.5 rounded-xl border border-v2-border-border-muted/60 bg-v2-background-bg-deep/75 px-2.5 py-2">
-                      <div class="flex items-center justify-between gap-2 text-[10px] text-v2-text-text-faint">
-                        <span>{desktop.t("inspector.accountBalance")}</span>
+                      <div class="flex items-center justify-between gap-2 text-[11px] text-v2-text-text-faint">
+                        <span class="inline-flex items-center gap-1.5">
+                          <WalletIcon class="size-3.5 shrink-0 miao-accent-text opacity-85" />
+                          <span>{desktop.t("inspector.accountBalance")}</span>
+                        </span>
                         <span class="font-mono">{desktop.t("inspector.apiTag")}</span>
                       </div>
                       <For each={matchingBalanceProviders()}>
                         {(row) => (
                           <div class="flex flex-col gap-1">
                             <Show when={row.label && row.label !== "default"}>
-                              <div class="font-mono text-[10px] text-v2-text-text-muted">{row.label}</div>
+                              <div class="font-mono text-[11px] text-v2-text-text-muted">{row.label}</div>
                             </Show>
                             <For each={row.balances ?? []}>
                               {(bal) => (
@@ -637,7 +687,7 @@ export function InspectorPanel(props: InspectorProps) {
                                   <span class="text-[15px] font-semibold tracking-tight text-v2-text-text-base">
                                     {formatMoney(bal.amount ?? 0, bal.currency ?? "USD")}
                                   </span>
-                                  <div class="flex flex-wrap items-center justify-end gap-1.5 text-[10px] text-v2-text-text-faint">
+                                  <div class="flex flex-wrap items-center justify-end gap-1.5 text-[11px] text-v2-text-text-faint">
                                     <Show when={typeof bal.topped_up === "number" && bal.topped_up > 0}>
                                       <span>
                                         {desktop.t("inspector.balanceToppedUp")} {formatMoney(bal.topped_up!, bal.currency ?? "USD")}
@@ -683,7 +733,7 @@ export function InspectorPanel(props: InspectorProps) {
                     <Show when={sessionBilling().unpricedTurns > 0}>
                       <button
                         type="button"
-                        class="miao-press miao-accent-text text-[10px] font-medium hover:underline"
+                        class="miao-press miao-accent-text text-[11px] font-medium hover:underline"
                         title={desktop.t("inspector.billingUnpricedHint")}
                         onClick={props.onOpenConfigDir}
                       >
@@ -701,7 +751,7 @@ export function InspectorPanel(props: InspectorProps) {
                     const usedPct = () => Math.min(100, Math.max(0, ((limit() - remaining()) / Math.max(0.0001, limit())) * 100))
                     return (
                       <div class="mt-2.5 flex flex-col gap-1">
-                        <div class="flex items-center justify-between font-mono text-[10px] text-v2-text-text-muted">
+                        <div class="flex items-center justify-between font-mono text-[11px] text-v2-text-text-muted">
                           <span>{desktop.t("inspector.budgetRemaining")}</span>
                           <span>
                             {formatMoney(remaining(), cur())} / {formatMoney(limit(), cur())}
@@ -725,8 +775,11 @@ export function InspectorPanel(props: InspectorProps) {
                     <For each={sessionMetrics()}>
                       {(item) => (
                         <div class="rounded-xl bg-v2-background-bg-deep/75 px-2.5 py-2">
-                          <div class="text-[10px] text-v2-text-text-faint">{item.label}</div>
-                          <div class="mt-0.5 font-mono text-12-medium text-v2-text-text-base">{item.value}</div>
+                          <div class="flex items-center gap-1.5 text-[11px] text-v2-text-text-faint">
+                            {metricIcon(item.kind)}
+                            <span>{item.label}</span>
+                          </div>
+                          <div class="mt-0.5 font-mono text-[13px] font-medium text-v2-text-text-base">{item.value}</div>
                         </div>
                       )}
                     </For>
@@ -737,15 +790,18 @@ export function InspectorPanel(props: InspectorProps) {
               {/* 4. 24h Billing & Activity Strip */}
               <div class="rounded-2xl border border-v2-border-border-muted/75 bg-v2-background-bg-base p-3.5">
                 <div class="flex items-start justify-between gap-2">
-                  <span class="miao-kicker text-v2-text-text-faint">
-                    {isPlanProvider() ? desktop.t("inspector.dailyUsage") : desktop.t("inspector.dailySpend")}
-                  </span>
+                  <div class="flex items-center gap-1.5">
+                    <BarChartIcon class="size-3.5 shrink-0 text-v2-text-text-muted" />
+                    <span class="miao-kicker text-v2-text-text-faint">
+                      {isPlanProvider() ? desktop.t("inspector.dailyUsage") : desktop.t("inspector.dailySpend")}
+                    </span>
+                  </div>
                   <Show when={!isPlanProvider()}>
                     <Show
                       when={dailyCurrencyTotals().length > 0}
                       fallback={
                         <Show when={(props.hourlyUsage?.totals?.turns ?? 0) > 0}>
-                          <span class="rounded bg-v2-background-bg-layer-01 px-1.5 py-0.5 font-mono text-[10px] text-v2-text-text-faint">
+                          <span class="rounded bg-v2-background-bg-layer-01 px-1.5 py-0.5 font-mono text-[11px] text-v2-text-text-faint">
                             {desktop.t("inspector.unpricedTag")}
                           </span>
                         </Show>
@@ -758,7 +814,7 @@ export function InspectorPanel(props: InspectorProps) {
                           </For>
                         </div>
                         <Show when={dailyCurrencyTotals().some((entry) => entry.saved > 0)}>
-                          <div class="flex items-center gap-1.5 text-[10px] text-v2-state-fg-success">
+                          <div class="flex items-center gap-1.5 text-[11px] text-v2-state-fg-success">
                             <span>{desktop.t("inspector.cacheSaved")}</span>
                             <For each={dailyCurrencyTotals().filter((entry) => entry.saved > 0)}>
                               {(entry) => <span>-{formatMoney(entry.saved, entry.currency)}</span>}
@@ -798,7 +854,7 @@ export function InspectorPanel(props: InspectorProps) {
                   </Show>
 
                   {/* Totals Row */}
-                  <div class="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[10px] text-v2-text-text-faint">
+                  <div class="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-v2-text-text-faint">
                     <span>
                       {props.hourlyUsage?.totals?.turns ?? 0} {desktop.isZh() ? "轮" : "turns"}
                     </span>
@@ -813,14 +869,14 @@ export function InspectorPanel(props: InspectorProps) {
                   {/* Provider Billing Breakdown (API mode only) */}
                   <Show when={!isPlanProvider() && activeDailyProviders().length > 0}>
                     <div class="mt-3 flex flex-col gap-1.5 border-t border-v2-border-border-muted/60 pt-2.5">
-                      <div class="miao-kicker text-[9px] text-v2-text-text-faint">{desktop.t("inspector.byProvider")}</div>
+                      <div class="miao-kicker text-[11px] text-v2-text-text-faint">{desktop.t("inspector.byProvider")}</div>
                       <For each={activeDailyProviders()}>
                         {(row) => (
                           <div class="flex items-center justify-between gap-2 rounded-lg bg-v2-background-bg-deep/65 px-2.5 py-1.5 text-11-regular">
                             <div class="min-w-0">
                               <span class="truncate font-medium text-v2-text-text-base">{row.provider}</span>
                               <Show when={row.ratedTurns > 0}>
-                                <span class="ml-1.5 font-mono text-[10px] text-v2-text-text-faint">
+                                <span class="ml-1.5 font-mono text-[11px] text-v2-text-text-faint">
                                   {row.ratedTurns}{desktop.isZh() ? "轮" : "t"}
                                 </span>
                               </Show>
@@ -828,7 +884,7 @@ export function InspectorPanel(props: InspectorProps) {
                             <div class="flex shrink-0 items-center gap-2 font-mono">
                               <span class="font-medium text-v2-text-text-base">{formatMoney(row.cost, row.currency)}</span>
                               <Show when={row.saved > 0}>
-                                <span class="rounded bg-v2-state-bg-success px-1 py-0.5 text-[10px] text-v2-state-fg-success">
+                                <span class="rounded bg-v2-state-bg-success px-1 py-0.5 text-[11px] text-v2-state-fg-success">
                                   -{formatMoney(row.saved, row.currency)}
                                 </span>
                               </Show>
@@ -842,7 +898,7 @@ export function InspectorPanel(props: InspectorProps) {
                   {/* Per-Model Usage & Billing Table */}
                   <Show when={activeDailyModels().length > 0}>
                     <div class="mt-3 flex flex-col gap-1.5 border-t border-v2-border-border-muted/60 pt-2.5">
-                      <div class="miao-kicker text-[9px] text-v2-text-text-faint">
+                      <div class="miao-kicker text-[11px] text-v2-text-text-faint">
                         {isPlanProvider() ? desktop.t("inspector.byModelUsage") : desktop.t("inspector.byModel")}
                       </div>
                       <For each={activeDailyModels()}>
@@ -852,7 +908,7 @@ export function InspectorPanel(props: InspectorProps) {
                               <div class="truncate font-mono text-11-medium text-v2-text-text-base" title={m.name}>
                                 {m.name}
                               </div>
-                              <div class="flex items-center gap-1.5 font-mono text-[10px] text-v2-text-text-faint">
+                              <div class="flex items-center gap-1.5 font-mono text-[11px] text-v2-text-text-faint">
                                 <span>{compactTokens(m.tokens)} tok</span>
                                 <Show when={m.hitPct !== undefined}>
                                   <span>· {m.hitPct}% cache</span>
@@ -887,9 +943,12 @@ export function InspectorPanel(props: InspectorProps) {
                 {(objective) => (
                   <div class="rounded-2xl border border-v2-border-border-muted/75 bg-v2-background-bg-base p-3.5">
                     <div class="flex items-center justify-between gap-2">
-                      <span class="miao-kicker text-v2-text-text-faint">{desktop.t("inspector.goal")}</span>
+                      <div class="flex items-center gap-1.5">
+                        <TargetIcon class="size-3.5 shrink-0 miao-accent-text opacity-85" />
+                        <span class="miao-kicker text-v2-text-text-faint">{desktop.t("inspector.goal")}</span>
+                      </div>
                       <Show when={props.sessionState?.goal?.value?.status}>
-                        <span class="rounded-full bg-v2-background-bg-layer-02 px-2 py-0.5 text-[10px] text-v2-text-text-muted">
+                        <span class="rounded-full bg-v2-background-bg-layer-02 px-2 py-0.5 text-[11px] text-v2-text-text-muted">
                           {props.sessionState?.goal?.value?.status}
                         </span>
                       </Show>
@@ -903,9 +962,12 @@ export function InspectorPanel(props: InspectorProps) {
                 {(summary) => (
                   <div class="rounded-2xl border border-v2-border-border-muted/75 bg-v2-background-bg-base p-3.5">
                     <div class="flex items-center justify-between gap-2">
-                      <span class="miao-kicker text-v2-text-text-faint">{desktop.t("inspector.plan")}</span>
+                      <div class="flex items-center gap-1.5">
+                        <ListChecksIcon class="size-3.5 shrink-0 text-v2-text-text-muted" />
+                        <span class="miao-kicker text-v2-text-text-faint">{desktop.t("inspector.plan")}</span>
+                      </div>
                       <Show when={props.sessionState?.plan?.value?.status}>
-                        <span class="rounded-full bg-v2-background-bg-layer-02 px-2 py-0.5 text-[10px] text-v2-text-text-muted">
+                        <span class="rounded-full bg-v2-background-bg-layer-02 px-2 py-0.5 text-[11px] text-v2-text-text-muted">
                           {props.sessionState?.plan?.value?.status}
                         </span>
                       </Show>
@@ -936,7 +998,7 @@ export function InspectorPanel(props: InspectorProps) {
               >
                 <div class="flex items-center justify-between px-0.5 text-11-medium text-v2-text-text-muted">
                   <span>{desktop.t("inspector.stepsProgress", { done: completedTodos(), total: todos().length })}</span>
-                  <span class="font-mono text-[10px] text-v2-text-text-faint">
+                  <span class="font-mono text-[11px] text-v2-text-text-faint">
                     {Math.round((completedTodos() / Math.max(1, todos().length)) * 100)}%
                   </span>
                 </div>
@@ -962,7 +1024,7 @@ export function InspectorPanel(props: InspectorProps) {
                             {todo.content}
                           </div>
                           <Show when={todo.priority}>
-                            <span class="mt-1 inline-block rounded bg-v2-background-bg-layer-01 px-1.5 py-0.5 text-[10px] text-v2-text-text-faint">
+                            <span class="mt-1 inline-block rounded bg-v2-background-bg-layer-01 px-1.5 py-0.5 text-[11px] text-v2-text-text-faint">
                               {todo.priority}
                             </span>
                           </Show>
@@ -983,10 +1045,10 @@ export function InspectorPanel(props: InspectorProps) {
                   <GitBranchIcon class="size-3.5 shrink-0" />
                   <span class="truncate">{props.vcsStatus?.branch ?? (props.vcsStatus?.repository ? "HEAD" : desktop.t("inspector.notGit"))}</span>
                   <Show when={(props.vcsStatus?.ahead ?? 0) > 0}>
-                    <span class="rounded bg-v2-background-bg-layer-02 px-1 font-mono text-[10px]">↑{props.vcsStatus?.ahead}</span>
+                    <span class="rounded bg-v2-background-bg-layer-02 px-1 font-mono text-[11px]">↑{props.vcsStatus?.ahead}</span>
                   </Show>
                   <Show when={(props.vcsStatus?.behind ?? 0) > 0}>
-                    <span class="rounded bg-v2-background-bg-layer-02 px-1 font-mono text-[10px]">↓{props.vcsStatus?.behind}</span>
+                    <span class="rounded bg-v2-background-bg-layer-02 px-1 font-mono text-[11px]">↓{props.vcsStatus?.behind}</span>
                   </Show>
                 </div>
                 <button
@@ -1035,7 +1097,7 @@ export function InspectorPanel(props: InspectorProps) {
                             }}
                             onClick={() => props.onSelectDiffPath(file.path)}
                           >
-                            <span class={`inline-flex size-4 shrink-0 items-center justify-center rounded font-mono text-[10px] font-semibold ${badge.tone}`}>
+                            <span class={`inline-flex size-4 shrink-0 items-center justify-center rounded font-mono text-[11px] font-semibold ${badge.tone}`}>
                               {badge.label}
                             </span>
                             <span class="min-w-0 flex-1 truncate font-mono text-[11px]">{file.path}</span>
@@ -1060,7 +1122,7 @@ export function InspectorPanel(props: InspectorProps) {
                               {(diffText) => (
                                 <button
                                   type="button"
-                                  class="miao-press rounded-lg border border-v2-border-border-muted px-2 py-0.5 text-[10px] text-v2-text-text-muted hover:bg-v2-background-bg-layer-01"
+                                  class="miao-press rounded-lg border border-v2-border-border-muted px-2 py-0.5 text-[11px] text-v2-text-text-muted hover:bg-v2-background-bg-layer-01"
                                   onClick={() => {
                                     void navigator.clipboard.writeText(diffText()).then(() => {
                                       setCopiedDiff(true)
@@ -1074,7 +1136,7 @@ export function InspectorPanel(props: InspectorProps) {
                             </Show>
                             <button
                               type="button"
-                              class="miao-press inline-flex items-center gap-1 rounded-lg border border-v2-border-border-muted px-2 py-0.5 text-[10px] text-v2-text-text-muted hover:bg-v2-background-bg-layer-01"
+                              class="miao-press inline-flex items-center gap-1 rounded-lg border border-v2-border-border-muted px-2 py-0.5 text-[11px] text-v2-text-text-muted hover:bg-v2-background-bg-layer-01"
                               onClick={() => props.onOpenPath(resolveFilePath(props.workspace, path()))}
                             >
                               <ExternalLinkIcon class="size-3" />
@@ -1094,7 +1156,7 @@ export function InspectorPanel(props: InspectorProps) {
                           {(diff) => <UnifiedDiffView diff={diff()} />}
                         </Show>
                         <Show when={props.selectedDiff?.truncated}>
-                          <div class="text-[10px] text-v2-state-fg-warning">{desktop.t("inspector.truncated")}</div>
+                          <div class="text-[11px] text-v2-state-fg-warning">{desktop.t("inspector.truncated")}</div>
                         </Show>
                       </div>
                     )}
@@ -1142,7 +1204,7 @@ export function InspectorPanel(props: InspectorProps) {
                     <For each={shellLog()}>
                       {(entry) => (
                         <div class="rounded-xl border border-v2-border-border-muted/80 bg-v2-background-bg-deep p-2.5">
-                          <div class="flex items-center justify-between gap-2 font-mono text-[10px]">
+                          <div class="flex items-center justify-between gap-2 font-mono text-[11px]">
                             <span class="truncate text-v2-text-text-base">$ {entry.cmd}</span>
                             <Show when={entry.exitCode !== undefined}>
                               <span class={entry.exitCode === 0 ? "text-v2-state-fg-success" : "text-v2-state-fg-danger"}>
@@ -1150,7 +1212,7 @@ export function InspectorPanel(props: InspectorProps) {
                               </span>
                             </Show>
                           </div>
-                          <pre class="mt-1.5 max-h-36 overflow-auto whitespace-pre-wrap break-words font-mono text-[10.5px] leading-relaxed text-v2-text-text-muted">
+                          <pre class="mt-1.5 max-h-36 overflow-auto whitespace-pre-wrap break-words font-mono text-[11.5px] leading-relaxed text-v2-text-text-muted">
                             {entry.out}
                           </pre>
                         </div>
@@ -1162,7 +1224,10 @@ export function InspectorPanel(props: InspectorProps) {
 
               {/* Touched Artifacts */}
               <div class="rounded-2xl border border-v2-border-border-muted/75 bg-v2-background-bg-base p-3.5">
-                <div class="miao-kicker text-v2-text-text-faint">{desktop.t("inspector.artifacts")}</div>
+                <div class="flex items-center gap-1.5">
+                  <FileCodeIcon class="size-3.5 shrink-0 text-v2-text-text-muted" />
+                  <span class="miao-kicker text-v2-text-text-faint">{desktop.t("inspector.artifacts")}</span>
+                </div>
                 <Show
                   when={props.artifacts.length > 0}
                   fallback={
@@ -1177,7 +1242,7 @@ export function InspectorPanel(props: InspectorProps) {
                             <FileCodeIcon class="size-3.5 shrink-0 text-v2-text-text-muted" />
                             <div class="min-w-0">
                               <div class="truncate font-mono text-[11px] text-v2-text-text-base">{artifact.path}</div>
-                              <div class="text-[10px] text-v2-text-text-faint">{artifact.action}</div>
+                              <div class="text-[11px] text-v2-text-text-faint">{artifact.action}</div>
                             </div>
                           </div>
                           <button
@@ -1197,7 +1262,10 @@ export function InspectorPanel(props: InspectorProps) {
 
               {/* Background Jobs & Subagents */}
               <div class="rounded-2xl border border-v2-border-border-muted/75 bg-v2-background-bg-base p-3.5">
-                <div class="miao-kicker text-v2-text-text-faint">{desktop.t("inspector.jobs")}</div>
+                <div class="flex items-center gap-1.5">
+                  <CpuIcon class="size-3.5 shrink-0 text-v2-text-text-muted" />
+                  <span class="miao-kicker text-v2-text-text-faint">{desktop.t("inspector.jobs")}</span>
+                </div>
                 <Show
                   when={(props.jobs?.jobs?.length ?? 0) + (props.jobs?.subagents?.length ?? 0) > 0}
                   fallback={
