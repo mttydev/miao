@@ -801,7 +801,7 @@ export function CheckpointRevertDialog(props: {
               class="miao-press rounded-lg border border-v2-border-border-muted px-3 py-1.5 text-12-medium text-v2-text-text-muted hover:bg-v2-background-bg-layer-01"
               onClick={props.onClose}
             >
-              {desktop.t("action.cancel")}
+              {desktop.t("checkpoint.cancel")}
             </button>
             <button
               type="button"
