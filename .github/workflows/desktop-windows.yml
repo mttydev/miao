@@ -148,4 +148,20 @@ jobs:
           UPLOAD_TAG: ${{ inputs.upload_release }}
         run: |
           set -euo pipefail
-          gh release upload "$UPLOAD_TAG" dist-desktop/* --repo "${{ github.repository }}" --clobber
+          REL="$RUNNER_TEMP/release-assets"
+          mkdir -p "$REL"
+          SETUP_SRC=$(find dist-desktop -maxdepth 1 -name "*-setup.exe" | head -n 1)
+          PORT_SRC=$(find dist-desktop -maxdepth 1 -name "*-portable.zip" | head -n 1)
+          test -n "$SETUP_SRC"
+          test -n "$PORT_SRC"
+          cp "$SETUP_SRC" "$REL/miao-desktop-windows-x64-setup.exe"
+          cp "$PORT_SRC" "$REL/miao-desktop-windows-x64-portable.zip"
+          (cd "$REL" && sha256sum miao-desktop-windows-x64-setup.exe > miao-desktop-windows-x64-setup.exe.sha256)
+          (cd "$REL" && sha256sum miao-desktop-windows-x64-portable.zip > miao-desktop-windows-x64-portable.zip.sha256)
+          gh release upload "$UPLOAD_TAG" \
+            "$REL/miao-desktop-windows-x64-setup.exe" \
+            "$REL/miao-desktop-windows-x64-setup.exe.sha256" \
+            "$REL/miao-desktop-windows-x64-portable.zip" \
+            "$REL/miao-desktop-windows-x64-portable.zip.sha256" \
+            --repo "${{ github.repository }}" \
+            --clobber
