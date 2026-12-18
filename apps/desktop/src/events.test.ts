@@ -120,4 +120,20 @@ describe("deriveSessionView", () => {
       route: undefined,
     })
   })
+
+  test("hides reverted turns after revert.committed and restores them on session.unreverted", () => {
+    const base = [
+      ev(1, "input.promoted", { prompt: "turn 1" }),
+      ev(2, "message.committed", { role: "assistant", content: [{ type: "text", text: "answer 1" }] }),
+      ev(3, "input.promoted", { prompt: "turn 2" }),
+      ev(4, "message.committed", { role: "assistant", content: [{ type: "text", text: "answer 2" }] }),
+      ev(5, "revert.committed", { boundary_seq: 3, scope: "both", reverted: 2 }),
+    ]
+    const reverted = deriveSessionView(base)
+    expect(reverted.timeline.map((item) => item.kind)).toEqual(["user", "assistant"])
+    expect(reverted.timeline[0].kind === "user" ? reverted.timeline[0].text : "").toBe("turn 1")
+
+    const restored = deriveSessionView([...base, ev(6, "session.unreverted", { restored: 2 })])
+    expect(restored.timeline.map((item) => item.kind)).toEqual(["user", "assistant", "user", "assistant"])
+  })
 })

@@ -11,6 +11,7 @@ import type { SessionArtifact, SessionContextUsage } from "./events"
 import { buildGitCommitCommand, extractPrUrl } from "./git-workflow"
 import { useDesktopText } from "./i18n"
 import {
+  countOpenTodos,
   extractSessionTodos,
   formatQuotaAmount,
   formatQuotaProviderTitle,
@@ -209,6 +210,7 @@ export function InspectorPanel(props: InspectorProps) {
   }
 
   const todos = createMemo(() => extractSessionTodos(props.sessionState))
+  const openTodosCount = createMemo(() => countOpenTodos(todos()))
   const completedTodos = createMemo(() => todos().filter((item) => item.status === "completed").length)
   const files = createMemo(() => props.vcsStatus?.files ?? [])
 
@@ -446,7 +448,7 @@ export function InspectorPanel(props: InspectorProps) {
 
   const tabs: Array<{ id: InspectorTab; label: () => string; badge?: () => number }> = [
     { id: "usage", label: () => desktop.t("inspector.usageTab") },
-    { id: "plan", label: () => desktop.t("inspector.plan"), badge: () => todos().length },
+    { id: "plan", label: () => desktop.t("inspector.plan"), badge: () => openTodosCount() },
     { id: "changes", label: () => desktop.t("inspector.changes"), badge: () => files().length },
     { id: "activity", label: () => desktop.t("inspector.activity"), badge: () => props.artifacts.length },
   ]

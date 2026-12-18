@@ -46,6 +46,7 @@ export {
   type EnginePlanQuota,
   type EngineProviderSpend,
   type EngineQuotaWindow,
+  type EngineRevertPreview,
   progressDeltaText,
   progressReasoningDeltaText,
   type EngineReader,

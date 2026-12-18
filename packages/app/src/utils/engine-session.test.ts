@@ -147,6 +147,7 @@ describe("snapshotToState", () => {
       title: "Catalog probe",
       cursor: 1,
       messageCount: 0,
+      revertedCount: 0,
       hasMessages: false,
       pending: 0,
       approvals: 0,

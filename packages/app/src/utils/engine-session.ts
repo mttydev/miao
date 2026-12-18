@@ -99,6 +99,8 @@ export type EngineSessionState = {
   /** Last committed event cursor the snapshot was taken at. */
   cursor: number
   messageCount: number
+  /** Reverted messages currently hidden behind a checkpoint rewind. */
+  revertedCount: number
   /** Messages a viewer should render, which is fewer after an explicit clear. */
   visibleMessages: number
   /**
@@ -165,6 +167,7 @@ export function snapshotToState(snapshot: EngineSnapshot): EngineSessionState {
     title: snapshot.title,
     cursor: typeof snapshot.cursor === "number" ? snapshot.cursor : 0,
     messageCount: typeof snapshot.message_count === "number" ? snapshot.message_count : 0,
+    revertedCount: typeof snapshot.reverted_count === "number" ? snapshot.reverted_count : 0,
     visibleMessages: messages
       ? messages.filter((message) => messageSeq(message) > clearedThrough).length
       : typeof snapshot.message_count === "number"
