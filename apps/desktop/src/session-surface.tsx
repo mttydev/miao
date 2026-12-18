@@ -409,6 +409,7 @@ export function SessionSurface(props: {
   const [selected, setSelected] = createSignal<string>()
   const [state, setState] = createSignal<EngineSessionState>()
   const [events, setEvents] = createSignal<EngineEvent[]>([])
+  const [loadingSession, setLoadingSession] = createSignal(false)
   const [streamingText, setStreamingText] = createSignal("")
   const [streamingThinking, setStreamingThinking] = createSignal("")
   const [live, setLive] = createSignal(false)
@@ -773,6 +774,15 @@ export function SessionSurface(props: {
   let detach: (() => void) | undefined
   let detachProgress: (() => void) | undefined
   let openSeq = 0
+  const cachedSessionEvents = new Map<string, EngineEvent[]>()
+  const rememberSessionEvents = (sessionID: string, list: EngineEvent[]) => {
+    cachedSessionEvents.delete(sessionID)
+    cachedSessionEvents.set(sessionID, list)
+    if (cachedSessionEvents.size > 24) {
+      const oldest = cachedSessionEvents.keys().next().value
+      if (oldest) cachedSessionEvents.delete(oldest)
+    }
+  }
 
   const open = async (session: EngineSessionSummary, options?: { skipWorkspaceSync?: boolean }) => {
     if (
@@ -791,9 +801,10 @@ export function SessionSurface(props: {
     detach = undefined
     detachProgress?.()
     detachProgress = undefined
+    setLoadingSession(true)
     setSelected(session.id)
     setState(undefined)
-    setEvents([])
+    setEvents(cachedSessionEvents.get(session.id) ?? [])
     setStreamingText("")
     setStreamingThinking("")
     setLive(false)
@@ -819,10 +830,15 @@ export function SessionSurface(props: {
       void applyRememberedModelIfNeeded(session.id, undefined)
     }
     const after = opened?.clearedThrough ?? 0
+    if (after > 0) {
+      setEvents((current) => current.filter((event) => event.seq > after))
+    }
     const merge = (incoming: EngineEvent[]) =>
       setEvents((current) => {
         const seen = new Set(current.map((event) => event.seq))
-        return [...current, ...incoming.filter((event) => !seen.has(event.seq))]
+        const next = [...current, ...incoming.filter((event) => !seen.has(event.seq))]
+        rememberSessionEvents(session.id, next)
+        return next
       })
 
     let acceptingStream = false
@@ -882,6 +898,7 @@ export function SessionSurface(props: {
         if (seq === openSeq) fail(cause)
       })
     if (seq !== openSeq) return
+    setLoadingSession(false)
     setLive(true)
     void refreshInspectorAux(session.id)
     void refreshVcs(session.id)
@@ -893,6 +910,7 @@ export function SessionSurface(props: {
     detach = undefined
     detachProgress?.()
     detachProgress = undefined
+    setLoadingSession(false)
     setStreamingText("")
     setStreamingThinking("")
     setSelected(undefined)
@@ -1034,6 +1052,7 @@ export function SessionSurface(props: {
     }
     try {
       await reader.remove(current.session.id)
+      cachedSessionEvents.delete(current.session.id)
       updateGroupState((prev) => assignSessionToGroup(prev, current.session.id, undefined))
       if (current.session.id === selected()) closeSelected()
       await refreshSessions()
@@ -1268,6 +1287,7 @@ export function SessionSurface(props: {
       setDraft("")
       try {
         await reader.clear(sessionID)
+        cachedSessionEvents.delete(sessionID)
         setEvents([])
         await reader.snapshot(sessionID).then(setState).catch(fail)
       } catch (cause) {
@@ -1409,7 +1429,8 @@ export function SessionSurface(props: {
 
   const welcome = () =>
     !selected() ||
-    (view().timeline.length === 0 &&
+    (!loadingSession() &&
+      view().timeline.length === 0 &&
       !view().running &&
       !streamingText() &&
       !streamingThinking() &&
@@ -2295,6 +2316,11 @@ export function SessionSurface(props: {
             {/* Scrollable Execution Timeline */}
             <div ref={scroller} class="min-h-0 flex-1 overflow-y-auto">
               <div class="mx-auto flex w-full max-w-[760px] flex-col gap-5 px-6 py-7">
+                <Show when={loadingSession() && view().timeline.length === 0}>
+                  <div class="flex items-center justify-center py-20 text-12-regular text-v2-text-text-faint">
+                    <span class="size-2 animate-pulse rounded-full bg-v2-background-bg-accent" />
+                  </div>
+                </Show>
                 <Index each={view().timeline}>
                   {(item) => (
                     <>
