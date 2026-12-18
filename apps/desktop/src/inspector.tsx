@@ -10,6 +10,12 @@ import { For, Show, createMemo, createSignal } from "solid-js"
 import type { SessionArtifact, SessionContextUsage } from "./events"
 import { useDesktopText } from "./i18n"
 import {
+  formatQuotaAmount,
+  formatQuotaProviderTitle,
+  normalizeProviderId,
+  resolveProviderMeters,
+} from "./inspector-usage"
+import {
   AlertCircleIcon,
   CheckCircleIcon,
   ClockIcon,
@@ -49,6 +55,7 @@ export type InspectorProps = {
   usage: Record<string, unknown> | undefined
   hourlyUsage: EngineHourlyUsage | undefined
   quota: EnginePlanQuota | undefined
+  activeProvider?: string
   contextUsage: SessionContextUsage | undefined
   onRefreshUsage: () => void
   onOpenConfigDir: () => void
@@ -332,9 +339,28 @@ export function InspectorPanel(props: InspectorProps) {
       })
   })
 
-  const quotaProviders = createMemo(() =>
-    (props.quota?.providers ?? []).filter((p) => Array.isArray(p.windows) && p.windows.length > 0),
-  )
+  const providerMeters = createMemo(() => resolveProviderMeters(props.quota, props.activeProvider))
+  const activeProviderId = () => providerMeters().activeId
+  const matchingQuotaProviders = () => providerMeters().matchingPlanRows
+  const matchingBalanceProviders = () => providerMeters().matchingBalanceRows
+  const isPlanProvider = () => providerMeters().isPlanProvider
+  const showPlanQuotaCard = () => providerMeters().showPlanQuotaCard
+
+  const activeDailyProviders = createMemo(() => {
+    const id = activeProviderId()
+    const list = dailyProviders()
+    if (!id) return list
+    const matched = list.filter((row) => normalizeProviderId(row.provider) === id)
+    return matched.length > 0 ? matched : list
+  })
+
+  const activeDailyModels = createMemo(() => {
+    const id = activeProviderId()
+    const list = dailyModels()
+    if (!id) return list
+    const matched = list.filter((m) => normalizeProviderId(m.provider) === id)
+    return matched.length > 0 ? matched : list
+  })
 
   const runShellCommand = async () => {
     const cmd = shellInput().trim()
@@ -473,11 +499,93 @@ export function InspectorPanel(props: InspectorProps) {
                 </Show>
               </div>
 
-              {/* 2. Session Billing & Usage Card */}
+              {/* 2. Plan Quota Card (shown at top for subscription plan models, or on landing when no model is bound) */}
+              <Show when={showPlanQuotaCard()}>
+                <div class="rounded-2xl border border-v2-border-border-muted/75 bg-v2-background-bg-base p-3.5">
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="miao-kicker text-v2-text-text-faint">{desktop.t("inspector.quota")}</span>
+                    <Show when={activeProviderId()}>
+                      <span class="rounded-md bg-v2-background-bg-layer-01 px-1.5 py-0.5 font-mono text-[10px] text-v2-text-text-muted">
+                        {desktop.t("inspector.planTag")}
+                      </span>
+                    </Show>
+                  </div>
+                  <Show
+                    when={matchingQuotaProviders().length > 0}
+                    fallback={
+                      <p class="mt-2 text-11-regular text-v2-text-text-faint">
+                        {props.quota?.pending ? desktop.t("inspector.quotaLoading") : desktop.t("inspector.quotaUnavailable")}
+                      </p>
+                    }
+                  >
+                    <div class="mt-2.5 flex flex-col gap-3">
+                      <For each={matchingQuotaProviders()}>
+                        {(provider) => (
+                          <div class="flex flex-col gap-1.5">
+                            <div class="flex items-center justify-between gap-2 text-11-medium text-v2-text-text-base">
+                              <span class="truncate font-mono">{formatQuotaProviderTitle(provider)}</span>
+                              <Show when={provider.plan}>
+                                <span class="shrink-0 rounded-md bg-v2-background-bg-layer-01 px-1.5 py-0.5 font-mono text-[10px] text-v2-text-text-muted">
+                                  {provider.plan}
+                                </span>
+                              </Show>
+                            </div>
+                            <For each={provider.windows ?? []}>
+                              {(win) => {
+                                const pct = () => Math.max(0, Math.min(100, win.percent ?? 0))
+                                const amountText = () => formatQuotaAmount(win)
+                                const resetText = () => formatResetCountdown(win.resets_at_ms, desktop.isZh())
+                                const exhausted = () => win.status === "exhausted" || pct() >= 100
+                                const warning = () => !exhausted() && (win.status === "warning" || pct() >= 80)
+                                return (
+                                  <div class="flex flex-col gap-1">
+                                    <div class="flex items-center justify-between gap-2 text-[10px] text-v2-text-text-faint">
+                                      <span class="truncate">{win.label ?? "Quota"}</span>
+                                      <span class="shrink-0 font-mono">
+                                        {pct().toFixed(0)}%
+                                        <Show when={amountText()}> · {amountText()}</Show>
+                                        <Show when={resetText()}> · {resetText()}</Show>
+                                      </span>
+                                    </div>
+                                    <div class="h-1.5 w-full overflow-hidden rounded-full bg-v2-background-bg-layer-02">
+                                      <div
+                                        class="miao-bar-grow h-full rounded-full"
+                                        classList={{
+                                          "bg-v2-state-fg-danger": exhausted(),
+                                          "bg-v2-state-fg-warning": warning(),
+                                          "miao-accent-bg": !exhausted() && !warning(),
+                                        }}
+                                        style={{ width: `${pct()}%` }}
+                                      />
+                                    </div>
+                                  </div>
+                                )
+                              }}
+                            </For>
+                          </div>
+                        )}
+                      </For>
+                    </div>
+                  </Show>
+                </div>
+              </Show>
+
+              {/* 3. Session Billing & Balance (API mode) OR Session Usage (Plan mode) */}
               <div class="rounded-2xl border border-v2-border-border-muted/75 bg-v2-background-bg-base p-3.5">
                 <div class="flex items-start justify-between gap-2">
-                  <span class="miao-kicker text-v2-text-text-faint">{desktop.t("inspector.sessionSpend")}</span>
-                  <Show when={sessionBilling().costs.length > 0}>
+                  <div class="flex min-w-0 items-center gap-1.5">
+                    <span class="miao-kicker text-v2-text-text-faint">
+                      {isPlanProvider() ? desktop.t("inspector.sessionUsage") : desktop.t("inspector.sessionSpend")}
+                    </span>
+                    <Show when={!isPlanProvider() && activeProviderId()}>
+                      {(providerId) => (
+                        <span class="truncate rounded-md bg-v2-background-bg-layer-01 px-1.5 py-0.5 font-mono text-[10px] text-v2-text-text-muted">
+                          {providerId()}
+                        </span>
+                      )}
+                    </Show>
+                  </div>
+                  <Show when={!isPlanProvider() && sessionBilling().costs.length > 0}>
                     <div class="flex flex-col items-end font-mono">
                       <div class="flex items-center gap-1.5 text-[15px] font-semibold tracking-tight text-v2-text-text-base">
                         <For each={sessionBilling().costs}>
@@ -498,8 +606,65 @@ export function InspectorPanel(props: InspectorProps) {
                   </Show>
                 </div>
 
-                {/* Billing status badge */}
-                <Show when={sessionBilling().turns > 0}>
+                {/* Account Balance (API providers only) */}
+                <Show when={!isPlanProvider() && activeProviderId()}>
+                  <Show
+                    when={matchingBalanceProviders().length > 0}
+                    fallback={
+                      <Show when={!sessionBilling().budget?.limit}>
+                        <div class="mt-2 flex items-center justify-between gap-2 rounded-xl bg-v2-background-bg-deep/70 px-2.5 py-1.5 text-[10.5px] text-v2-text-text-faint">
+                          <span>{desktop.t("inspector.accountBalance")}</span>
+                          <span class="truncate text-right">{desktop.t("inspector.balanceUnavailable")}</span>
+                        </div>
+                      </Show>
+                    }
+                  >
+                    <div class="mt-2.5 flex flex-col gap-1.5 rounded-xl border border-v2-border-border-muted/60 bg-v2-background-bg-deep/75 px-2.5 py-2">
+                      <div class="flex items-center justify-between gap-2 text-[10px] text-v2-text-text-faint">
+                        <span>{desktop.t("inspector.accountBalance")}</span>
+                        <span class="font-mono">{desktop.t("inspector.apiTag")}</span>
+                      </div>
+                      <For each={matchingBalanceProviders()}>
+                        {(row) => (
+                          <div class="flex flex-col gap-1">
+                            <Show when={row.label && row.label !== "default"}>
+                              <div class="font-mono text-[10px] text-v2-text-text-muted">{row.label}</div>
+                            </Show>
+                            <For each={row.balances ?? []}>
+                              {(bal) => (
+                                <div class="flex items-baseline justify-between gap-2 font-mono">
+                                  <span class="text-[15px] font-semibold tracking-tight text-v2-text-text-base">
+                                    {formatMoney(bal.amount ?? 0, bal.currency ?? "USD")}
+                                  </span>
+                                  <div class="flex flex-wrap items-center justify-end gap-1.5 text-[10px] text-v2-text-text-faint">
+                                    <Show when={typeof bal.topped_up === "number" && bal.topped_up > 0}>
+                                      <span>
+                                        {desktop.t("inspector.balanceToppedUp")} {formatMoney(bal.topped_up!, bal.currency ?? "USD")}
+                                      </span>
+                                    </Show>
+                                    <Show when={typeof bal.granted === "number" && bal.granted > 0}>
+                                      <span>
+                                        {desktop.t("inspector.balanceGranted")} {formatMoney(bal.granted!, bal.currency ?? "USD")}
+                                      </span>
+                                    </Show>
+                                    <Show when={typeof bal.used === "number" && typeof bal.total === "number"}>
+                                      <span>
+                                        {desktop.t("inspector.balanceUsed")} {formatMoney(bal.used!, bal.currency ?? "USD")} / {formatMoney(bal.total!, bal.currency ?? "USD")}
+                                      </span>
+                                    </Show>
+                                  </div>
+                                </div>
+                              )}
+                            </For>
+                          </div>
+                        )}
+                      </For>
+                    </div>
+                  </Show>
+                </Show>
+
+                {/* Billing status badge (API pay-per-use mode only) */}
+                <Show when={!isPlanProvider() && sessionBilling().turns > 0}>
                   <div class="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl bg-v2-background-bg-deep/80 px-2.5 py-1.5 text-[11px]">
                     <span class="text-v2-text-text-muted">
                       <Show
@@ -527,8 +692,8 @@ export function InspectorPanel(props: InspectorProps) {
                   </div>
                 </Show>
 
-                {/* Budget bar when configured */}
-                <Show when={sessionBilling().budget?.limit}>
+                {/* Budget bar when configured (API mode) */}
+                <Show when={!isPlanProvider() && sessionBilling().budget?.limit}>
                   {(limit) => {
                     const remaining = () => sessionBilling().budget?.remaining ?? 0
                     const cur = () => sessionBilling().budget?.currency ?? "USD"
@@ -568,35 +733,39 @@ export function InspectorPanel(props: InspectorProps) {
                 </Show>
               </div>
 
-              {/* 3. 24h Billing & Activity Strip */}
+              {/* 4. 24h Billing & Activity Strip */}
               <div class="rounded-2xl border border-v2-border-border-muted/75 bg-v2-background-bg-base p-3.5">
                 <div class="flex items-start justify-between gap-2">
-                  <span class="miao-kicker text-v2-text-text-faint">{desktop.t("inspector.dailySpend")}</span>
-                  <Show
-                    when={dailyCurrencyTotals().length > 0}
-                    fallback={
-                      <Show when={(props.hourlyUsage?.totals?.turns ?? 0) > 0}>
-                        <span class="rounded bg-v2-background-bg-layer-01 px-1.5 py-0.5 font-mono text-[10px] text-v2-text-text-faint">
-                          {desktop.t("inspector.unpricedTag")}
-                        </span>
-                      </Show>
-                    }
-                  >
-                    <div class="flex flex-col items-end font-mono">
-                      <div class="flex flex-wrap items-center justify-end gap-1.5 text-[14px] font-semibold tracking-tight text-v2-text-text-base">
-                        <For each={dailyCurrencyTotals()}>
-                          {(entry) => <span>{formatMoney(entry.spent, entry.currency)}</span>}
-                        </For>
-                      </div>
-                      <Show when={dailyCurrencyTotals().some((entry) => entry.saved > 0)}>
-                        <div class="flex items-center gap-1.5 text-[10px] text-v2-state-fg-success">
-                          <span>{desktop.t("inspector.cacheSaved")}</span>
-                          <For each={dailyCurrencyTotals().filter((entry) => entry.saved > 0)}>
-                            {(entry) => <span>-{formatMoney(entry.saved, entry.currency)}</span>}
+                  <span class="miao-kicker text-v2-text-text-faint">
+                    {isPlanProvider() ? desktop.t("inspector.dailyUsage") : desktop.t("inspector.dailySpend")}
+                  </span>
+                  <Show when={!isPlanProvider()}>
+                    <Show
+                      when={dailyCurrencyTotals().length > 0}
+                      fallback={
+                        <Show when={(props.hourlyUsage?.totals?.turns ?? 0) > 0}>
+                          <span class="rounded bg-v2-background-bg-layer-01 px-1.5 py-0.5 font-mono text-[10px] text-v2-text-text-faint">
+                            {desktop.t("inspector.unpricedTag")}
+                          </span>
+                        </Show>
+                      }
+                    >
+                      <div class="flex flex-col items-end font-mono">
+                        <div class="flex flex-wrap items-center justify-end gap-1.5 text-[14px] font-semibold tracking-tight text-v2-text-text-base">
+                          <For each={dailyCurrencyTotals()}>
+                            {(entry) => <span>{formatMoney(entry.spent, entry.currency)}</span>}
                           </For>
                         </div>
-                      </Show>
-                    </div>
+                        <Show when={dailyCurrencyTotals().some((entry) => entry.saved > 0)}>
+                          <div class="flex items-center gap-1.5 text-[10px] text-v2-state-fg-success">
+                            <span>{desktop.t("inspector.cacheSaved")}</span>
+                            <For each={dailyCurrencyTotals().filter((entry) => entry.saved > 0)}>
+                              {(entry) => <span>-{formatMoney(entry.saved, entry.currency)}</span>}
+                            </For>
+                          </div>
+                        </Show>
+                      </div>
+                    </Show>
                   </Show>
                 </div>
 
@@ -620,7 +789,7 @@ export function InspectorPanel(props: InspectorProps) {
                               "bg-v2-background-bg-layer-02 opacity-70": bucket.tokens === 0,
                             }}
                             style={{ height: `${bucket.pct}%` }}
-                            title={`${bucket.hour} · ${compactTokens(bucket.tokens)} tok · ${bucket.turns} ${desktop.isZh() ? "轮" : "turns"}${bucket.costUsd > 0 ? ` · ${formatMoney(bucket.costUsd)}` : ""}`}
+                            title={`${bucket.hour} · ${compactTokens(bucket.tokens)} tok · ${bucket.turns} ${desktop.isZh() ? "轮" : "turns"}${!isPlanProvider() && bucket.costUsd > 0 ? ` · ${formatMoney(bucket.costUsd)}` : ""}`}
                           />
                         )}
                       </For>
@@ -640,11 +809,11 @@ export function InspectorPanel(props: InspectorProps) {
                     </Show>
                   </div>
 
-                  {/* Provider Billing Breakdown */}
-                  <Show when={dailyProviders().length > 0}>
+                  {/* Provider Billing Breakdown (API mode only) */}
+                  <Show when={!isPlanProvider() && activeDailyProviders().length > 0}>
                     <div class="mt-3 flex flex-col gap-1.5 border-t border-v2-border-border-muted/60 pt-2.5">
                       <div class="miao-kicker text-[9px] text-v2-text-text-faint">{desktop.t("inspector.byProvider")}</div>
-                      <For each={dailyProviders()}>
+                      <For each={activeDailyProviders()}>
                         {(row) => (
                           <div class="flex items-center justify-between gap-2 rounded-lg bg-v2-background-bg-deep/65 px-2.5 py-1.5 text-11-regular">
                             <div class="min-w-0">
@@ -670,10 +839,12 @@ export function InspectorPanel(props: InspectorProps) {
                   </Show>
 
                   {/* Per-Model Usage & Billing Table */}
-                  <Show when={dailyModels().length > 0}>
+                  <Show when={activeDailyModels().length > 0}>
                     <div class="mt-3 flex flex-col gap-1.5 border-t border-v2-border-border-muted/60 pt-2.5">
-                      <div class="miao-kicker text-[9px] text-v2-text-text-faint">{desktop.t("inspector.byModel")}</div>
-                      <For each={dailyModels()}>
+                      <div class="miao-kicker text-[9px] text-v2-text-text-faint">
+                        {isPlanProvider() ? desktop.t("inspector.byModelUsage") : desktop.t("inspector.byModel")}
+                      </div>
+                      <For each={activeDailyModels()}>
                         {(m) => (
                           <div class="flex items-center justify-between gap-2 rounded-lg px-1.5 py-1 text-11-regular transition-colors hover:bg-v2-background-bg-deep/70">
                             <div class="min-w-0 flex-1">
@@ -687,15 +858,17 @@ export function InspectorPanel(props: InspectorProps) {
                                 </Show>
                               </div>
                             </div>
-                            <span
-                              class="shrink-0 font-mono text-[11px]"
-                              classList={{
-                                "font-medium text-v2-text-text-base": m.costAmount > 0,
-                                "text-v2-text-text-faint": m.costAmount <= 0,
-                              }}
-                            >
-                              {m.costAmount > 0 ? formatMoney(m.costAmount, m.currency) : desktop.t("inspector.unpricedTag")}
-                            </span>
+                            <Show when={!isPlanProvider()}>
+                              <span
+                                class="shrink-0 font-mono text-[11px]"
+                                classList={{
+                                  "font-medium text-v2-text-text-base": m.costAmount > 0,
+                                  "text-v2-text-text-faint": m.costAmount <= 0,
+                                }}
+                              >
+                                {m.costAmount > 0 ? formatMoney(m.costAmount, m.currency) : desktop.t("inspector.unpricedTag")}
+                              </span>
+                            </Show>
                           </div>
                         )}
                       </For>
@@ -703,52 +876,6 @@ export function InspectorPanel(props: InspectorProps) {
                   </Show>
                 </Show>
               </div>
-
-              {/* 4. Provider Plan Quotas */}
-              <Show when={quotaProviders().length > 0}>
-                <div class="rounded-2xl border border-v2-border-border-muted/75 bg-v2-background-bg-base p-3.5">
-                  <div class="miao-kicker text-v2-text-text-faint">{desktop.t("inspector.quota")}</div>
-                  <div class="mt-2.5 flex flex-col gap-3">
-                    <For each={quotaProviders()}>
-                      {(provider) => (
-                        <div class="flex flex-col gap-1.5">
-                          <div class="flex items-center justify-between text-11-medium text-v2-text-text-base">
-                            <span>{provider.label ?? provider.provider}</span>
-                            <Show when={provider.plan}>
-                              <span class="rounded-md bg-v2-background-bg-layer-01 px-1.5 py-0.5 font-mono text-[10px] text-v2-text-text-muted">
-                                {provider.plan}
-                              </span>
-                            </Show>
-                          </div>
-                          <For each={provider.windows ?? []}>
-                            {(win) => {
-                              const pct = () => Math.max(0, Math.min(100, win.percent ?? 0))
-                              const resetText = () => formatResetCountdown(win.resets_at_ms, desktop.isZh())
-                              return (
-                                <div class="flex flex-col gap-1">
-                                  <div class="flex items-center justify-between text-[10px] text-v2-text-text-faint">
-                                    <span>{win.label ?? "Quota"}</span>
-                                    <span class="font-mono">
-                                      {pct().toFixed(0)}%
-                                      <Show when={resetText()}> · {resetText()}</Show>
-                                    </span>
-                                  </div>
-                                  <div class="h-1.5 w-full overflow-hidden rounded-full bg-v2-background-bg-layer-02">
-                                    <div
-                                      class="miao-bar-grow miao-accent-bg h-full rounded-full"
-                                      style={{ width: `${pct()}%` }}
-                                    />
-                                  </div>
-                                </div>
-                              )
-                            }}
-                          </For>
-                        </div>
-                      )}
-                    </For>
-                  </div>
-                </div>
-              </Show>
             </div>
           </Show>
 

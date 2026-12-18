@@ -1,0 +1,70 @@
+import { describe, expect, test } from "bun:test"
+import type { EnginePlanQuota } from "@miao/app"
+import { formatQuotaAmount, formatQuotaProviderTitle, resolveProviderMeters } from "./inspector-usage"
+
+const sampleQuota: EnginePlanQuota = {
+  providers: [
+    {
+      provider: "commandcode",
+      label: "default",
+      plan: "max",
+      windows: [
+        { id: "5h", label: "5 Hour", unit: "credits", used: 0, limit: 45, percent: 0, status: "ok" },
+        { id: "monthly", label: "Monthly", unit: "credits", used: 89.3, limit: 150, percent: 59.5, status: "ok" },
+      ],
+    },
+    {
+      provider: "zhipuai-coding-plan",
+      label: "default",
+      plan: "max",
+      windows: [
+        { id: "5h", label: "credits · 5 Hours", unit: "credits", used: 0, limit: 12000, percent: 0, status: "ok" },
+      ],
+    },
+    {
+      provider: "deepseek",
+      label: "legacy",
+      plan: "",
+      windows: [],
+      balances: [{ currency: "CNY", amount: 18.42, topped_up: 18.42, granted: 0 }],
+    },
+  ],
+}
+
+describe("inspector-usage", () => {
+  test("hides unrelated plan quotas when active provider is a pay-per-use API", () => {
+    const volc = resolveProviderMeters(sampleQuota, "volcengine")
+    expect(volc.isPlanProvider).toBe(false)
+    expect(volc.showPlanQuotaCard).toBe(false)
+    expect(volc.matchingPlanRows).toHaveLength(0)
+    expect(volc.matchingBalanceRows).toHaveLength(0)
+
+    const ds = resolveProviderMeters(sampleQuota, "deepseek")
+    expect(ds.isPlanProvider).toBe(false)
+    expect(ds.showPlanQuotaCard).toBe(false)
+    expect(ds.matchingPlanRows).toHaveLength(0)
+    expect(ds.matchingBalanceRows).toHaveLength(1)
+    expect(ds.matchingBalanceRows[0].balances?.[0].amount).toBe(18.42)
+  })
+
+  test("shows only the matching plan quota when active provider is a subscription plan", () => {
+    const cc = resolveProviderMeters(sampleQuota, "commandcode")
+    expect(cc.isPlanProvider).toBe(true)
+    expect(cc.showPlanQuotaCard).toBe(true)
+    expect(cc.matchingPlanRows).toHaveLength(1)
+    expect(cc.matchingPlanRows[0].provider).toBe("commandcode")
+  })
+
+  test("formats provider title without replacing it with default", () => {
+    expect(formatQuotaProviderTitle({ provider: "commandcode", label: "default" })).toBe("commandcode")
+    expect(formatQuotaProviderTitle({ provider: "commandcode", label: "work" })).toBe("commandcode · work")
+    expect(formatQuotaProviderTitle({ provider: "zhipuai-coding-plan", label: "zhipuai-coding-plan" })).toBe(
+      "zhipuai-coding-plan",
+    )
+  })
+
+  test("formats quota amounts for non-percent units", () => {
+    expect(formatQuotaAmount({ unit: "credits", used: 89.3, limit: 150 })).toBe("89.3 / 150")
+    expect(formatQuotaAmount({ unit: "percent", used: 41, limit: 100 })).toBeUndefined()
+  })
+})

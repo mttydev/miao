@@ -37,6 +37,7 @@ export { ServerConnection } from "./context/server"
 export { createDraftStore, type DraftStore } from "./utils/draft-store"
 export {
   createEngineReader,
+  type EngineAccountBalance,
   type EngineEvent,
   type EngineHourlyBucket,
   type EngineHourlyModel,

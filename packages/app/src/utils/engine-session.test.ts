@@ -203,6 +203,22 @@ describe("snapshotToState", () => {
     ).toMatchObject({ pending: 2, approvals: 1, cursor: 0 })
   })
 
+  test("preserves route_id on model_selection when present", () => {
+    const state = snapshotToState({
+      ...liveSnapshot,
+      model_selection: {
+        protocol: "openai-compatible",
+        model: "deepseek-v4-1-flash-261017",
+        route_id: "volcengine/deepseek-v4-1-flash-261017",
+      },
+    })
+    expect(state.modelSelection).toEqual({
+      protocol: "openai-compatible",
+      model: "deepseek-v4-1-flash-261017",
+      route_id: "volcengine/deepseek-v4-1-flash-261017",
+    })
+  })
+
   test("fails when the snapshot cannot name its Session", () => {
     expect(() => snapshotToState({ title: "t" })).toThrow(EngineSessionShapeError)
   })
