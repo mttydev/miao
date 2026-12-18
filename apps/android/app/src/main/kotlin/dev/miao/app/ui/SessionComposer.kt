@@ -37,6 +37,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Help
+import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.AttachFile
@@ -49,6 +51,7 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Tag
 import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -87,6 +90,7 @@ import dev.miao.core.DictationText
 import dev.miao.core.JsonValue
 import dev.miao.core.OperationKind
 import dev.miao.core.RemoteMethod
+import dev.miao.core.RemotePermission
 import java.util.Locale
 import java.util.UUID
 import kotlin.math.abs
@@ -209,6 +213,8 @@ internal fun RemoteComposer(
     remote: RemoteSession,
     attachments: List<ComposerAttachment>,
     speechActive: Boolean,
+    pendingQuestion: InteractiveQuestion? = null,
+    onOpenQuestion: (InteractiveQuestion) -> Unit = {},
     onPickMedia: () -> Unit,
     onPickFile: () -> Unit,
     onRemoveAttachment: (UUID) -> Unit,
@@ -274,6 +280,78 @@ internal fun RemoteComposer(
                         fontWeight = FontWeight.Medium,
                         modifier = Modifier.clickable { remote.clearQueued() }.padding(start = 8.dp),
                     )
+                }
+            }
+        }
+
+        if (pendingQuestion != null) {
+            RemotePendingQuestionBar(
+                question = pendingQuestion,
+                onClick = { onOpenQuestion(pendingQuestion) },
+            )
+        }
+
+        val client = remote.clientAccess()
+        if (running && !speechActive && RemotePermission.Prompt in client.record.grant.permissions) {
+            val immediateDisabled = !client.ready || client.sending(remote.summary.id)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    CircularProgressIndicator(
+                        strokeWidth = 1.8.dp,
+                        color = palette.secondaryText,
+                        modifier = Modifier.size(13.dp),
+                    )
+                    Text(
+                        text = "电脑正在执行",
+                        fontSize = 12.sp,
+                        color = palette.secondaryText,
+                    )
+                }
+                Spacer(Modifier.weight(1f))
+                Surface(
+                    shape = CircleShape,
+                    color = if (immediateDisabled) palette.secondaryText.copy(alpha = 0.35f) else palette.accent,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .clickable(enabled = !immediateDisabled) {
+                            val trimmed = remote.draft.trim()
+                            if (attachments.isEmpty() && (trimmed.equals("/usage", ignoreCase = true) || trimmed.equals("/quota", ignoreCase = true))) {
+                                remote.edit("")
+                                remote.runInspection(trimmed, "用量与配额")
+                            } else if (hasInput) {
+                                onSend(false, true)
+                            } else {
+                                scope.launch { remote.triggerImmediateSend() }
+                            }
+                        },
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.Send,
+                            contentDescription = "立即发送",
+                            tint = Color.White,
+                            modifier = Modifier.size(13.dp),
+                        )
+                        Text(
+                            text = "立即发送",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White,
+                        )
+                    }
                 }
             }
         }
@@ -566,12 +644,64 @@ internal fun RemoteComposer(
 }
 
 @Composable
-internal fun PendingCard(remote: RemoteSession, onOpenQuestion: (InteractiveQuestion) -> Unit) {
+private fun RemotePendingQuestionBar(
+    question: InteractiveQuestion,
+    onClick: () -> Unit,
+) {
+    val palette = LocalMiaoPalette.current
+    val shape = RoundedCornerShape(16.dp)
+    Surface(
+        shape = shape,
+        color = palette.cardBackground,
+        border = BorderStroke(1.dp, MiaoBlue.copy(alpha = 0.28f)),
+        shadowElevation = 3.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .clickable(onClick = onClick),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Rounded.Help,
+                contentDescription = null,
+                tint = MiaoBlue,
+                modifier = Modifier.size(18.dp),
+            )
+            Text(
+                text = question.items.firstOrNull()?.question?.takeIf { it.isNotBlank() } ?: "电脑有待回答的提问",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                color = palette.primaryText,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Surface(
+                shape = CircleShape,
+                color = MiaoBlue,
+            ) {
+                Text(
+                    text = "弹出回答",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color.White,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun PendingCard(remote: RemoteSession) {
     val palette = LocalMiaoPalette.current
     val scope = rememberCoroutineScope()
     val permissions = remote.pendingPermissions()
-    val questions = remote.pendingQuestions()
-    if (permissions.isEmpty() && questions.isEmpty()) return
+    if (permissions.isEmpty()) return
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         for (item in permissions) {
@@ -599,37 +729,8 @@ internal fun PendingCard(remote: RemoteSession, onOpenQuestion: (InteractiveQues
                 }
             }
         }
-        for (q in questions) {
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = palette.accent.copy(alpha = 0.10f),
-                border = BorderStroke(0.75.dp, palette.accent.copy(alpha = 0.25f)),
-                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).clickable { onOpenQuestion(q) },
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            q.items.firstOrNull()?.header?.takeIf { it.isNotBlank() } ?: "等待确认",
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = palette.accent,
-                        )
-                        Text(
-                            q.items.firstOrNull()?.question ?: "点击打开交互弹窗",
-                            fontSize = 12.5.sp,
-                            color = palette.secondaryText,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Text("去处理", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.accent)
-                }
-            }
-        }
+        // Pending questions are surfaced via the single opaque bar above the composer
+        // (`RemotePendingQuestionBar`) + modal dialog, avoiding duplicate overlapping cards.
     }
 }
 

@@ -20,9 +20,11 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -49,11 +51,13 @@ import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -74,8 +78,10 @@ import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -179,6 +185,7 @@ fun ChatMessageBubble(
     isTerminalScreen: Boolean = false,
     onOpenSelectSheet: ((String) -> Unit)? = null,
     onOpenFileLink: ((String) -> Unit)? = null,
+    isStreaming: Boolean = false,
 ) {
     val palette = LocalMiaoPalette.current
     val context = LocalContext.current
@@ -283,6 +290,13 @@ fun ChatMessageBubble(
                                     )
                                 }
                             }
+                        }
+                        isStreaming -> {
+                            StreamingMarkdownView(
+                                text = text,
+                                textColor = palette.primaryText,
+                                onOpenFileLink = onOpenFileLink,
+                            )
                         }
                         else -> {
                             MarkdownContent(
@@ -579,13 +593,149 @@ fun SelectableTextModal(text: String, onDismiss: () -> Unit) {
     }
 }
 
+private enum class TableAlign {
+    LEFT,
+    CENTER,
+    RIGHT,
+}
+
 private sealed class RichMdBlock {
     data class Heading(val level: Int, val text: String) : RichMdBlock()
     data class Code(val lang: String, val code: String) : RichMdBlock()
+    data class DisplayMath(val latex: String) : RichMdBlock()
+    data class Table(
+        val headers: List<String>,
+        val alignments: List<TableAlign>,
+        val rows: List<List<String>>,
+    ) : RichMdBlock()
     data class Quote(val text: String) : RichMdBlock()
     data class Bullet(val marker: String, val text: String) : RichMdBlock()
     data object Divider : RichMdBlock()
     data class Paragraph(val text: String) : RichMdBlock()
+}
+
+private val ORDERED_LIST_PREFIX_REGEX = Regex("^\\d+[.)]\\s+")
+private val ORDERED_LIST_ITEM_REGEX = Regex("^(\\d+[.)])\\s+(.+)$")
+private val TABLE_SEP_CELL_REGEX = Regex("^:?-{1,}:?$")
+private val ESCAPABLE_INLINE_CHARS = setOf('$', '*', '~', '`', '[', ']', '\\')
+
+private data class FenceOpen(
+    val char: Char,
+    val count: Int,
+    val info: String,
+)
+
+private fun parseFenceLine(line: String): FenceOpen? {
+    var spaces = 0
+    while (spaces < line.length && spaces < 4 && line[spaces] == ' ') spaces += 1
+    if (spaces > 3 || spaces >= line.length) return null
+    val ch = line[spaces]
+    if (ch != '`' && ch != '~') return null
+    var run = 0
+    while (spaces + run < line.length && line[spaces + run] == ch) run += 1
+    if (run < 3) return null
+    val rest = line.substring(spaces + run)
+    if (ch == '`' && rest.contains('`')) return null
+    return FenceOpen(ch, run, rest.trim())
+}
+
+private fun isClosingFenceLine(line: String, fenceChar: Char, fenceCount: Int): Boolean {
+    var spaces = 0
+    while (spaces < line.length && spaces < 4 && line[spaces] == ' ') spaces += 1
+    if (spaces > 3 || spaces >= line.length || line[spaces] != fenceChar) return false
+    var run = 0
+    while (spaces + run < line.length && line[spaces + run] == fenceChar) run += 1
+    if (run < fenceCount) return false
+    return line.substring(spaces + run).isBlank()
+}
+
+private fun splitTableCells(line: String): List<String> {
+    val trimmed = line.trim()
+    val start = if (trimmed.startsWith('|')) 1 else 0
+    val end = if (trimmed.length > start && trimmed.endsWith('|') && !trimmed.endsWith("\\|")) {
+        trimmed.length - 1
+    } else {
+        trimmed.length
+    }
+    val inner = trimmed.substring(start, end)
+    val cells = mutableListOf<String>()
+    val current = StringBuilder()
+    var i = 0
+    val n = inner.length
+    var inBackticks = 0
+    var inInlineMath = false
+
+    while (i < n) {
+        val c = inner[i]
+        if (c == '\\' && i + 1 < n && inner[i + 1] == '|') {
+            current.append('|')
+            i += 2
+            continue
+        }
+        if (c == '`') {
+            var j = i
+            while (j < n && inner[j] == '`') j += 1
+            val run = j - i
+            if (inBackticks == 0) {
+                if (MathMarkdownParser.hasMatchingBacktickRun(inner, j, run)) inBackticks = run
+            } else if (run == inBackticks) {
+                inBackticks = 0
+            }
+            current.append(inner, i, j)
+            i = j
+            continue
+        }
+        if (inBackticks == 0 && c == '$' && (i == 0 || inner[i - 1] != '\\')) {
+            inInlineMath = !inInlineMath
+            current.append(c)
+            i += 1
+            continue
+        }
+        if (c == '|' && inBackticks == 0 && !inInlineMath) {
+            cells.add(current.toString().trim())
+            current.setLength(0)
+            i += 1
+            continue
+        }
+        current.append(c)
+        i += 1
+    }
+    cells.add(current.toString().trim())
+    return cells
+}
+
+private fun parseTableAlignments(separatorLine: String): List<TableAlign>? {
+    val trimmed = separatorLine.trim()
+    if (!trimmed.contains('|') || !trimmed.contains('-')) return null
+    val rawCells = splitTableCells(trimmed)
+    if (rawCells.isEmpty()) return null
+    val aligns = ArrayList<TableAlign>(rawCells.size)
+    for (cell in rawCells) {
+        val t = cell.trim()
+        if (!TABLE_SEP_CELL_REGEX.matches(t)) return null
+        val startsColon = t.startsWith(':')
+        val endsColon = t.endsWith(':')
+        aligns.add(
+            when {
+                startsColon && endsColon -> TableAlign.CENTER
+                endsColon -> TableAlign.RIGHT
+                else -> TableAlign.LEFT
+            },
+        )
+    }
+    return aligns
+}
+
+private fun parseMarkdownBlocksWithMath(raw: String): List<RichMdBlock> {
+    val segments = MathMarkdownParser.splitSegments(raw)
+    val result = mutableListOf<RichMdBlock>()
+    for (segment in segments) {
+        when (segment) {
+            is MathMarkdownSegment.DisplayMath -> result.add(RichMdBlock.DisplayMath(segment.latex))
+            is MathMarkdownSegment.Markdown -> result.addAll(parseMarkdownBlocks(segment.text))
+        }
+    }
+    return result
 }
 
 private fun parseMarkdownBlocks(raw: String): List<RichMdBlock> {
@@ -604,22 +754,53 @@ private fun parseMarkdownBlocks(raw: String): List<RichMdBlock> {
     while (i < lines.size) {
         val line = lines[i]
         val trimmed = line.trim()
+        val fence = parseFenceLine(line)
+        val tableAligns = if (fence == null && trimmed.contains('|') && i + 1 < lines.size) {
+            parseTableAlignments(lines[i + 1])
+        } else {
+            null
+        }
+
         when {
-            trimmed.startsWith("```") -> {
+            fence != null -> {
                 flushPara()
-                val lang = trimmed.removePrefix("```").trim()
                 val codeLines = mutableListOf<String>()
                 i += 1
-                while (i < lines.size && !lines[i].trim().startsWith("```")) {
+                while (i < lines.size && !isClosingFenceLine(lines[i], fence.char, fence.count)) {
                     codeLines.add(lines[i])
                     i += 1
                 }
-                blocks.add(RichMdBlock.Code(lang, codeLines.joinToString("\n")))
+                blocks.add(RichMdBlock.Code(fence.info, codeLines.joinToString("\n")))
+            }
+            tableAligns != null -> {
+                flushPara()
+                val rawHeaders = splitTableCells(line)
+                val colCount = maxOf(rawHeaders.size, tableAligns.size)
+                val headers = List(colCount) { idx -> rawHeaders.getOrElse(idx) { "" } }
+                val alignments = List(colCount) { idx -> tableAligns.getOrElse(idx) { TableAlign.LEFT } }
+                val rows = mutableListOf<List<String>>()
+                i += 2
+                while (i < lines.size) {
+                    val rowLine = lines[i]
+                    val rowTrimmed = rowLine.trim()
+                    if (rowTrimmed.isEmpty() || !rowTrimmed.contains('|') || parseFenceLine(rowLine) != null) {
+                        break
+                    }
+                    val rawRow = splitTableCells(rowLine)
+                    rows.add(List(colCount) { idx -> rawRow.getOrElse(idx) { "" } })
+                    i += 1
+                }
+                blocks.add(RichMdBlock.Table(headers, alignments, rows))
+                continue
             }
             trimmed.isEmpty() -> flushPara()
             trimmed == "---" || trimmed == "***" || trimmed == "___" -> {
                 flushPara()
                 blocks.add(RichMdBlock.Divider)
+            }
+            trimmed.startsWith("#### ") -> {
+                flushPara()
+                blocks.add(RichMdBlock.Heading(4, trimmed.removePrefix("#### ").trim()))
             }
             trimmed.startsWith("### ") -> {
                 flushPara()
@@ -641,9 +822,9 @@ private fun parseMarkdownBlocks(raw: String): List<RichMdBlock> {
                 flushPara()
                 blocks.add(RichMdBlock.Bullet("•", trimmed.substring(2).trim()))
             }
-            Regex("^\\d+[.)]\\s+").containsMatchIn(trimmed) -> {
+            ORDERED_LIST_PREFIX_REGEX.containsMatchIn(trimmed) -> {
                 flushPara()
-                val m = Regex("^(\\d+[.)])\\s+(.+)$").find(trimmed)
+                val m = ORDERED_LIST_ITEM_REGEX.find(trimmed)
                 if (m != null) {
                     blocks.add(RichMdBlock.Bullet(m.groupValues[1], m.groupValues[2]))
                 } else {
@@ -660,51 +841,110 @@ private fun parseMarkdownBlocks(raw: String): List<RichMdBlock> {
 
 private fun parseInlineMarkdown(
     text: String,
+    textColor: Color,
+    baseFontSize: TextUnit,
     codeBg: Color,
     accent: Color,
     onLinkClick: ((String) -> Unit)? = null,
 ): AnnotatedString = buildAnnotatedString {
+    appendInlineMarkdown(
+        text = text,
+        textColor = textColor,
+        baseFontSize = baseFontSize,
+        codeBg = codeBg,
+        accent = accent,
+        onLinkClick = onLinkClick,
+        depth = 0,
+    )
+}
+
+private fun AnnotatedString.Builder.appendInlineMarkdown(
+    text: String,
+    textColor: Color,
+    baseFontSize: TextUnit,
+    codeBg: Color,
+    accent: Color,
+    onLinkClick: ((String) -> Unit)?,
+    depth: Int,
+) {
     var i = 0
     val n = text.length
+    val inlineCodeSize = if (baseFontSize.isSp) (baseFontSize.value - 1.5f).coerceAtLeast(11.5f).sp else 13.5.sp
+
     while (i < n) {
+        // Escaped punctuation (including \$ so currency/escaped dollar never opens math)
+        if (text[i] == '\\' && i + 1 < n && text[i + 1] in ESCAPABLE_INLINE_CHARS) {
+            append(text[i + 1])
+            i += 2
+            continue
+        }
+
+        // Inline code spans (single or multi-backtick runs) take priority over math and emphasis
+        if (text[i] == '`') {
+            var j = i
+            while (j < n && text[j] == '`') j += 1
+            val run = j - i
+            val closeIdx = findClosingBackticksOnLine(text, j, run)
+            if (closeIdx != null && closeIdx > j) {
+                val codeContent = text.substring(j, closeIdx)
+                pushStyle(
+                    SpanStyle(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = inlineCodeSize,
+                        background = codeBg,
+                    ),
+                )
+                append(" $codeContent ")
+                pop()
+                i = closeIdx + run
+                continue
+            }
+            append(text.substring(i, j))
+            i = j
+            continue
+        }
+
+        // Inline LaTeX math: \( ... \) and $ ... $
+        val mathMatch = MathMarkdownParser.findInlineMathAt(text, i)
+        if (mathMatch != null) {
+            append(renderInlineMathAnnotated(mathMatch.latex, textColor, baseFontSize))
+            i = mathMatch.endIndexExclusive
+            continue
+        }
+
         when {
             text.startsWith("**", i) -> {
                 val end = text.indexOf("**", i + 2)
                 if (end > i + 2) {
                     pushStyle(SpanStyle(fontWeight = FontWeight.Bold))
-                    append(text.substring(i + 2, end))
+                    val inner = text.substring(i + 2, end)
+                    if (depth < 4) {
+                        appendInlineMarkdown(inner, textColor, baseFontSize, codeBg, accent, onLinkClick, depth + 1)
+                    } else {
+                        append(inner)
+                    }
                     pop()
                     i = end + 2
                 } else {
-                    append('*'); i += 1
+                    append('*')
+                    i += 1
                 }
             }
             text.startsWith("~~", i) -> {
                 val end = text.indexOf("~~", i + 2)
                 if (end > i + 2) {
                     pushStyle(SpanStyle(textDecoration = TextDecoration.LineThrough))
-                    append(text.substring(i + 2, end))
+                    val inner = text.substring(i + 2, end)
+                    if (depth < 4) {
+                        appendInlineMarkdown(inner, textColor, baseFontSize, codeBg, accent, onLinkClick, depth + 1)
+                    } else {
+                        append(inner)
+                    }
                     pop()
                     i = end + 2
                 } else {
-                    append('~'); i += 1
-                }
-            }
-            text[i] == '`' -> {
-                val end = text.indexOf('`', i + 1)
-                if (end > i + 1) {
-                    pushStyle(
-                        SpanStyle(
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 13.5.sp,
-                            background = codeBg,
-                        ),
-                    )
-                    append(" ${text.substring(i + 1, end)} ")
-                    pop()
-                    i = end + 1
-                } else {
-                    append('`'); i += 1
+                    append('~')
+                    i += 1
                 }
             }
             text[i] == '[' -> {
@@ -724,7 +964,11 @@ private fun parseInlineMarkdown(
                                 linkInteractionListener = { onLinkClick(targetUrl) },
                             ),
                         ) {
-                            append(label)
+                            if (depth < 4) {
+                                appendInlineMarkdown(label, accent, baseFontSize, codeBg, accent, null, depth + 1)
+                            } else {
+                                append(label)
+                            }
                         }
                     } else {
                         pushStyle(linkStyle)
@@ -733,18 +977,25 @@ private fun parseInlineMarkdown(
                     }
                     i = closeParen + 1
                 } else {
-                    append('['); i += 1
+                    append('[')
+                    i += 1
                 }
             }
-            text[i] == '*' && i + 1 < n && text[i + 1] != ' ' -> {
+            text[i] == '*' && i + 1 < n && text[i + 1] != ' ' && text[i + 1] != '*' -> {
                 val end = text.indexOf('*', i + 1)
                 if (end > i + 1) {
                     pushStyle(SpanStyle(fontStyle = FontStyle.Italic))
-                    append(text.substring(i + 1, end))
+                    val inner = text.substring(i + 1, end)
+                    if (depth < 4) {
+                        appendInlineMarkdown(inner, textColor, baseFontSize, codeBg, accent, onLinkClick, depth + 1)
+                    } else {
+                        append(inner)
+                    }
                     pop()
                     i = end + 1
                 } else {
-                    append('*'); i += 1
+                    append('*')
+                    i += 1
                 }
             }
             else -> {
@@ -755,15 +1006,197 @@ private fun parseInlineMarkdown(
     }
 }
 
+private fun findClosingBackticksOnLine(text: String, start: Int, run: Int): Int? {
+    var k = start
+    val n = text.length
+    while (k < n) {
+        when (text[k]) {
+            '`' -> {
+                var m = k
+                while (m < n && text[m] == '`') m += 1
+                if (m - k == run) return k
+                k = m
+            }
+            '\n' -> return null
+            else -> k += 1
+        }
+    }
+    return null
+}
+
+/**
+ * Splits an actively streaming Markdown buffer into immutable, append-only
+ * settled chunks (~600+ chars at safe blank-line boundaries outside fenced
+ * code blocks, display math `$$`/`\[...\]`, and Markdown tables) plus a
+ * lightweight growing live tail. Ported from iOS #3668.
+ */
+fun splitForStreaming(
+    text: String,
+    targetChunkChars: Int = 600,
+    hardLineBreakChars: Int = 900,
+): Pair<List<String>, String> {
+    if (text.length <= targetChunkChars) {
+        return emptyList<String>() to text
+    }
+
+    val lines = text.replace("\r\n", "\n").split("\n")
+    val settled = mutableListOf<String>()
+    val buffer = mutableListOf<String>()
+    var bufferChars = 0
+    var activeFenceChar: Char? = null
+    var activeFenceCount = 0
+    var activeMathDelimiter: String? = null
+
+    fun hasRemainingContent(afterIdx: Int): Boolean {
+        for (j in (afterIdx + 1) until lines.size) {
+            if (lines[j].isNotBlank()) return true
+        }
+        return false
+    }
+
+    for (idx in lines.indices) {
+        val line = lines[idx]
+        var isOpeningFence = false
+        var nextFenceChar = activeFenceChar
+        var nextFenceCount = activeFenceCount
+
+        val currentFence = activeFenceChar
+        if (currentFence != null) {
+            if (isClosingFenceLine(line, currentFence, activeFenceCount)) {
+                nextFenceChar = null
+                nextFenceCount = 0
+            }
+        } else {
+            val opened = parseFenceLine(line)
+            if (opened != null) {
+                isOpeningFence = true
+                nextFenceChar = opened.char
+                nextFenceCount = opened.count
+            }
+        }
+
+        val inMathBeforeLine = activeMathDelimiter != null
+        val nextMathDelimiter = if (activeFenceChar == null && !isOpeningFence) {
+            MathMarkdownParser.updateDisplayMathState(line, activeMathDelimiter)
+        } else {
+            activeMathDelimiter
+        }
+        val inDisplayMath = inMathBeforeLine || nextMathDelimiter != null
+
+        val trimmed = line.trim()
+        val isBlank = trimmed.isEmpty()
+        val isTableLine = trimmed.startsWith('|')
+        val nextIsTable = (idx + 1 < lines.size) && lines[idx + 1].trim().startsWith('|')
+        val prevIsTable = buffer.isNotEmpty() && buffer.last().trim().startsWith('|')
+
+        // 1) Preferred split: blank line outside fences, display math, and tables.
+        if (activeFenceChar == null && !isOpeningFence && !inDisplayMath && isBlank &&
+            !nextIsTable && !prevIsTable && bufferChars >= targetChunkChars && hasRemainingContent(idx)
+        ) {
+            val joined = buffer.joinToString("\n").trim()
+            if (joined.isNotEmpty()) {
+                settled.add(joined)
+            }
+            buffer.clear()
+            bufferChars = 0
+            activeMathDelimiter = nextMathDelimiter
+            continue
+        }
+
+        // 2) Fallback split for single-newline prose (e.g. long CJK paragraphs without blank lines).
+        if (activeFenceChar == null && !isOpeningFence && !inDisplayMath &&
+            !isTableLine && !prevIsTable && bufferChars >= hardLineBreakChars
+        ) {
+            val joined = buffer.joinToString("\n").trim()
+            if (joined.isNotEmpty()) {
+                settled.add(joined)
+            }
+            buffer.clear()
+            bufferChars = 0
+        }
+
+        buffer.add(line)
+        bufferChars += line.length + 1
+        activeFenceChar = nextFenceChar
+        activeFenceCount = nextFenceCount
+        activeMathDelimiter = nextMathDelimiter
+    }
+
+    val liveTail = buffer.joinToString("\n").trim('\n', '\r')
+    return settled to liveTail
+}
+
+@Composable
+fun MarkdownView(
+    text: String,
+    modifier: Modifier = Modifier,
+    textColor: Color = MaterialTheme.colorScheme.onSurface,
+    onOpenFileLink: ((String) -> Unit)? = null,
+) {
+    MarkdownContentInternal(
+        text = text,
+        textColor = textColor,
+        modifier = modifier,
+        onOpenFileLink = onOpenFileLink,
+    )
+}
+
+@Composable
+fun StreamingMarkdownView(
+    text: String,
+    modifier: Modifier = Modifier,
+    textColor: Color = MaterialTheme.colorScheme.onSurface,
+    onOpenFileLink: ((String) -> Unit)? = null,
+) {
+    val (settledChunks, liveTail) = remember(text) { splitForStreaming(text) }
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        settledChunks.forEachIndexed { index, chunk ->
+            key(index) {
+                MarkdownView(
+                    text = chunk,
+                    textColor = textColor,
+                    onOpenFileLink = onOpenFileLink,
+                )
+            }
+        }
+        if (liveTail.isNotEmpty()) {
+            Text(
+                text = liveTail,
+                color = textColor,
+                fontSize = 15.5.sp,
+                lineHeight = 22.5.sp,
+            )
+        }
+    }
+}
+
 @Composable
 fun MarkdownContent(
     text: String,
     textColor: Color,
     onOpenFileLink: ((String) -> Unit)? = null,
 ) {
+    MarkdownContentInternal(
+        text = text,
+        textColor = textColor,
+        modifier = Modifier,
+        onOpenFileLink = onOpenFileLink,
+    )
+}
+
+@Composable
+private fun MarkdownContentInternal(
+    text: String,
+    textColor: Color,
+    modifier: Modifier,
+    onOpenFileLink: ((String) -> Unit)? = null,
+) {
     val palette = LocalMiaoPalette.current
     val context = LocalContext.current
-    val blocks = remember(text) { parseMarkdownBlocks(text) }
+    val blocks = remember(text) { parseMarkdownBlocksWithMath(text) }
     val inlineCodeBg = if (palette.isDark) Color(0x28FFFFFF) else Color(0x14000000)
     val handleLink: (String) -> Unit = { url ->
         if (url.startsWith("file://", ignoreCase = true)) {
@@ -775,21 +1208,40 @@ fun MarkdownContent(
         }
     }
 
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
         for (block in blocks) {
             when (block) {
                 is RichMdBlock.Heading -> {
                     val size = when (block.level) {
                         1 -> 18.sp
                         2 -> 16.5.sp
-                        else -> 15.5.sp
+                        3 -> 15.5.sp
+                        else -> 15.sp
                     }
                     Text(
-                        text = parseInlineMarkdown(block.text, inlineCodeBg, palette.accent, handleLink),
+                        text = parseInlineMarkdown(block.text, textColor, size, inlineCodeBg, palette.accent, handleLink),
                         color = textColor,
                         fontSize = size,
                         fontWeight = FontWeight.Bold,
                         lineHeight = (size.value + 6f).sp,
+                    )
+                }
+                is RichMdBlock.DisplayMath -> {
+                    DisplayMathBlock(
+                        latex = block.latex,
+                        textColor = textColor,
+                    )
+                }
+                is RichMdBlock.Table -> {
+                    MarkdownTableBlock(
+                        table = block,
+                        textColor = textColor,
+                        inlineCodeBg = inlineCodeBg,
+                        accent = palette.accent,
+                        onLinkClick = handleLink,
                     )
                 }
                 is RichMdBlock.Code -> {
@@ -867,7 +1319,7 @@ fun MarkdownContent(
                     ) {
                         Box(Modifier.width(3.dp).height(18.dp).background(palette.accent, CircleShape))
                         Text(
-                            text = parseInlineMarkdown(block.text, inlineCodeBg, palette.accent, handleLink),
+                            text = parseInlineMarkdown(block.text, palette.secondaryText, 14.5.sp, inlineCodeBg, palette.accent, handleLink),
                             color = palette.secondaryText,
                             fontSize = 14.5.sp,
                             lineHeight = 20.sp,
@@ -884,7 +1336,7 @@ fun MarkdownContent(
                             lineHeight = 22.sp,
                         )
                         Text(
-                            text = parseInlineMarkdown(block.text, inlineCodeBg, palette.accent, handleLink),
+                            text = parseInlineMarkdown(block.text, textColor, 15.sp, inlineCodeBg, palette.accent, handleLink),
                             color = textColor,
                             fontSize = 15.sp,
                             lineHeight = 22.sp,
@@ -895,7 +1347,7 @@ fun MarkdownContent(
                 RichMdBlock.Divider -> HorizontalDivider(color = palette.hairline, modifier = Modifier.padding(vertical = 2.dp))
                 is RichMdBlock.Paragraph -> {
                     Text(
-                        text = parseInlineMarkdown(block.text, inlineCodeBg, palette.accent, handleLink),
+                        text = parseInlineMarkdown(block.text, textColor, 15.5.sp, inlineCodeBg, palette.accent, handleLink),
                         color = textColor,
                         fontSize = 15.5.sp,
                         lineHeight = 22.5.sp,
@@ -904,4 +1356,130 @@ fun MarkdownContent(
             }
         }
     }
+}
+
+@Composable
+private fun MarkdownTableBlock(
+    table: RichMdBlock.Table,
+    textColor: Color,
+    inlineCodeBg: Color,
+    accent: Color,
+    onLinkClick: (String) -> Unit,
+) {
+    val palette = LocalMiaoPalette.current
+    val colWidths = remember(table) {
+        List(table.headers.size) { col ->
+            var maxUnits = estimateVisualUnits(table.headers[col])
+            for (row in table.rows) {
+                val u = estimateVisualUnits(row.getOrElse(col) { "" })
+                if (u > maxUnits) maxUnits = u
+            }
+            (maxUnits * 8.5f + 24f).coerceIn(68f, 210f).dp
+        }
+    }
+    val totalTableWidth = remember(colWidths) {
+        colWidths.fold(0.dp) { acc, w -> acc + w } +
+            (0.75.dp * (colWidths.size - 1).coerceAtLeast(0))
+    }
+    val cellFontSize = 13.5.sp
+
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = Color.Transparent,
+        border = BorderStroke(0.75.dp, palette.hairline),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Box(modifier = Modifier.horizontalScroll(rememberScrollState())) {
+            Column(modifier = Modifier.width(totalTableWidth)) {
+                // Header row
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(IntrinsicSize.Min)
+                        .background(palette.subtleFill),
+                ) {
+                    table.headers.forEachIndexed { col, header ->
+                        if (col > 0) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxHeight()
+                                    .width(0.75.dp)
+                                    .background(palette.hairline),
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .width(colWidths[col])
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                            contentAlignment = tableAlignToBoxAlignment(table.alignments[col]),
+                        ) {
+                            Text(
+                                text = parseInlineMarkdown(header, textColor, cellFontSize, inlineCodeBg, accent, onLinkClick),
+                                color = textColor,
+                                fontSize = cellFontSize,
+                                fontWeight = FontWeight.SemiBold,
+                                lineHeight = 19.sp,
+                                textAlign = tableAlignToTextAlign(table.alignments[col]),
+                            )
+                        }
+                    }
+                }
+
+                // Body rows
+                table.rows.forEach { row ->
+                    HorizontalDivider(thickness = 0.75.dp, color = palette.hairline)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(IntrinsicSize.Min),
+                    ) {
+                        row.forEachIndexed { col, cell ->
+                            if (col > 0) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxHeight()
+                                        .width(0.75.dp)
+                                        .background(palette.hairline),
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .width(colWidths[col])
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                contentAlignment = tableAlignToBoxAlignment(table.alignments[col]),
+                            ) {
+                                Text(
+                                    text = parseInlineMarkdown(cell, textColor, cellFontSize, inlineCodeBg, accent, onLinkClick),
+                                    color = textColor,
+                                    fontSize = cellFontSize,
+                                    lineHeight = 19.sp,
+                                    textAlign = tableAlignToTextAlign(table.alignments[col]),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun estimateVisualUnits(cell: String): Float {
+    var units = 0f
+    for (c in cell) {
+        units += if (c.code > 0x2E7F) 1.75f else 1f
+    }
+    return units.coerceAtLeast(3f)
+}
+
+private fun tableAlignToTextAlign(align: TableAlign): TextAlign = when (align) {
+    TableAlign.LEFT -> TextAlign.Start
+    TableAlign.CENTER -> TextAlign.Center
+    TableAlign.RIGHT -> TextAlign.End
+}
+
+private fun tableAlignToBoxAlignment(align: TableAlign): Alignment = when (align) {
+    TableAlign.LEFT -> Alignment.CenterStart
+    TableAlign.CENTER -> Alignment.Center
+    TableAlign.RIGHT -> Alignment.CenterEnd
 }

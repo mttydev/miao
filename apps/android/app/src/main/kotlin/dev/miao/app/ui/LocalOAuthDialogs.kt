@@ -80,6 +80,7 @@ private fun upsertOAuthProvider(
         ?: models.firstOrNull()
         ?: preset.defaultModel
     val mergedNames = (existing?.modelNames ?: emptyMap()) + result.modelNames
+    val mergedEfforts = (existing?.modelReasoningEfforts ?: emptyMap()) + result.modelReasoningEfforts
     val saved = (existing ?: LocalProvider()).copy(
         name = existing?.name?.takeIf { it.isNotBlank() } ?: preset.name,
         baseURL = preset.baseURL,
@@ -92,6 +93,7 @@ private fun upsertOAuthProvider(
         oauthProjectID = result.projectID.ifBlank { existing?.oauthProjectID.orEmpty() },
         availableModels = models,
         modelNames = mergedNames,
+        modelReasoningEfforts = mergedEfforts,
     )
     agent.save(saved)
     agent.select(saved.id)

@@ -18,6 +18,9 @@ data class LocalProvider(
     val oauthProjectID: String = "",
     val availableModels: List<String> = emptyList(),
     val modelNames: Map<String, String> = emptyMap(),
+    val reasoningEffort: String = "",
+    val serviceTier: String = "",
+    val modelReasoningEfforts: Map<String, List<String>> = emptyMap(),
 ) {
     enum class AuthKind(val wire: String) {
         ApiKey("apiKey"),
@@ -50,12 +53,24 @@ data class LocalProvider(
         "oauthProjectID" to JsonValue.of(oauthProjectID),
         "availableModels" to JsonValue.Arr(availableModels.map { JsonValue.of(it) }),
         "modelNames" to JsonValue.Obj(modelNames.mapValues { (_, v) -> JsonValue.of(v) }),
+        "reasoningEffort" to JsonValue.of(reasoningEffort),
+        "serviceTier" to JsonValue.of(serviceTier),
+        "modelReasoningEfforts" to JsonValue.Obj(
+            modelReasoningEfforts.mapValues { (_, list) -> JsonValue.Arr(list.map { JsonValue.of(it) }) },
+        ),
     )
 
     companion object {
         fun fromJson(value: JsonValue): LocalProvider {
             val namesMap = (value["modelNames"] as? JsonValue.Obj)?.entries
                 ?.mapNotNull { (k, v) -> v.string?.let { k to it } }
+                ?.toMap()
+                ?: emptyMap()
+            val effortsMap = (value["modelReasoningEfforts"] as? JsonValue.Obj)?.entries
+                ?.mapNotNull { (k, v) ->
+                    val levels = (v.array ?: emptyList()).mapNotNull { it.string?.takeIf(String::isNotBlank) }
+                    if (levels.isEmpty()) null else k to levels
+                }
                 ?.toMap()
                 ?: emptyMap()
             return LocalProvider(
@@ -71,6 +86,9 @@ data class LocalProvider(
                 oauthProjectID = value["oauthProjectID"]?.string ?: "",
                 availableModels = (value["availableModels"]?.array ?: emptyList()).mapNotNull { it.string },
                 modelNames = namesMap,
+                reasoningEffort = value["reasoningEffort"]?.string ?: "",
+                serviceTier = value["serviceTier"]?.string ?: "",
+                modelReasoningEfforts = effortsMap,
             )
         }
     }
@@ -104,6 +122,8 @@ data class LocalMessage(
     val toolName: String? = null,
     val images: List<String> = emptyList(),
     val files: List<String> = emptyList(),
+    val modelImages: List<String> = emptyList(),
+    val attachmentContext: String? = null,
 ) {
     enum class Role(val wire: String) {
         User("user"),
@@ -116,6 +136,16 @@ data class LocalMessage(
         }
     }
 
+    val wireText: String
+        get() {
+            val extra = attachmentContext?.trim().orEmpty()
+            if (extra.isEmpty()) return text
+            return if (text.isBlank()) extra else "$text\n\n$extra"
+        }
+
+    val allWireImages: List<String>
+        get() = if (modelImages.isEmpty()) images else images + modelImages
+
     fun toJson(): JsonValue = JsonValue.obj(
         "id" to JsonValue.of(id),
         "role" to JsonValue.of(role.wire),
@@ -123,6 +153,8 @@ data class LocalMessage(
         "toolName" to (toolName?.let { JsonValue.of(it) } ?: JsonValue.Null),
         "images" to JsonValue.Arr(images.map { JsonValue.of(it) }),
         "files" to JsonValue.Arr(files.map { JsonValue.of(it) }),
+        "modelImages" to JsonValue.Arr(modelImages.map { JsonValue.of(it) }),
+        "attachmentContext" to (attachmentContext?.let { JsonValue.of(it) } ?: JsonValue.Null),
     )
 
     companion object {
@@ -135,10 +167,30 @@ data class LocalMessage(
                 toolName = value["toolName"]?.string,
                 images = (value["images"]?.array ?: emptyList()).mapNotNull { it.string },
                 files = (value["files"]?.array ?: emptyList()).mapNotNull { it.string },
+                modelImages = (value["modelImages"]?.array ?: emptyList()).mapNotNull { it.string },
+                attachmentContext = value["attachmentContext"]?.string?.takeIf { it.isNotBlank() },
             )
         }
     }
 }
+
+data class LocalDraftAttachment(
+    val id: String = UUID.randomUUID().toString(),
+    val kind: Kind,
+    val name: String,
+    val imageBase64: String? = null,
+    val modelImages: List<String> = emptyList(),
+    val workspacePath: String? = null,
+    val extractedText: String? = null,
+    val sizeBytes: Long = 0L,
+) {
+    enum class Kind { Image, Video, File }
+}
+
+data class LocalRewindDraft(
+    val text: String,
+    val attachments: List<LocalDraftAttachment> = emptyList(),
+)
 
 data class LocalSessionGroup(
     val id: String = UUID.randomUUID().toString(),
@@ -161,13 +213,20 @@ data class LocalSession(
     val messages: List<LocalMessage> = emptyList(),
     val updated: Long = System.currentTimeMillis(),
     val groupID: String? = null,
+    val created: Long? = null,
+    val lastInputAt: Long? = null,
 ) {
+    val effectiveCreated: Long get() = created ?: updated
+    val effectiveLastInput: Long get() = lastInputAt ?: updated
+
     fun toJson(): JsonValue = JsonValue.obj(
         "id" to JsonValue.of(id),
         "title" to JsonValue.of(title),
         "messages" to JsonValue.Arr(messages.map { it.toJson() }),
         "updated" to JsonValue.of(updated),
         "groupID" to (groupID?.let { JsonValue.of(it) } ?: JsonValue.Null),
+        "created" to (created?.let { JsonValue.of(it) } ?: JsonValue.Null),
+        "lastInputAt" to (lastInputAt?.let { JsonValue.of(it) } ?: JsonValue.Null),
     )
 
     companion object {
@@ -179,6 +238,8 @@ data class LocalSession(
                 messages = (value["messages"]?.array ?: emptyList()).mapNotNull { LocalMessage.fromJson(it) },
                 updated = value["updated"]?.long ?: 0L,
                 groupID = value["groupID"]?.string?.takeIf { it.isNotBlank() },
+                created = value["created"]?.long,
+                lastInputAt = value["lastInputAt"]?.long,
             )
         }
 

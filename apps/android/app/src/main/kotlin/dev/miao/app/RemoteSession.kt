@@ -52,6 +52,11 @@ class RemoteSession(
     private var displayedTimeline by mutableStateOf(SessionTimeline())
     var live by mutableStateOf<LiveSessionProjection?>(null)
     var pending by mutableStateOf<JsonValue>(JsonValue.Obj(emptyMap()))
+    /**
+     * Question IDs already answered or skipped on this device; suppresses
+     * stale terminal-screen re-detection while scrollback catches up.
+     */
+    val answeredQuestionIDs: MutableSet<String> = mutableSetOf()
     var diff by mutableStateOf<JsonValue?>(null)
     var diffLoading by mutableStateOf(false)
     var diffError by mutableStateOf<String?>(null)
@@ -95,6 +100,27 @@ class RemoteSession(
 
     fun isRevealComplete(messageID: String): Boolean = revealedIDs.contains(messageID)
     fun markRevealComplete(messageID: String) { revealedIDs.add(messageID) }
+
+    fun markQuestionAnswered(requestID: String) {
+        val trimmed = requestID.trim()
+        if (trimmed.isEmpty()) return
+        answeredQuestionIDs.add(trimmed)
+        pending = filteringAnsweredQuestions(pending)
+    }
+
+    private fun filteringAnsweredQuestions(value: JsonValue): JsonValue {
+        if (answeredQuestionIDs.isEmpty()) return value
+        val objectMap = value.objectMap ?: return value
+        val questions = objectMap["questions"]?.array ?: return value
+        val remaining = questions.filter { item ->
+            val id = (item["id"]?.string ?: item["question_id"]?.string ?: "").trim()
+            id.isEmpty() || !answeredQuestionIDs.contains(id)
+        }
+        if (remaining.size == questions.size) return value
+        val updated = LinkedHashMap(objectMap)
+        updated["questions"] = JsonValue.Arr(remaining)
+        return JsonValue.Obj(updated)
+    }
 
     fun updateRuntime(value: String) {
         if (runtimeID == value) return
@@ -156,11 +182,35 @@ class RemoteSession(
             try {
                 val snapshot = client.store.snapshot()
                 if (generation != epoch) return@launch
-                snapshot.sessions.firstOrNull { it.address == captured }?.let { saved ->
-                    if (timeline.cursor == 0L) {
-                        val restored = SessionTimeline.fromJson(CanonicalJson.parse(saved.state))
-                        if (restored.messages.isNotEmpty() || restored.cursor > 0L) {
-                            install(restored, nextLive = null)
+                val exact = snapshot.sessions.firstOrNull { it.address == captured }
+                if (timeline.cursor == 0L && exact != null) {
+                    val restored = withContext(Dispatchers.Default) {
+                        SessionTimeline.fromJson(CanonicalJson.parse(exact.state))
+                    }
+                    if (generation != epoch) return@launch
+                    if (restored.messages.isNotEmpty() || restored.cursor > 0L) {
+                        install(restored, nextLive = null)
+                    }
+                } else if (timeline.cursor == 0L && visibleMessages.isEmpty()) {
+                    val fallback = snapshot.sessions
+                        .filter { it.address.hostID == captured.hostID && it.address.sessionID == captured.sessionID }
+                        .maxByOrNull { it.updatedAt }
+                    if (fallback != null) {
+                        val restored = try {
+                            withContext(Dispatchers.Default) {
+                                SessionTimeline.fromJson(CanonicalJson.parse(fallback.state))
+                            }
+                        } catch (cancel: CancellationException) {
+                            throw cancel
+                        } catch (_: Throwable) {
+                            null
+                        }
+                        if (generation != epoch) return@launch
+                        if (restored != null && restored.messages.isNotEmpty()) {
+                            // When the host runtime restarted, show the previous cached transcript
+                            // immediately as a warm placeholder while `tail: true` fetches fresh events.
+                            displayedTimeline = restored
+                            historyRevision += 1
                         }
                     }
                 }
@@ -237,7 +287,7 @@ class RemoteSession(
                         if (!loading) {
                             val value = client.request(RemoteMethod.SessionPending, sessionID = summary.id)
                             if (generation != epoch) return@launch
-                            pending = value
+                            pending = filteringAnsweredQuestions(value)
                         }
                     } catch (cancel: CancellationException) {
                         throw cancel
@@ -410,6 +460,26 @@ class RemoteSession(
         outbox = outbox + item
         if (draft == text) edit("")
         submitOutbox(item, retrying = false)
+    }
+
+    suspend fun triggerImmediateSend(): Boolean {
+        if (!client.ready) return false
+        error = null
+        return try {
+            client.mutate(
+                RemoteMethod.SessionPrompt,
+                OperationKind.Prompt,
+                OperationTarget.of(address),
+                JsonValue.obj(
+                    "text" to JsonValue.of(""),
+                    "delivery" to JsonValue.of("immediate"),
+                ),
+            )
+            true
+        } catch (failure: Throwable) {
+            error = userMessage(failure)
+            false
+        }
     }
 
     suspend fun retry(item: OutboxPrompt) {
@@ -721,7 +791,9 @@ class RemoteSession(
 
     fun pendingPermissions(): List<JsonValue> = pending["permissions"]?.array ?: emptyList()
     fun pendingQuestions(): List<InteractiveQuestion> =
-        (pending["questions"]?.array ?: emptyList()).mapNotNull { InteractiveQuestion.parseRemote(it) }
+        (pending["questions"]?.array ?: emptyList())
+            .mapNotNull { InteractiveQuestion.parseRemote(it) }
+            .filterNot { answeredQuestionIDs.contains(it.requestID.trim()) }
 
     fun pendingApprovals(): List<JsonValue> =
         (pending["permissions"]?.array ?: emptyList()) + (pending["questions"]?.array ?: emptyList())

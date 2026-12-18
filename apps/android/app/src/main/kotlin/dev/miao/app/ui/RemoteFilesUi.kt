@@ -357,7 +357,7 @@ private fun RemoteFileCard(
 ) {
     val palette = LocalMiaoPalette.current
     val scope = rememberCoroutineScope()
-    var probeResult by remember(reference.path) { mutableStateOf(client.cachedRemoteFileProbe(reference.path)) }
+    var probeResult by remember(reference.path) { mutableStateOf<RemoteFileProbeResult?>(null) }
     var downloading by remember(reference.path) { mutableStateOf(false) }
     var progress by remember(reference.path) { mutableFloatStateOf(0f) }
     var errorText by remember(reference.path) { mutableStateOf<String?>(null) }
@@ -367,7 +367,7 @@ private fun RemoteFileCard(
 
     LaunchedEffect(reference.path, client.ready) {
         if (!client.ready) return@LaunchedEffect
-        if (effectiveProbe is RemoteFileProbeResult.Found || effectiveProbe is RemoteFileProbeResult.Missing) return@LaunchedEffect
+        if (probeResult is RemoteFileProbeResult.Found || probeResult is RemoteFileProbeResult.Missing) return@LaunchedEffect
         probeResult = client.probeRemoteFile(reference.path)
     }
 
@@ -408,6 +408,7 @@ private fun RemoteFileCard(
             scope.launch {
                 try {
                     val downloaded = client.downloadRemoteFileToTemp(targetPath) { pct -> progress = pct }
+                    client.cachedRemoteFileProbe(targetPath)?.let { probeResult = it }
                     downloading = false
                     onPreview(downloaded)
                 } catch (_: Throwable) {
