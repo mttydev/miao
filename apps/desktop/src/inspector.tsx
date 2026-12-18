@@ -18,16 +18,30 @@ import {
 } from "./inspector-usage"
 import {
   AlertCircleIcon,
+  ArrowDownLeftIcon,
+  ArrowUpRightIcon,
+  BarChartIcon,
+  BrainIcon,
   CheckCircleIcon,
   ClockIcon,
+  CoinsIcon,
+  CpuIcon,
   DiffIcon,
   ExternalLinkIcon,
   FileCodeIcon,
+  GaugeIcon,
   GitBranchIcon,
   LayersIcon,
+  ListChecksIcon,
   RefreshIcon,
+  RepeatIcon,
+  SparklesIcon,
+  TargetIcon,
   TerminalIcon,
+  WalletIcon,
+  WrenchIcon,
   XIcon,
+  ZapIcon,
 } from "./icons"
 
 export type InspectorTab = "usage" | "plan" | "changes" | "activity"
@@ -229,25 +243,35 @@ export function InspectorPanel(props: InspectorProps) {
     return { costs, pricedTurns, unpricedTurns, turns, budget }
   })
 
+  type MetricKind = "turns" | "tools" | "input" | "output" | "reasoning" | "cache"
+  const metricIcon = (kind: MetricKind) => {
+    if (kind === "turns") return <RepeatIcon class="size-3 shrink-0 text-v2-text-text-faint" />
+    if (kind === "tools") return <WrenchIcon class="size-3 shrink-0 text-v2-text-text-faint" />
+    if (kind === "input") return <ArrowDownLeftIcon class="size-3 shrink-0 text-v2-text-text-faint" />
+    if (kind === "output") return <ArrowUpRightIcon class="size-3 shrink-0 text-v2-text-text-faint" />
+    if (kind === "reasoning") return <BrainIcon class="size-3 shrink-0 text-v2-text-text-faint" />
+    return <ZapIcon class="size-3 shrink-0 miao-accent-text opacity-80" />
+  }
+
   const sessionMetrics = createMemo(() => {
     const raw = props.usage
     if (!raw || typeof raw !== "object") return []
-    const out: Array<{ label: string; value: string }> = []
+    const out: Array<{ kind: MetricKind; label: string; value: string }> = []
     const tokens = (raw.tokens ?? {}) as Record<string, unknown>
     const tools = (raw.tools ?? {}) as Record<string, unknown>
 
-    if (typeof raw.turns === "number") out.push({ label: desktop.isZh() ? "轮次" : "Turns", value: raw.turns.toLocaleString() })
+    if (typeof raw.turns === "number") out.push({ kind: "turns", label: desktop.isZh() ? "轮次" : "Turns", value: raw.turns.toLocaleString() })
     if (typeof tools.calls === "number") {
       const failSuffix = typeof tools.failures === "number" && tools.failures > 0 ? ` (${tools.failures} err)` : ""
-      out.push({ label: desktop.isZh() ? "工具调用" : "Tools", value: `${tools.calls.toLocaleString()}${failSuffix}` })
+      out.push({ kind: "tools", label: desktop.isZh() ? "工具调用" : "Tools", value: `${tools.calls.toLocaleString()}${failSuffix}` })
     }
-    if (typeof tokens.input === "number") out.push({ label: desktop.isZh() ? "输入" : "Input", value: compactTokens(tokens.input) })
-    if (typeof tokens.output === "number") out.push({ label: desktop.isZh() ? "输出" : "Output", value: compactTokens(tokens.output) })
+    if (typeof tokens.input === "number") out.push({ kind: "input", label: desktop.isZh() ? "输入" : "Input", value: compactTokens(tokens.input) })
+    if (typeof tokens.output === "number") out.push({ kind: "output", label: desktop.isZh() ? "输出" : "Output", value: compactTokens(tokens.output) })
     if (typeof tokens.reasoning === "number" && tokens.reasoning > 0) {
-      out.push({ label: desktop.isZh() ? "推理" : "Reasoning", value: compactTokens(tokens.reasoning) })
+      out.push({ kind: "reasoning", label: desktop.isZh() ? "推理" : "Reasoning", value: compactTokens(tokens.reasoning) })
     }
     if (typeof tokens.cacheRead === "number" && tokens.cacheRead > 0) {
-      out.push({ label: desktop.isZh() ? "缓存读取" : "Cache Read", value: compactTokens(tokens.cacheRead) })
+      out.push({ kind: "cache", label: desktop.isZh() ? "缓存读取" : "Cache Read", value: compactTokens(tokens.cacheRead) })
     }
     return out
   })
@@ -379,6 +403,13 @@ export function InspectorPanel(props: InspectorProps) {
     }
   }
 
+  const tabIcon = (id: InspectorTab) => {
+    if (id === "usage") return <BarChartIcon class="size-3.5 shrink-0" />
+    if (id === "plan") return <ListChecksIcon class="size-3.5 shrink-0" />
+    if (id === "changes") return <GitBranchIcon class="size-3.5 shrink-0" />
+    return <TerminalIcon class="size-3.5 shrink-0" />
+  }
+
   const tabs: Array<{ id: InspectorTab; label: () => string; badge?: () => number }> = [
     { id: "usage", label: () => desktop.t("inspector.usageTab") },
     { id: "plan", label: () => desktop.t("inspector.plan"), badge: () => todos().length },
@@ -410,6 +441,7 @@ export function InspectorPanel(props: InspectorProps) {
                   }}
                   onClick={() => props.onTabChange(item.id)}
                 >
+                  {tabIcon(item.id)}
                   <span>{item.label()}</span>
                   <Show when={count() > 0}>
                     <span class="rounded-full bg-v2-background-bg-layer-02 px-1 text-[11px] text-v2-text-text-muted">
@@ -437,7 +469,10 @@ export function InspectorPanel(props: InspectorProps) {
               {/* 1. Context Window Card */}
               <div class="rounded-2xl border border-v2-border-border-muted/75 bg-v2-background-bg-base p-3.5">
                 <div class="flex items-center justify-between gap-2">
-                  <span class="miao-kicker text-v2-text-text-faint">{desktop.t("inspector.context")}</span>
+                  <div class="flex items-center gap-1.5">
+                    <GaugeIcon class="size-3.5 shrink-0 miao-accent-text opacity-85" />
+                    <span class="miao-kicker text-v2-text-text-faint">{desktop.t("inspector.context")}</span>
+                  </div>
                   <button
                     type="button"
                     class="miao-press inline-flex size-6 items-center justify-center rounded-md text-v2-text-text-faint hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
@@ -504,7 +539,10 @@ export function InspectorPanel(props: InspectorProps) {
               <Show when={showPlanQuotaCard()}>
                 <div class="rounded-2xl border border-v2-border-border-muted/75 bg-v2-background-bg-base p-3.5">
                   <div class="flex items-center justify-between gap-2">
-                    <span class="miao-kicker text-v2-text-text-faint">{desktop.t("inspector.quota")}</span>
+                    <div class="flex items-center gap-1.5">
+                      <SparklesIcon class="size-3.5 shrink-0 miao-accent-text opacity-85" />
+                      <span class="miao-kicker text-v2-text-text-faint">{desktop.t("inspector.quota")}</span>
+                    </div>
                     <Show when={activeProviderId()}>
                       <span class="rounded-md bg-v2-background-bg-layer-01 px-1.5 py-0.5 font-mono text-[11px] text-v2-text-text-muted">
                         {desktop.t("inspector.planTag")}
@@ -575,6 +613,12 @@ export function InspectorPanel(props: InspectorProps) {
               <div class="rounded-2xl border border-v2-border-border-muted/75 bg-v2-background-bg-base p-3.5">
                 <div class="flex items-start justify-between gap-2">
                   <div class="flex min-w-0 items-center gap-1.5">
+                    <Show
+                      when={isPlanProvider()}
+                      fallback={<CoinsIcon class="size-3.5 shrink-0 text-v2-text-text-muted" />}
+                    >
+                      <ZapIcon class="size-3.5 shrink-0 miao-accent-text opacity-85" />
+                    </Show>
                     <span class="miao-kicker text-v2-text-text-faint">
                       {isPlanProvider() ? desktop.t("inspector.sessionUsage") : desktop.t("inspector.sessionSpend")}
                     </span>
@@ -614,7 +658,10 @@ export function InspectorPanel(props: InspectorProps) {
                     fallback={
                       <Show when={!sessionBilling().budget?.limit}>
                         <div class="mt-2 flex items-center justify-between gap-2 rounded-xl bg-v2-background-bg-deep/70 px-2.5 py-1.5 text-[11.5px] text-v2-text-text-faint">
-                          <span>{desktop.t("inspector.accountBalance")}</span>
+                          <span class="inline-flex shrink-0 items-center gap-1.5">
+                            <WalletIcon class="size-3.5 shrink-0" />
+                            <span>{desktop.t("inspector.accountBalance")}</span>
+                          </span>
                           <span class="truncate text-right">{desktop.t("inspector.balanceUnavailable")}</span>
                         </div>
                       </Show>
@@ -622,7 +669,10 @@ export function InspectorPanel(props: InspectorProps) {
                   >
                     <div class="mt-2.5 flex flex-col gap-1.5 rounded-xl border border-v2-border-border-muted/60 bg-v2-background-bg-deep/75 px-2.5 py-2">
                       <div class="flex items-center justify-between gap-2 text-[11px] text-v2-text-text-faint">
-                        <span>{desktop.t("inspector.accountBalance")}</span>
+                        <span class="inline-flex items-center gap-1.5">
+                          <WalletIcon class="size-3.5 shrink-0 miao-accent-text opacity-85" />
+                          <span>{desktop.t("inspector.accountBalance")}</span>
+                        </span>
                         <span class="font-mono">{desktop.t("inspector.apiTag")}</span>
                       </div>
                       <For each={matchingBalanceProviders()}>
@@ -725,8 +775,11 @@ export function InspectorPanel(props: InspectorProps) {
                     <For each={sessionMetrics()}>
                       {(item) => (
                         <div class="rounded-xl bg-v2-background-bg-deep/75 px-2.5 py-2">
-                          <div class="text-[11px] text-v2-text-text-faint">{item.label}</div>
-                          <div class="mt-0.5 font-mono text-12-medium text-v2-text-text-base">{item.value}</div>
+                          <div class="flex items-center gap-1.5 text-[11px] text-v2-text-text-faint">
+                            {metricIcon(item.kind)}
+                            <span>{item.label}</span>
+                          </div>
+                          <div class="mt-0.5 font-mono text-[13px] font-medium text-v2-text-text-base">{item.value}</div>
                         </div>
                       )}
                     </For>
@@ -737,9 +790,12 @@ export function InspectorPanel(props: InspectorProps) {
               {/* 4. 24h Billing & Activity Strip */}
               <div class="rounded-2xl border border-v2-border-border-muted/75 bg-v2-background-bg-base p-3.5">
                 <div class="flex items-start justify-between gap-2">
-                  <span class="miao-kicker text-v2-text-text-faint">
-                    {isPlanProvider() ? desktop.t("inspector.dailyUsage") : desktop.t("inspector.dailySpend")}
-                  </span>
+                  <div class="flex items-center gap-1.5">
+                    <BarChartIcon class="size-3.5 shrink-0 text-v2-text-text-muted" />
+                    <span class="miao-kicker text-v2-text-text-faint">
+                      {isPlanProvider() ? desktop.t("inspector.dailyUsage") : desktop.t("inspector.dailySpend")}
+                    </span>
+                  </div>
                   <Show when={!isPlanProvider()}>
                     <Show
                       when={dailyCurrencyTotals().length > 0}
@@ -887,7 +943,10 @@ export function InspectorPanel(props: InspectorProps) {
                 {(objective) => (
                   <div class="rounded-2xl border border-v2-border-border-muted/75 bg-v2-background-bg-base p-3.5">
                     <div class="flex items-center justify-between gap-2">
-                      <span class="miao-kicker text-v2-text-text-faint">{desktop.t("inspector.goal")}</span>
+                      <div class="flex items-center gap-1.5">
+                        <TargetIcon class="size-3.5 shrink-0 miao-accent-text opacity-85" />
+                        <span class="miao-kicker text-v2-text-text-faint">{desktop.t("inspector.goal")}</span>
+                      </div>
                       <Show when={props.sessionState?.goal?.value?.status}>
                         <span class="rounded-full bg-v2-background-bg-layer-02 px-2 py-0.5 text-[11px] text-v2-text-text-muted">
                           {props.sessionState?.goal?.value?.status}
@@ -903,7 +962,10 @@ export function InspectorPanel(props: InspectorProps) {
                 {(summary) => (
                   <div class="rounded-2xl border border-v2-border-border-muted/75 bg-v2-background-bg-base p-3.5">
                     <div class="flex items-center justify-between gap-2">
-                      <span class="miao-kicker text-v2-text-text-faint">{desktop.t("inspector.plan")}</span>
+                      <div class="flex items-center gap-1.5">
+                        <ListChecksIcon class="size-3.5 shrink-0 text-v2-text-text-muted" />
+                        <span class="miao-kicker text-v2-text-text-faint">{desktop.t("inspector.plan")}</span>
+                      </div>
                       <Show when={props.sessionState?.plan?.value?.status}>
                         <span class="rounded-full bg-v2-background-bg-layer-02 px-2 py-0.5 text-[11px] text-v2-text-text-muted">
                           {props.sessionState?.plan?.value?.status}
@@ -1162,7 +1224,10 @@ export function InspectorPanel(props: InspectorProps) {
 
               {/* Touched Artifacts */}
               <div class="rounded-2xl border border-v2-border-border-muted/75 bg-v2-background-bg-base p-3.5">
-                <div class="miao-kicker text-v2-text-text-faint">{desktop.t("inspector.artifacts")}</div>
+                <div class="flex items-center gap-1.5">
+                  <FileCodeIcon class="size-3.5 shrink-0 text-v2-text-text-muted" />
+                  <span class="miao-kicker text-v2-text-text-faint">{desktop.t("inspector.artifacts")}</span>
+                </div>
                 <Show
                   when={props.artifacts.length > 0}
                   fallback={
@@ -1197,7 +1262,10 @@ export function InspectorPanel(props: InspectorProps) {
 
               {/* Background Jobs & Subagents */}
               <div class="rounded-2xl border border-v2-border-border-muted/75 bg-v2-background-bg-base p-3.5">
-                <div class="miao-kicker text-v2-text-text-faint">{desktop.t("inspector.jobs")}</div>
+                <div class="flex items-center gap-1.5">
+                  <CpuIcon class="size-3.5 shrink-0 text-v2-text-text-muted" />
+                  <span class="miao-kicker text-v2-text-text-faint">{desktop.t("inspector.jobs")}</span>
+                </div>
                 <Show
                   when={(props.jobs?.jobs?.length ?? 0) + (props.jobs?.subagents?.length ?? 0) > 0}
                   fallback={

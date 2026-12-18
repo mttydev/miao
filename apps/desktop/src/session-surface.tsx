@@ -33,10 +33,15 @@ import {
   CheckCircleIcon,
   ChevronDownIcon,
   ChevronRightIcon,
+  CommandIcon,
+  CompassIcon,
   FileCodeIcon,
   FolderIcon,
   ForkIcon,
   GitBranchIcon,
+  GlobeIcon,
+  LayersIcon,
+  ListChecksIcon,
   MiaoCatIcon,
   MonitorIcon,
   MoonIcon,
@@ -47,6 +52,7 @@ import {
   ShieldIcon,
   SidebarLeftIcon,
   SidebarRightIcon,
+  SparklesIcon,
   StopIcon,
   SunIcon,
   TerminalIcon,
@@ -1774,10 +1780,11 @@ export function SessionSurface(props: {
 
           <button
             type="button"
-            class="miao-press inline-flex h-8 items-center justify-center rounded-lg px-2 text-11-medium text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+            class="miao-press inline-flex h-8 items-center justify-center gap-1 rounded-lg px-2 text-11-medium text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
             onClick={toggleLanguage}
           >
-            {desktop.isZh() ? "EN" : "中"}
+            <GlobeIcon class="size-3.5 shrink-0 opacity-80" />
+            <span>{desktop.isZh() ? "EN" : "中"}</span>
           </button>
 
           <button
@@ -1873,25 +1880,27 @@ export function SessionSurface(props: {
                 <div class="inline-flex items-center rounded-lg border border-v2-border-border-muted/60 bg-v2-background-bg-base/60 p-0.5 text-[11px]">
                   <button
                     type="button"
-                    class="miao-press rounded-md px-2 py-0.5 font-medium"
+                    class="miao-press inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium"
                     classList={{
                       "bg-v2-background-bg-base text-v2-text-text-base shadow-xs": groupState().mode === "custom",
                       "text-v2-text-text-faint hover:text-v2-text-text-base": groupState().mode !== "custom",
                     }}
                     onClick={() => setGroupMode("custom")}
                   >
-                    {desktop.t("sidebar.modeCustom")}
+                    <LayersIcon class="size-3 shrink-0 opacity-80" />
+                    <span>{desktop.t("sidebar.modeCustom")}</span>
                   </button>
                   <button
                     type="button"
-                    class="miao-press rounded-md px-2 py-0.5 font-medium"
+                    class="miao-press inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium"
                     classList={{
                       "bg-v2-background-bg-base text-v2-text-text-base shadow-xs": groupState().mode === "folder",
                       "text-v2-text-text-faint hover:text-v2-text-text-base": groupState().mode !== "folder",
                     }}
                     onClick={() => setGroupMode("folder")}
                   >
-                    {desktop.t("sidebar.modeFolder")}
+                    <FolderIcon class="size-3 shrink-0 opacity-80" />
+                    <span>{desktop.t("sidebar.modeFolder")}</span>
                   </button>
                 </div>
                 <Show when={groupState().mode === "custom"}>
@@ -2204,14 +2213,18 @@ export function SessionSurface(props: {
               </Show>
             </div>
 
-            <div class="flex items-center justify-between border-t border-v2-border-border-muted/50 px-3.5 py-2.5">
-              <span class="truncate font-mono text-[10px] text-v2-text-text-faint">{workspaceTitle()}</span>
+            <div class="flex items-center justify-between gap-2 border-t border-v2-border-border-muted/50 px-3.5 py-2.5">
+              <span class="inline-flex min-w-0 items-center gap-1.5 font-mono text-[11px] text-v2-text-text-faint">
+                <FolderIcon class="size-3 shrink-0 opacity-75" />
+                <span class="truncate">{workspaceTitle()}</span>
+              </span>
               <button
                 type="button"
-                class="miao-press rounded-md border border-v2-border-border-muted/80 bg-v2-background-bg-base px-1.5 py-0.5 font-mono text-[10px] text-v2-text-text-faint hover:text-v2-text-text-base"
+                class="miao-press inline-flex shrink-0 items-center gap-1 rounded-md border border-v2-border-border-muted/80 bg-v2-background-bg-base px-1.5 py-0.5 font-mono text-[11px] text-v2-text-text-faint hover:text-v2-text-text-base"
                 onClick={() => setPaletteOpen(true)}
               >
-                Ctrl+K
+                <CommandIcon class="size-2.5 shrink-0 opacity-75" />
+                <span>Ctrl+K</span>
               </button>
             </div>
           </div>
@@ -2359,18 +2372,24 @@ export function SessionSurface(props: {
                             class="miao-press inline-flex h-7 max-w-[220px] items-center gap-1.5 rounded-lg border border-v2-border-border-muted/70 bg-v2-background-bg-deep/60 px-2.5 text-11-medium text-v2-text-text-base hover:border-v2-border-border-strong hover:bg-v2-background-bg-layer-01"
                             onClick={() => setModelPickerOpen(true)}
                           >
-                            <span class="miao-accent-bg size-1.5 shrink-0 rounded-full" />
+                            <SparklesIcon class="size-3 shrink-0 miao-accent-text" />
                             <span class="truncate">{activeModelLabel()}</span>
                             <ChevronDownIcon class="size-3 shrink-0 text-v2-text-text-faint" />
                           </button>
                         </Show>
                         <button
                           type="button"
-                          class="miao-press inline-flex h-7 items-center rounded-lg px-2 text-11-medium text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                          class="miao-press inline-flex h-7 items-center gap-1 rounded-lg px-2 text-11-medium text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
                           title={mode() === "build" ? desktop.t("mode.buildDesc") : desktop.t("mode.planDesc")}
                           onClick={() => void switchMode(mode() === "build" ? "plan" : "build")}
                         >
-                          {mode() === "build" ? desktop.t("mode.build") : desktop.t("mode.plan")}
+                          <Show
+                            when={mode() === "build"}
+                            fallback={<CompassIcon class="size-3 shrink-0 opacity-80" />}
+                          >
+                            <WrenchIcon class="size-3 shrink-0 opacity-80" />
+                          </Show>
+                          <span>{mode() === "build" ? desktop.t("mode.build") : desktop.t("mode.plan")}</span>
                         </button>
                         <button
                           type="button"
@@ -2401,13 +2420,37 @@ export function SessionSurface(props: {
                   {/* Architectural 2x2 Starter Grid (mtty.dev editorial look) */}
                   <div class="miao-hero-delay-2 mt-5 grid w-full grid-cols-1 gap-2.5 sm:grid-cols-2">
                     <For each={STARTER_KEYS}>
-                      {(key) => (
+                      {(key, idx) => (
                         <button
                           type="button"
-                          class="miao-starter-card group flex items-center justify-between gap-3 rounded-xl border border-v2-border-border-muted/75 bg-v2-background-bg-base px-4 py-3 text-left text-12-regular text-v2-text-text-muted hover:border-v2-border-border-strong hover:text-v2-text-text-base"
+                          class="miao-starter-card group flex items-center justify-between gap-3 rounded-xl border border-v2-border-border-muted/75 bg-v2-background-bg-base px-3.5 py-3 text-left text-12-regular text-v2-text-text-muted hover:border-v2-border-border-strong hover:text-v2-text-text-base"
                           onClick={() => void submit(desktop.t(key))}
                         >
-                          <span class="truncate">{desktop.t(key)}</span>
+                          <div class="flex min-w-0 items-center gap-2.5">
+                            <span
+                              class="inline-flex size-7 shrink-0 items-center justify-center rounded-lg"
+                              classList={{
+                                "miao-accent-pill": idx() === 0,
+                                "bg-v2-state-bg-success text-v2-state-fg-success": idx() === 1,
+                                "bg-v2-state-bg-info text-v2-state-fg-info": idx() === 2,
+                                "bg-v2-state-bg-warning text-v2-state-fg-warning": idx() === 3,
+                              }}
+                            >
+                              <Show when={idx() === 0}>
+                                <GitBranchIcon class="size-3.5" />
+                              </Show>
+                              <Show when={idx() === 1}>
+                                <TerminalIcon class="size-3.5" />
+                              </Show>
+                              <Show when={idx() === 2}>
+                                <LayersIcon class="size-3.5" />
+                              </Show>
+                              <Show when={idx() === 3}>
+                                <ListChecksIcon class="size-3.5" />
+                              </Show>
+                            </span>
+                            <span class="truncate">{desktop.t(key)}</span>
+                          </div>
                           <ArrowUpRightIcon class="size-3.5 shrink-0 text-v2-text-text-faint transition-transform duration-200 group-hover:-translate-y-0.5 group-hover:translate-x-0.5 group-hover:text-v2-text-text-base" />
                         </button>
                       )}
@@ -2696,7 +2739,7 @@ export function SessionSurface(props: {
                         class="miao-press inline-flex h-7 max-w-[220px] items-center gap-1.5 rounded-lg border border-v2-border-border-muted/70 bg-v2-background-bg-deep/60 px-2.5 text-11-medium text-v2-text-text-base hover:border-v2-border-border-strong hover:bg-v2-background-bg-layer-01"
                         onClick={() => setModelPickerOpen(true)}
                       >
-                        <span class="miao-accent-bg size-1.5 shrink-0 rounded-full" />
+                        <SparklesIcon class="size-3 shrink-0 miao-accent-text" />
                         <span class="truncate">{activeModelLabel()}</span>
                         <ChevronDownIcon class="size-3 shrink-0 text-v2-text-text-faint" />
                       </button>
@@ -2704,11 +2747,17 @@ export function SessionSurface(props: {
 
                     <button
                       type="button"
-                      class="inline-flex h-7 items-center rounded-md px-2 text-11-medium text-v2-text-text-muted transition-colors hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                      class="inline-flex h-7 items-center gap-1 rounded-md px-2 text-11-medium text-v2-text-text-muted transition-colors hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
                       title={mode() === "build" ? desktop.t("mode.buildDesc") : desktop.t("mode.planDesc")}
                       onClick={() => void switchMode(mode() === "build" ? "plan" : "build")}
                     >
-                      {mode() === "build" ? desktop.t("mode.build") : desktop.t("mode.plan")}
+                      <Show
+                        when={mode() === "build"}
+                        fallback={<CompassIcon class="size-3 shrink-0 opacity-80" />}
+                      >
+                        <WrenchIcon class="size-3 shrink-0 opacity-80" />
+                      </Show>
+                      <span>{mode() === "build" ? desktop.t("mode.build") : desktop.t("mode.plan")}</span>
                     </button>
 
                     <button

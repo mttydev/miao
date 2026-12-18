@@ -246,3 +246,99 @@ export const ArrowUpRightIcon = make("arrow-up-right", () => (
     <path d="M7 7h10v10" />
   </>
 ))
+
+export const ArrowDownLeftIcon = make("arrow-down-left", () => (
+  <>
+    <path d="M17 7 7 17" />
+    <path d="M17 17H7V7" />
+  </>
+))
+
+export const SparklesIcon = make("sparkles", () => (
+  <>
+    <path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z" />
+    <path d="M5 3v4M3 5h4" />
+  </>
+))
+
+export const CompassIcon = make("compass", () => (
+  <>
+    <circle cx="12" cy="12" r="9" />
+    <polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76" />
+  </>
+))
+
+export const ListChecksIcon = make("list-checks", () => (
+  <>
+    <path d="m3 17 2 2 4-4" />
+    <path d="m3 7 2 2 4-4" />
+    <path d="M13 6h8M13 12h8M13 18h8" />
+  </>
+))
+
+export const BarChartIcon = make("bar-chart", () => (
+  <>
+    <line x1="18" y1="20" x2="18" y2="10" />
+    <line x1="12" y1="20" x2="12" y2="4" />
+    <line x1="6" y1="20" x2="6" y2="14" />
+  </>
+))
+
+export const GaugeIcon = make("gauge", () => (
+  <>
+    <path d="m12 14 4-4" />
+    <path d="M3.34 19a10 10 0 1 1 17.32 0" />
+  </>
+))
+
+export const WalletIcon = make("wallet", () => (
+  <>
+    <path d="M19 7V5a2 2 0 0 0-2-2H5a2 2 0 0 0 0 4h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5" />
+    <circle cx="16.5" cy="13" r="1" />
+  </>
+))
+
+export const CoinsIcon = make("coins", () => (
+  <>
+    <circle cx="8" cy="8" r="6" />
+    <path d="M18.09 10.37A6 6 0 1 1 10.34 18" />
+    <path d="M7 6h1v4" />
+  </>
+))
+
+export const ZapIcon = make("zap", () => (
+  <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
+))
+
+export const RepeatIcon = make("repeat", () => (
+  <>
+    <path d="m17 2 4 4-4 4" />
+    <path d="M3 11v-1a4 4 0 0 1 4-4h14" />
+    <path d="m7 22-4-4 4-4" />
+    <path d="M21 13v1a4 4 0 0 1-4 4H3" />
+  </>
+))
+
+export const TargetIcon = make("target", () => (
+  <>
+    <circle cx="12" cy="12" r="9" />
+    <circle cx="12" cy="12" r="5" />
+    <circle cx="12" cy="12" r="1.5" />
+  </>
+))
+
+export const GlobeIcon = make("globe", () => (
+  <>
+    <circle cx="12" cy="12" r="9" />
+    <path d="M3 12h18" />
+    <path d="M12 3a14 14 0 0 1 0 18 14 14 0 0 1 0-18" />
+  </>
+))
+
+export const CpuIcon = make("cpu", () => (
+  <>
+    <rect x="6" y="6" width="12" height="12" rx="2" />
+    <rect x="9.5" y="9.5" width="5" height="5" rx="0.5" />
+    <path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4" />
+  </>
+))
