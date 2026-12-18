@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -79,6 +80,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -155,72 +157,83 @@ fun MiaoRoot(model: AppModel) {
                 drawerState = drawerState,
                 drawerContent = {
                     ModalDrawerSheet(
+                        drawerShape = RectangleShape,
                         drawerContainerColor = palette.drawerBackground,
+                        windowInsets = WindowInsets(0, 0, 0, 0),
                         modifier = Modifier.width(322.dp).fillMaxHeight(),
                     ) {
-                        IosAlignedSessionDrawer(
-                            model = model,
-                            agent = agent,
-                            activeSessionID = openSession?.second?.id,
-                            onSelectLocal = { id ->
-                                openSession = null
-                                agent.selectSession(id)
-                                scope.launch { drawerState.close() }
-                            },
-                            onSelectRemote = { client, summary ->
-                                openSession = client to summary
-                                scope.launch { drawerState.close() }
-                            },
-                            onNewRemoteTerminal = { client ->
-                                folderPickerHost = client
-                                scope.launch { drawerState.close() }
-                            },
-                            onRequestCloseRemote = { client, summary ->
-                                closeTarget = client to summary
-                            },
-                            onOpenProviders = {
-                                openSession = null
-                                scope.launch { drawerState.close() }
-                                showLocalConfig = true
-                            },
-                            onOpenAppearance = {
-                                scope.launch { drawerState.close() }
-                                showAppearance = true
-                            },
-                            onOpenSettings = {
-                                scope.launch { drawerState.close() }
-                                showSettings = true
-                            },
-                            onOpenGuide = {
-                                scope.launch { drawerState.close() }
-                                showGuide = true
-                            },
-                            onOpenAccount = {
-                                scope.launch { drawerState.close() }
-                                showAccount = true
-                            },
-                            onOpenPairing = {
-                                scope.launch { drawerState.close() }
-                                showPairing = true
-                            },
-                            onToggleRemote = { enabled ->
-                                ThemePrefs.setRemoteEnabled(context, enabled)
-                                if (enabled) {
-                                    if (model.accountSignedIn) {
-                                        model.connectAccountDevices()
-                                    } else {
-                                        model.startOAuthSignIn("", "github") { authUrl ->
-                                            if (!launchOAuthTab(context, authUrl)) {
-                                                ThemePrefs.setRemoteEnabled(context, false)
-                                                showAccount = true
+                        Box(Modifier.fillMaxSize()) {
+                            IosAlignedSessionDrawer(
+                                model = model,
+                                agent = agent,
+                                activeSessionID = openSession?.second?.id,
+                                onSelectLocal = { id ->
+                                    openSession = null
+                                    agent.selectSession(id)
+                                    scope.launch { drawerState.close() }
+                                },
+                                onSelectRemote = { client, summary ->
+                                    openSession = client to summary
+                                    scope.launch { drawerState.close() }
+                                },
+                                onNewRemoteTerminal = { client ->
+                                    folderPickerHost = client
+                                    scope.launch { drawerState.close() }
+                                },
+                                onRequestCloseRemote = { client, summary ->
+                                    closeTarget = client to summary
+                                },
+                                onOpenProviders = {
+                                    openSession = null
+                                    scope.launch { drawerState.close() }
+                                    showLocalConfig = true
+                                },
+                                onOpenAppearance = {
+                                    scope.launch { drawerState.close() }
+                                    showAppearance = true
+                                },
+                                onOpenSettings = {
+                                    scope.launch { drawerState.close() }
+                                    showSettings = true
+                                },
+                                onOpenGuide = {
+                                    scope.launch { drawerState.close() }
+                                    showGuide = true
+                                },
+                                onOpenAccount = {
+                                    scope.launch { drawerState.close() }
+                                    showAccount = true
+                                },
+                                onOpenPairing = {
+                                    scope.launch { drawerState.close() }
+                                    showPairing = true
+                                },
+                                onToggleRemote = { enabled ->
+                                    ThemePrefs.setRemoteEnabled(context, enabled)
+                                    if (enabled) {
+                                        if (model.accountSignedIn) {
+                                            model.connectAccountDevices()
+                                        } else {
+                                            model.startOAuthSignIn("", "github") { authUrl ->
+                                                if (!launchOAuthTab(context, authUrl)) {
+                                                    ThemePrefs.setRemoteEnabled(context, false)
+                                                    showAccount = true
+                                                }
                                             }
                                         }
+                                    } else {
+                                        openSession = null
                                     }
-                                } else {
-                                    openSession = null
-                                }
-                            },
-                        )
+                                },
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.CenterEnd)
+                                    .fillMaxHeight()
+                                    .width(0.5.dp)
+                                    .background(palette.hairline),
+                            )
+                        }
                     }
                 },
             ) {
@@ -347,11 +360,17 @@ private fun IosAlignedSessionDrawer(
     }
 
     val trimmedQuery = query.trim()
-    val filteredLocal = remember(agent.sessions, trimmedQuery) {
-        if (trimmedQuery.isEmpty()) agent.sessions
+    val sortOrder = ThemePrefs.localSessionSortOrder
+    val filteredLocal = remember(agent.sessions, trimmedQuery, sortOrder) {
+        val base = if (trimmedQuery.isEmpty()) agent.sessions
         else agent.sessions.filter { s ->
             s.title.contains(trimmedQuery, ignoreCase = true) ||
                 s.messages.any { it.text.contains(trimmedQuery, ignoreCase = true) }
+        }
+        when (sortOrder) {
+            LocalSessionSortOrder.LAST_INPUT -> base.sortedByDescending { it.effectiveLastInput }
+            LocalSessionSortOrder.CREATED -> base.sortedByDescending { it.effectiveCreated }
+            LocalSessionSortOrder.TITLE -> base.sortedBy { it.title.ifBlank { "新对话" }.lowercase() }
         }
     }
     val remoteVisible = ThemePrefs.remoteEnabled && (model.accountSignedIn || model.hosts.isNotEmpty())
@@ -677,6 +696,7 @@ private fun IosAlignedSessionDrawer(
                             LocalDrawerRow(
                                 session = s,
                                 selected = activeSessionID == null && agent.currentID == s.id,
+                                busy = agent.isSessionBusy(s.id),
                                 indented = true,
                                 onClick = { onSelectLocal(s.id) },
                                 onDelete = { agent.deleteSession(s.id) },
@@ -702,6 +722,7 @@ private fun IosAlignedSessionDrawer(
                 LocalDrawerRow(
                     session = s,
                     selected = activeSessionID == null && agent.currentID == s.id,
+                    busy = agent.isSessionBusy(s.id),
                     indented = false,
                     onClick = { onSelectLocal(s.id) },
                     onDelete = { agent.deleteSession(s.id) },
@@ -886,6 +907,7 @@ private fun LocalGroupHeaderRow(
 private fun LocalDrawerRow(
     session: LocalSession,
     selected: Boolean,
+    busy: Boolean,
     indented: Boolean,
     onClick: () -> Unit,
     onDelete: () -> Unit,
@@ -912,6 +934,13 @@ private fun LocalDrawerRow(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
         )
+        if (busy) {
+            CircularProgressIndicator(
+                strokeWidth = 2.dp,
+                color = palette.accent,
+                modifier = Modifier.size(13.dp),
+            )
+        }
         Box {
             Icon(
                 Icons.Rounded.MoreVert,

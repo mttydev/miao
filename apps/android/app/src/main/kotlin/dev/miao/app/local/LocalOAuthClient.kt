@@ -31,6 +31,13 @@ data class LocalOAuthResult(
     val projectID: String = "",
     val models: List<String> = emptyList(),
     val modelNames: Map<String, String> = emptyMap(),
+    val modelReasoningEfforts: Map<String, List<String>> = emptyMap(),
+)
+
+data class CodexModelsResult(
+    val ids: List<String>,
+    val names: Map<String, String>,
+    val efforts: Map<String, List<String>>,
 )
 
 class LocalOAuthException(val text: String) : Exception(text)
@@ -246,15 +253,16 @@ object LocalOAuthClient {
         val expiresIn = obj["expires_in"]?.long ?: 3600L
         val idToken = obj["id_token"]?.string.orEmpty()
         val accountID = extractOpenAIAccountID(idToken) ?: extractOpenAIAccountID(access) ?: ""
-        val (ids, names) = fetchOpenAICodexModels(access, accountID)
+        val codexModels = fetchOpenAICodexModels(access, accountID)
         val fallback = LocalPresets.named("openai-oauth")?.models ?: listOf("gpt-6.3-astra", "gpt-6.2-sol", "gpt-5.4")
         return LocalOAuthResult(
             accessToken = access,
             refreshToken = refresh,
             expiresAt = (System.currentTimeMillis() / 1000L) + expiresIn,
             accountID = accountID,
-            models = if (ids.isEmpty()) fallback else ids,
-            modelNames = names,
+            models = if (codexModels.ids.isEmpty()) fallback else codexModels.ids,
+            modelNames = codexModels.names,
+            modelReasoningEfforts = codexModels.efforts,
         )
     }
 
@@ -285,7 +293,7 @@ object LocalOAuthClient {
             )
         }
 
-    suspend fun fetchOpenAICodexModels(accessToken: String, accountID: String): Pair<List<String>, Map<String, String>> =
+    suspend fun fetchOpenAICodexModels(accessToken: String, accountID: String): CodexModelsResult =
         withContext(Dispatchers.IO) {
             val builder = Request.Builder()
                 .url("https://chatgpt.com/backend-api/codex/models?client_version=0.100.0")
@@ -294,11 +302,13 @@ object LocalOAuthClient {
                 .header("originator", "miao")
                 .header("User-Agent", "miao/android")
             if (accountID.isNotEmpty()) builder.header("ChatGPT-Account-Id", accountID)
-            val obj = runCatching { executeJson(builder.build(), "") }.getOrNull() ?: return@withContext emptyList<String>() to emptyMap()
+            val obj = runCatching { executeJson(builder.build(), "") }.getOrNull()
+                ?: return@withContext CodexModelsResult(emptyList(), emptyMap(), emptyMap())
             val rawList = obj["models"]?.array ?: obj["data"]?.array ?: emptyList()
             val seen = LinkedHashSet<String>()
             val ids = mutableListOf<String>()
             val names = linkedMapOf<String, String>()
+            val efforts = linkedMapOf<String, List<String>>()
             for (item in rawList) {
                 if (item["visibility"]?.string == "hide") continue
                 val id = (item["slug"]?.string ?: item["id"]?.string)?.trim().orEmpty()
@@ -306,8 +316,14 @@ object LocalOAuthClient {
                 if (seen.add(id)) ids += id
                 val display = (item["display_name"]?.string ?: item["name"]?.string)?.trim().orEmpty()
                 if (display.isNotEmpty()) names[id] = display
+                val rawLevels = item["supported_reasoning_levels"]?.array.orEmpty()
+                val parsedLevels = rawLevels.mapNotNull { entry ->
+                    val level = (entry["effort"]?.string ?: entry.string)?.trim().orEmpty()
+                    level.takeIf { it.isNotEmpty() }
+                }.distinct()
+                if (parsedLevels.isNotEmpty()) efforts[id] = parsedLevels
             }
-            ids to names
+            CodexModelsResult(ids, names, efforts)
         }
 
     suspend fun fetchCopilotModels(token: String): Pair<List<String>, Map<String, String>> =

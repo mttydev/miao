@@ -140,6 +140,17 @@ enum class AppearanceMode(val key: String, val labelZh: String) {
     }
 }
 
+enum class LocalSessionSortOrder(val key: String, val labelZh: String) {
+    LAST_INPUT("lastInput", "最后输入"),
+    CREATED("created", "创建时间"),
+    TITLE("title", "名称排序"),
+    ;
+
+    companion object {
+        fun fromKey(raw: String?): LocalSessionSortOrder = entries.firstOrNull { it.key == raw } ?: LAST_INPUT
+    }
+}
+
 object ThemePrefs {
     private const val KEY_DYNAMIC = "ui_dynamic_color"
     private const val KEY_APPEARANCE = "ui_appearance_mode"
@@ -147,6 +158,7 @@ object ThemePrefs {
     private const val KEY_KEEP_AWAKE = "ui_keep_awake"
     private const val KEY_HAPTICS = "ui_haptics"
     private const val KEY_REMOTE_ENABLED = "ui_remote_enabled"
+    private const val KEY_LOCAL_SORT_ORDER = "ui_local_sort_order"
 
     var dynamic by mutableStateOf(false)
         private set
@@ -160,6 +172,8 @@ object ThemePrefs {
         private set
     var remoteEnabled by mutableStateOf(false)
         private set
+    var localSessionSortOrder by mutableStateOf(LocalSessionSortOrder.LAST_INPUT)
+        private set
 
     fun load(context: Context) {
         val p = prefs(context)
@@ -169,6 +183,9 @@ object ThemePrefs {
         keepAwake = p.getBoolean(KEY_KEEP_AWAKE, false)
         haptics = p.getBoolean(KEY_HAPTICS, true)
         remoteEnabled = p.getBoolean(KEY_REMOTE_ENABLED, false)
+        localSessionSortOrder = LocalSessionSortOrder.fromKey(
+            p.getString(KEY_LOCAL_SORT_ORDER, LocalSessionSortOrder.LAST_INPUT.key),
+        )
     }
 
     fun set(context: Context, value: Boolean) {
@@ -199,6 +216,11 @@ object ThemePrefs {
     fun setRemoteEnabled(context: Context, value: Boolean) {
         remoteEnabled = value
         prefs(context).edit().putBoolean(KEY_REMOTE_ENABLED, value).apply()
+    }
+
+    fun setLocalSessionSortOrder(context: Context, order: LocalSessionSortOrder) {
+        localSessionSortOrder = order
+        prefs(context).edit().putString(KEY_LOCAL_SORT_ORDER, order.key).apply()
     }
 
     fun fontScaleMultiplier(): Float = when (fontScale) {

@@ -203,6 +203,14 @@ fun SettingsScreen(
 
                 // 4. Local Storage
                 SettingsSection("本机数据") {
+                    ConfigDropdownRow(
+                        label = "会话排序方式",
+                        currentText = ThemePrefs.localSessionSortOrder.labelZh,
+                        options = LocalSessionSortOrder.entries.map { it.key to it.labelZh },
+                        selectedKey = ThemePrefs.localSessionSortOrder.key,
+                        onSelect = { ThemePrefs.setLocalSessionSortOrder(context, LocalSessionSortOrder.fromKey(it)) },
+                    )
+                    SettingsDivider()
                     SettingsNavRow(
                         icon = Icons.Rounded.Key,
                         badgeColor = MiaoIndigo,

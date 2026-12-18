@@ -119,8 +119,8 @@ fun SessionScreen(
     var selectModalText by remember { mutableStateOf<String?>(null) }
     var previewFile by remember { mutableStateOf<RemoteDownloadedFile?>(null) }
     var attachments by remember { mutableStateOf<List<ComposerAttachment>>(emptyList()) }
-    var activeQuestion by remember { mutableStateOf<InteractiveQuestion?>(null) }
-    var dismissedQuestionID by remember { mutableStateOf<String?>(null) }
+    var activeQuestion by remember(remote.summary.id) { mutableStateOf<InteractiveQuestion?>(null) }
+    var dismissedQuestionIDs by remember(remote.summary.id) { mutableStateOf<Set<String>>(emptySet()) }
 
     val mediaPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.PickMultipleVisualMedia(4),
@@ -169,11 +169,13 @@ fun SessionScreen(
     }
     val execution = remote.pending["execution"]?.takeIf { it["type"]?.string == "running" }
     val running = execution != null
+    val pendingQuestions = remote.pendingQuestions()
+    val activePendingQuestion = pendingQuestions.firstOrNull()
 
     val showSyncingTop = remote.loading && displayedMessages.isNotEmpty()
     val showEarlierIndicator = remote.loadingEarlier
     val showEmptyState = displayedMessages.isEmpty() && remote.outbox.isEmpty() && !running && !remote.awaitingReply
-    val showTypingDots = (running || remote.awaitingReply) && displayedMessages.lastOrNull()?.isLiveOnly != true
+    val showTypingDots = (running || remote.awaitingReply) && displayedMessages.lastOrNull()?.isLiveOnly != true && activePendingQuestion == null
     val headerItemsCount = (if (remote.error != null) 1 else 0) +
         (if (showSyncingTop) 1 else 0) +
         (if (showEarlierIndicator) 1 else 0)
@@ -265,10 +267,9 @@ fun SessionScreen(
         remote.refreshSelection()
     }
 
-    val pendingQuestions = remote.pendingQuestions()
-    LaunchedEffect(pendingQuestions) {
-        val first = pendingQuestions.firstOrNull()
-        if (first != null && first.requestID != dismissedQuestionID && activeQuestion?.requestID != first.requestID) {
+    LaunchedEffect(activePendingQuestion?.requestID, dismissedQuestionIDs) {
+        val first = activePendingQuestion
+        if (first != null && !dismissedQuestionIDs.contains(first.requestID) && activeQuestion?.requestID != first.requestID) {
             activeQuestion = first
         } else if (first == null) {
             activeQuestion = null
@@ -358,6 +359,8 @@ fun SessionScreen(
                 remote = remote,
                 attachments = attachments,
                 speechActive = speech,
+                pendingQuestion = activePendingQuestion,
+                onOpenQuestion = { activeQuestion = it },
                 onPickMedia = {
                     mediaPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
                 },
@@ -504,7 +507,7 @@ fun SessionScreen(
             }
 
             item("pending") {
-                PendingCard(remote = remote, onOpenQuestion = { activeQuestion = it })
+                PendingCard(remote = remote)
             }
 
             item("bottom-spacer") { Spacer(Modifier.height(8.dp)) }
@@ -538,12 +541,14 @@ fun SessionScreen(
         InteractiveQuestionDialog(
             question = q,
             onSubmit = { answers ->
-                dismissedQuestionID = q.requestID
+                dismissedQuestionIDs = dismissedQuestionIDs + q.requestID
+                remote.markQuestionAnswered(q.requestID)
                 activeQuestion = null
                 scope.launch { remote.replyQuestion(q.requestID, answers, rejected = false) }
             },
             onDismiss = {
-                dismissedQuestionID = q.requestID
+                dismissedQuestionIDs = dismissedQuestionIDs + q.requestID
+                remote.markQuestionAnswered(q.requestID)
                 activeQuestion = null
                 scope.launch { remote.replyQuestion(q.requestID, emptyList(), rejected = true) }
             },

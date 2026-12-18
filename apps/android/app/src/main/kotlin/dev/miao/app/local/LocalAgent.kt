@@ -13,17 +13,24 @@ import dev.miao.core.JsonParseException
 import dev.miao.core.JsonValue
 import dev.miao.core.McpClient
 import dev.miao.core.McpException
+import java.io.EOFException
 import java.io.File
+import java.io.IOException
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.Call
@@ -32,13 +39,17 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 
-class LocalAgentException(val text: String) : Exception(text)
+class LocalAgentException(val text: String, val retryable: Boolean = false) : Exception(text)
 
 data class LocalApproval(val tool: String, val detail: String)
 
 /**
  * On-device assistant: talks to API-Key or OAuth providers directly from the phone
  * and runs sandbox tools (including native PPTX/DOCX/XLSX/PDF generation).
+ *
+ * Each session runs independently in the background so switching chats or starting
+ * a new draft never cancels or truncates an active reply, and streaming text stays
+ * isolated from [sessions] until a turn commits.
  */
 class LocalAgent(private val context: Context, private val scope: CoroutineScope) {
     var providers by mutableStateOf<List<LocalProvider>>(emptyList())
@@ -51,11 +62,19 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         private set
     var draftGroupID by mutableStateOf<String?>(null)
         private set
-    var busy by mutableStateOf(false)
+    var runningSessionIDs by mutableStateOf<Set<String>>(emptySet())
         private set
-    var error by mutableStateOf<String?>(null)
-    var approval by mutableStateOf<LocalApproval?>(null)
-    var pendingQuestion by mutableStateOf<InteractiveQuestion?>(null)
+    var streamingTexts by mutableStateOf<Map<String, String>>(emptyMap())
+        private set
+    var sessionErrors by mutableStateOf<Map<String, String>>(emptyMap())
+        private set
+    var sessionTransientStatuses by mutableStateOf<Map<String, String>>(emptyMap())
+        private set
+    var sessionApprovals by mutableStateOf<Map<String, LocalApproval>>(emptyMap())
+        private set
+    var sessionPendingQuestions by mutableStateOf<Map<String, InteractiveQuestion>>(emptyMap())
+        private set
+    private var draftError by mutableStateOf<String?>(null)
     var groups by mutableStateOf<List<LocalSessionGroup>>(emptyList())
     var catalogProviders by mutableStateOf<Map<String, List<LocalCatalogModel>>>(emptyMap())
         private set
@@ -74,12 +93,14 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
     private val sessionsFile = File(context.filesDir, "LocalAgent/sessions.json")
     private val catalogFile = File(context.filesDir, "LocalAgent/model-catalog.json")
     private var catalogFetchedAt: Long = 0L
-    private var questionWaiter: CompletableDeferred<String>? = null
-    private var task: Job? = null
-    private var decision: CompletableDeferred<Boolean>? = null
-    private var call: Call? = null
+
+    private val sessionTasks = mutableMapOf<String, Job>()
+    private val sessionCalls = mutableMapOf<String, Call>()
+    private val sessionGenerations = mutableMapOf<String, Long>()
+    private val sessionDecisions = mutableMapOf<String, CompletableDeferred<Boolean>>()
+    private val sessionQuestionWaiters = mutableMapOf<String, CompletableDeferred<String>>()
+    private val sessionWrittenFiles = mutableMapOf<String, MutableList<String>>()
     private var mcp: McpClient? = null
-    private val writtenFilesInTurn = mutableListOf<String>()
 
     init {
         workspace.mkdirs()
@@ -92,8 +113,45 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
 
     val ready: Boolean get() = provider.ready
 
+    val busy: Boolean
+        get() = currentID?.let { it in runningSessionIDs } ?: false
+
+    fun isSessionBusy(id: String): Boolean = id in runningSessionIDs
+
+    val streamingText: String
+        get() = currentID?.let { streamingTexts[it] }.orEmpty()
+
+    val transientStatus: String?
+        get() = currentID?.let { sessionTransientStatuses[it] }
+
+    var error: String?
+        get() = currentID?.let { sessionErrors[it] } ?: draftError
+        set(value) {
+            val id = currentID
+            if (id != null) {
+                sessionErrors = if (value == null) sessionErrors - id else sessionErrors + (id to value)
+            } else {
+                draftError = value
+            }
+        }
+
+    val approval: LocalApproval?
+        get() = currentID?.let { sessionApprovals[it] }
+
+    val pendingQuestion: InteractiveQuestion?
+        get() = currentID?.let { sessionPendingQuestions[it] }
+
     val messages: List<LocalMessage>
         get() = sessions.firstOrNull { it.id == currentID }?.messages ?: emptyList()
+
+    /** True when the active session ended with a partial/existing assistant reply that can be continued seamlessly. */
+    val canContinueLast: Boolean
+        get() {
+            if (busy || !ready) return false
+            val session = sessions.firstOrNull { it.id == currentID } ?: return false
+            val last = session.messages.lastOrNull() ?: return false
+            return last.role == LocalMessage.Role.Assistant && last.text.isNotBlank()
+        }
 
     fun displayName(modelID: String, target: LocalProvider? = null): String {
         val trimmed = modelID.trim()
@@ -130,6 +188,52 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         return seen.toList()
     }
 
+    fun supportedReasoningEfforts(target: LocalProvider = provider): List<String> {
+        val fetched = target.modelReasoningEfforts[target.model]
+        if (!fetched.isNullOrEmpty()) return fetched
+        return listOf("low", "medium", "high", "xhigh")
+    }
+
+    fun supportsServiceTier(target: LocalProvider = provider): Boolean {
+        if (target.authKind == LocalProvider.AuthKind.OpenaiOAuth) return true
+        val base = target.baseURL.trim().lowercase(Locale.ROOT)
+        return base.contains("openai.com") || base.contains("chatgpt.com")
+    }
+
+    fun supportedServiceTiers(target: LocalProvider = provider): List<String> =
+        if (target.authKind == LocalProvider.AuthKind.OpenaiOAuth) listOf("", "priority", "ultrafast")
+        else listOf("", "priority", "flex")
+
+    fun updateActiveReasoningEffort(effort: String) {
+        val active = providers.firstOrNull { it.id == selectedID } ?: return
+        save(active.copy(reasoningEffort = effort.trim()))
+    }
+
+    fun updateActiveServiceTier(tier: String) {
+        val active = providers.firstOrNull { it.id == selectedID } ?: return
+        save(active.copy(serviceTier = tier.trim()))
+    }
+
+    fun resetActiveProviderTuning() {
+        val active = providers.firstOrNull { it.id == selectedID } ?: return
+        save(active.copy(reasoningEffort = "", serviceTier = ""))
+    }
+
+    val composerModelLabel: String
+        get() {
+            val active = provider
+            val baseName = displayName(active.model, active).ifBlank { active.model }
+            if (baseName.isBlank()) return "配置本地模型"
+            val parts = mutableListOf(baseName)
+            if (active.reasoningEffort.isNotBlank()) {
+                parts += reasoningEffortLabel(active.reasoningEffort)
+            }
+            if (active.serviceTier.isNotBlank() && supportsServiceTier(active)) {
+                parts += serviceTierLabel(active.serviceTier)
+            }
+            return parts.joinToString(" · ")
+        }
+
     suspend fun refreshModelCatalog(force: Boolean = false) {
         if (catalogRefreshing) return
         val now = System.currentTimeMillis() / 1000L
@@ -152,6 +256,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         val current = provider
         if (!current.isOAuth || current.apiKey.isBlank()) return
         runCatching {
+            var fetchedEfforts: Map<String, List<String>> = emptyMap()
             val fetched: Pair<List<String>, Map<String, String>> = when (current.authKind) {
                 LocalProvider.AuthKind.GithubCopilotOAuth -> LocalOAuthClient.fetchCopilotModels(current.apiKey)
                 LocalProvider.AuthKind.OpenaiOAuth -> {
@@ -167,21 +272,25 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                         )
                         save(active)
                     }
-                    LocalOAuthClient.fetchOpenAICodexModels(active.apiKey, active.oauthAccountID)
+                    val codex = LocalOAuthClient.fetchOpenAICodexModels(active.apiKey, active.oauthAccountID)
+                    fetchedEfforts = codex.efforts
+                    codex.ids to codex.names
                 }
                 LocalProvider.AuthKind.CommandCodeOAuth -> LocalOAuthClient.fetchCommandCodeModels(current.apiKey)
                 LocalProvider.AuthKind.ApiKey -> emptyList<String>() to emptyMap()
             }
             val (ids, names) = fetched
-            if (ids.isNotEmpty() || names.isNotEmpty()) {
+            if (ids.isNotEmpty() || names.isNotEmpty() || fetchedEfforts.isNotEmpty()) {
                 val latest = providers.firstOrNull { it.id == current.id } ?: current
                 val mergedNames = latest.modelNames + names
+                val mergedEfforts = latest.modelReasoningEfforts + fetchedEfforts
                 val nextModel = latest.model.ifBlank { ids.firstOrNull().orEmpty() }
                 save(
                     latest.copy(
                         model = nextModel,
                         availableModels = if (ids.isNotEmpty()) ids else latest.availableModels,
                         modelNames = mergedNames,
+                        modelReasoningEfforts = mergedEfforts,
                     ),
                 )
             }
@@ -234,17 +343,18 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         }
     }
 
-    /** Starts an unsaved blank draft without polluting `sessions` or `sessions.json`. */
+    /** Starts an unsaved blank draft without stopping any background session or polluting `sessions.json`. */
     fun newSession(groupID: String? = null) {
-        stop()
+        draftError = null
         draftGroupID = groupID?.takeIf { id -> groups.any { it.id == id } }
         currentID = null
     }
 
+    /** Switches the visible session without interrupting any active background runs. */
     fun selectSession(id: String) {
         if (sessions.none { it.id == id }) return
-        stop()
         draftGroupID = null
+        draftError = null
         currentID = id
     }
 
@@ -254,7 +364,11 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
     }
 
     fun deleteSession(id: String) {
+        stop(id)
         sessions = sessions.filterNot { it.id == id }
+        sessionErrors = sessionErrors - id
+        sessionTransientStatuses = sessionTransientStatuses - id
+        streamingTexts = streamingTexts - id
         if (currentID == id) {
             currentID = sessions.firstOrNull()?.id
             draftGroupID = null
@@ -263,144 +377,324 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
     }
 
     fun clear() {
-        stop()
         val id = currentID ?: return
+        stop(id)
+        val prevGroup = sessions.firstOrNull { it.id == id }?.groupID
         sessions = sessions.filterNot { it.id == id }
+        sessionErrors = sessionErrors - id
+        sessionTransientStatuses = sessionTransientStatuses - id
+        streamingTexts = streamingTexts - id
         currentID = null
-        draftGroupID = null
+        draftGroupID = prevGroup
         persist()
     }
 
-    fun send(text: String, images: List<String> = emptyList()) {
+    fun send(
+        text: String,
+        images: List<String> = emptyList(),
+        attachments: List<LocalDraftAttachment> = emptyList(),
+    ) {
         val prompt = text.trim()
-        if ((prompt.isEmpty() && images.isEmpty()) || busy || !ready) return
-        error = null
-        val attached = images.take(LocalImages.MAX_IMAGES)
+        val limitedAttachments = attachments.take(LocalImages.MAX_ATTACHMENTS)
+        val mergedImages = mutableListOf<String>()
+        val mergedModelImages = mutableListOf<String>()
+        val mergedFiles = mutableListOf<String>()
+        val contextBlocks = mutableListOf<String>()
+        var contextChars = 0
+
+        for (img in images.take(LocalImages.MAX_IMAGES)) {
+            if (mergedImages.size < LocalImages.MAX_ATTACHMENTS) mergedImages += img
+        }
+        for (att in limitedAttachments) {
+            when (att.kind) {
+                LocalDraftAttachment.Kind.Image -> {
+                    att.imageBase64?.let { mergedImages += it }
+                }
+                LocalDraftAttachment.Kind.Video -> {
+                    att.workspacePath?.let { mergedFiles += it }
+                    mergedModelImages.addAll(att.modelImages)
+                    val note = "[用户上传视频：${att.name}，已保存至 ${att.workspacePath ?: "uploads/"}，并附带 ${att.modelImages.size} 张关键帧截图]"
+                    if (contextChars + note.length <= LocalImages.MAX_ATTACHMENT_CONTEXT_CHARS) {
+                        contextBlocks += note
+                        contextChars += note.length
+                    }
+                }
+                LocalDraftAttachment.Kind.File -> {
+                    att.workspacePath?.let { mergedFiles += it }
+                    val extracted = att.extractedText?.trim().orEmpty()
+                    val header = "[用户上传文件：${att.name}（路径：${att.workspacePath ?: att.name}）]"
+                    val block = if (extracted.isNotEmpty()) {
+                        val remaining = (LocalImages.MAX_ATTACHMENT_CONTEXT_CHARS - contextChars - header.length - 8).coerceAtLeast(0)
+                        if (remaining > 200) "$header\n${extracted.take(remaining)}" else header
+                    } else {
+                        "$header（二进制文件，已保存到工作区，可用工具读取或引用）"
+                    }
+                    if (contextChars + block.length <= LocalImages.MAX_ATTACHMENT_CONTEXT_CHARS) {
+                        contextBlocks += block
+                        contextChars += block.length
+                    }
+                }
+            }
+        }
+
+        val hasAnyPayload = prompt.isNotEmpty() || mergedImages.isNotEmpty() || mergedFiles.isNotEmpty()
+        if (!hasAnyPayload || busy || !ready) return
+
+        val displayPrompt = prompt.ifEmpty { buildAttachmentPlaceholder(mergedImages.size, limitedAttachments) }
         val userMsg = LocalMessage(
             role = LocalMessage.Role.User,
-            text = prompt.ifEmpty { context.getString(R.string.local_image_placeholder) },
-            images = attached,
+            text = displayPrompt,
+            images = mergedImages.take(LocalImages.MAX_ATTACHMENTS),
+            files = mergedFiles.distinct(),
+            modelImages = mergedModelImages.take(LocalImages.MAX_ATTACHMENTS),
+            attachmentContext = contextBlocks.joinToString("\n\n").takeIf { it.isNotBlank() },
         )
-        if (currentID == null || sessions.none { it.id == currentID }) {
+
+        val now = System.currentTimeMillis()
+        val targetSessionID: String
+        val activeID = currentID
+        if (activeID == null || sessions.none { it.id == activeID }) {
             val fresh = LocalSession(
-                title = userMsg.text.take(30),
+                title = displayPrompt.take(30),
                 messages = listOf(userMsg),
-                updated = System.currentTimeMillis(),
+                updated = now,
                 groupID = draftGroupID,
+                created = now,
+                lastInputAt = now,
             )
             sessions = listOf(fresh) + sessions
             currentID = fresh.id
             draftGroupID = null
+            draftError = null
+            targetSessionID = fresh.id
         } else {
-            updateMessages { it.add(userMsg) }
+            targetSessionID = activeID
+            sessionErrors = sessionErrors - targetSessionID
+            updateMessages(targetSessionID, markUserInput = true) { it.add(userMsg) }
         }
         persist()
-        startTurn()
+        startRun(targetSessionID)
     }
 
     fun retryLast() {
-        if (busy || !ready) return
-        val session = sessions.firstOrNull { it.id == currentID } ?: return
+        val targetID = currentID ?: return
+        if (isSessionBusy(targetID) || !ready) return
+        val session = sessions.firstOrNull { it.id == targetID } ?: return
         val list = session.messages.toMutableList()
         while (list.isNotEmpty() && list.last().role != LocalMessage.Role.User) list.removeAt(list.size - 1)
         if (list.none { it.role == LocalMessage.Role.User }) return
-        replaceMessages(list)
+        replaceMessages(targetID, list, markUserInput = false)
         persist()
-        error = null
-        startTurn()
+        sessionErrors = sessionErrors - targetID
+        startRun(targetID)
     }
 
-    fun rewind(before: String): String? {
-        if (busy) return null
-        val session = sessions.firstOrNull { it.id == currentID } ?: return null
+    /** Seamlessly continues from the tail of the last assistant message without losing already-generated text. */
+    fun continueLast() {
+        val targetID = currentID ?: return
+        if (isSessionBusy(targetID) || !ready) return
+        val session = sessions.firstOrNull { it.id == targetID } ?: return
+        val last = session.messages.lastOrNull() ?: return
+        if (last.role != LocalMessage.Role.Assistant) return
+        val partial = last.text
+        if (partial.isBlank()) {
+            retryLast()
+            return
+        }
+        val preservedFiles = last.files
+        val trimmed = session.messages.dropLast(1).toMutableList()
+        replaceMessages(targetID, trimmed, markUserInput = false)
+        streamingTexts = streamingTexts + (targetID to partial)
+        sessionErrors = sessionErrors - targetID
+        startRun(
+            sessionID = targetID,
+            initialContinuationPrefix = partial,
+            initialWrittenFiles = preservedFiles,
+        )
+    }
+
+    /**
+     * Rewinds the active session before [before] so the user can edit & resend that prompt.
+     * Works even while the session is busy (cancelling it first) and restores attached images/files.
+     */
+    fun rewind(before: String): LocalRewindDraft? {
+        val targetID = currentID ?: return null
+        if (isSessionBusy(targetID)) stop(targetID)
+        val session = sessions.firstOrNull { it.id == targetID } ?: return null
         val position = session.messages.indexOfFirst { it.id == before }
         if (position < 0) return null
-        val text = session.messages[position].text
+        val targetMsg = session.messages[position]
+        val restoredAttachments = mutableListOf<LocalDraftAttachment>()
+        for ((idx, b64) in targetMsg.images.withIndex()) {
+            restoredAttachments += LocalDraftAttachment(
+                kind = LocalDraftAttachment.Kind.Image,
+                name = "image_${idx + 1}.jpg",
+                imageBase64 = b64,
+                sizeBytes = (b64.length * 3L) / 4L,
+            )
+        }
+        for (rel in targetMsg.files) {
+            val file = runCatching { resolve(rel) }.getOrNull()?.takeIf { it.isFile }
+            val name = file?.name ?: rel.substringAfterLast('/')
+            val ext = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+            val isVideo = ext in setOf("mp4", "mov", "m4v", "webm", "mkv", "avi", "3gp")
+            restoredAttachments += LocalDraftAttachment(
+                kind = if (isVideo) LocalDraftAttachment.Kind.Video else LocalDraftAttachment.Kind.File,
+                name = name,
+                imageBase64 = if (isVideo) targetMsg.modelImages.firstOrNull() else null,
+                modelImages = if (isVideo) targetMsg.modelImages else emptyList(),
+                workspacePath = rel,
+                extractedText = if (!isVideo && file != null) LocalImages.extractDocumentText(file) else null,
+                sizeBytes = file?.length() ?: 0L,
+            )
+        }
+        val cleanedText = if (isSyntheticAttachmentPlaceholder(targetMsg.text) && restoredAttachments.isNotEmpty()) {
+            ""
+        } else {
+            targetMsg.text
+        }
         val next = session.messages.subList(0, position).toMutableList()
         if (next.isEmpty()) {
+            draftGroupID = session.groupID
             sessions = sessions.filterNot { it.id == session.id }
             currentID = null
         } else {
-            replaceMessages(next)
+            replaceMessages(session.id, next, markUserInput = false)
         }
+        sessionErrors = sessionErrors - session.id
+        sessionTransientStatuses = sessionTransientStatuses - session.id
+        streamingTexts = streamingTexts - session.id
         persist()
-        return text
+        return LocalRewindDraft(text = cleanedText, attachments = restoredAttachments)
     }
 
-    fun stop() {
-        decision?.complete(false)
-        decision = null
-        approval = null
-        questionWaiter?.complete("User cancelled.")
-        questionWaiter = null
-        pendingQuestion = null
-        task?.cancel()
-        task = null
-        call?.cancel()
-        call = null
-        busy = false
+    fun stop(targetSessionID: String? = currentID) {
+        val id = targetSessionID ?: return
+        sessionGenerations[id] = (sessionGenerations[id] ?: 0L) + 1L
+        sessionDecisions.remove(id)?.complete(false)
+        sessionApprovals = sessionApprovals - id
+        sessionQuestionWaiters.remove(id)?.complete("User cancelled.")
+        sessionPendingQuestions = sessionPendingQuestions - id
+        sessionTasks.remove(id)?.cancel()
+        sessionCalls.remove(id)?.cancel()
+        sessionTransientStatuses = sessionTransientStatuses - id
+        runningSessionIDs = runningSessionIDs - id
+        val written = sessionWrittenFiles.remove(id)?.distinct().orEmpty()
+        commitStreamingDraftIfNeeded(id, written)
     }
 
     fun resolve(approved: Boolean) {
-        approval = null
-        decision?.complete(approved)
-        decision = null
+        val id = currentID ?: return
+        sessionApprovals = sessionApprovals - id
+        sessionDecisions.remove(id)?.complete(approved)
     }
 
-    private fun startTurn() {
-        busy = true
-        writtenFilesInTurn.clear()
-        task = scope.launch {
+    private fun isGenerationActive(sessionID: String, generation: Long): Boolean =
+        sessionGenerations[sessionID] == generation
+
+    private fun startRun(
+        sessionID: String,
+        initialContinuationPrefix: String? = null,
+        initialWrittenFiles: List<String> = emptyList(),
+    ) {
+        sessionTasks.remove(sessionID)?.cancel()
+        sessionCalls.remove(sessionID)?.cancel()
+        val generation = (sessionGenerations[sessionID] ?: 0L) + 1L
+        sessionGenerations[sessionID] = generation
+        sessionErrors = sessionErrors - sessionID
+        sessionTransientStatuses = sessionTransientStatuses - sessionID
+        runningSessionIDs = runningSessionIDs + sessionID
+        sessionWrittenFiles[sessionID] = initialWrittenFiles.toMutableList()
+        sessionTasks[sessionID] = scope.launch {
             try {
-                run()
+                run(
+                    generation = generation,
+                    sessionID = sessionID,
+                    initialContinuationPrefix = initialContinuationPrefix,
+                )
             } finally {
-                busy = false
+                if (isGenerationActive(sessionID, generation)) {
+                    sessionTransientStatuses = sessionTransientStatuses - sessionID
+                    runningSessionIDs = runningSessionIDs - sessionID
+                    sessionTasks.remove(sessionID)
+                    sessionCalls.remove(sessionID)
+                }
             }
         }
     }
 
-    private suspend fun run() {
+    private fun commitStreamingDraftIfNeeded(sessionID: String, files: List<String>) {
+        val draftText = streamingTexts[sessionID]
+        streamingTexts = streamingTexts - sessionID
+        if (draftText.isNullOrBlank() && files.isEmpty()) return
+        updateMessages(sessionID, markUserInput = false) { list ->
+            list.add(
+                LocalMessage(
+                    role = LocalMessage.Role.Assistant,
+                    text = draftText.orEmpty(),
+                    files = files,
+                ),
+            )
+        }
+        persist()
+    }
+
+    private suspend fun run(
+        generation: Long,
+        sessionID: String,
+        initialContinuationPrefix: String? = null,
+    ) {
+        var continuationPrefix = initialContinuationPrefix
         repeat(8) {
-            if (!busy) return
+            if (!isGenerationActive(sessionID, generation)) return
             val reply = try {
-                complete()
+                completeWithRetry(generation, sessionID, continuationPrefix)
+            } catch (_: CancellationException) {
+                return
             } catch (failure: Throwable) {
-                error = message(failure)
+                if (!isGenerationActive(sessionID, generation)) return
+                val partialFiles = sessionWrittenFiles.remove(sessionID)?.distinct().orEmpty()
+                commitStreamingDraftIfNeeded(sessionID, partialFiles)
+                sessionErrors = sessionErrors + (sessionID to message(failure))
                 return
             }
+            continuationPrefix = null
+            if (!isGenerationActive(sessionID, generation)) return
             if (reply.tools.isEmpty()) {
-                val attachedFiles = writtenFilesInTurn.distinct()
-                if (reply.streamed) {
-                    if (attachedFiles.isNotEmpty()) {
-                        updateMessages { list ->
-                            if (list.isNotEmpty() && list.last().role == LocalMessage.Role.Assistant) {
-                                list[list.lastIndex] = list.last().copy(files = attachedFiles)
-                            }
-                        }
-                    }
-                } else {
-                    updateMessages {
-                        it.add(
-                            LocalMessage(
-                                role = LocalMessage.Role.Assistant,
-                                text = reply.text,
-                                files = attachedFiles,
-                            ),
-                        )
-                    }
+                val attachedFiles = sessionWrittenFiles.remove(sessionID)?.distinct().orEmpty()
+                streamingTexts = streamingTexts - sessionID
+                val finalText = reply.text.ifBlank { context.getString(R.string.local_error_empty_reply) }
+                updateMessages(sessionID, markUserInput = false) {
+                    it.add(
+                        LocalMessage(
+                            role = LocalMessage.Role.Assistant,
+                            text = finalText,
+                            files = attachedFiles,
+                        ),
+                    )
                 }
-                writtenFilesInTurn.clear()
                 persist()
                 return
             }
+            // If the model emitted prose before calling tools, commit it so it isn't lost.
+            if (reply.text.isNotBlank()) {
+                streamingTexts = streamingTexts - sessionID
+                updateMessages(sessionID, markUserInput = false) {
+                    it.add(LocalMessage(role = LocalMessage.Role.Assistant, text = reply.text))
+                }
+                persist()
+            } else {
+                streamingTexts = streamingTexts - sessionID
+            }
             for (tool in reply.tools) {
-                if (!busy) return
-                perform(tool)
+                if (!isGenerationActive(sessionID, generation)) return
+                perform(sessionID, tool)
             }
         }
-        val attachedFiles = writtenFilesInTurn.distinct()
-        writtenFilesInTurn.clear()
-        updateMessages {
+        if (!isGenerationActive(sessionID, generation)) return
+        val attachedFiles = sessionWrittenFiles.remove(sessionID)?.distinct().orEmpty()
+        streamingTexts = streamingTexts - sessionID
+        updateMessages(sessionID, markUserInput = false) {
             it.add(
                 LocalMessage(
                     role = LocalMessage.Role.Assistant,
@@ -413,9 +707,82 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
     }
 
     private data class ToolCall(val id: String, val name: String, val arguments: String)
-    private data class Reply(val text: String, val tools: List<ToolCall>, val streamed: Boolean)
+    private data class Reply(
+        val text: String,
+        val tools: List<ToolCall>,
+        val truncatedByLength: Boolean = false,
+    )
 
-    private suspend fun complete(): Reply {
+    private suspend fun completeWithRetry(
+        generation: Long,
+        sessionID: String,
+        initialContinuationPrefix: String?,
+    ): Reply {
+        var accumulated = initialContinuationPrefix.orEmpty()
+        var preTokenAttempts = 0
+        var continuations = 0
+        var useFreshConnection = false
+
+        while (true) {
+            if (!isGenerationActive(sessionID, generation)) throw CancellationException()
+            val prefixForAttempt = accumulated.takeIf { it.isNotEmpty() }
+            try {
+                val part = completeSingle(
+                    generation = generation,
+                    sessionID = sessionID,
+                    continuationPrefix = prefixForAttempt,
+                    freshConnection = useFreshConnection,
+                )
+                sessionTransientStatuses = sessionTransientStatuses - sessionID
+                if (part.tools.isNotEmpty()) {
+                    val mergedText = if (prefixForAttempt != null) mergeContinuation(prefixForAttempt, part.text) else part.text
+                    return Reply(text = mergedText, tools = part.tools)
+                }
+                val combined = if (prefixForAttempt != null) mergeContinuation(prefixForAttempt, part.text) else part.text
+                if (part.truncatedByLength && continuations < MAX_AUTO_CONTINUATIONS && combined.isNotBlank()) {
+                    accumulated = combined
+                    continuations += 1
+                    useFreshConnection = false
+                    streamingTexts = streamingTexts + (sessionID to accumulated)
+                    sessionTransientStatuses = sessionTransientStatuses + (sessionID to "内容较长，正在无缝续写（$continuations/$MAX_AUTO_CONTINUATIONS）…")
+                    continue
+                }
+                return Reply(text = combined, tools = emptyList())
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (failure: Throwable) {
+                if (!isGenerationActive(sessionID, generation)) throw CancellationException()
+                val currentLive = streamingTexts[sessionID].orEmpty()
+                if (currentLive.length > accumulated.length) {
+                    accumulated = currentLive
+                }
+                val retryable = isRetryableFailure(failure)
+                if (accumulated.isNotEmpty() && retryable && continuations < MAX_AUTO_CONTINUATIONS) {
+                    continuations += 1
+                    useFreshConnection = true
+                    sessionTransientStatuses = sessionTransientStatuses + (sessionID to "连接波动，正在从断点自动续写（$continuations/$MAX_AUTO_CONTINUATIONS）…")
+                    delay(1200L * continuations)
+                    continue
+                }
+                if (accumulated.isEmpty() && retryable && preTokenAttempts < MAX_PRE_TOKEN_RETRIES) {
+                    preTokenAttempts += 1
+                    useFreshConnection = true
+                    sessionTransientStatuses = sessionTransientStatuses + (sessionID to "网络波动，正在自动重试（$preTokenAttempts/$MAX_PRE_TOKEN_RETRIES）…")
+                    delay(1000L * preTokenAttempts)
+                    continue
+                }
+                sessionTransientStatuses = sessionTransientStatuses - sessionID
+                throw failure
+            }
+        }
+    }
+
+    private suspend fun completeSingle(
+        generation: Long,
+        sessionID: String,
+        continuationPrefix: String?,
+        freshConnection: Boolean,
+    ): Reply {
         var active = provider
         val nowSec = System.currentTimeMillis() / 1000L
         if (active.authKind == LocalProvider.AuthKind.OpenaiOAuth) {
@@ -429,27 +796,41 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                 )
                 save(active)
             }
-            return completeOpenAIResponses(active)
+            return completeOpenAIResponses(active, generation, sessionID, continuationPrefix, freshConnection)
         }
-
-        return completeChatCompletions(active)
+        return completeChatCompletions(active, generation, sessionID, continuationPrefix, freshConnection)
     }
 
-    private suspend fun completeChatCompletions(current: LocalProvider): Reply = withContext(Dispatchers.IO) {
+    private suspend fun completeChatCompletions(
+        current: LocalProvider,
+        generation: Long,
+        sessionID: String,
+        continuationPrefix: String?,
+        freshConnection: Boolean,
+    ): Reply = withContext(Dispatchers.IO) {
         val endpoint = endpoint(current)
-        val body = CanonicalJson.encodeBytes(
-            JsonValue.obj(
-                "model" to JsonValue.of(current.model),
-                "messages" to JsonValue.Arr(wireMessages()),
-                "tools" to JsonValue.Arr(toolDefinitions()),
-                "stream" to JsonValue.of(true),
-            ),
+        val payloadMap = linkedMapOf<String, JsonValue>(
+            "model" to JsonValue.of(current.model),
+            "messages" to JsonValue.Arr(wireMessages(sessionID, continuationPrefix)),
+            "tools" to JsonValue.Arr(toolDefinitions()),
+            "stream" to JsonValue.of(true),
         )
+        val effort = current.reasoningEffort.trim()
+        if (effort.isNotEmpty()) {
+            payloadMap["reasoning_effort"] = JsonValue.of(effort)
+        }
+        val tier = current.serviceTier.trim()
+        if (tier.isNotEmpty() && supportsServiceTier(current)) {
+            payloadMap["service_tier"] = JsonValue.of(tier)
+        }
+        val body = CanonicalJson.encodeBytes(JsonValue.Obj(payloadMap))
         val reqBuilder = Request.Builder()
             .url(endpoint)
             .post(body.toRequestBody("application/json".toMediaType()))
             .header("Authorization", "Bearer " + current.apiKey)
             .header("Content-Type", "application/json")
+            .header("Accept", "text/event-stream")
+            .header("Cache-Control", "no-cache")
         if (current.authKind == LocalProvider.AuthKind.GithubCopilotOAuth) {
             reqBuilder.header("X-GitHub-Api-Version", "2026-06-01")
             reqBuilder.header("User-Agent", "miao/android")
@@ -457,47 +838,72 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         } else if (current.authKind == LocalProvider.AuthKind.CommandCodeOAuth) {
             reqBuilder.header("x-command-code-version", LocalOAuthClient.COMMAND_CODE_CLI_VERSION)
         }
-        val active = client.newCall(reqBuilder.build())
-        call = active
-        var text = ""
+        val http = if (freshConnection) freshStreamingClient() else streamingClient
+        val activeCall = http.newCall(reqBuilder.build())
+        withContext(Dispatchers.Main.immediate) {
+            if (!isGenerationActive(sessionID, generation)) {
+                activeCall.cancel()
+                throw CancellationException()
+            }
+            sessionCalls[sessionID] = activeCall
+        }
+
+        val textBuf = StringBuilder()
         val builders = linkedMapOf<Int, MutableToolBuilder>()
-        var streamed = false
+        var lastFlushMs = 0L
+        var finishReason: String? = null
+        var sawAnyDelta = false
+
+        suspend fun flushLive(force: Boolean) {
+            val now = System.currentTimeMillis()
+            if (!force && now - lastFlushMs < STREAM_FLUSH_MS) return
+            lastFlushMs = now
+            val chunk = textBuf.toString()
+            val display = if (continuationPrefix != null) mergeContinuation(continuationPrefix, chunk) else chunk
+            withContext(Dispatchers.Main.immediate) {
+                if (isGenerationActive(sessionID, generation)) {
+                    streamingTexts = streamingTexts + (sessionID to display)
+                }
+            }
+        }
+
         try {
-            active.execute().use { response ->
+            activeCall.execute().use { response ->
                 if (!response.isSuccessful) {
                     val preview = response.body?.bytes()?.take(400)?.toByteArray()?.toString(Charsets.UTF_8) ?: ""
-                    throw LocalAgentException(context.getString(R.string.local_error_provider_status, response.code, preview))
+                    val retryable = response.code == 429 || response.code == 408 || response.code >= 500
+                    throw LocalAgentException(
+                        context.getString(R.string.local_error_provider_status, response.code, preview),
+                        retryable = retryable,
+                    )
                 }
-                val source = response.body?.source() ?: throw LocalAgentException(context.getString(R.string.local_error_unparseable_response))
+                val source = response.body?.source()
+                    ?: throw LocalAgentException(context.getString(R.string.local_error_unparseable_response))
                 while (!source.exhausted()) {
-                    if (!busy) break
+                    if (!isGenerationActive(sessionID, generation)) break
                     val line = source.readUtf8Line() ?: break
                     if (!line.startsWith("data:")) continue
                     val payload = line.substring(5).trim()
                     if (payload == "[DONE]") break
+                    if (payload.isEmpty()) continue
                     val value = try {
                         CanonicalJson.parse(payload)
                     } catch (_: JsonParseException) {
                         continue
                     }
-                    val delta = value["choices"]?.array?.firstOrNull()?.get("delta") ?: continue
+                    value["error"]?.let { errObj ->
+                        val msg = errObj["message"]?.string ?: CanonicalJson.encode(errObj)
+                        throw LocalAgentException(msg, retryable = true)
+                    }
+                    val choice = value["choices"]?.array?.firstOrNull() ?: continue
+                    choice["finish_reason"]?.string?.takeIf { it.isNotBlank() }?.let { finishReason = it }
+                    val delta = choice["delta"] ?: continue
                     val piece = delta["content"]?.string
                     if (!piece.isNullOrEmpty()) {
-                        text += piece
-                        val snapshot = text
-                        val alreadyStreamed = streamed
-                        streamed = true
-                        withContext(Dispatchers.Main.immediate) {
-                            if (alreadyStreamed) {
-                                updateMessages { list ->
-                                    if (list.isNotEmpty() && list.last().role == LocalMessage.Role.Assistant) {
-                                        list[list.lastIndex] = list.last().copy(text = snapshot)
-                                    }
-                                }
-                            } else {
-                                updateMessages { it.add(LocalMessage(role = LocalMessage.Role.Assistant, text = snapshot)) }
-                            }
-                        }
+                        textBuf.append(piece)
+                        val firstToken = !sawAnyDelta
+                        sawAnyDelta = true
+                        flushLive(force = firstToken)
                     }
                     val deltaCalls = delta["tool_calls"]?.array ?: emptyList()
                     for (dc in deltaCalls) {
@@ -513,7 +919,12 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                 }
             }
         } finally {
-            call = null
+            if (textBuf.isNotEmpty()) {
+                runCatching { flushLive(force = true) }
+            }
+            withContext(Dispatchers.Main.immediate) {
+                if (sessionCalls[sessionID] === activeCall) sessionCalls.remove(sessionID)
+            }
         }
 
         val tools = builders.entries.sortedBy { it.key }.mapNotNull { (_, b) ->
@@ -524,17 +935,20 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                 arguments = b.arguments.toString().trim().ifEmpty { "{}" },
             )
         }
-        if (tools.isNotEmpty() && text.isEmpty() && streamed) {
-            withContext(Dispatchers.Main.immediate) {
-                updateMessages { if (it.isNotEmpty() && it.last().role == LocalMessage.Role.Assistant) it.removeAt(it.lastIndex) }
-            }
-            streamed = false
-        }
-        if (tools.isNotEmpty()) Reply(text, tools, streamed)
-        else Reply(text.ifEmpty { context.getString(R.string.local_error_empty_reply) }, emptyList(), streamed)
+        Reply(
+            text = textBuf.toString(),
+            tools = tools,
+            truncatedByLength = finishReason == "length",
+        )
     }
 
-    private suspend fun completeOpenAIResponses(active: LocalProvider): Reply = withContext(Dispatchers.IO) {
+    private suspend fun completeOpenAIResponses(
+        active: LocalProvider,
+        generation: Long,
+        sessionID: String,
+        continuationPrefix: String?,
+        freshConnection: Boolean,
+    ): Reply = withContext(Dispatchers.IO) {
         val base = active.baseURL.trim().trimEnd('/')
         val url = when {
             base.endsWith("/responses") -> base
@@ -551,13 +965,14 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                 "parameters" to (fn["parameters"] ?: JsonValue.obj("type" to JsonValue.of("object"), "properties" to JsonValue.obj())),
             )
         }
-        val inputItems = messages.map { msg ->
+        val sessionMsgs = sessions.firstOrNull { it.id == sessionID }?.messages.orEmpty()
+        val inputItems = sessionMsgs.map { msg ->
             when (msg.role) {
                 LocalMessage.Role.User -> {
                     val content = mutableListOf<JsonValue>(
-                        JsonValue.obj("type" to JsonValue.of("input_text"), "text" to JsonValue.of(msg.text)),
+                        JsonValue.obj("type" to JsonValue.of("input_text"), "text" to JsonValue.of(msg.wireText)),
                     )
-                    for (img in msg.images) {
+                    for (img in msg.allWireImages) {
                         content += JsonValue.obj("type" to JsonValue.of("input_image"), "image_url" to JsonValue.of("data:image/jpeg;base64,$img"))
                     }
                     JsonValue.obj("role" to JsonValue.of("user"), "content" to JsonValue.Arr(content))
@@ -571,67 +986,120 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                     "content" to JsonValue.Arr(listOf(JsonValue.obj("type" to JsonValue.of("input_text"), "text" to JsonValue.of("[${msg.toolName ?: "tool"}] ${msg.text}")))),
                 )
             }
+        }.toMutableList()
+        if (!continuationPrefix.isNullOrEmpty()) {
+            inputItems += JsonValue.obj(
+                "role" to JsonValue.of("assistant"),
+                "content" to JsonValue.Arr(listOf(JsonValue.obj("type" to JsonValue.of("output_text"), "text" to JsonValue.of(continuationPrefix)))),
+            )
+            inputItems += JsonValue.obj(
+                "role" to JsonValue.of("user"),
+                "content" to JsonValue.Arr(listOf(JsonValue.obj("type" to JsonValue.of("input_text"), "text" to JsonValue.of(continuationInstruction(continuationPrefix))))),
+            )
         }
-        val payloadBytes = CanonicalJson.encodeBytes(
-            JsonValue.obj(
-                "model" to JsonValue.of(active.model),
-                "instructions" to JsonValue.of(systemPromptText()),
-                "input" to JsonValue.Arr(inputItems),
-                "tools" to JsonValue.Arr(responsesTools),
-                "store" to JsonValue.of(false),
-                "stream" to JsonValue.of(true),
-            ),
+
+        val payloadMap = linkedMapOf<String, JsonValue>(
+            "model" to JsonValue.of(active.model),
+            "instructions" to JsonValue.of(systemPromptText()),
+            "input" to JsonValue.Arr(inputItems),
+            "tools" to JsonValue.Arr(responsesTools),
+            "store" to JsonValue.of(false),
+            "stream" to JsonValue.of(true),
         )
+        val effort = active.reasoningEffort.trim()
+        if (effort.isNotEmpty()) {
+            payloadMap["reasoning"] = JsonValue.obj("effort" to JsonValue.of(effort))
+        }
+        val tier = active.serviceTier.trim()
+        if (tier.isNotEmpty()) {
+            payloadMap["service_tier"] = JsonValue.of(tier)
+        }
+        val payloadBytes = CanonicalJson.encodeBytes(JsonValue.Obj(payloadMap))
         val reqBuilder = Request.Builder()
             .url(url)
             .post(payloadBytes.toRequestBody("application/json".toMediaType()))
             .header("Authorization", "Bearer ${active.apiKey}")
             .header("Content-Type", "application/json")
+            .header("Accept", "text/event-stream")
+            .header("Cache-Control", "no-cache")
             .header("originator", "miao")
             .header("User-Agent", "miao/android")
         if (active.oauthAccountID.isNotBlank()) {
             reqBuilder.header("ChatGPT-Account-Id", active.oauthAccountID)
         }
-        val activeCall = client.newCall(reqBuilder.build())
-        call = activeCall
-        var text = ""
-        var streamed = false
+        val http = if (freshConnection) freshStreamingClient() else streamingClient
+        val activeCall = http.newCall(reqBuilder.build())
+        withContext(Dispatchers.Main.immediate) {
+            if (!isGenerationActive(sessionID, generation)) {
+                activeCall.cancel()
+                throw CancellationException()
+            }
+            sessionCalls[sessionID] = activeCall
+        }
+
+        val textBuf = StringBuilder()
+        var lastFlushMs = 0L
+        var sawAnyDelta = false
+        var truncatedByLength = false
         val callOrder = mutableListOf<String>()
         val callsByItemID = linkedMapOf<String, MutableToolBuilder>()
+
+        suspend fun flushLive(force: Boolean) {
+            val now = System.currentTimeMillis()
+            if (!force && now - lastFlushMs < STREAM_FLUSH_MS) return
+            lastFlushMs = now
+            val chunk = textBuf.toString()
+            val display = if (continuationPrefix != null) mergeContinuation(continuationPrefix, chunk) else chunk
+            withContext(Dispatchers.Main.immediate) {
+                if (isGenerationActive(sessionID, generation)) {
+                    streamingTexts = streamingTexts + (sessionID to display)
+                }
+            }
+        }
+
         try {
             activeCall.execute().use { response ->
                 if (!response.isSuccessful) {
                     val preview = response.body?.bytes()?.take(400)?.toByteArray()?.toString(Charsets.UTF_8) ?: ""
-                    throw LocalAgentException(context.getString(R.string.local_error_provider_status, response.code, preview))
+                    val retryable = response.code == 429 || response.code == 408 || response.code >= 500
+                    throw LocalAgentException(
+                        context.getString(R.string.local_error_provider_status, response.code, preview),
+                        retryable = retryable,
+                    )
                 }
-                val source = response.body?.source() ?: throw LocalAgentException(context.getString(R.string.local_error_unparseable_response))
+                val source = response.body?.source()
+                    ?: throw LocalAgentException(context.getString(R.string.local_error_unparseable_response))
                 while (!source.exhausted()) {
-                    if (!busy) break
+                    if (!isGenerationActive(sessionID, generation)) break
                     val line = source.readUtf8Line() ?: break
                     if (!line.startsWith("data:")) continue
                     val payload = line.substring(5).trim()
-                    if (payload == "[DONE]" || payload.isEmpty()) break
+                    if (payload == "[DONE]") break
+                    if (payload.isEmpty()) continue
                     val event = runCatching { CanonicalJson.parse(payload) }.getOrNull() ?: continue
                     when (event["type"]?.string) {
                         "response.output_text.delta" -> {
                             val delta = event["delta"]?.string
                             if (!delta.isNullOrEmpty()) {
-                                text += delta
-                                val snapshot = text
-                                val already = streamed
-                                streamed = true
-                                withContext(Dispatchers.Main.immediate) {
-                                    if (already) {
-                                        updateMessages { list ->
-                                            if (list.isNotEmpty() && list.last().role == LocalMessage.Role.Assistant) {
-                                                list[list.lastIndex] = list.last().copy(text = snapshot)
-                                            }
-                                        }
-                                    } else {
-                                        updateMessages { it.add(LocalMessage(role = LocalMessage.Role.Assistant, text = snapshot)) }
-                                    }
-                                }
+                                textBuf.append(delta)
+                                val firstToken = !sawAnyDelta
+                                sawAnyDelta = true
+                                flushLive(force = firstToken)
                             }
+                        }
+                        "response.completed" -> break
+                        "response.incomplete" -> {
+                            val reason = event["response"]?.get("incomplete_details")?.get("reason")?.string
+                            if (reason == "max_output_tokens") truncatedByLength = true
+                            break
+                        }
+                        "response.failed" -> {
+                            val msg = event["response"]?.get("error")?.get("message")?.string ?: "模型响应中断"
+                            throw LocalAgentException(msg, retryable = true)
+                        }
+                        "error" -> {
+                            val msg = event["error"]?.get("message")?.string ?: event["message"]?.string ?: "模型返回错误"
+                            throw LocalAgentException(msg, retryable = true)
                         }
                         "response.output_item.added", "response.output_item.done" -> {
                             val item = event["item"] ?: continue
@@ -664,7 +1132,12 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                 }
             }
         } finally {
-            call = null
+            if (textBuf.isNotEmpty()) {
+                runCatching { flushLive(force = true) }
+            }
+            withContext(Dispatchers.Main.immediate) {
+                if (sessionCalls[sessionID] === activeCall) sessionCalls.remove(sessionID)
+            }
         }
 
         val tools = callOrder.mapNotNull { id ->
@@ -676,14 +1149,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                 arguments = b.arguments.toString().trim().ifEmpty { "{}" },
             )
         }
-        if (tools.isNotEmpty() && text.isEmpty() && streamed) {
-            withContext(Dispatchers.Main.immediate) {
-                updateMessages { if (it.isNotEmpty() && it.last().role == LocalMessage.Role.Assistant) it.removeAt(it.lastIndex) }
-            }
-            streamed = false
-        }
-        if (tools.isNotEmpty()) Reply(text, tools, streamed)
-        else Reply(text.ifEmpty { context.getString(R.string.local_error_empty_reply) }, emptyList(), streamed)
+        Reply(text = textBuf.toString(), tools = tools, truncatedByLength = truncatedByLength)
     }
 
     private class MutableToolBuilder(
@@ -707,28 +1173,32 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
             "with fetch_url, read/list/write text files in your workspace, generate real binary Office and PDF files " +
             "directly on the phone with create_pptx (.pptx PowerPoint slides), create_docx (.docx Word documents), " +
             "create_xlsx (.xlsx Excel spreadsheets), and create_pdf (.pdf documents), and call ask_question when you " +
-            "want the user to pick among options or clarify requirements via an interactive popup card. Paths are relative " +
-            "to the workspace (for example `slides.pptx`, `report.docx`, `budget.xlsx`, `summary.pdf`, or `hello.md`). " +
+            "want the user to pick among options or clarify requirements via an interactive popup card. " +
+            "The user may attach multiple images, videos (provided as sampled keyframes plus saved files under `uploads/`), " +
+            "and documents/files (whose extracted text is inline and original copies live under `uploads/`). " +
+            "Paths are relative to the workspace (for example `slides.pptx`, `report.docx`, `budget.xlsx`, `summary.pdf`, or `hello.md`). " +
             "Whenever the user asks for a PPT / PowerPoint, Word, Excel, PDF, or any downloadable file, ALWAYS call " +
             "the corresponding creation tool directly (NEVER write Python scripts to generate Office files) so the app " +
             "immediately shows a native preview and download card below your reply. Be concise. When you create or change " +
             "a file, say which file you created or changed."
     }
 
-    private fun wireMessages(): List<JsonValue> {
+    private fun wireMessages(sessionID: String, continuationPrefix: String? = null): List<JsonValue> {
+        val sessionMsgs = sessions.firstOrNull { it.id == sessionID }?.messages.orEmpty()
         val wire = mutableListOf<JsonValue>(
             JsonValue.obj("role" to JsonValue.of("system"), "content" to JsonValue.of(systemPromptText())),
         )
-        for (message in messages) {
+        for (message in sessionMsgs) {
             when (message.role) {
                 LocalMessage.Role.User -> {
-                    if (message.images.isEmpty()) {
-                        wire += JsonValue.obj("role" to JsonValue.of("user"), "content" to JsonValue.of(message.text))
+                    val imgs = message.allWireImages
+                    if (imgs.isEmpty()) {
+                        wire += JsonValue.obj("role" to JsonValue.of("user"), "content" to JsonValue.of(message.wireText))
                     } else {
                         val parts = mutableListOf<JsonValue>(
-                            JsonValue.obj("type" to JsonValue.of("text"), "text" to JsonValue.of(message.text)),
+                            JsonValue.obj("type" to JsonValue.of("text"), "text" to JsonValue.of(message.wireText)),
                         )
-                        for (image in message.images) {
+                        for (image in imgs) {
                             parts += JsonValue.obj(
                                 "type" to JsonValue.of("image_url"),
                                 "image_url" to JsonValue.obj("url" to JsonValue.of("data:image/jpeg;base64,$image")),
@@ -745,6 +1215,10 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                         "content" to JsonValue.of("[${message.toolName ?: "tool"}] ${message.text}"),
                     )
             }
+        }
+        if (!continuationPrefix.isNullOrEmpty()) {
+            wire += JsonValue.obj("role" to JsonValue.of("assistant"), "content" to JsonValue.of(continuationPrefix))
+            wire += JsonValue.obj("role" to JsonValue.of("user"), "content" to JsonValue.of(continuationInstruction(continuationPrefix)))
         }
         return wire
     }
@@ -804,7 +1278,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                             "items" to JsonValue.obj(
                                 "type" to JsonValue.of("object"),
                                 "properties" to JsonValue.obj(
-                                    "type" to JsonValue.obj("type" to JsonValue.of("string")),
+                                    "type" to JsonValue.of("string"),
                                     "level" to JsonValue.obj("type" to JsonValue.of("integer")),
                                     "text" to JsonValue.obj("type" to JsonValue.of("string")),
                                     "items" to JsonValue.obj("type" to JsonValue.of("array"), "items" to JsonValue.obj("type" to JsonValue.of("string"))),
@@ -893,17 +1367,19 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         ),
     )
 
-    private suspend fun allowed(call: ToolCall): Boolean {
+    private suspend fun allowed(sessionID: String, call: ToolCall): Boolean {
         if (autoAllowTools) return true
         if (call.name == "list_files" || call.name == "read_file" || call.name == "ask_question") return true
         val deferred = CompletableDeferred<Boolean>()
-        decision = deferred
-        approval = LocalApproval(call.name, call.arguments)
+        sessionDecisions[sessionID] = deferred
+        sessionApprovals = sessionApprovals + (sessionID to LocalApproval(call.name, call.arguments))
         return deferred.await()
     }
 
-    private suspend fun perform(call: ToolCall) {
-        updateMessages { it.add(LocalMessage(role = LocalMessage.Role.Tool, text = context.getString(R.string.local_tool_calling, call.name), toolName = call.name)) }
+    private suspend fun perform(sessionID: String, call: ToolCall) {
+        updateMessages(sessionID, markUserInput = false) {
+            it.add(LocalMessage(role = LocalMessage.Role.Tool, text = context.getString(R.string.local_tool_calling, call.name), toolName = call.name))
+        }
         persist()
         val arguments = try {
             CanonicalJson.parse(call.arguments).objectMap ?: emptyMap()
@@ -911,7 +1387,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
             emptyMap()
         }
         val result = try {
-            if (!allowed(call)) {
+            if (!allowed(sessionID, call)) {
                 context.getString(R.string.local_tool_denied)
             } else if (mcpTools.any { it.name == call.name }) {
                 callMcp(call)
@@ -919,21 +1395,25 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                 when (call.name) {
                     "list_files" -> list(arguments["path"]?.string ?: ".")
                     "read_file" -> read(arguments["path"]?.string ?: "")
-                    "write_file" -> write(arguments["path"]?.string ?: "", arguments["content"]?.string ?: "")
-                    "create_pptx" -> createPptx(arguments)
-                    "create_docx" -> createDocx(arguments)
-                    "create_xlsx" -> createXlsx(arguments)
-                    "create_pdf" -> createPdf(arguments)
+                    "write_file" -> write(sessionID, arguments["path"]?.string ?: "", arguments["content"]?.string ?: "")
+                    "create_pptx" -> createPptx(sessionID, arguments)
+                    "create_docx" -> createDocx(sessionID, arguments)
+                    "create_xlsx" -> createXlsx(sessionID, arguments)
+                    "create_pdf" -> createPdf(sessionID, arguments)
                     "web_search" -> webSearch(arguments["query"]?.string ?: "")
-                    "ask_question" -> askUserQuestion(JsonValue.Obj(arguments))
+                    "ask_question" -> askUserQuestion(sessionID, JsonValue.Obj(arguments))
                     "fetch_url" -> fetch(arguments["url"]?.string ?: "")
                     else -> context.getString(R.string.local_tool_unknown, call.name)
                 }
             }
+        } catch (cancel: CancellationException) {
+            throw cancel
         } catch (failure: Throwable) {
             context.getString(R.string.local_tool_failed, message(failure))
         }
-        updateMessages { it.add(LocalMessage(role = LocalMessage.Role.Tool, text = result, toolName = call.name)) }
+        updateMessages(sessionID, markUserInput = false) {
+            it.add(LocalMessage(role = LocalMessage.Role.Tool, text = result, toolName = call.name))
+        }
         persist()
     }
 
@@ -954,18 +1434,24 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         return target.removePrefix(base).trimStart(File.separatorChar, '/').replace('\\', '/')
     }
 
-    private fun writeBinaryFile(rawPath: String, requiredExt: String, bytes: ByteArray): Pair<File, String> {
+    private fun recordWrittenFile(sessionID: String, rel: String) {
+        if (rel.isEmpty()) return
+        val bucket = sessionWrittenFiles.getOrPut(sessionID) { mutableListOf() }
+        if (rel !in bucket) bucket += rel
+    }
+
+    private fun writeBinaryFile(sessionID: String, rawPath: String, requiredExt: String, bytes: ByteArray): Pair<File, String> {
         val cleaned = rawPath.trim().ifEmpty { "output.$requiredExt" }
         val finalPath = if (cleaned.lowercase(Locale.ROOT).endsWith(".$requiredExt")) cleaned else "$cleaned.$requiredExt"
         val file = resolve(finalPath)
         file.parentFile?.mkdirs()
         writeAtomic(file, bytes)
         val rel = relativePathOf(file)
-        if (rel.isNotEmpty() && rel !in writtenFilesInTurn) writtenFilesInTurn += rel
+        recordWrittenFile(sessionID, rel)
         return file to rel
     }
 
-    private fun createPptx(args: Map<String, JsonValue>): String {
+    private fun createPptx(sessionID: String, args: Map<String, JsonValue>): String {
         val rawPath = args["path"]?.string ?: "presentation.pptx"
         val title = args["title"]?.string ?: "Presentation"
         val theme = args["theme"]?.string ?: "blue"
@@ -980,11 +1466,11 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
             LocalDocumentBuilder.SlideSpec(heading, subtitle, bullets, body, table)
         }
         val bytes = LocalDocumentBuilder.buildPptx(title, theme, slides)
-        val (file, rel) = writeBinaryFile(rawPath, "pptx", bytes)
+        val (file, rel) = writeBinaryFile(sessionID, rawPath, "pptx", bytes)
         return "已生成 $rel（${file.length()} 字节，共 ${slides.size.coerceAtLeast(1)} 页）"
     }
 
-    private fun createDocx(args: Map<String, JsonValue>): String {
+    private fun createDocx(sessionID: String, args: Map<String, JsonValue>): String {
         val rawPath = args["path"]?.string ?: "document.docx"
         val title = args["title"]?.string
         val blocks = (args["blocks"]?.array ?: emptyList()).mapNotNull { item ->
@@ -1004,11 +1490,11 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
             LocalDocumentBuilder.parseMarkdownBlocks(args["content"]?.string.orEmpty())
         }
         val bytes = LocalDocumentBuilder.buildDocx(title, blocks)
-        val (file, rel) = writeBinaryFile(rawPath, "docx", bytes)
+        val (file, rel) = writeBinaryFile(sessionID, rawPath, "docx", bytes)
         return "已生成 $rel（${file.length()} 字节）"
     }
 
-    private fun createXlsx(args: Map<String, JsonValue>): String {
+    private fun createXlsx(sessionID: String, args: Map<String, JsonValue>): String {
         val rawPath = args["path"]?.string ?: "spreadsheet.xlsx"
         val sheets = (args["sheets"]?.array ?: emptyList()).mapNotNull { item ->
             val name = item["name"]?.string ?: "Sheet"
@@ -1023,16 +1509,16 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
             listOf(LocalDocumentBuilder.SheetSpec("Sheet1", rows))
         }
         val bytes = LocalDocumentBuilder.buildXlsx(sheets)
-        val (file, rel) = writeBinaryFile(rawPath, "xlsx", bytes)
+        val (file, rel) = writeBinaryFile(sessionID, rawPath, "xlsx", bytes)
         return "已生成 $rel（${file.length()} 字节，共 ${sheets.size} 个工作表）"
     }
 
-    private fun createPdf(args: Map<String, JsonValue>): String {
+    private fun createPdf(sessionID: String, args: Map<String, JsonValue>): String {
         val rawPath = args["path"]?.string ?: "document.pdf"
         val title = args["title"]?.string
         val content = args["content"]?.string.orEmpty()
         val bytes = LocalDocumentBuilder.buildPdf(title, content)
-        val (file, rel) = writeBinaryFile(rawPath, "pdf", bytes)
+        val (file, rel) = writeBinaryFile(sessionID, rawPath, "pdf", bytes)
         return "已生成 $rel（${file.length()} 字节）"
     }
 
@@ -1046,6 +1532,15 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
             size = file.length().coerceAtLeast(0L),
             mimeType = guessMimeType(file.name),
         )
+    }
+
+    fun attachedUserFiles(message: LocalMessage): List<RemoteDownloadedFile> {
+        if (message.role != LocalMessage.Role.User || message.files.isEmpty()) return emptyList()
+        val seen = LinkedHashSet<String>()
+        return message.files.mapNotNull { rel ->
+            val f = localDownloadedFile(rel) ?: return@mapNotNull null
+            if (!seen.add(f.localFile.absolutePath)) null else f
+        }
     }
 
     fun generatedFiles(message: LocalMessage): List<RemoteDownloadedFile> {
@@ -1098,12 +1593,12 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         return text.ifEmpty { context.getString(R.string.local_file_empty) }
     }
 
-    private fun write(path: String, content: String): String {
+    private fun write(sessionID: String, path: String, content: String): String {
         val file = resolve(path)
         file.parentFile?.mkdirs()
         writeAtomic(file, content.toByteArray(Charsets.UTF_8))
         val rel = relativePathOf(file)
-        if (rel.isNotEmpty() && rel !in writtenFilesInTurn) writtenFilesInTurn += rel
+        recordWrittenFile(sessionID, rel)
         return "已写入 $rel（${content.toByteArray(Charsets.UTF_8).size} 字节）"
     }
 
@@ -1118,42 +1613,63 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         return if (result.isError) context.getString(R.string.local_tool_failed, result.content) else result.content
     }
 
-    private fun fetch(value: String): String = java.net.URI(value).let { uri ->
+    private suspend fun fetch(value: String): String = withContext(Dispatchers.IO) {
+        val uri = java.net.URI(value)
         val scheme = uri.scheme?.lowercase()
         if (scheme != "https" && scheme != "http") throw LocalAgentException(context.getString(R.string.local_error_invalid_endpoint))
         val request = Request.Builder().url(value).get().build()
-        val active = client.newCall(request)
-        call = active
-        try {
-            active.execute().use { response ->
-                val bytes = response.body?.bytes()?.take(20_000)?.toByteArray() ?: ByteArray(0)
-                "HTTP ${response.code}\n${String(bytes, Charsets.UTF_8)}"
-            }
-        } finally {
-            call = null
+        webToolClient.newCall(request).execute().use { response ->
+            val bytes = response.body?.bytes()?.take(20_000)?.toByteArray() ?: ByteArray(0)
+            "HTTP ${response.code}\n${String(bytes, Charsets.UTF_8)}"
         }
+    }
+
+    private fun isRetryableFailure(failure: Throwable): Boolean = when (failure) {
+        is LocalAgentException -> failure.retryable
+        is SocketTimeoutException, is EOFException, is ConnectException, is UnknownHostException, is IOException -> true
+        else -> false
     }
 
     private fun message(failure: Throwable): String = when (failure) {
         is LocalAgentException -> failure.text
         is LocalOAuthException -> failure.text
+        is SocketTimeoutException -> "响应超时，网络或模型响应较慢，请点「继续生成」或「重试」"
+        is UnknownHostException -> "无法解析服务商域名，请检查网络连接或代理设置"
+        is ConnectException -> "无法连接到服务商服务器，请检查网络后重试"
+        is EOFException -> "流式连接意外断开，已保留已生成内容，可点击「继续生成」"
+        is IOException -> "网络连接中断（${failure.message ?: "IO 错误"}），请点击「继续生成」或「重试」"
         else -> failure.message ?: context.getString(R.string.local_error_unavailable)
     }
 
-    private fun updateMessages(transform: (MutableList<LocalMessage>) -> Unit) {
-        val session = sessions.firstOrNull { it.id == currentID } ?: return
+    private fun updateMessages(
+        sessionID: String,
+        markUserInput: Boolean,
+        transform: (MutableList<LocalMessage>) -> Unit,
+    ) {
+        val session = sessions.firstOrNull { it.id == sessionID } ?: return
         val list = session.messages.toMutableList()
         transform(list)
-        replaceMessages(list)
+        replaceMessages(sessionID, list, markUserInput = markUserInput)
     }
 
-    private fun replaceMessages(list: MutableList<LocalMessage>) {
+    private fun replaceMessages(
+        sessionID: String,
+        list: MutableList<LocalMessage>,
+        markUserInput: Boolean,
+    ) {
+        val now = System.currentTimeMillis()
         sessions = sessions.map { session ->
-            if (session.id != currentID) return@map session
+            if (session.id != sessionID) return@map session
             val title = session.title.ifEmpty {
                 list.firstOrNull { it.role == LocalMessage.Role.User }?.text?.take(30) ?: ""
             }
-            session.copy(messages = list.toList(), title = title, updated = System.currentTimeMillis())
+            session.copy(
+                messages = list.toList(),
+                title = title,
+                updated = now,
+                created = session.created ?: session.updated.takeIf { it > 0L } ?: now,
+                lastInputAt = if (markUserInput) now else (session.lastInputAt ?: session.updated),
+            )
         }
     }
 
@@ -1248,16 +1764,6 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         }
     }
 
-    companion object {
-        private val client: OkHttpClient by lazy {
-            OkHttpClient.Builder()
-                .connectTimeout(30, TimeUnit.SECONDS)
-                .readTimeout(120, TimeUnit.SECONDS)
-                .writeTimeout(30, TimeUnit.SECONDS)
-                .build()
-        }
-    }
-
     fun createGroup(name: String): LocalSessionGroup? {
         val clean = name.trim()
         if (clean.isEmpty()) return null
@@ -1301,9 +1807,9 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
     }
 
     fun resolveQuestion(answers: List<List<String>>, rejected: Boolean) {
-        val waiter = questionWaiter ?: return
-        questionWaiter = null
-        pendingQuestion = null
+        val id = currentID ?: return
+        val waiter = sessionQuestionWaiters.remove(id) ?: return
+        sessionPendingQuestions = sessionPendingQuestions - id
         if (rejected) {
             waiter.complete("User dismissed the question.")
         } else {
@@ -1314,7 +1820,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         }
     }
 
-    private suspend fun askUserQuestion(args: JsonValue): String {
+    private suspend fun askUserQuestion(sessionID: String, args: JsonValue): String {
         val parsed = InteractiveQuestion.parseRemote(
             JsonValue.obj(
                 "id" to JsonValue.of(UUID.randomUUID().toString()),
@@ -1331,8 +1837,8 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
             ),
         ) ?: return "Invalid question arguments"
         val deferred = CompletableDeferred<String>()
-        questionWaiter = deferred
-        pendingQuestion = parsed
+        sessionQuestionWaiters[sessionID] = deferred
+        sessionPendingQuestions = sessionPendingQuestions + (sessionID to parsed)
         return deferred.await()
     }
 
@@ -1346,7 +1852,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
             .header("User-Agent", "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36")
             .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
             .build()
-        val html = client.newCall(request).execute().use { resp ->
+        val html = webToolClient.newCall(request).execute().use { resp ->
             if (!resp.isSuccessful) throw LocalAgentException("Search HTTP ${resp.code}")
             resp.body?.string().orEmpty()
         }
@@ -1375,4 +1881,93 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         .replace("&nbsp;", " ")
         .replace(Regex("\\s+"), " ")
         .trim()
+
+    companion object {
+        private const val STREAM_FLUSH_MS = 100L
+        private const val MAX_PRE_TOKEN_RETRIES = 2
+        private const val MAX_AUTO_CONTINUATIONS = 3
+
+        private val streamingClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(30, TimeUnit.SECONDS)
+                .readTimeout(600, TimeUnit.SECONDS)
+                .writeTimeout(30, TimeUnit.SECONDS)
+                .callTimeout(0, TimeUnit.MILLISECONDS)
+                .retryOnConnectionFailure(true)
+                .build()
+        }
+
+        private fun freshStreamingClient(): OkHttpClient =
+            OkHttpClient.Builder()
+                .connectTimeout(30, TimeUnit.SECONDS)
+                .readTimeout(600, TimeUnit.SECONDS)
+                .writeTimeout(30, TimeUnit.SECONDS)
+                .callTimeout(0, TimeUnit.MILLISECONDS)
+                .retryOnConnectionFailure(true)
+                .build()
+
+        private val webToolClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(15, TimeUnit.SECONDS)
+                .writeTimeout(15, TimeUnit.SECONDS)
+                .build()
+        }
+
+        fun reasoningEffortLabel(raw: String): String = when (raw.trim().lowercase(Locale.ROOT)) {
+            "" -> "默认"
+            "none" -> "关闭"
+            "minimal" -> "极低"
+            "low" -> "低"
+            "medium" -> "中"
+            "high" -> "高"
+            "xhigh" -> "极高"
+            "max" -> "最大"
+            else -> raw
+        }
+
+        fun serviceTierLabel(raw: String): String = when (raw.trim().lowercase(Locale.ROOT)) {
+            "", "default", "auto" -> "标准"
+            "priority" -> "快速"
+            "ultrafast" -> "极速"
+            "flex" -> "弹性"
+            else -> raw
+        }
+
+        fun continuationInstruction(prefix: String): String {
+            val tail = prefix.takeLast(240).trim()
+            return "请从刚才中断的位置无缝继续输出，不要重复前面已经写过的内容，也不要额外解释。" +
+                if (tail.isNotEmpty()) "\n上文末尾片段：\n$tail" else ""
+        }
+
+        fun mergeContinuation(prefix: String, continuation: String): String {
+            if (prefix.isEmpty()) return continuation
+            if (continuation.isEmpty()) return prefix
+            val maxOverlap = minOf(prefix.length, continuation.length, 240)
+            for (len in maxOverlap downTo 8) {
+                if (prefix.regionMatches(prefix.length - len, continuation, 0, len)) {
+                    return prefix + continuation.substring(len)
+                }
+            }
+            return prefix + continuation
+        }
+
+        fun buildAttachmentPlaceholder(imageCount: Int, attachments: List<LocalDraftAttachment>): String {
+            val nonImageNames = attachments.filter { it.kind != LocalDraftAttachment.Kind.Image }.map { it.name }
+            return when {
+                nonImageNames.isEmpty() && imageCount == 1 -> "（图片）"
+                nonImageNames.isEmpty() && imageCount > 1 -> "（$imageCount 张图片）"
+                imageCount == 0 && nonImageNames.size == 1 -> "（附件：${nonImageNames.first()}）"
+                else -> "（${imageCount + nonImageNames.size} 个附件）"
+            }
+        }
+
+        fun isSyntheticAttachmentPlaceholder(text: String): Boolean {
+            val trimmed = text.trim()
+            return trimmed == "（图片）" ||
+                Regex("^（\\d+ 张图片）$").matches(trimmed) ||
+                Regex("^（附件：.+）$").matches(trimmed) ||
+                Regex("^（\\d+ 个附件）$").matches(trimmed)
+        }
+    }
 }

@@ -3,7 +3,9 @@ package dev.miao.app.ui
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
 import android.os.Bundle
+import android.os.SystemClock
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -11,14 +13,18 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -39,29 +45,35 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DriveFileRenameOutline
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.Login
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -74,16 +86,23 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -93,18 +112,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
-import android.graphics.BitmapFactory
-import androidx.compose.foundation.Image
-import androidx.compose.foundation.layout.aspectRatio
-import androidx.compose.material.icons.rounded.Login
-import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.layout.ContentScale
 import dev.miao.app.RemoteDownloadedFile
 import dev.miao.app.formatFileSize
 import dev.miao.app.local.LocalAgent
+import dev.miao.app.local.LocalDraftAttachment
 import dev.miao.app.local.LocalImages
 import dev.miao.app.local.LocalMessage
 import dev.miao.app.local.LocalPreset
@@ -113,7 +124,13 @@ import dev.miao.app.local.LocalProvider
 import dev.miao.core.BinaryEncoding
 import dev.miao.core.DictationText
 import java.util.Locale
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+private const val LOCAL_WINDOW_CHAR_BUDGET = 32_000
+private const val LOCAL_WINDOW_MIN_MESSAGES = 10
+private const val STOP_COOLDOWN_MS = 450L
 
 @Composable
 fun LocalScreen(
@@ -129,9 +146,11 @@ fun LocalScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
+    val composerFocus = remember { FocusRequester() }
 
     var draft by rememberSaveable { mutableStateOf("") }
-    var images by remember { mutableStateOf<List<String>>(emptyList()) }
+    var attachments by remember { mutableStateOf<List<LocalDraftAttachment>>(emptyList()) }
+    var loadingAttachments by remember { mutableStateOf(false) }
     var showMenu by remember { mutableStateOf(false) }
     var showConfig by rememberSaveable { mutableStateOf(false) }
     var showRename by rememberSaveable { mutableStateOf(false) }
@@ -140,18 +159,62 @@ fun LocalScreen(
     var previewFile by remember { mutableStateOf<RemoteDownloadedFile?>(null) }
     var speechActive by rememberSaveable { mutableStateOf(false) }
     var speechBackup by remember { mutableStateOf("") }
+    var lastStopTapMs by remember { mutableLongStateOf(0L) }
+    var showAllHistory by remember(agent.currentID) { mutableStateOf(false) }
+    var followsLatest by remember(agent.currentID) { mutableStateOf(true) }
+    var lastAutoScrollMs by remember { mutableLongStateOf(0L) }
 
     LaunchedEffect(onOpenConfigExternal) {
         if (onOpenConfigExternal) showConfig = true
     }
 
-    val photoPicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.PickMultipleVisualMedia(LocalImages.MAX_IMAGES),
+    // Reset transient speech/loading state when switching sessions.
+    LaunchedEffect(agent.currentID) {
+        speechActive = false
+        followsLatest = true
+    }
+
+    val mediaPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(LocalImages.MAX_ATTACHMENTS),
     ) { uris ->
         if (uris.isEmpty()) return@rememberLauncherForActivityResult
         scope.launch {
-            val encoded = uris.mapNotNull { uri -> LocalImages.encode(context, uri) }
-            images = (images + encoded).take(LocalImages.MAX_IMAGES)
+            loadingAttachments = true
+            try {
+                val remaining = (LocalImages.MAX_ATTACHMENTS - attachments.size).coerceAtLeast(0)
+                val targetUris = uris.take(remaining)
+                val compact = (attachments.size + targetUris.size) > 6
+                val prepared = withContext(Dispatchers.IO) {
+                    targetUris.mapNotNull { uri ->
+                        LocalImages.prepareAttachment(context, uri, agent.workspace, compactImage = compact)
+                    }
+                }
+                attachments = (attachments + prepared).take(LocalImages.MAX_ATTACHMENTS)
+            } finally {
+                loadingAttachments = false
+            }
+        }
+    }
+
+    val filePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        scope.launch {
+            loadingAttachments = true
+            try {
+                val remaining = (LocalImages.MAX_ATTACHMENTS - attachments.size).coerceAtLeast(0)
+                val targetUris = uris.take(remaining)
+                val compact = (attachments.size + targetUris.size) > 6
+                val prepared = withContext(Dispatchers.IO) {
+                    targetUris.mapNotNull { uri ->
+                        LocalImages.prepareAttachment(context, uri, agent.workspace, compactImage = compact)
+                    }
+                }
+                attachments = (attachments + prepared).take(LocalImages.MAX_ATTACHMENTS)
+            } finally {
+                loadingAttachments = false
+            }
         }
     }
 
@@ -164,11 +227,61 @@ fun LocalScreen(
 
     val currentSession = agent.sessions.firstOrNull { it.id == agent.currentID }
     val title = currentSession?.title?.ifBlank { "新对话" } ?: "新对话"
+    val allMessages = agent.messages
+    val liveStreaming = agent.streamingText
+    val hasLiveRow = liveStreaming.isNotEmpty()
 
-    LaunchedEffect(agent.messages.size) {
-        if (agent.messages.isNotEmpty()) {
-            listState.animateScrollToItem(agent.messages.lastIndex)
+    // Character-budgeted message window for very long histories (matching iOS #3669).
+    val (visibleMessages, hiddenCount) = remember(allMessages, showAllHistory) {
+        if (showAllHistory || allMessages.size <= LOCAL_WINDOW_MIN_MESSAGES) {
+            allMessages to 0
+        } else {
+            var chars = 0
+            var start = allMessages.size
+            while (start > 0) {
+                val nextChars = chars + allMessages[start - 1].text.length
+                val count = allMessages.size - (start - 1)
+                if (count > LOCAL_WINDOW_MIN_MESSAGES && nextChars > LOCAL_WINDOW_CHAR_BUDGET) break
+                chars = nextChars
+                start -= 1
+            }
+            allMessages.subList(start, allMessages.size) to start
         }
+    }
+
+    // Track whether the user manually scrolled up away from the bottom.
+    LaunchedEffect(listState) {
+        snapshotFlow {
+            val info = listState.layoutInfo
+            val total = info.totalItemsCount
+            val lastVisible = info.visibleItemsInfo.lastOrNull()
+            val atBottom = lastVisible == null ||
+                (lastVisible.index >= total - 2 && lastVisible.offset + lastVisible.size <= info.viewportEndOffset + 96)
+            listState.isScrollInProgress to atBottom
+        }.collect { (scrolling, atBottom) ->
+            if (scrolling && !atBottom) {
+                followsLatest = false
+            } else if (atBottom) {
+                followsLatest = true
+            }
+        }
+    }
+
+    // Pin smoothly without animation jitter when new messages arrive or streaming grows.
+    LaunchedEffect(allMessages.size, hasLiveRow) {
+        if (followsLatest && (allMessages.isNotEmpty() || hasLiveRow)) {
+            val lastIdx = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+            listState.scrollToItem(lastIdx, Int.MAX_VALUE / 2)
+        }
+    }
+
+    LaunchedEffect(liveStreaming.length) {
+        if (!followsLatest || liveStreaming.isEmpty()) return@LaunchedEffect
+        val now = SystemClock.uptimeMillis()
+        if (now - lastAutoScrollMs < 120L) return@LaunchedEffect
+        lastAutoScrollMs = now
+        val lastIdx = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+        listState.scrollToItem(lastIdx, Int.MAX_VALUE / 2)
     }
 
     Scaffold(
@@ -222,7 +335,7 @@ fun LocalScreen(
                             leadingIcon = { Icon(Icons.Rounded.Settings, contentDescription = null) },
                             onClick = { showMenu = false; onOpenSettings() },
                         )
-                        if (agent.messages.isNotEmpty()) {
+                        if (allMessages.isNotEmpty()) {
                             HorizontalDivider(color = palette.hairline)
                             DropdownMenuItem(
                                 text = { Text("清空当前对话", color = MiaoRed) },
@@ -238,15 +351,27 @@ fun LocalScreen(
             LocalFloatingComposer(
                 agent = agent,
                 draft = draft,
-                imagesCount = images.size,
+                attachments = attachments,
+                loadingAttachments = loadingAttachments,
                 speechActive = speechActive,
+                focusRequester = composerFocus,
                 onDraftChange = { draft = it },
-                onClearImages = { images = emptyList() },
-                onPickImages = {
-                    photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                onRemoveAttachment = { id -> attachments = attachments.filterNot { it.id == id } },
+                onPickMedia = {
+                    mediaPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+                },
+                onPickFiles = {
+                    filePicker.launch(arrayOf("*/*"))
                 },
                 onOpenConfig = { showConfig = true },
+                onStop = {
+                    lastStopTapMs = SystemClock.uptimeMillis()
+                    agent.stop()
+                },
                 onSpeech = {
+                    if (!speechActive && SystemClock.uptimeMillis() - lastStopTapMs < STOP_COOLDOWN_MS) {
+                        return@LocalFloatingComposer
+                    }
                     if (speechActive) {
                         speechActive = false
                     } else if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
@@ -262,17 +387,18 @@ fun LocalScreen(
                 },
                 onSend = {
                     val text = draft.trim()
-                    if (text.isEmpty() && images.isEmpty()) return@LocalFloatingComposer
-                    val toSendImages = images
+                    if (text.isEmpty() && attachments.isEmpty()) return@LocalFloatingComposer
+                    val toSendAttachments = attachments
                     draft = ""
-                    images = emptyList()
-                    agent.send(text, toSendImages)
+                    attachments = emptyList()
+                    followsLatest = true
+                    agent.send(text = text, attachments = toSendAttachments)
                 },
             )
         },
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
-            if (!agent.ready && agent.messages.isEmpty()) {
+            if (!agent.ready && allMessages.isEmpty() && !hasLiveRow) {
                 Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                     Column(
                         modifier = Modifier.padding(horizontal = 32.dp),
@@ -306,7 +432,7 @@ fun LocalScreen(
                         }
                     }
                 }
-            } else if (agent.messages.isEmpty()) {
+            } else if (allMessages.isEmpty() && !hasLiveRow) {
                 Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -316,7 +442,7 @@ fun LocalScreen(
                         MiaoCatMark(size = 54.dp)
                         Text("有什么可以帮你？", fontSize = 19.sp, fontWeight = FontWeight.SemiBold, color = palette.primaryText)
                         Text(
-                            "当前模型：${agent.displayName(agent.provider.model).ifBlank { agent.provider.name }}",
+                            "当前模型：${agent.composerModelLabel}",
                             fontSize = 13.sp,
                             color = palette.secondaryText,
                         )
@@ -329,25 +455,139 @@ fun LocalScreen(
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    agent.error?.let { err ->
-                        item("local-err") {
-                            Surface(shape = RoundedCornerShape(12.dp), color = MiaoRed.copy(alpha = 0.12f), modifier = Modifier.fillMaxWidth()) {
-                                Text(err, color = MiaoRed, fontSize = 13.sp, modifier = Modifier.padding(12.dp))
+                    if (hiddenCount > 0) {
+                        item("local-expand-history") {
+                            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = palette.subtleFill,
+                                    modifier = Modifier.clip(CircleShape).clickable { showAllHistory = true },
+                                ) {
+                                    Text(
+                                        text = "展开更早消息（还有 $hiddenCount 条）",
+                                        fontSize = 12.5.sp,
+                                        color = palette.secondaryText,
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                                    )
+                                }
                             }
                         }
                     }
-                    items(agent.messages, key = { it.id }) { msg ->
+
+                    items(visibleMessages, key = { it.id }) { msg ->
                         LocalMessageRow(
                             msg = msg,
                             agent = agent,
                             onOpenSelectSheet = { selectModalText = it },
                             onPreviewFile = { previewFile = it },
+                            onEditAndResend = { targetMsg ->
+                                val rewound = agent.rewind(targetMsg.id)
+                                if (rewound != null) {
+                                    draft = rewound.text
+                                    attachments = rewound.attachments
+                                    runCatching { composerFocus.requestFocus() }
+                                }
+                            },
                         )
                     }
-                    if (agent.busy) {
-                        val lastRole = agent.messages.lastOrNull()?.role
-                        val waitingLabel = if (lastRole != LocalMessage.Role.Assistant) "正在等待回复…" else null
-                        item("local-typing") { TypingDotsBubble(label = waitingLabel) }
+
+                    if (hasLiveRow) {
+                        item("local-live-streaming") {
+                            Column(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                StreamingMarkdownView(
+                                    text = liveStreaming,
+                                    textColor = palette.primaryText,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                        }
+                    }
+
+                    agent.transientStatus?.let { status ->
+                        item("local-transient-status") {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = palette.subtleFill,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    CircularProgressIndicator(
+                                        strokeWidth = 2.dp,
+                                        color = palette.accent,
+                                        modifier = Modifier.size(13.dp),
+                                    )
+                                    Text(status, color = palette.secondaryText, fontSize = 12.5.sp)
+                                }
+                            }
+                        }
+                    }
+
+                    agent.error?.let { err ->
+                        item("local-err") {
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = MiaoRed.copy(alpha = 0.11f),
+                                border = BorderStroke(0.75.dp, MiaoRed.copy(alpha = 0.25f)),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(err, color = MiaoRed, fontSize = 13.sp, lineHeight = 18.sp)
+                                    if (!agent.busy && agent.ready) {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            if (agent.canContinueLast) {
+                                                Surface(
+                                                    shape = RoundedCornerShape(10.dp),
+                                                    color = palette.accent,
+                                                    modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable {
+                                                        followsLatest = true
+                                                        agent.continueLast()
+                                                    },
+                                                ) {
+                                                    Text(
+                                                        "继续生成",
+                                                        color = Color.White,
+                                                        fontSize = 12.5.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                                    )
+                                                }
+                                            }
+                                            Surface(
+                                                shape = RoundedCornerShape(10.dp),
+                                                color = palette.cardBackground,
+                                                border = BorderStroke(0.75.dp, palette.hairline),
+                                                modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable {
+                                                    followsLatest = true
+                                                    agent.retryLast()
+                                                },
+                                            ) {
+                                                Text(
+                                                    "重新生成",
+                                                    color = palette.primaryText,
+                                                    fontSize = 12.5.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (agent.busy && !hasLiveRow) {
+                        item("local-typing") { TypingDotsBubble(label = agent.transientStatus ?: "正在等待回复…") }
                     }
                     item("local-spacer") { Spacer(Modifier.height(8.dp)) }
                 }
@@ -464,22 +704,26 @@ fun LocalScreen(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun LocalMessageRow(
     msg: LocalMessage,
     agent: LocalAgent,
     onOpenSelectSheet: (String) -> Unit,
     onPreviewFile: (RemoteDownloadedFile) -> Unit,
+    onEditAndResend: (LocalMessage) -> Unit,
 ) {
-    val palette = LocalMiaoPalette.current
+    val context = LocalContext.current
     when (msg.role) {
         LocalMessage.Role.User -> {
+            var showUserMenu by remember { mutableStateOf(false) }
             val decodedBitmaps = remember(msg.id, msg.images) {
                 msg.images.mapNotNull { b64 ->
                     val bytes = BinaryEncoding.decodeOrNull(b64, null) ?: return@mapNotNull null
                     runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() }.getOrNull()
                 }
             }
+            val userFiles = remember(msg.id, msg.files) { agent.attachedUserFiles(msg) }
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalAlignment = Alignment.End,
@@ -488,8 +732,54 @@ private fun LocalMessageRow(
                 if (decodedBitmaps.isNotEmpty()) {
                     LocalSentImageStrip(bitmaps = decodedBitmaps)
                 }
+                if (userFiles.isNotEmpty()) {
+                    Column(
+                        horizontalAlignment = Alignment.End,
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        for (file in userFiles) {
+                            val (icon, tint) = fileCardIconStyle(file.extension)
+                            FileActionCard(
+                                name = file.name,
+                                extension = file.extension,
+                                sizeText = formatFileSize(file.size),
+                                icon = icon,
+                                tint = tint,
+                                onClick = { onPreviewFile(file) },
+                                modifier = Modifier.widthIn(max = 280.dp),
+                            )
+                        }
+                    }
+                }
                 if (msg.text.isNotBlank()) {
-                    ChatMessageBubble(isUser = true, text = msg.text)
+                    Box {
+                        Box(
+                            modifier = Modifier.combinedClickable(
+                                onClick = {},
+                                onLongClick = { showUserMenu = true },
+                            ),
+                        ) {
+                            ChatMessageBubble(isUser = true, text = msg.text)
+                        }
+                        DropdownMenu(expanded = showUserMenu, onDismissRequest = { showUserMenu = false }) {
+                            DropdownMenuItem(
+                                text = { Text("编辑后重发") },
+                                leadingIcon = { Icon(Icons.Rounded.Edit, contentDescription = null) },
+                                onClick = {
+                                    showUserMenu = false
+                                    onEditAndResend(msg)
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("复制") },
+                                leadingIcon = { Icon(Icons.Rounded.ContentCopy, contentDescription = null) },
+                                onClick = {
+                                    showUserMenu = false
+                                    copyToClipboard(context, "miao_user_msg", msg.text)
+                                },
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -579,18 +869,23 @@ private fun LocalSentImageStrip(bitmaps: List<ImageBitmap>) {
 private fun LocalFloatingComposer(
     agent: LocalAgent,
     draft: String,
-    imagesCount: Int,
+    attachments: List<LocalDraftAttachment>,
+    loadingAttachments: Boolean,
     speechActive: Boolean,
+    focusRequester: FocusRequester,
     onDraftChange: (String) -> Unit,
-    onClearImages: () -> Unit,
-    onPickImages: () -> Unit,
+    onRemoveAttachment: (String) -> Unit,
+    onPickMedia: () -> Unit,
+    onPickFiles: () -> Unit,
     onOpenConfig: () -> Unit,
+    onStop: () -> Unit,
     onSpeech: () -> Unit,
     onCancelSpeech: () -> Unit,
     onSend: () -> Unit,
 ) {
     val palette = LocalMiaoPalette.current
-    val hasInput = draft.trim().isNotEmpty() || imagesCount > 0
+    val hasInput = draft.trim().isNotEmpty() || attachments.isNotEmpty()
+    var showAttachMenu by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -615,26 +910,30 @@ private fun LocalFloatingComposer(
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                if (imagesCount > 0) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = palette.cardBackground,
-                            border = BorderStroke(0.75.dp, palette.hairline),
-                        ) {
-                            Row(
-                                Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Icon(Icons.Rounded.Image, contentDescription = null, tint = palette.accent, modifier = Modifier.size(15.dp))
-                                Text("已选 $imagesCount 张图片", fontSize = 12.sp, color = palette.primaryText)
-                                Icon(
-                                    Icons.Rounded.Close,
-                                    contentDescription = "清除图片",
-                                    tint = palette.secondaryText,
-                                    modifier = Modifier.size(15.dp).clickable(onClick = onClearImages),
-                                )
+                if (attachments.isNotEmpty() || loadingAttachments) {
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        items(attachments, key = { it.id }) { att ->
+                            LocalAttachmentChip(att = att, onRemove = { onRemoveAttachment(att.id) })
+                        }
+                        if (loadingAttachments) {
+                            item("loading-att") {
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = palette.cardBackground,
+                                    border = BorderStroke(0.75.dp, palette.hairline),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        CircularProgressIndicator(strokeWidth = 2.dp, color = palette.accent, modifier = Modifier.size(13.dp))
+                                        Text("处理附件…", fontSize = 12.sp, color = palette.secondaryText)
+                                    }
+                                }
                             }
                         }
                     }
@@ -654,7 +953,7 @@ private fun LocalFloatingComposer(
                         textStyle = TextStyle(color = palette.primaryText, fontSize = 15.5.sp, lineHeight = 22.sp),
                         cursorBrush = SolidColor(palette.accent),
                         maxLines = 5,
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().focusRequester(focusRequester),
                     )
                 }
 
@@ -663,11 +962,31 @@ private fun LocalFloatingComposer(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier.size(32.dp).clip(CircleShape).clickable(onClick = onPickImages),
-                    ) {
-                        Icon(Icons.Rounded.Add, contentDescription = "选择图片", tint = palette.accent, modifier = Modifier.size(22.dp))
+                    Box {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.size(32.dp).clip(CircleShape).clickable { showAttachMenu = true },
+                        ) {
+                            Icon(Icons.Rounded.Add, contentDescription = "添加附件", tint = palette.accent, modifier = Modifier.size(22.dp))
+                        }
+                        DropdownMenu(expanded = showAttachMenu, onDismissRequest = { showAttachMenu = false }) {
+                            DropdownMenuItem(
+                                text = { Text("相册图片 / 视频（最多 ${LocalImages.MAX_ATTACHMENTS} 个）") },
+                                leadingIcon = { Icon(Icons.Rounded.Image, contentDescription = null) },
+                                onClick = {
+                                    showAttachMenu = false
+                                    onPickMedia()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("选择文件（文档 / 代码 / 表格）") },
+                                leadingIcon = { Icon(Icons.Rounded.AttachFile, contentDescription = null) },
+                                onClick = {
+                                    showAttachMenu = false
+                                    onPickFiles()
+                                },
+                            )
+                        }
                     }
 
                     Spacer(Modifier.weight(1f))
@@ -675,7 +994,7 @@ private fun LocalFloatingComposer(
                     Surface(
                         shape = CircleShape,
                         color = palette.subtleFill,
-                        modifier = Modifier.widthIn(max = 165.dp).clip(CircleShape).clickable(onClick = onOpenConfig),
+                        modifier = Modifier.widthIn(max = 185.dp).clip(CircleShape).clickable(onClick = onOpenConfig),
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
@@ -684,7 +1003,7 @@ private fun LocalFloatingComposer(
                         ) {
                             Icon(Icons.Rounded.Memory, contentDescription = null, tint = palette.secondaryText, modifier = Modifier.size(13.dp))
                             Text(
-                                text = agent.displayName(agent.provider.model).ifBlank { "配置本地模型" },
+                                text = agent.composerModelLabel,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Medium,
                                 color = palette.primaryText.copy(alpha = 0.82f),
@@ -711,7 +1030,7 @@ private fun LocalFloatingComposer(
                             Surface(
                                 shape = CircleShape,
                                 color = palette.accent,
-                                modifier = Modifier.size(34.dp).clip(CircleShape).clickable { agent.stop() },
+                                modifier = Modifier.size(34.dp).clip(CircleShape).clickable(onClick = onStop),
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(Icons.Rounded.Stop, contentDescription = "停止生成", tint = Color.White, modifier = Modifier.size(16.dp))
@@ -743,6 +1062,62 @@ private fun LocalFloatingComposer(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun LocalAttachmentChip(att: LocalDraftAttachment, onRemove: () -> Unit) {
+    val palette = LocalMiaoPalette.current
+    val thumb = remember(att.id, att.imageBase64) {
+        att.imageBase64?.let { b64 ->
+            val bytes = BinaryEncoding.decodeOrNull(b64, null) ?: return@let null
+            runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() }.getOrNull()
+        }
+    }
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = palette.cardBackground,
+        border = BorderStroke(0.75.dp, palette.hairline),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            if (thumb != null) {
+                Image(
+                    bitmap = thumb,
+                    contentDescription = att.name,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.size(28.dp).clip(RoundedCornerShape(6.dp)),
+                )
+            } else {
+                Icon(
+                    imageVector = when (att.kind) {
+                        LocalDraftAttachment.Kind.Video -> Icons.Rounded.Videocam
+                        LocalDraftAttachment.Kind.Image -> Icons.Rounded.Image
+                        LocalDraftAttachment.Kind.File -> Icons.Rounded.AttachFile
+                    },
+                    contentDescription = null,
+                    tint = palette.accent,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+            Text(
+                text = att.name,
+                fontSize = 12.sp,
+                color = palette.primaryText,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.widthIn(max = 120.dp),
+            )
+            Icon(
+                Icons.Rounded.Close,
+                contentDescription = "移除附件",
+                tint = palette.secondaryText,
+                modifier = Modifier.size(15.dp).clickable(onClick = onRemove),
+            )
         }
     }
 }
@@ -827,11 +1202,22 @@ internal fun LocalConfigSheet(agent: LocalAgent, onDismiss: () -> Unit) {
                 modifier = Modifier.fillMaxWidth(),
             )
 
-            // Active provider & live model switcher
+            // Active provider, model, effort & speed switcher
             if (agent.providers.isNotEmpty()) {
                 val activeProvider = agent.provider
                 val modelOptions = remember(activeProvider, agent.catalogProviders) {
                     agent.mergedModelOptions(activeProvider)
+                }
+                val effortOptions = remember(activeProvider) {
+                    listOf("" to "默认") + agent.supportedReasoningEfforts(activeProvider).map { level ->
+                        level to LocalAgent.reasoningEffortLabel(level)
+                    }
+                }
+                val supportsTier = remember(activeProvider) { agent.supportsServiceTier(activeProvider) }
+                val tierOptions = remember(activeProvider) {
+                    agent.supportedServiceTiers(activeProvider).map { tier ->
+                        tier to LocalAgent.serviceTierLabel(tier)
+                    }
                 }
                 Surface(
                     shape = RoundedCornerShape(18.dp),
@@ -862,6 +1248,24 @@ internal fun LocalConfigSheet(agent: LocalAgent, onDismiss: () -> Unit) {
                                 onSelect = { chosen ->
                                     agent.save(activeProvider.copy(model = chosen))
                                 },
+                            )
+                        }
+                        HorizontalDivider(color = palette.hairline, modifier = Modifier.padding(horizontal = 16.dp))
+                        ConfigDropdownRow(
+                            label = "思考力度",
+                            currentText = LocalAgent.reasoningEffortLabel(activeProvider.reasoningEffort),
+                            options = effortOptions,
+                            selectedKey = activeProvider.reasoningEffort,
+                            onSelect = { chosen -> agent.updateActiveReasoningEffort(chosen) },
+                        )
+                        if (supportsTier) {
+                            HorizontalDivider(color = palette.hairline, modifier = Modifier.padding(horizontal = 16.dp))
+                            ConfigDropdownRow(
+                                label = "速度",
+                                currentText = LocalAgent.serviceTierLabel(activeProvider.serviceTier),
+                                options = tierOptions,
+                                selectedKey = activeProvider.serviceTier,
+                                onSelect = { chosen -> agent.updateActiveServiceTier(chosen) },
                             )
                         }
                         HorizontalDivider(color = palette.hairline, modifier = Modifier.padding(horizontal = 16.dp))

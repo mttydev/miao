@@ -93,7 +93,12 @@ class HostClient(
     private var scene: UUID? = null
     private var observer: Job? = null
     private val coordinator = ConnectionCoordinator(scope = scope, connect = { connect() })
-    private val fileStatCache = ConcurrentHashMap<String, RemoteFileProbeResult>()
+    private data class CachedFileStat(
+        val result: RemoteFileProbeResult,
+        val cachedAtMs: Long,
+    )
+
+    private val fileStatCache = ConcurrentHashMap<String, CachedFileStat>()
     private val filePrefetchCache = ConcurrentHashMap<String, RemoteDownloadedFile>()
     private val inFlightDownloads = ConcurrentHashMap<String, Deferred<RemoteDownloadedFile>>()
     @Volatile private var lanUnreachableUntilMs: Long = 0L
@@ -532,7 +537,7 @@ class HostClient(
     fun cachedRemoteFileProbe(path: String): RemoteFileProbeResult? {
         val trimmed = path.trim()
         if (trimmed.isEmpty()) return null
-        return fileStatCache[trimmed]
+        return fileStatCache[trimmed]?.result
     }
 
     private fun isImmutableUploadPath(path: String): Boolean {
@@ -590,25 +595,25 @@ class HostClient(
 
     fun cachedDownloadedFile(path: String): RemoteDownloadedFile? {
         val trimmed = path.trim()
-        if (trimmed.isEmpty()) return null
+        // Only immutable upload paths may bypass host mtime/size validation.
+        // Normal workspace files can be overwritten in place and must validate via fsDownload(init).
+        if (trimmed.isEmpty() || !isImmutableUploadPath(trimmed)) return null
         filePrefetchCache[trimmed]?.let { cached ->
             if (cached.localFile.exists() && cached.localFile.length() > 0L) return cached
             filePrefetchCache.remove(trimmed)
         }
-        if (isImmutableUploadPath(trimmed)) {
-            val fileName = pathLastComponent(trimmed).ifBlank { "file.bin" }
-            val dest = runCatching { immutableUploadDestination(trimmed, fileName) }.getOrNull()
-            if (dest != null && dest.exists() && dest.length() > 0L) {
-                val hydrated = RemoteDownloadedFile(
-                    remotePath = trimmed,
-                    localFile = dest,
-                    name = fileName,
-                    size = dest.length(),
-                    mimeType = guessMimeType(fileName),
-                )
-                filePrefetchCache[trimmed] = hydrated
-                return hydrated
-            }
+        val fileName = pathLastComponent(trimmed).ifBlank { "file.bin" }
+        val dest = runCatching { immutableUploadDestination(trimmed, fileName) }.getOrNull()
+        if (dest != null && dest.exists() && dest.length() > 0L) {
+            val hydrated = RemoteDownloadedFile(
+                remotePath = trimmed,
+                localFile = dest,
+                name = fileName,
+                size = dest.length(),
+                mimeType = guessMimeType(fileName),
+            )
+            filePrefetchCache[trimmed] = hydrated
+            return hydrated
         }
         return null
     }
@@ -616,7 +621,11 @@ class HostClient(
     suspend fun probeRemoteFile(path: String): RemoteFileProbeResult {
         val trimmed = path.trim()
         if (trimmed.isEmpty()) return RemoteFileProbeResult.Missing
-        cachedRemoteFileProbe(trimmed)?.let { return it }
+        fileStatCache[trimmed]?.let { entry ->
+            if (isImmutableUploadPath(trimmed) || System.currentTimeMillis() - entry.cachedAtMs < 5_000L) {
+                return entry.result
+            }
+        }
         if (!ready || RemotePermission.Prompt !in record.grant.permissions) return RemoteFileProbeResult.Unavailable
         return try {
             val result = request(
@@ -627,12 +636,13 @@ class HostClient(
                 ),
                 timeoutMs = 15_000L,
             )
+            val nowMs = System.currentTimeMillis()
             val exists = result["exists"]?.bool == true
             val isFile = result["isFile"]?.bool == true
             val resolvedPath = result["path"]?.string
             val name = result["name"]?.string
             if (!exists || !isFile || resolvedPath.isNullOrEmpty() || name.isNullOrEmpty()) {
-                fileStatCache[trimmed] = RemoteFileProbeResult.Missing
+                fileStatCache[trimmed] = CachedFileStat(RemoteFileProbeResult.Missing, nowMs)
                 return RemoteFileProbeResult.Missing
             }
             val size = (result["size"]?.long ?: 0L).coerceAtLeast(0L)
@@ -640,8 +650,9 @@ class HostClient(
             val mimeType = result["mimeType"]?.string ?: guessMimeType(name)
             val meta = RemoteFileMetadata(resolvedPath, name, size, mimeType, mtimeMs)
             val found = RemoteFileProbeResult.Found(meta)
-            fileStatCache[trimmed] = found
-            fileStatCache[resolvedPath] = found
+            val statEntry = CachedFileStat(found, nowMs)
+            fileStatCache[trimmed] = statEntry
+            fileStatCache[resolvedPath] = statEntry
 
             val inlineB64 = result["inlineData"]?.string
             if (!inlineB64.isNullOrEmpty()) {
@@ -650,15 +661,17 @@ class HostClient(
                     if (bytes != null) {
                         val dest = previewCacheDestination(resolvedPath, size, mtimeMs, name)
                         dest.writeBytes(bytes)
-                        val downloaded = RemoteDownloadedFile(
-                            remotePath = resolvedPath,
-                            localFile = dest,
-                            name = name,
-                            size = bytes.size.toLong(),
-                            mimeType = mimeType,
-                        )
-                        filePrefetchCache[trimmed] = downloaded
-                        filePrefetchCache[resolvedPath] = downloaded
+                        if (isImmutableUploadPath(resolvedPath) || isImmutableUploadPath(trimmed)) {
+                            val downloaded = RemoteDownloadedFile(
+                                remotePath = resolvedPath,
+                                localFile = dest,
+                                name = name,
+                                size = bytes.size.toLong(),
+                                mimeType = mimeType,
+                            )
+                            filePrefetchCache[trimmed] = downloaded
+                            filePrefetchCache[resolvedPath] = downloaded
+                        }
                     }
                 }
             }
@@ -718,12 +731,18 @@ class HostClient(
             ),
             timeoutMs = 20_000L,
         )
+        val trimmedPath = path.trim()
         val resolvedPath = initRes["path"]?.string ?: throw RemoteRPCException.Malformed()
         val name = initRes["name"]?.string ?: throw RemoteRPCException.Malformed()
         val size = (initRes["size"]?.long ?: 0L).coerceAtLeast(0L)
         val mtimeMs = initRes["mtimeMs"]?.long
         val mimeType = initRes["mimeType"]?.string ?: guessMimeType(name)
         val chunkBytes = (initRes["chunkBytes"]?.long?.toInt() ?: (92 * 1024)).coerceIn(4096, 92 * 1024)
+        val freshMeta = RemoteFileMetadata(resolvedPath, name, size, mimeType, mtimeMs)
+        val statEntry = CachedFileStat(RemoteFileProbeResult.Found(freshMeta), System.currentTimeMillis())
+        fileStatCache[trimmedPath] = statEntry
+        fileStatCache[resolvedPath] = statEntry
+        val immutable = isImmutableUploadPath(resolvedPath) || isImmutableUploadPath(trimmedPath)
         val dest = withContext(Dispatchers.IO) { previewCacheDestination(resolvedPath, size, mtimeMs, name) }
 
         val inlineB64 = initRes["inlineData"]?.string
@@ -731,16 +750,20 @@ class HostClient(
             val bytes = BinaryEncoding.decodeOrNull(inlineB64, null) ?: throw RemoteRPCException.Malformed()
             withContext(Dispatchers.IO) { dest.writeBytes(bytes) }
             val downloaded = RemoteDownloadedFile(resolvedPath, dest, name, bytes.size.toLong(), mimeType)
-            filePrefetchCache[path] = downloaded
-            filePrefetchCache[resolvedPath] = downloaded
+            if (immutable) {
+                filePrefetchCache[trimmedPath] = downloaded
+                filePrefetchCache[resolvedPath] = downloaded
+            }
             onProgress(1f)
             return downloaded
         }
 
         if (dest.exists() && dest.length() == size && size > 0L) {
             val downloaded = RemoteDownloadedFile(resolvedPath, dest, name, size, mimeType)
-            filePrefetchCache[path] = downloaded
-            filePrefetchCache[resolvedPath] = downloaded
+            if (immutable) {
+                filePrefetchCache[trimmedPath] = downloaded
+                filePrefetchCache[resolvedPath] = downloaded
+            }
             onProgress(1f)
             return downloaded
         }
@@ -758,8 +781,10 @@ class HostClient(
                     }.isSuccess
                     if (ok) {
                         val downloaded = RemoteDownloadedFile(resolvedPath, dest, name, size, mimeType)
-                        filePrefetchCache[path] = downloaded
-                        filePrefetchCache[resolvedPath] = downloaded
+                        if (immutable) {
+                            filePrefetchCache[trimmedPath] = downloaded
+                            filePrefetchCache[resolvedPath] = downloaded
+                        }
                         onProgress(1f)
                         return downloaded
                     } else {
@@ -837,8 +862,10 @@ class HostClient(
         }
 
         val downloaded = RemoteDownloadedFile(resolvedPath, dest, name, size, mimeType)
-        filePrefetchCache[path] = downloaded
-        filePrefetchCache[resolvedPath] = downloaded
+        if (immutable) {
+            filePrefetchCache[trimmedPath] = downloaded
+            filePrefetchCache[resolvedPath] = downloaded
+        }
         onProgress(1f)
         return downloaded
     }
