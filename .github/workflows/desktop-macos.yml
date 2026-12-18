@@ -1,0 +1,168 @@
+name: desktop-macos
+
+on:
+  pull_request:
+    paths:
+      - "apps/desktop/**"
+      - ".github/workflows/desktop-macos.yml"
+  push:
+    branches: [main]
+    paths:
+      - "apps/desktop/**"
+      - "packages/app/src/utils/engine-reader.ts"
+      - ".github/workflows/desktop-macos.yml"
+  workflow_dispatch:
+    inputs:
+      sidecar_release:
+        description: "Release tag for miao-darwin-*.zip sidecar (latest, vX.Y.Z, or build)"
+        required: false
+        default: "latest"
+        type: string
+      upload_release:
+        description: "Optional GitHub release tag (e.g. v0.5.38) to attach built macOS installers to"
+        required: false
+        default: ""
+        type: string
+
+concurrency:
+  group: desktop-macos-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: Build macOS Desktop Installer (${{ matrix.arch }})
+    runs-on: macos-15
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+            sidecar_asset: miao-darwin-arm64.zip
+          - arch: x64
+            target: x86_64-apple-darwin
+            sidecar_asset: miao-darwin-x64.zip
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Setup Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+
+      - name: Setup Bun
+        uses: ./.github/actions/setup-bun
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust (desktop shell)
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-desktop-macos-${{ matrix.arch }}
+          workspaces: apps/desktop/src-tauri
+
+      - name: Install workspace dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Prepare macOS miao sidecar
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIDECAR_RELEASE: ${{ inputs.sidecar_release || 'latest' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/sidecar"
+          if [ "$SIDECAR_RELEASE" = "build" ]; then
+            cargo build --manifest-path crates/miao-cli/Cargo.toml --release --target "${{ matrix.target }}"
+            cp "crates/miao-cli/target/${{ matrix.target }}/release/miao" "$RUNNER_TEMP/sidecar/miao"
+          else
+            if [ "$SIDECAR_RELEASE" = "latest" ]; then
+              gh release download --repo "${{ github.repository }}" --pattern "${{ matrix.sidecar_asset }}" --dir "$RUNNER_TEMP/sidecar"
+            else
+              gh release download "$SIDECAR_RELEASE" --repo "${{ github.repository }}" --pattern "${{ matrix.sidecar_asset }}" --dir "$RUNNER_TEMP/sidecar"
+            fi
+            mkdir -p "$RUNNER_TEMP/sidecar/unpacked"
+            unzip -q "$RUNNER_TEMP/sidecar/${{ matrix.sidecar_asset }}" -d "$RUNNER_TEMP/sidecar/unpacked"
+            SIDE=$(find "$RUNNER_TEMP/sidecar/unpacked" -type f -name "miao" | head -n 1)
+            test -n "$SIDE"
+            cp "$SIDE" "$RUNNER_TEMP/sidecar/miao"
+          fi
+          chmod +x "$RUNNER_TEMP/sidecar/miao"
+          file "$RUNNER_TEMP/sidecar/miao"
+          if [ "${{ matrix.arch }}" = "arm64" ]; then
+            "$RUNNER_TEMP/sidecar/miao" --version
+          fi
+          TAURI_ENV_TARGET_TRIPLE="${{ matrix.target }}" \
+            MIAO_BINARY="$RUNNER_TEMP/sidecar/miao" \
+            bun apps/desktop/scripts/prepare-sidecar.ts
+
+      - name: Run desktop typecheck and unit tests
+        if: matrix.arch == 'arm64'
+        run: |
+          set -euo pipefail
+          (cd apps/desktop && bun test && bun typecheck)
+
+      - name: Build Tauri macOS app bundle
+        working-directory: apps/desktop
+        env:
+          TAURI_ENV_TARGET_TRIPLE: ${{ matrix.target }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+            bunx tauri build --config src-tauri/tauri.prod.conf.json --bundles app --target "${{ matrix.target }}"
+          else
+            bunx tauri build --config src-tauri/tauri.prod.conf.json --config '{"bundle":{"createUpdaterArtifacts":false}}' --bundles app --target "${{ matrix.target }}"
+          fi
+
+      - name: Package macOS DMG installer
+        run: |
+          set -euo pipefail
+          APP_BUNDLE=$(find "apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/macos" -maxdepth 1 -name "*.app" | head -n 1)
+          test -n "$APP_BUNDLE"
+          if ! codesign --verify --deep --strict "$APP_BUNDLE" 2>/dev/null; then
+            codesign --force --deep --sign - "$APP_BUNDLE"
+          fi
+
+          DMG_STAGE="$RUNNER_TEMP/dmg-stage-${{ matrix.arch }}"
+          rm -rf "$DMG_STAGE"
+          mkdir -p "$DMG_STAGE"
+          cp -R "$APP_BUNDLE" "$DMG_STAGE/MiaoDesktop.app"
+          ln -s /Applications "$DMG_STAGE/Applications"
+
+          OUT="dist-desktop"
+          mkdir -p "$OUT"
+          DMG_NAME="miao-desktop-macos-${{ matrix.arch }}.dmg"
+          hdiutil create -volname "MiaoDesktop" -srcfolder "$DMG_STAGE" -ov -format UDZO "$OUT/$DMG_NAME"
+          (cd "$OUT" && shasum -a 256 "$DMG_NAME" > "${DMG_NAME}.sha256")
+          ls -lh "$OUT"
+
+      - name: Upload macOS desktop artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: miao-desktop-macos-${{ matrix.arch }}
+          path: dist-desktop/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Attach to GitHub Release (optional)
+        if: inputs.upload_release != ''
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+          UPLOAD_TAG: ${{ inputs.upload_release }}
+        run: |
+          set -euo pipefail
+          DMG_NAME="miao-desktop-macos-${{ matrix.arch }}.dmg"
+          gh release upload "$UPLOAD_TAG" \
+            "dist-desktop/$DMG_NAME" \
+            "dist-desktop/${DMG_NAME}.sha256" \
+            --repo "${{ github.repository }}" \
+            --clobber
