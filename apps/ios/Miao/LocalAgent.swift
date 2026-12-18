@@ -30,6 +30,9 @@ struct LocalProvider: Codable, Sendable, Equatable, Identifiable {
     var oauthProjectID: String = ""
     var availableModels: [String] = []
     var modelNames: [String: String] = [:]
+    var reasoningEffort: String = ""
+    var serviceTier: String = ""
+    var modelReasoningEfforts: [String: [String]] = [:]
 
     var isOAuth: Bool { authKind != .apiKey }
 
@@ -45,7 +48,10 @@ struct LocalProvider: Codable, Sendable, Equatable, Identifiable {
         oauthAccountID: String = "",
         oauthProjectID: String = "",
         availableModels: [String] = [],
-        modelNames: [String: String] = [:]
+        modelNames: [String: String] = [:],
+        reasoningEffort: String = "",
+        serviceTier: String = "",
+        modelReasoningEfforts: [String: [String]] = [:]
     ) {
         self.id = id
         self.name = name
@@ -59,12 +65,16 @@ struct LocalProvider: Codable, Sendable, Equatable, Identifiable {
         self.oauthProjectID = oauthProjectID
         self.availableModels = availableModels
         self.modelNames = modelNames
+        self.reasoningEffort = reasoningEffort
+        self.serviceTier = serviceTier
+        self.modelReasoningEfforts = modelReasoningEfforts
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, name, baseURL, apiKey, model, authKind
         case oauthRefreshToken, oauthExpiresAt, oauthAccountID, oauthProjectID
         case availableModels, modelNames
+        case reasoningEffort, serviceTier, modelReasoningEfforts
     }
 
     init(from decoder: Decoder) throws {
@@ -81,6 +91,9 @@ struct LocalProvider: Codable, Sendable, Equatable, Identifiable {
         oauthProjectID = try c.decodeIfPresent(String.self, forKey: .oauthProjectID) ?? ""
         availableModels = try c.decodeIfPresent([String].self, forKey: .availableModels) ?? []
         modelNames = try c.decodeIfPresent([String: String].self, forKey: .modelNames) ?? [:]
+        reasoningEffort = try c.decodeIfPresent(String.self, forKey: .reasoningEffort) ?? ""
+        serviceTier = try c.decodeIfPresent(String.self, forKey: .serviceTier) ?? ""
+        modelReasoningEfforts = try c.decodeIfPresent([String: [String]].self, forKey: .modelReasoningEfforts) ?? [:]
     }
 }
 
@@ -483,6 +496,9 @@ final class LocalAgent {
                 if !fetched.ids.isEmpty {
                     active.availableModels = fetched.ids
                     active.modelNames.merge(fetched.names) { _, new in new }
+                    if !fetched.efforts.isEmpty {
+                        active.modelReasoningEfforts.merge(fetched.efforts) { _, new in new }
+                    }
                     save(active)
                 }
             case .githubCopilotOAuth:
@@ -515,6 +531,82 @@ final class LocalAgent {
     func select(_ id: UUID?) {
         selectedID = id
         store()
+    }
+
+    static func reasoningEffortLabel(_ raw: String) -> String {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "": return "默认"
+        case "none": return "关闭"
+        case "minimal": return "极低"
+        case "low": return "低"
+        case "medium": return "中"
+        case "high": return "高"
+        case "xhigh": return "极高"
+        case "max": return "最大"
+        default: return raw
+        }
+    }
+
+    static func serviceTierLabel(_ raw: String) -> String {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "", "default", "auto": return "标准"
+        case "priority": return "快速"
+        case "ultrafast": return "极速"
+        case "flex": return "弹性"
+        default: return raw
+        }
+    }
+
+    func supportedReasoningEfforts(for provider: LocalProvider) -> [String] {
+        if let fetched = provider.modelReasoningEfforts[provider.model], !fetched.isEmpty {
+            return fetched
+        }
+        return ["low", "medium", "high", "xhigh"]
+    }
+
+    func supportsServiceTier(for provider: LocalProvider) -> Bool {
+        if provider.authKind == .openaiOAuth { return true }
+        let base = provider.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return base.contains("openai.com") || base.contains("chatgpt.com")
+    }
+
+    func supportedServiceTiers(for provider: LocalProvider) -> [String] {
+        if provider.authKind == .openaiOAuth {
+            return ["", "priority", "ultrafast"]
+        }
+        return ["", "priority", "flex"]
+    }
+
+    func updateActiveReasoningEffort(_ effort: String) {
+        guard let index = providers.firstIndex(where: { $0.id == selectedID }) else { return }
+        providers[index].reasoningEffort = effort.trimmingCharacters(in: .whitespacesAndNewlines)
+        store()
+    }
+
+    func updateActiveServiceTier(_ tier: String) {
+        guard let index = providers.firstIndex(where: { $0.id == selectedID }) else { return }
+        providers[index].serviceTier = tier.trimmingCharacters(in: .whitespacesAndNewlines)
+        store()
+    }
+
+    func resetActiveProviderTuning() {
+        guard let index = providers.firstIndex(where: { $0.id == selectedID }) else { return }
+        providers[index].reasoningEffort = ""
+        providers[index].serviceTier = ""
+        store()
+    }
+
+    var composerModelLabel: String {
+        let active = provider
+        let baseName = displayName(forModelID: active.model, provider: active)
+        var parts: [String] = [baseName.isEmpty ? active.model : baseName]
+        if !active.reasoningEffort.isEmpty {
+            parts.append(Self.reasoningEffortLabel(active.reasoningEffort))
+        }
+        if !active.serviceTier.isEmpty && supportsServiceTier(for: active) {
+            parts.append(Self.serviceTierLabel(active.serviceTier))
+        }
+        return parts.joined(separator: " · ")
     }
 
     func setMCP(_ raw: String) async {
@@ -1470,12 +1562,21 @@ final class LocalAgent {
             request.setValue(LocalOAuthClient.commandCodeCLIVersion, forHTTPHeaderField: "x-command-code-version")
         }
         request.timeoutInterval = 600
-        request.httpBody = try JSONSerialization.data(withJSONObject: [
+        var chatBody: [String: Any] = [
             "model": active.model,
             "messages": wireMessages(for: sessionID, continuationPrefix: continuationPrefix),
             "tools": toolDefinitions(),
             "stream": true,
-        ])
+        ]
+        let effort = active.reasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !effort.isEmpty {
+            chatBody["reasoning_effort"] = effort
+        }
+        let tier = active.serviceTier.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tier.isEmpty && supportsServiceTier(for: active) {
+            chatBody["service_tier"] = tier
+        }
+        request.httpBody = try JSONSerialization.data(withJSONObject: chatBody)
         let activeSession: URLSession = freshConnection
             ? URLSession(configuration: Self.makeStreamingConfiguration(ephemeral: true))
             : streamingSession
@@ -1642,14 +1743,23 @@ final class LocalAgent {
             inputItems.append(["role": "user", "content": [["type": "input_text", "text": Self.continuationInstruction(for: prefix)]]])
         }
 
-        request.httpBody = try JSONSerialization.data(withJSONObject: [
+        var responsesBody: [String: Any] = [
             "model": active.model,
             "instructions": systemPromptText(),
             "input": inputItems,
             "tools": responsesTools,
             "store": false,
             "stream": true,
-        ])
+        ]
+        let effort = active.reasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !effort.isEmpty {
+            responsesBody["reasoning"] = ["effort": effort]
+        }
+        let tier = active.serviceTier.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tier.isEmpty {
+            responsesBody["service_tier"] = tier
+        }
+        request.httpBody = try JSONSerialization.data(withJSONObject: responsesBody)
 
         let activeSession: URLSession = freshConnection
             ? URLSession(configuration: Self.makeStreamingConfiguration(ephemeral: true))
@@ -4092,6 +4202,7 @@ struct LocalOAuthResult: Sendable, Equatable {
     let projectID: String
     let models: [String]
     let modelNames: [String: String]
+    let modelReasoningEfforts: [String: [String]]
 
     init(
         accessToken: String,
@@ -4100,7 +4211,8 @@ struct LocalOAuthResult: Sendable, Equatable {
         accountID: String,
         projectID: String = "",
         models: [String],
-        modelNames: [String: String] = [:]
+        modelNames: [String: String] = [:],
+        modelReasoningEfforts: [String: [String]] = [:]
     ) {
         self.accessToken = accessToken
         self.refreshToken = refreshToken
@@ -4109,6 +4221,7 @@ struct LocalOAuthResult: Sendable, Equatable {
         self.projectID = projectID
         self.models = models
         self.modelNames = modelNames
+        self.modelReasoningEfforts = modelReasoningEfforts
     }
 }
 
@@ -4367,7 +4480,8 @@ enum LocalOAuthClient {
             expiresAt: Date().timeIntervalSince1970 + expiresIn,
             accountID: accountID,
             models: live.ids.isEmpty ? fallback : live.ids,
-            modelNames: live.names
+            modelNames: live.names,
+            modelReasoningEfforts: live.efforts
         )
     }
 
@@ -4403,9 +4517,9 @@ enum LocalOAuthClient {
         )
     }
 
-    static func fetchOpenAICodexModels(accessToken: String, accountID: String) async -> (ids: [String], names: [String: String]) {
+    static func fetchOpenAICodexModels(accessToken: String, accountID: String) async -> (ids: [String], names: [String: String], efforts: [String: [String]]) {
         guard let url = URL(string: "https://chatgpt.com/backend-api/codex/models?client_version=0.100.0") else {
-            return ([], [:])
+            return ([], [:], [:])
         }
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
@@ -4419,12 +4533,13 @@ enum LocalOAuthClient {
         guard let (data, response) = try? await URLSession.shared.data(for: req),
               let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return ([], [:])
+            return ([], [:], [:])
         }
         let rawList = (obj["models"] as? [[String: Any]]) ?? (obj["data"] as? [[String: Any]]) ?? []
         var seen = Set<String>()
         var ids: [String] = []
         var names: [String: String] = [:]
+        var efforts: [String: [String]] = [:]
         for item in rawList {
             if let visibility = item["visibility"] as? String, visibility == "hide" { continue }
             let rawID = (item["slug"] as? String) ?? (item["id"] as? String) ?? ""
@@ -4435,8 +4550,29 @@ enum LocalOAuthClient {
                !display.isEmpty {
                 names[id] = display
             }
+            if let rawLevels = item["supported_reasoning_levels"] as? [Any] {
+                var parsed: [String] = []
+                for entry in rawLevels {
+                    let level: String?
+                    if let s = entry as? String {
+                        level = s
+                    } else if let dict = entry as? [String: Any] {
+                        level = (dict["effort"] as? String) ?? (dict["id"] as? String) ?? (dict["level"] as? String)
+                    } else {
+                        level = nil
+                    }
+                    if let cleaned = level?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                       !cleaned.isEmpty,
+                       !parsed.contains(cleaned) {
+                        parsed.append(cleaned)
+                    }
+                }
+                if !parsed.isEmpty {
+                    efforts[id] = parsed
+                }
+            }
         }
-        return (ids, names)
+        return (ids, names, efforts)
     }
 
     static func fetchCopilotModels(token: String) async -> (ids: [String], names: [String: String]) {
