@@ -39,3 +39,36 @@ export function isEmptyDraftSession(session: EngineSessionSummary, selectedId?: 
   if (session.preview?.trim()) return false
   return isPlaceholderSessionTitle(session.title)
 }
+
+export function isSessionToday(updatedAt: number, now = Date.now()): boolean {
+  if (!Number.isFinite(updatedAt) || updatedAt <= 0) return false
+  return new Date(updatedAt).toDateString() === new Date(now).toDateString()
+}
+
+export function formatSessionTimestamp(
+  updatedAt: number,
+  justNow: string,
+  isZh: boolean,
+  now = Date.now(),
+): string {
+  if (!Number.isFinite(updatedAt) || updatedAt <= 0) return ""
+  const delta = now - updatedAt
+  if (delta >= 0 && delta < 60_000) return justNow
+  const date = new Date(updatedAt)
+  const current = new Date(now)
+  if (date.toDateString() === current.toDateString()) {
+    return date.toLocaleTimeString(isZh ? "zh-CN" : "en-US", {
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    })
+  }
+  if (date.getFullYear() === current.getFullYear()) {
+    return date.toLocaleDateString(isZh ? "zh-CN" : "en-US", { month: "short", day: "numeric" })
+  }
+  return date.toLocaleDateString(isZh ? "zh-CN" : "en-US", {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+  })
+}

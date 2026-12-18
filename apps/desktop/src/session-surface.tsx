@@ -92,7 +92,13 @@ import {
   type SessionGroupState,
   type SidebarGroupMode,
 } from "./session-groups"
-import { initialSessionTitle, isEmptyDraftSession, resolveSessionDisplayTitle } from "./session-list"
+import {
+  formatSessionTimestamp,
+  initialSessionTitle,
+  isEmptyDraftSession,
+  isSessionToday,
+  resolveSessionDisplayTitle,
+} from "./session-list"
 import { SettingsModal, type DesktopAppInfo, type DesktopUpdateCheck } from "./settings-modal"
 
 const isMac = navigator.userAgent.includes("Macintosh")
@@ -132,16 +138,6 @@ const SLASH_COMMANDS = [
   { name: "/plan", descZh: "切换到只读规划模式", descEn: "Switch to read-only Plan mode" },
   { name: "/build", descZh: "切换到构建执行模式", descEn: "Switch to Build mode" },
 ] as const
-
-const isToday = (updatedAt: number) => {
-  if (updatedAt === 0) return true
-  return new Date(updatedAt).toDateString() === new Date().toDateString()
-}
-
-const dayLabel = (updatedAt: number, justNow: string, isZh: boolean) =>
-  updatedAt === 0
-    ? justNow
-    : new Date(updatedAt).toLocaleDateString(isZh ? "zh-CN" : "en-US", { month: "short", day: "numeric" })
 
 const basenameOf = (path?: string) => {
   if (!path) return ""
@@ -408,10 +404,12 @@ export function SessionSurface(props: {
   const theme = useTheme()
 
   const [sessions, setSessions] = createSignal<EngineSessionSummary[]>([])
+  const [liveUpdatedAt, setLiveUpdatedAt] = createSignal<Record<string, number>>({})
   const [sidebarFilter, setSidebarFilter] = createSignal<"all" | "pinned" | "archived">("all")
   const [selected, setSelected] = createSignal<string>()
   const [state, setState] = createSignal<EngineSessionState>()
   const [events, setEvents] = createSignal<EngineEvent[]>([])
+  const [loadingSession, setLoadingSession] = createSignal(false)
   const [streamingText, setStreamingText] = createSignal("")
   const [streamingThinking, setStreamingThinking] = createSignal("")
   const [live, setLive] = createSignal(false)
@@ -528,7 +526,19 @@ export function SessionSurface(props: {
   const displayTitle = (title: string | undefined, preview?: string) =>
     resolveSessionDisplayTitle(title, preview, desktop.isZh() ? "新的任务" : "New Task")
 
-  const visibleSessions = createMemo(() => sessions().filter((row) => !isEmptyDraftSession(row, selected())))
+  const visibleSessions = createMemo(() => {
+    const liveTimes = liveUpdatedAt()
+    return sessions()
+      .filter((row) => !isEmptyDraftSession(row, selected()))
+      .map((row) => {
+        const liveTime = liveTimes[row.id] ?? 0
+        return liveTime > row.updatedAt ? { ...row, updatedAt: liveTime } : row
+      })
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+  })
+  const touchSessionTimestamp = (sessionId: string, at = Date.now()) => {
+    setLiveUpdatedAt((prev) => ((prev[sessionId] ?? 0) >= at ? prev : { ...prev, [sessionId]: at }))
+  }
   const draftGroup = createMemo(() => {
     const id = draftGroupId()
     return id ? groupState().groups.find((g) => g.id === id) : undefined
@@ -630,8 +640,8 @@ export function SessionSurface(props: {
       })
     }
     const ungrouped = unpinned.filter((row) => !assignedSet.has(row.id))
-    const todayRows = ungrouped.filter((row) => isToday(row.updatedAt))
-    const earlierRows = ungrouped.filter((row) => !isToday(row.updatedAt))
+    const todayRows = ungrouped.filter((row) => isSessionToday(row.updatedAt))
+    const earlierRows = ungrouped.filter((row) => !isSessionToday(row.updatedAt))
     if (todayRows.length > 0) {
       sections.push({
         key: "today",
@@ -764,6 +774,15 @@ export function SessionSurface(props: {
   let detach: (() => void) | undefined
   let detachProgress: (() => void) | undefined
   let openSeq = 0
+  const cachedSessionEvents = new Map<string, EngineEvent[]>()
+  const rememberSessionEvents = (sessionID: string, list: EngineEvent[]) => {
+    cachedSessionEvents.delete(sessionID)
+    cachedSessionEvents.set(sessionID, list)
+    if (cachedSessionEvents.size > 24) {
+      const oldest = cachedSessionEvents.keys().next().value
+      if (oldest) cachedSessionEvents.delete(oldest)
+    }
+  }
 
   const open = async (session: EngineSessionSummary, options?: { skipWorkspaceSync?: boolean }) => {
     if (
@@ -782,9 +801,10 @@ export function SessionSurface(props: {
     detach = undefined
     detachProgress?.()
     detachProgress = undefined
+    setLoadingSession(true)
     setSelected(session.id)
     setState(undefined)
-    setEvents([])
+    setEvents(cachedSessionEvents.get(session.id) ?? [])
     setStreamingText("")
     setStreamingThinking("")
     setLive(false)
@@ -810,10 +830,15 @@ export function SessionSurface(props: {
       void applyRememberedModelIfNeeded(session.id, undefined)
     }
     const after = opened?.clearedThrough ?? 0
+    if (after > 0) {
+      setEvents((current) => current.filter((event) => event.seq > after))
+    }
     const merge = (incoming: EngineEvent[]) =>
       setEvents((current) => {
         const seen = new Set(current.map((event) => event.seq))
-        return [...current, ...incoming.filter((event) => !seen.has(event.seq))]
+        const next = [...current, ...incoming.filter((event) => !seen.has(event.seq))]
+        rememberSessionEvents(session.id, next)
+        return next
       })
 
     let acceptingStream = false
@@ -841,6 +866,7 @@ export function SessionSurface(props: {
             setStreamingThinking("")
           }
           if (event.kind === "run.finished") {
+            touchSessionTimestamp(session.id, event.recorded_at_ms ?? Date.now())
             void refreshSessions().catch(() => {})
           }
         },
@@ -872,6 +898,7 @@ export function SessionSurface(props: {
         if (seq === openSeq) fail(cause)
       })
     if (seq !== openSeq) return
+    setLoadingSession(false)
     setLive(true)
     void refreshInspectorAux(session.id)
     void refreshVcs(session.id)
@@ -883,6 +910,7 @@ export function SessionSurface(props: {
     detach = undefined
     detachProgress?.()
     detachProgress = undefined
+    setLoadingSession(false)
     setStreamingText("")
     setStreamingThinking("")
     setSelected(undefined)
@@ -960,6 +988,7 @@ export function SessionSurface(props: {
       if (sourceGroupId) {
         updateGroupState((prev) => assignSessionToGroup(prev, targetID, sourceGroupId))
       }
+      touchSessionTimestamp(targetID)
       const list = await refreshSessions()
       const created = list.find((item) => item.id === targetID)
       if (created) await open(created)
@@ -1023,6 +1052,7 @@ export function SessionSurface(props: {
     }
     try {
       await reader.remove(current.session.id)
+      cachedSessionEvents.delete(current.session.id)
       updateGroupState((prev) => assignSessionToGroup(prev, current.session.id, undefined))
       if (current.session.id === selected()) closeSelected()
       await refreshSessions()
@@ -1257,6 +1287,7 @@ export function SessionSurface(props: {
       setDraft("")
       try {
         await reader.clear(sessionID)
+        cachedSessionEvents.delete(sessionID)
         setEvents([])
         await reader.snapshot(sessionID).then(setState).catch(fail)
       } catch (cause) {
@@ -1275,6 +1306,7 @@ export function SessionSurface(props: {
         trimmed,
         attached().map(({ data, mime }) => ({ data, mime })),
       )
+      touchSessionTimestamp(sessionID)
       setDraft("")
       setAttached([])
       void refreshSessions().catch(() => {})
@@ -1397,7 +1429,8 @@ export function SessionSurface(props: {
 
   const welcome = () =>
     !selected() ||
-    (view().timeline.length === 0 &&
+    (!loadingSession() &&
+      view().timeline.length === 0 &&
       !view().running &&
       !streamingText() &&
       !streamingThinking() &&
@@ -1959,9 +1992,13 @@ export function SessionSurface(props: {
                                             {resolvedTitle()}
                                           </span>
                                         </span>
-                                        <span class="shrink-0 font-mono text-[10px] text-v2-text-text-faint">
-                                          {dayLabel(session.updatedAt, language.t("desktop.surface.group.justNow"), desktop.isZh())}
-                                        </span>
+                                        <Show when={formatSessionTimestamp(session.updatedAt, language.t("desktop.surface.group.justNow"), desktop.isZh())}>
+                                          {(stamp) => (
+                                            <span class="shrink-0 font-mono text-[10px] text-v2-text-text-faint">
+                                              {stamp()}
+                                            </span>
+                                          )}
+                                        </Show>
                                       </div>
                                       <Show when={distinctPreview() || (session.location && groupState().mode !== "folder")}>
                                         <div class="flex items-center justify-between gap-2">
@@ -2279,6 +2316,11 @@ export function SessionSurface(props: {
             {/* Scrollable Execution Timeline */}
             <div ref={scroller} class="min-h-0 flex-1 overflow-y-auto">
               <div class="mx-auto flex w-full max-w-[760px] flex-col gap-5 px-6 py-7">
+                <Show when={loadingSession() && view().timeline.length === 0}>
+                  <div class="flex items-center justify-center py-20 text-12-regular text-v2-text-text-faint">
+                    <span class="size-2 animate-pulse rounded-full bg-v2-background-bg-accent" />
+                  </div>
+                </Show>
                 <Index each={view().timeline}>
                   {(item) => (
                     <>
