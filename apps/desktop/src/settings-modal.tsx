@@ -546,7 +546,7 @@ export function SettingsModal(props: {
 
                   <Show when={updateError()}>
                     {(msg) => (
-                      <div class="rounded-xl border border-v2-state-border-danger bg-v2-state-bg-danger px-3.5 py-2.5 text-11-regular text-v2-state-fg-danger">
+                      <div class="miao-rust-surface rounded-xl border px-3.5 py-2.5 text-11-regular">
                         {msg()}
                       </div>
                     )}
@@ -558,7 +558,7 @@ export function SettingsModal(props: {
                         <div class="flex items-center justify-between gap-2">
                           <div class="flex items-center gap-2">
                             <CheckCircleIcon
-                              class={`size-4 ${info().has_update ? "miao-accent-text" : "text-v2-state-fg-success"}`}
+                              class={`size-4 ${info().has_update ? "miao-accent-text" : "text-v2-text-text-base"}`}
                             />
                             <span class="text-12-medium text-v2-text-text-base">
                               {info().has_update ? desktop.t("settings.updateAvailable") : desktop.t("settings.upToDate")}

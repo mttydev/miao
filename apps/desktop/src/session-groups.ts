@@ -17,12 +17,12 @@ export type SessionGroupState = {
 }
 
 export const GROUP_COLORS: ReadonlyArray<{ id: SessionGroupColor; dot: string }> = [
-  { id: "vermilion", dot: "#b4471f" },
-  { id: "slate", dot: "#4f6d8a" },
-  { id: "sage", dot: "#4c7a5b" },
-  { id: "amber", dot: "#b67c22" },
-  { id: "plum", dot: "#7c5582" },
-  { id: "ink", dot: "#666666" },
+  { id: "vermilion", dot: "#d4551d" },
+  { id: "amber", dot: "#ec7f44" },
+  { id: "plum", dot: "#943612" },
+  { id: "ink", dot: "#1c1c1e" },
+  { id: "slate", dot: "#636369" },
+  { id: "sage", dot: "#a1a1a8" },
 ]
 
 const STORAGE_KEY = "miao.desktop.session-groups.v1"

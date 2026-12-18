@@ -114,19 +114,19 @@ function formatResetCountdown(resetAtMs: number | null | undefined, isZh: boolea
 }
 
 function statusBadge(file: { kind?: string; index?: string; worktree?: string }) {
-  if (file.kind === "untracked") return { label: "U", tone: "text-v2-state-fg-success bg-v2-state-bg-success" }
-  if (file.kind === "conflicted") return { label: "!", tone: "text-v2-state-fg-danger bg-v2-state-bg-danger" }
+  if (file.kind === "untracked") return { label: "U", tone: "miao-accent-pill" }
+  if (file.kind === "conflicted") return { label: "!", tone: "miao-rust-pill" }
   const code = (file.worktree && file.worktree !== "." ? file.worktree : file.index) || "M"
-  if (code === "A") return { label: "A", tone: "text-v2-state-fg-success bg-v2-state-bg-success" }
-  if (code === "D") return { label: "D", tone: "text-v2-state-fg-danger bg-v2-state-bg-danger" }
-  if (code === "R") return { label: "R", tone: "text-v2-state-fg-info bg-v2-state-bg-info" }
-  return { label: "M", tone: "text-v2-state-fg-warning bg-v2-state-bg-warning" }
+  if (code === "A") return { label: "A", tone: "miao-accent-pill" }
+  if (code === "D") return { label: "D", tone: "bg-v2-text-text-base text-v2-background-bg-base" }
+  if (code === "R") return { label: "R", tone: "bg-v2-background-bg-layer-01 text-v2-text-text-muted" }
+  return { label: "M", tone: "bg-v2-background-bg-layer-02 text-v2-text-text-base" }
 }
 
 function todoIcon(status: EngineTodoItem["status"]) {
-  if (status === "completed") return <CheckCircleIcon class="size-3.5 shrink-0 text-v2-state-fg-success" />
+  if (status === "completed") return <CheckCircleIcon class="size-3.5 shrink-0 miao-accent-text" />
   if (status === "in_progress") return <span class="mt-1 block size-2.5 shrink-0 animate-pulse rounded-full miao-accent-bg" />
-  if (status === "blocked") return <AlertCircleIcon class="size-3.5 shrink-0 text-v2-state-fg-danger" />
+  if (status === "blocked") return <AlertCircleIcon class="size-3.5 shrink-0 miao-rust-text" />
   return <ClockIcon class="size-3.5 shrink-0 text-v2-text-text-faint" />
 }
 
@@ -151,9 +151,9 @@ function UnifiedDiffView(props: { diff: string }) {
             <div
               class="whitespace-pre px-1.5"
               classList={{
-                "bg-v2-state-bg-success text-v2-state-fg-success": added,
-                "bg-v2-state-bg-danger text-v2-state-fg-danger": removed,
-                "bg-v2-state-bg-info text-v2-state-fg-info font-medium my-0.5": hunk,
+                "miao-accent-pill": added,
+                "bg-v2-background-bg-layer-02 text-v2-text-text-muted": removed,
+                "bg-v2-background-bg-layer-01 text-v2-text-text-faint font-medium my-0.5": hunk,
                 "text-v2-text-text-faint": header,
                 "text-v2-text-text-base": !added && !removed && !hunk && !header,
               }}
@@ -441,7 +441,7 @@ export function InspectorPanel(props: InspectorProps) {
                   }}
                   onClick={() => props.onTabChange(item.id)}
                 >
-                  {tabIcon(item.id)}
+                  <span classList={{ "miao-accent-text": active() }}>{tabIcon(item.id)}</span>
                   <span>{item.label()}</span>
                   <Show when={count() > 0}>
                     <span class="rounded-full bg-v2-background-bg-layer-02 px-1 text-[11px] text-v2-text-text-muted">
@@ -508,9 +508,9 @@ export function InspectorPanel(props: InspectorProps) {
                           <div
                             class="miao-bar-grow h-full rounded-full"
                             classList={{
-                              "miao-accent-bg": contextPercent()! < 75,
-                              "bg-v2-state-fg-warning": contextPercent()! >= 75 && contextPercent()! < 90,
-                              "bg-v2-state-fg-danger": contextPercent()! >= 90,
+                              "miao-accent-bg opacity-80": contextPercent()! < 75,
+                              "miao-accent-bg": contextPercent()! >= 75 && contextPercent()! < 90,
+                              "bg-v2-text-text-base": contextPercent()! >= 90,
                             }}
                             style={{ width: `${Math.max(2, contextPercent()!)}%` }}
                           />
@@ -590,8 +590,8 @@ export function InspectorPanel(props: InspectorProps) {
                                       <div
                                         class="miao-bar-grow h-full rounded-full"
                                         classList={{
-                                          "bg-v2-state-fg-danger": exhausted(),
-                                          "bg-v2-state-fg-warning": warning(),
+                                          "bg-v2-text-text-base": exhausted(),
+                                          "miao-accent-bg-soft": warning(),
                                           "miao-accent-bg": !exhausted() && !warning(),
                                         }}
                                         style={{ width: `${pct()}%` }}
@@ -814,7 +814,7 @@ export function InspectorPanel(props: InspectorProps) {
                           </For>
                         </div>
                         <Show when={dailyCurrencyTotals().some((entry) => entry.saved > 0)}>
-                          <div class="flex items-center gap-1.5 text-[11px] text-v2-state-fg-success">
+                          <div class="flex items-center gap-1.5 text-[11px] miao-accent-text">
                             <span>{desktop.t("inspector.cacheSaved")}</span>
                             <For each={dailyCurrencyTotals().filter((entry) => entry.saved > 0)}>
                               {(entry) => <span>-{formatMoney(entry.saved, entry.currency)}</span>}
@@ -841,8 +841,8 @@ export function InspectorPanel(props: InspectorProps) {
                             class="miao-bar-grow flex-1 rounded-t-xs hover:opacity-100"
                             classList={{
                               "miao-accent-bg opacity-95": bucket.tokens > 0 && bucket.isCurrentHour,
-                              "bg-v2-state-fg-warning opacity-85": bucket.tokens > 0 && !bucket.isCurrentHour && bucket.isPeak,
-                              "miao-accent-bg opacity-55": bucket.tokens > 0 && !bucket.isCurrentHour && !bucket.isPeak,
+                              "bg-v2-text-text-base opacity-80": bucket.tokens > 0 && !bucket.isCurrentHour && bucket.isPeak,
+                              "miao-accent-bg opacity-45": bucket.tokens > 0 && !bucket.isCurrentHour && !bucket.isPeak,
                               "bg-v2-background-bg-layer-02 opacity-70": bucket.tokens === 0,
                             }}
                             style={{ height: `${bucket.pct}%` }}
@@ -884,7 +884,7 @@ export function InspectorPanel(props: InspectorProps) {
                             <div class="flex shrink-0 items-center gap-2 font-mono">
                               <span class="font-medium text-v2-text-text-base">{formatMoney(row.cost, row.currency)}</span>
                               <Show when={row.saved > 0}>
-                                <span class="rounded bg-v2-state-bg-success px-1 py-0.5 text-[11px] text-v2-state-fg-success">
+                                <span class="miao-accent-pill rounded px-1 py-0.5 text-[11px]">
                                   -{formatMoney(row.saved, row.currency)}
                                 </span>
                               </Show>
@@ -1004,7 +1004,7 @@ export function InspectorPanel(props: InspectorProps) {
                 </div>
                 <div class="h-1.5 w-full overflow-hidden rounded-full bg-v2-background-bg-layer-02">
                   <div
-                    class="miao-bar-grow h-full rounded-full bg-v2-state-fg-success"
+                    class="miao-bar-grow miao-accent-bg h-full rounded-full"
                     style={{ width: `${Math.round((completedTodos() / Math.max(1, todos().length)) * 100)}%` }}
                   />
                 </div>
@@ -1077,7 +1077,7 @@ export function InspectorPanel(props: InspectorProps) {
                   when={files().length > 0}
                   fallback={
                     <div class="flex flex-col items-center justify-center rounded-2xl border border-dashed border-v2-border-border-muted px-4 py-10 text-center">
-                      <CheckCircleIcon class="mb-2 size-5 text-v2-state-fg-success" />
+                      <CheckCircleIcon class="mb-2 size-5 miao-accent-text" />
                       <div class="text-12-medium text-v2-text-text-muted">{desktop.t("inspector.cleanTree")}</div>
                     </div>
                   }
@@ -1156,7 +1156,7 @@ export function InspectorPanel(props: InspectorProps) {
                           {(diff) => <UnifiedDiffView diff={diff()} />}
                         </Show>
                         <Show when={props.selectedDiff?.truncated}>
-                          <div class="text-[11px] text-v2-state-fg-warning">{desktop.t("inspector.truncated")}</div>
+                          <div class="text-[11px] miao-accent-text">{desktop.t("inspector.truncated")}</div>
                         </Show>
                       </div>
                     )}
@@ -1207,7 +1207,7 @@ export function InspectorPanel(props: InspectorProps) {
                           <div class="flex items-center justify-between gap-2 font-mono text-[11px]">
                             <span class="truncate text-v2-text-text-base">$ {entry.cmd}</span>
                             <Show when={entry.exitCode !== undefined}>
-                              <span class={entry.exitCode === 0 ? "text-v2-state-fg-success" : "text-v2-state-fg-danger"}>
+                              <span class={entry.exitCode === 0 ? "miao-accent-text" : "miao-rust-text font-semibold"}>
                                 exit {entry.exitCode}
                               </span>
                             </Show>

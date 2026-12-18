@@ -12,10 +12,14 @@
     Menlo, Monaco, Consolas, "Noto Sans SC", "Microsoft YaHei UI", monospace;
   --miao-ease: cubic-bezier(0.22, 1, 0.36, 1);
   --miao-ease-fast: cubic-bezier(0.2, 0.9, 0.3, 1);
-  --miao-accent: #b4471f;
-  --miao-accent-soft: #963a18;
-  --miao-accent-tint: rgb(180 71 31 / 0.1);
-  --miao-accent-ring: rgb(180 71 31 / 0.22);
+  --miao-accent: #d4551d;
+  --miao-accent-soft: #a83e12;
+  --miao-accent-tint: rgb(212 85 29 / 0.1);
+  --miao-accent-surface: rgb(212 85 29 / 0.045);
+  --miao-accent-ring: rgb(212 85 29 / 0.28);
+  --miao-rust: #9e2d14;
+  --miao-rust-tint: rgb(158 45 20 / 0.09);
+  --miao-rust-border: rgb(158 45 20 / 0.28);
   --miao-display: var(--font-family-sans);
   --miao-surface-shadow: 0 24px 60px -34px rgb(10 10 12 / 0.16),
     0 1px 2px rgb(10 10 12 / 0.04);
@@ -34,10 +38,14 @@ body {
 :root[data-color-scheme="dark"],
 :root.dark,
 .dark {
-  --miao-accent: #e0763f;
-  --miao-accent-soft: #ef9a72;
-  --miao-accent-tint: rgb(224 118 63 / 0.14);
-  --miao-accent-ring: rgb(224 118 63 / 0.3);
+  --miao-accent: #ec7f44;
+  --miao-accent-soft: #f49b6b;
+  --miao-accent-tint: rgb(236 127 68 / 0.15);
+  --miao-accent-surface: rgb(236 127 68 / 0.07);
+  --miao-accent-ring: rgb(236 127 68 / 0.34);
+  --miao-rust: #f27c54;
+  --miao-rust-tint: rgb(242 124 84 / 0.14);
+  --miao-rust-border: rgb(242 124 84 / 0.34);
   --miao-surface-shadow: 0 28px 70px -32px rgb(0 0 0 / 0.65),
     0 1px 2px rgb(0 0 0 / 0.35);
   --miao-modal-shadow: 0 50px 120px -30px rgb(0 0 0 / 0.85),
@@ -109,7 +117,40 @@ body {
   background-color: var(--miao-accent);
 }
 
+.miao-accent-bg-soft {
+  background-color: var(--miao-accent-soft);
+}
+
 .miao-accent-pill {
+  background-color: var(--miao-accent-tint);
+  color: var(--miao-accent);
+}
+
+.miao-accent-border {
+  border-color: var(--miao-accent-ring);
+}
+
+.miao-accent-surface {
+  background-color: var(--miao-accent-surface);
+  border-color: var(--miao-accent-ring);
+}
+
+.miao-rust-text {
+  color: var(--miao-rust);
+}
+
+.miao-rust-pill {
+  background-color: var(--miao-rust-tint);
+  color: var(--miao-rust);
+}
+
+.miao-rust-surface {
+  background-color: var(--miao-rust-tint);
+  border-color: var(--miao-rust-border);
+  color: var(--miao-rust);
+}
+
+.miao-starter-card:hover .miao-starter-icon {
   background-color: var(--miao-accent-tint);
   color: var(--miao-accent);
 }
