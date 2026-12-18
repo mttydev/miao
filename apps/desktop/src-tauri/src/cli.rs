@@ -748,6 +748,59 @@ pub fn relink_session_location(
     Ok(())
 }
 
+/// Backfill `engine_session.updated_at_ms` from `created_at_ms` and recent
+/// conversation activity events so forked or previously-chatted sessions never
+/// surface as null/stale timestamps in `session_catalog`.
+pub fn backfill_session_timestamps(db_path: &std::path::Path) {
+    if !db_path.exists() {
+        return;
+    }
+    let Ok(conn) = rusqlite::Connection::open(db_path) else {
+        return;
+    };
+    let _ = conn.busy_timeout(Duration::from_secs(2));
+    let has_tables: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='engine_session')
+                AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='engine_event')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    if !has_tables {
+        return;
+    }
+    let _ = conn.execute(
+        "UPDATE engine_session
+         SET updated_at_ms = MAX(
+             COALESCE(updated_at_ms, created_at_ms, 0),
+             COALESCE((
+                 SELECT MAX(recorded_at_ms)
+                 FROM engine_event
+                 WHERE engine_event.session_id = engine_session.id
+                   AND recorded_at_ms IS NOT NULL
+                   AND kind IN ('input.admitted', 'message.committed', 'run.finished', 'session.forked', 'session.initialized')
+             ), 0)
+         )
+         WHERE (
+             updated_at_ms IS NULL
+             OR updated_at_ms < COALESCE((
+                 SELECT MAX(recorded_at_ms)
+                 FROM engine_event
+                 WHERE engine_event.session_id = engine_session.id
+                   AND recorded_at_ms IS NOT NULL
+                   AND kind IN ('input.admitted', 'message.committed', 'run.finished', 'session.forked', 'session.initialized')
+             ), COALESCE(created_at_ms, 0))
+         )
+         AND COALESCE(
+             updated_at_ms,
+             created_at_ms,
+             (SELECT MAX(recorded_at_ms) FROM engine_event WHERE engine_event.session_id = engine_session.id AND recorded_at_ms IS NOT NULL)
+         ) > 0",
+        [],
+    );
+}
+
 pub fn serve(
     app: &AppHandle,
     _hostname: &str,
@@ -767,6 +820,7 @@ pub fn serve(
     // workspace's database under the app's own data directory so opening any
     // user repository stays cleanly isolated from its working tree.
     let (workspace, database) = resolve_workspace_and_db(app, workspace_override);
+    backfill_session_timestamps(&database);
 
     let args = vec![
         "serve".to_string(),
@@ -1021,6 +1075,53 @@ mod tests {
             .unwrap();
         assert_eq!(loc1, canonical_location(&dir_b));
         assert_eq!(loc2, canonical_location(&dir_a));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn backfill_session_timestamps_fills_null_and_advances_stale_rows() {
+        let root = std::env::temp_dir().join(format!("miao-ts-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let db = root.join("miao.db");
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE engine_session(id TEXT PRIMARY KEY, created_at_ms INTEGER, updated_at_ms INTEGER);
+                 CREATE TABLE engine_event(session_id TEXT NOT NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL, recorded_at_ms INTEGER);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO engine_session VALUES
+                    ('ses_forked', 1000, NULL),
+                    ('ses_stale', 1000, 1000),
+                    ('ses_created_only', 2500, NULL)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO engine_event VALUES
+                    ('ses_forked', 1, 'session.forked', 1500),
+                    ('ses_stale', 1, 'message.committed', 3000)",
+                [],
+            )
+            .unwrap();
+        }
+
+        backfill_session_timestamps(&db);
+
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let read = |id: &str| -> Option<i64> {
+            conn.query_row(
+                "SELECT updated_at_ms FROM engine_session WHERE id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(read("ses_forked"), Some(1500));
+        assert_eq!(read("ses_stale"), Some(3000));
+        assert_eq!(read("ses_created_only"), Some(2500));
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -1,9 +1,11 @@
 import { describe, expect, test } from "bun:test"
 import type { EngineSessionSummary } from "@miao/app"
 import {
+  formatSessionTimestamp,
   initialSessionTitle,
   isEmptyDraftSession,
   isPlaceholderSessionTitle,
+  isSessionToday,
   resolveSessionDisplayTitle,
 } from "./session-list"
 
@@ -52,5 +54,24 @@ describe("session-list", () => {
     expect(isEmptyDraftSession(base({ archived: true }))).toBe(false)
     expect(isEmptyDraftSession(base({ activeRun: true }))).toBe(false)
     expect(isEmptyDraftSession(base(), "ses_1")).toBe(false)
+  })
+
+  test("never classifies missing timestamps as today or just now", () => {
+    const now = new Date(2026, 11, 18, 10, 30, 0).getTime()
+    expect(isSessionToday(0, now)).toBe(false)
+    expect(isSessionToday(-1, now)).toBe(false)
+    expect(formatSessionTimestamp(0, "刚刚", true, now)).toBe("")
+
+    // Recent (< 60s) shows "刚刚", earlier today shows HH:mm, previous day shows month/day.
+    expect(isSessionToday(now - 20_000, now)).toBe(true)
+    expect(formatSessionTimestamp(now - 20_000, "刚刚", true, now)).toBe("刚刚")
+
+    const earlierToday = new Date(2026, 11, 18, 8, 5, 0).getTime()
+    expect(isSessionToday(earlierToday, now)).toBe(true)
+    expect(formatSessionTimestamp(earlierToday, "刚刚", true, now)).toBe("08:05")
+
+    const yesterday = new Date(2026, 11, 17, 13, 24, 0).getTime()
+    expect(isSessionToday(yesterday, now)).toBe(false)
+    expect(formatSessionTimestamp(yesterday, "刚刚", true, now)).toContain("17")
   })
 })
