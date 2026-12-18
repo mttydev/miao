@@ -403,6 +403,10 @@ export function SessionSurface(props: {
   const desktop = useDesktopText()
   const theme = useTheme()
 
+  createEffect(() => {
+    document.documentElement.lang = desktop.isZh() ? "zh-CN" : "en"
+  })
+
   const [sessions, setSessions] = createSignal<EngineSessionSummary[]>([])
   const [liveUpdatedAt, setLiveUpdatedAt] = createSignal<Record<string, number>>({})
   const [sidebarFilter, setSidebarFilter] = createSignal<"all" | "pinned" | "archived">("all")
@@ -730,45 +734,59 @@ export function SessionSurface(props: {
     }
   }
 
-  const refreshUsageMetrics = async (sessionID = selected()) => {
+  const refreshUsageMetrics = async (sessionID = selected(), options?: { includeGlobal?: boolean }) => {
+    const includeGlobal = options?.includeGlobal ?? true
     await Promise.all([
       sessionID ? reader.usage(sessionID).then(setUsageData).catch(() => {}) : Promise.resolve(),
-      reader.usageHourly(24).then(setHourlyUsage).catch(() => {}),
-      reader.quota().then((q) => {
-        if (!q?.pending) setPlanQuota(q)
-      }).catch(() => {}),
+      includeGlobal ? reader.usageHourly(24).then(setHourlyUsage).catch(() => {}) : Promise.resolve(),
+      includeGlobal
+        ? reader
+            .quota()
+            .then((q) => {
+              if (!q?.pending) setPlanQuota(q)
+            })
+            .catch(() => {})
+        : Promise.resolve(),
     ])
   }
 
-  const refreshInspectorAux = async (sessionID = selected()) => {
+  const refreshInspectorAux = async (sessionID = selected(), options?: { includeGlobal?: boolean }) => {
     await Promise.all([
       sessionID ? reader.state(sessionID).then(setSessionStateDoc).catch(() => {}) : Promise.resolve(),
       sessionID ? reader.jobs(sessionID).then(setJobsData).catch(() => {}) : Promise.resolve(),
-      refreshUsageMetrics(sessionID),
+      refreshUsageMetrics(sessionID, options),
     ])
   }
 
-  // Keep inspector synced whenever the session's state or workspace files change
+  // Track revisions already hydrated when opening a session so replaying
+  // historical events never triggers a storm of redundant VCS/usage/quota RPCs.
+  let hydratedStateRev = 0
+  let hydratedUsageRev = 0
+  let hydratedVcsRev = 0
+
   createEffect(() => {
     const sessionID = selected()
     const rev = view().stateRevision
-    if (!sessionID || rev === 0) return
+    if (!sessionID || !live() || rev === 0 || rev <= hydratedStateRev) return
+    hydratedStateRev = rev
     void reader.state(sessionID).then(setSessionStateDoc).catch(() => {})
   })
 
   createEffect(() => {
     const sessionID = selected()
     const rev = view().usageRevision
-    if (!sessionID || rev === 0) return
-    void refreshUsageMetrics(sessionID)
+    if (!sessionID || !live() || rev === 0 || rev <= hydratedUsageRev) return
+    hydratedUsageRev = rev
+    void refreshUsageMetrics(sessionID, { includeGlobal: true })
   })
 
   createEffect(() => {
     const sessionID = selected()
     const dirty = view().vcsDirtySignal
-    if (!sessionID || dirty === 0) return
+    if (!sessionID || !live() || dirty === 0 || dirty <= hydratedVcsRev) return
+    hydratedVcsRev = dirty
     void refreshVcs(sessionID)
-    void refreshInspectorAux(sessionID)
+    void refreshInspectorAux(sessionID, { includeGlobal: false })
   })
 
   let detach: (() => void) | undefined
@@ -801,10 +819,12 @@ export function SessionSurface(props: {
     detach = undefined
     detachProgress?.()
     detachProgress = undefined
-    setLoadingSession(true)
+    const cached = cachedSessionEvents.get(session.id)
+    const cachedTail = cached?.at(-1)?.seq ?? 0
+    setLoadingSession(!cached || cached.length === 0)
     setSelected(session.id)
     setState(undefined)
-    setEvents(cachedSessionEvents.get(session.id) ?? [])
+    setEvents(cached ?? [])
     setStreamingText("")
     setStreamingThinking("")
     setLive(false)
@@ -812,11 +832,22 @@ export function SessionSurface(props: {
     setSessionStateDoc(undefined)
     setSelectedDiffPath(undefined)
     setSelectedDiff(undefined)
+    hydratedStateRev = 0
+    hydratedUsageRev = 0
+    hydratedVcsRev = 0
 
-    const opened = await reader.snapshot(session.id).catch((cause: unknown) => {
-      if (seq === openSeq) fail(cause)
-      return undefined
-    })
+    // Fetch snapshot and committed history in parallel once, instead of
+    // replaying every historical event one-by-one over SSE.
+    const [opened, fetchedEvents] = await Promise.all([
+      reader.snapshot(session.id).catch((cause: unknown) => {
+        if (seq === openSeq) fail(cause)
+        return undefined
+      }),
+      reader.events(session.id, cachedTail).catch((cause: unknown) => {
+        if (seq === openSeq) fail(cause)
+        return undefined
+      }),
+    ])
     if (seq !== openSeq) return
     if (opened) {
       setState(opened)
@@ -829,19 +860,43 @@ export function SessionSurface(props: {
     } else {
       void applyRememberedModelIfNeeded(session.id, undefined)
     }
+
     const after = opened?.clearedThrough ?? 0
-    if (after > 0) {
-      setEvents((current) => current.filter((event) => event.seq > after))
+    let hydrated = cached ? cached.filter((event) => event.seq > after) : []
+    if (cached && after > 0 && cachedTail < after) {
+      const freshAfterClear = await reader.events(session.id, after).catch((cause: unknown) => {
+        if (seq === openSeq) fail(cause)
+        return undefined
+      })
+      if (seq !== openSeq) return
+      hydrated = freshAfterClear ?? []
+    } else if (fetchedEvents && fetchedEvents.length > 0) {
+      const seen = new Set(hydrated.map((event) => event.seq))
+      hydrated = [...hydrated, ...fetchedEvents.filter((event) => event.seq > after && !seen.has(event.seq))]
     }
+    if (fetchedEvents !== undefined || cached !== undefined) {
+      setEvents(hydrated)
+      rememberSessionEvents(session.id, hydrated)
+    }
+    // Paint transcript immediately before attaching live SSE & background inspector RPCs.
+    setLoadingSession(false)
+    const initialView = view()
+    hydratedStateRev = initialView.stateRevision
+    hydratedUsageRev = initialView.usageRevision
+    hydratedVcsRev = initialView.vcsDirtySignal
+
+    const tailSeq = Math.max(after, opened?.cursor ?? 0, hydrated.at(-1)?.seq ?? 0)
     const merge = (incoming: EngineEvent[]) =>
       setEvents((current) => {
         const seen = new Set(current.map((event) => event.seq))
-        const next = [...current, ...incoming.filter((event) => !seen.has(event.seq))]
+        const filtered = incoming.filter((event) => !seen.has(event.seq))
+        if (filtered.length === 0) return current
+        const next = [...current, ...filtered]
         rememberSessionEvents(session.id, next)
         return next
       })
 
-    let acceptingStream = false
+    let acceptingStream = initialView.running
 
     const unsubscribe = await reader
       .subscribe(
@@ -870,7 +925,7 @@ export function SessionSurface(props: {
             void refreshSessions().catch(() => {})
           }
         },
-        after,
+        tailSeq,
       )
       .catch((cause: unknown) => {
         if (seq === openSeq) fail(cause)
@@ -889,18 +944,8 @@ export function SessionSurface(props: {
       const reasoning = progressReasoningDeltaText(event)
       if (reasoning) setStreamingThinking((current) => current + reasoning)
     })
-    await reader
-      .events(session.id, after)
-      .then((incoming) => {
-        if (seq === openSeq) merge(incoming)
-      })
-      .catch((cause: unknown) => {
-        if (seq === openSeq) fail(cause)
-      })
-    if (seq !== openSeq) return
-    setLoadingSession(false)
     setLive(true)
-    void refreshInspectorAux(session.id)
+    void refreshInspectorAux(session.id, { includeGlobal: false })
     void refreshVcs(session.id)
   }
 
@@ -2215,7 +2260,7 @@ export function SessionSurface(props: {
                     </Show>
                     <textarea
                       ref={composer}
-                      class="max-h-48 min-h-[92px] w-full resize-none bg-transparent px-4 pt-4 text-13-regular leading-relaxed outline-none placeholder:text-v2-text-text-faint"
+                      class="max-h-48 min-h-[92px] w-full resize-none bg-transparent px-4 pt-4 text-[15px] leading-relaxed outline-none placeholder:text-v2-text-text-faint"
                       placeholder={desktop.t("composer.placeholder")}
                       value={draft()}
                       rows={3}
@@ -2359,7 +2404,7 @@ export function SessionSurface(props: {
                                 </div>
                               </Show>
                               <Show when={entry().text}>
-                                <div class="miao-user-bubble max-w-[82%] whitespace-pre-wrap bg-v2-background-bg-layer-02 px-4 py-2.5 text-13-regular leading-relaxed">
+                                <div class="miao-user-bubble max-w-[82%] whitespace-pre-wrap bg-v2-background-bg-layer-02 px-4 py-2.5">
                                   {entry().text}
                                 </div>
                                 <CopyButton text={entry().text} />
@@ -2387,8 +2432,8 @@ export function SessionSurface(props: {
                           const entry = () => assistant() as Extract<ReturnType<typeof item>, { kind: "assistant" }>
                           return (
                             <div class="group flex gap-3.5">
-                              <MiaoCatIcon class="mt-0.5 size-6 shrink-0" />
-                              <div class="min-w-0 flex-1 text-13-regular leading-relaxed">
+                              <MiaoCatIcon class="mt-1 size-6 shrink-0" />
+                              <div class="miao-chat-prose min-w-0 flex-1">
                                 <Markdown text={entry().text} />
                                 <CopyButton text={entry().text} />
                               </div>
@@ -2421,9 +2466,9 @@ export function SessionSurface(props: {
                 {/* Live Streaming Answer (strictly gated on active run) */}
                 <Show when={view().running && streamingText() ? streamingText() : ""}>
                   {(text) => (
-                    <div class="flex gap-3 py-1">
-                      <MiaoCatIcon class="mt-0.5 size-6 shrink-0" />
-                      <div class="min-w-0 flex-1 text-13-regular leading-relaxed">
+                    <div class="flex gap-3.5 py-1">
+                      <MiaoCatIcon class="mt-1 size-6 shrink-0" />
+                      <div class="miao-chat-prose min-w-0 flex-1">
                         <Markdown text={text()} streaming={true} />
                       </div>
                     </div>
@@ -2537,7 +2582,7 @@ export function SessionSurface(props: {
 
                 <textarea
                   ref={composer}
-                  class="max-h-44 min-h-10 w-full resize-none bg-transparent px-3.5 pt-2.5 text-13-regular outline-none placeholder:text-v2-text-text-faint"
+                  class="max-h-44 min-h-10 w-full resize-none bg-transparent px-3.5 pt-2.5 text-[15px] leading-relaxed outline-none placeholder:text-v2-text-text-faint"
                   placeholder={desktop.t("composer.placeholder")}
                   value={draft()}
                   rows={1}
