@@ -54,6 +54,7 @@ import {
 } from "./icons"
 import { createImeGuard } from "./ime"
 import { InspectorPanel, type InspectorTab, type ShellExecutionResult } from "./inspector"
+import { extractSessionTodos } from "./inspector-usage"
 import {
   bindingFromCatalogRow,
   bindingFromValue,
@@ -1541,7 +1542,7 @@ export function SessionSurface(props: {
     return language.t("desktop.surface.header.pickModel")
   }
   const dirtyCount = () => vcsStatus()?.files?.length ?? 0
-  const todoCount = () => sessionStateDoc()?.todos?.value?.length ?? 0
+  const todoCount = () => extractSessionTodos(sessionStateDoc()).length
   const workspaceTitle = () => basenameOf(props.workspace) || desktop.t("workspace.default")
 
   const statusPill = () => {

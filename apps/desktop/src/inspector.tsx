@@ -10,6 +10,7 @@ import { For, Show, createMemo, createSignal } from "solid-js"
 import type { SessionArtifact, SessionContextUsage } from "./events"
 import { useDesktopText } from "./i18n"
 import {
+  extractSessionTodos,
   formatQuotaAmount,
   formatQuotaProviderTitle,
   normalizeProviderId,
@@ -159,7 +160,7 @@ export function InspectorPanel(props: InspectorProps) {
   const [shellLog, setShellLog] = createSignal<Array<{ cmd: string; out: string; exitCode?: number; durationMs?: number }>>([])
   const [copiedDiff, setCopiedDiff] = createSignal(false)
 
-  const todos = createMemo(() => props.sessionState?.todos?.value ?? [])
+  const todos = createMemo(() => extractSessionTodos(props.sessionState))
   const completedTodos = createMemo(() => todos().filter((item) => item.status === "completed").length)
   const files = createMemo(() => props.vcsStatus?.files ?? [])
 
@@ -894,6 +895,29 @@ export function InspectorPanel(props: InspectorProps) {
                       </Show>
                     </div>
                     <p class="mt-1.5 text-12-regular leading-relaxed text-v2-text-text-base">{objective()}</p>
+                  </div>
+                )}
+              </Show>
+
+              <Show when={props.sessionState?.plan?.value?.summary}>
+                {(summary) => (
+                  <div class="rounded-2xl border border-v2-border-border-muted/75 bg-v2-background-bg-base p-3.5">
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="miao-kicker text-v2-text-text-faint">{desktop.t("inspector.plan")}</span>
+                      <Show when={props.sessionState?.plan?.value?.status}>
+                        <span class="rounded-full bg-v2-background-bg-layer-02 px-2 py-0.5 text-[10px] text-v2-text-text-muted">
+                          {props.sessionState?.plan?.value?.status}
+                        </span>
+                      </Show>
+                    </div>
+                    <p class="mt-1.5 text-12-regular leading-relaxed text-v2-text-text-base">{summary()}</p>
+                    <Show when={(props.sessionState?.plan?.value?.steps?.length ?? 0) > 0}>
+                      <ol class="mt-2 list-decimal space-y-1 pl-4 text-11-regular text-v2-text-text-muted">
+                        <For each={props.sessionState?.plan?.value?.steps ?? []}>
+                          {(step) => <li>{step}</li>}
+                        </For>
+                      </ol>
+                    </Show>
                   </div>
                 )}
               </Show>

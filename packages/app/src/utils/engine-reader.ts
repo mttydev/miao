@@ -95,7 +95,7 @@ export type EngineTodoItem = {
 }
 
 export type EngineSessionStateDocument = {
-  todos?: { revision?: number; value?: EngineTodoItem[] } | null
+  todos?: { revision?: number; value?: EngineTodoItem[] | { todos?: EngineTodoItem[] } } | null
   goal?: {
     revision?: number
     value?: {
@@ -107,7 +107,12 @@ export type EngineSessionStateDocument = {
   } | null
   plan?: {
     revision?: number
-    value?: Record<string, unknown>
+    value?: {
+      summary?: string
+      steps?: string[]
+      status?: string
+      transcribed?: boolean
+    }
   } | null
 }
 

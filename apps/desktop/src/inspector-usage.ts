@@ -1,4 +1,16 @@
-import type { EnginePlanQuota, EngineQuotaWindow } from "@miao/app"
+import type { EnginePlanQuota, EngineQuotaWindow, EngineSessionStateDocument, EngineTodoItem } from "@miao/app"
+
+/**
+ * Unwrap persisted todos from the engine `state` document.
+ * `crates/miao-engine/src/state.rs` stores `todowrite` as `{ todos: [...] }`
+ * inside `state.todos.value`; accept a bare array too for backwards safety.
+ */
+export function extractSessionTodos(doc: EngineSessionStateDocument | undefined): EngineTodoItem[] {
+  const value = doc?.todos?.value
+  if (Array.isArray(value)) return value
+  if (value && typeof value === "object" && Array.isArray(value.todos)) return value.todos
+  return []
+}
 
 export const PLAN_PROVIDERS = new Set(["zhipuai-coding-plan", "zai", "z-ai", "opencode-go", "commandcode"])
 
