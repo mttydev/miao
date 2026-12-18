@@ -1,22 +1,34 @@
-/* Editorial design language & fluid motion primitives for MiaoDesktop,
- * aligned with mtty.dev: quiet monochrome chrome, hairline rules, generous
- * breathing room, Bodoni/Songti display headings, and burnt vermilion accent.
+/* Editorial design language & fluid motion primitives for MiaoDesktop:
+ * quiet monochrome chrome, hairline rules, generous breathing room,
+ * ChatGPT-style clean Chinese/Latin sans-serif typography, and burnt vermilion accent.
  */
 
 :root {
   --radius-2xl: 0.75rem;
+  --font-family-sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC",
+    "Source Han Sans SC", "Hiragino Sans GB", "Segoe UI Variable Text", "Segoe UI",
+    "Microsoft YaHei UI", "Microsoft YaHei", ui-sans-serif, sans-serif;
+  --font-family-mono: "Cascadia Mono", "JetBrains Mono", "SFMono-Regular", ui-monospace,
+    Menlo, Monaco, Consolas, "Noto Sans SC", "Microsoft YaHei UI", monospace;
   --miao-ease: cubic-bezier(0.22, 1, 0.36, 1);
   --miao-ease-fast: cubic-bezier(0.2, 0.9, 0.3, 1);
   --miao-accent: #b4471f;
   --miao-accent-soft: #963a18;
   --miao-accent-tint: rgb(180 71 31 / 0.1);
   --miao-accent-ring: rgb(180 71 31 / 0.22);
-  --miao-display: "Bodoni Moda Variable", "Bodoni Moda", "Songti SC", "STSong",
-    "STZhongsong", "Noto Serif CJK SC", "Source Han Serif SC", Georgia, serif;
+  --miao-display: var(--font-family-sans);
   --miao-surface-shadow: 0 24px 60px -34px rgb(10 10 12 / 0.16),
     0 1px 2px rgb(10 10 12 / 0.04);
   --miao-modal-shadow: 0 40px 100px -36px rgb(10 10 12 / 0.36),
     0 0 0 1px rgb(0 0 0 / 0.05);
+}
+
+html,
+body {
+  font-family: var(--font-family-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
 }
 
 :root[data-color-scheme="dark"],
@@ -34,10 +46,52 @@
 
 .miao-display-title {
   font-family: var(--miao-display);
-  font-weight: 500;
-  letter-spacing: -0.014em;
-  line-height: 1.15;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
   text-wrap: balance;
+}
+
+/* ChatGPT Chinese reading typography for chat transcripts */
+.miao-chat-prose [data-component="markdown"] {
+  font-family: var(--font-family-sans);
+  font-size: 15px;
+  line-height: 1.75;
+  letter-spacing: 0.005em;
+}
+
+.miao-chat-prose [data-component="markdown"] h1 {
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  line-height: 1.4;
+}
+
+.miao-chat-prose [data-component="markdown"] h2 {
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  line-height: 1.45;
+}
+
+.miao-chat-prose [data-component="markdown"] h3 {
+  font-size: 15.5px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.miao-chat-prose [data-component="markdown"] strong,
+.miao-chat-prose [data-component="markdown"] b {
+  font-weight: 600;
+}
+
+.miao-chat-prose [data-component="markdown"] p {
+  margin-bottom: 14px;
+}
+
+.miao-chat-prose [data-component="markdown"] code,
+.miao-chat-prose [data-component="markdown"] pre {
+  font-family: var(--font-family-mono);
 }
 
 .miao-kicker {
@@ -71,6 +125,9 @@
 
 .miao-user-bubble {
   border-radius: 12px !important;
+  font-size: 15px;
+  line-height: 1.7;
+  letter-spacing: 0.005em;
 }
 
 .miao-modal-card {
