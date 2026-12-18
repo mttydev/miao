@@ -550,6 +550,17 @@ export function SessionSurface(props: {
 
   const welcomeIme = createImeGuard()
   const composerIme = createImeGuard()
+  const insertNewlineAtCursor = (el: HTMLTextAreaElement) => {
+    const value = el.value
+    const start = el.selectionStart ?? value.length
+    const end = el.selectionEnd ?? value.length
+    const next = `${value.slice(0, start)}\n${value.slice(end)}`
+    setDraft(next)
+    queueMicrotask(() => {
+      el.selectionStart = start + 1
+      el.selectionEnd = start + 1
+    })
+  }
   let scroller: HTMLDivElement | undefined
   let composer: HTMLTextAreaElement | undefined
   let fileInput: HTMLInputElement | undefined
@@ -2278,9 +2289,17 @@ export function SessionSurface(props: {
                       onKeyDown={(event) => {
                         if (welcomeIme.isImeComposing(event)) return
                         if (event.key === "Escape") event.currentTarget.blur()
-                        if (event.key === "Enter" && !event.shiftKey) {
-                          event.preventDefault()
-                          void submit(draft())
+                        if (event.key === "Enter") {
+                          if (event.shiftKey) return
+                          if (event.altKey) {
+                            event.preventDefault()
+                            insertNewlineAtCursor(event.currentTarget)
+                            return
+                          }
+                          if (!event.ctrlKey && !event.metaKey) {
+                            event.preventDefault()
+                            void submit(draft())
+                          }
                         }
                       }}
                     />
@@ -2605,9 +2624,17 @@ export function SessionSurface(props: {
                       if (sessionID && view().running) void reader.cancel(sessionID).catch(fail)
                       return
                     }
-                    if (event.key === "Enter" && !event.shiftKey) {
-                      event.preventDefault()
-                      void submit(draft())
+                    if (event.key === "Enter") {
+                      if (event.shiftKey) return
+                      if (event.altKey) {
+                        event.preventDefault()
+                        insertNewlineAtCursor(event.currentTarget)
+                        return
+                      }
+                      if (!event.ctrlKey && !event.metaKey) {
+                        event.preventDefault()
+                        void submit(draft())
+                      }
                     }
                   }}
                 />

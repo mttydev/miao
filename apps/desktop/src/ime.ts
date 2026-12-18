@@ -1,19 +1,30 @@
 import { createSignal } from "solid-js"
 
+function detectSafariWebKit(): boolean {
+  if (typeof navigator === "undefined") return false
+  const ua = navigator.userAgent
+  return /AppleWebKit/i.test(ua) && !/Chrome|Chromium|Edg/i.test(ua)
+}
+
 /**
- * Track an IME composition the way the shared prompt input does, hardened for
- * WKWebView: on the Enter that confirms a composition, Safari fires the
- * keydown after compositionend with isComposing already false, so a signal
- * alone misses it. A short window after compositionend also counts as
- * composing; a deliberate second Enter to send lands outside it.
+ * Track an IME composition cleanly across WebView2 (Chromium) and WKWebView (Safari).
+ *
+ * On Chromium/WebView2, Enter confirming an IME candidate fires keydown with
+ * `isComposing === true` / `keyCode === 229` before `compositionend`; using a
+ * post-`compositionend` timeout there breaks fast typists who press Space -> Enter
+ * to send, causing Enter to fall through and insert a newline.
+ *
+ * Only macOS WKWebView fires a same-tick trailing keydown after `compositionend`,
+ * so we keep a short 25ms guard strictly on Safari/WebKit.
  */
-export function createImeGuard() {
+export function createImeGuard(options?: { postCompositionWindowMs?: number }) {
   const [composing, setComposing] = createSignal(false)
+  const windowMs = options?.postCompositionWindowMs ?? (detectSafariWebKit() ? 25 : 0)
   let endedAt = 0
   return {
     composing,
-    isImeComposing: (event: KeyboardEvent) =>
-      event.isComposing || composing() || event.keyCode === 229 || Date.now() - endedAt < 150,
+    isImeComposing: (event: Pick<KeyboardEvent, "isComposing" | "keyCode">) =>
+      event.isComposing || composing() || event.keyCode === 229 || (windowMs > 0 && Date.now() - endedAt < windowMs),
     onCompositionStart: () => setComposing(true),
     onCompositionUpdate: () => setComposing(true),
     onCompositionEnd: () => {
