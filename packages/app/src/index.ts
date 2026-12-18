@@ -43,6 +43,7 @@ export {
   type EngineHourlyModel,
   type EngineHourlyUsage,
   type EngineModelRow,
+  type EnginePendingInput,
   type EnginePlanQuota,
   type EngineProviderSpend,
   type EngineQuotaWindow,

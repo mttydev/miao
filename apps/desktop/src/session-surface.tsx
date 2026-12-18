@@ -3,6 +3,7 @@ import {
   type EngineEvent,
   type EngineHourlyUsage,
   type EngineModelRow,
+  type EnginePendingInput,
   type EnginePlanQuota,
   type EngineRevertPreview,
   type EngineSessionState,
@@ -62,6 +63,7 @@ import {
   TerminalIcon,
   TrashIcon,
   WrenchIcon,
+  XIcon,
 } from "./icons"
 import { createImeGuard } from "./ime"
 import { InspectorPanel, type InspectorTab, type ShellExecutionResult } from "./inspector"
@@ -220,7 +222,7 @@ function ThinkingBlock(props: { text: string; live?: boolean }) {
         class="flex w-full items-center gap-2 px-3 py-2 text-left text-11-medium text-v2-text-text-muted hover:text-v2-text-text-base"
         onClick={() => setOpen((value) => !value)}
       >
-        <BrainIcon class={`size-3.5 shrink-0 ${props.live ? "animate-pulse text-v2-background-bg-accent" : ""}`} />
+        <BrainIcon class={`size-3.5 shrink-0 ${props.live ? "animate-pulse miao-accent-text" : ""}`} />
         <span>{props.live ? desktop.t("timeline.thinkingLive") : desktop.t("timeline.thinking")}</span>
         <span class="min-w-0 flex-1 truncate text-10-regular text-v2-text-text-faint">
           {!open() ? props.text.replace(/\s+/g, " ").slice(0, 90) : ""}
@@ -518,6 +520,81 @@ export function SessionSurface(props: {
   const [revertBusy, setRevertBusy] = createSignal(false)
   const [revertError, setRevertError] = createSignal<string>()
   const [unreverting, setUnreverting] = createSignal(false)
+  const [selectedVariant, setSelectedVariant] = createSignal<string | undefined>(undefined)
+  const [deliveryMode, setDeliveryMode] = createSignal<"steer" | "queue">("steer")
+  const [pendingQueue, setPendingQueue] = createSignal<EnginePendingInput[]>([])
+  const [editingInput, setEditingInput] = createSignal<{ id: string; text: string } | undefined>()
+  const [queueBusy, setQueueBusy] = createSignal(false)
+  const [finishedSessions, setFinishedSessions] = createSignal<Set<string>>(new Set())
+  const prevActiveRuns = new Map<string, boolean>()
+
+  const refreshPendingInputs = async (sessionID = selected()) => {
+    if (!sessionID) {
+      setPendingQueue([])
+      return
+    }
+    try {
+      const list = await reader.pendingInputs(sessionID)
+      if (selected() === sessionID) setPendingQueue(list)
+    } catch {
+      if (selected() === sessionID) setPendingQueue([])
+    }
+  }
+
+  const saveEditedInput = async () => {
+    const sessionID = selected()
+    const editing = editingInput()
+    if (!sessionID || !editing || queueBusy()) return
+    const nextPrompt = editing.text.trim()
+    if (!nextPrompt) return
+    setQueueBusy(true)
+    try {
+      await reader.editInput(sessionID, editing.id, nextPrompt)
+      setEditingInput(undefined)
+      await refreshPendingInputs(sessionID)
+    } catch (cause) {
+      fail(cause)
+    } finally {
+      setQueueBusy(false)
+    }
+  }
+
+  const cancelPendingInput = async (inputID: string) => {
+    const sessionID = selected()
+    if (!sessionID || queueBusy()) return
+    setQueueBusy(true)
+    try {
+      await reader.cancelInput(sessionID, inputID)
+      if (editingInput()?.id === inputID) setEditingInput(undefined)
+      await refreshPendingInputs(sessionID)
+    } catch (cause) {
+      fail(cause)
+    } finally {
+      setQueueBusy(false)
+    }
+  }
+
+  const handleCancelJob = async (jobID: string) => {
+    const sessionID = selected()
+    if (!sessionID) return
+    try {
+      await reader.cancelJob(sessionID, jobID)
+      await reader.jobs(sessionID).then(setJobsData).catch(() => {})
+    } catch (cause) {
+      fail(cause)
+    }
+  }
+
+  const handleStopAllJobs = async () => {
+    const sessionID = selected()
+    if (!sessionID) return
+    try {
+      await reader.stopAllJobs(sessionID)
+      await reader.jobs(sessionID).then(setJobsData).catch(() => {})
+    } catch (cause) {
+      fail(cause)
+    }
+  }
 
   const openRevertDialog = async (seq: number, prompt: string) => {
     const sessionID = selected()
@@ -973,6 +1050,14 @@ export function SessionSurface(props: {
     }
     const seq = ++openSeq
     setDraftGroupId(undefined)
+    setFinishedSessions((prev) => {
+      if (!prev.has(session.id)) return prev
+      const next = new Set(prev)
+      next.delete(session.id)
+      return next
+    })
+    setPendingQueue([])
+    setEditingInput(undefined)
     detach?.()
     detach = undefined
     detachProgress?.()
@@ -1009,6 +1094,7 @@ export function SessionSurface(props: {
     if (seq !== openSeq) return
     if (opened) {
       setState(opened)
+      setSelectedVariant(opened.modelSelection?.variant)
       if (opened.mode) setMode(opened.mode)
       if (opened.modelSelection?.model && opened.modelSelection.model !== "model") {
         recordSessionModelInHistory(opened.modelSelection.protocol, opened.modelSelection.model)
@@ -1078,6 +1164,15 @@ export function SessionSurface(props: {
             setStreamingText("")
             setStreamingThinking("")
           }
+          if (
+            event.kind === "input.admitted" ||
+            event.kind === "input.promoted" ||
+            event.kind === "input.cancelled" ||
+            event.kind === "input.edited" ||
+            event.kind === "run.finished"
+          ) {
+            void refreshPendingInputs(session.id)
+          }
           if (event.kind === "run.finished") {
             touchSessionTimestamp(session.id, event.recorded_at_ms ?? Date.now())
             void refreshSessions().catch(() => {})
@@ -1105,6 +1200,7 @@ export function SessionSurface(props: {
     setLive(true)
     void refreshInspectorAux(session.id, { includeGlobal: false })
     void refreshVcs(session.id)
+    void refreshPendingInputs(session.id)
   }
 
   const closeSelected = () => {
@@ -1119,6 +1215,8 @@ export function SessionSurface(props: {
     setSelected(undefined)
     setState(undefined)
     setEvents([])
+    setPendingQueue([])
+    setEditingInput(undefined)
     setLive(false)
     setError(undefined)
     setSessionStateDoc(undefined)
@@ -1128,6 +1226,32 @@ export function SessionSurface(props: {
 
   const refreshSessions = async () => {
     const list = await reader.sessions({ includeArchived: true })
+    const activeNow = selected()
+    const newlyFinished: string[] = []
+    const nowRunning: string[] = []
+    for (const item of list) {
+      const running = Boolean(item.activeRun)
+      const wasRunning = prevActiveRuns.get(item.id) === true
+      if (wasRunning && !running && item.id !== activeNow) newlyFinished.push(item.id)
+      if (running) nowRunning.push(item.id)
+      prevActiveRuns.set(item.id, running)
+    }
+    if (newlyFinished.length > 0 || nowRunning.length > 0) {
+      setFinishedSessions((prev) => {
+        let changed = false
+        const next = new Set(prev)
+        for (const id of nowRunning) {
+          if (next.delete(id)) changed = true
+        }
+        for (const id of newlyFinished) {
+          if (!next.has(id)) {
+            next.add(id)
+            changed = true
+          }
+        }
+        return changed ? next : prev
+      })
+    }
     setSessions(list)
     return list
   }
@@ -1319,8 +1443,15 @@ export function SessionSurface(props: {
       (matched && typeof matched.route_id === "string" && matched.route_id ? matched.route_id : remembered.route_id) ||
       undefined
     if (!protocol || !model) return
+    const variants = Array.isArray(matched?.variants) ? matched.variants : []
+    const variant = selectedVariant() && variants.includes(selectedVariant()!) ? selectedVariant() : undefined
     try {
-      await reader.selectModel(sessionID, { protocol, model, route_id: routeId })
+      await reader.selectModel(sessionID, {
+        protocol,
+        model,
+        route_id: routeId,
+        ...(variant ? { variant } : {}),
+      })
       if (selected() === sessionID) {
         await reader.snapshot(sessionID).then(setState).catch(() => {})
       }
@@ -1399,10 +1530,72 @@ export function SessionSurface(props: {
     return undefined
   })
 
+  const activeCatalogRow = createMemo(() => {
+    const cat = catalog()
+    const current = state()?.modelSelection
+    if (current && current.model && current.model !== "model" && current.model !== "unavailable/model") {
+      return resolveCatalogMatch({ protocol: current.protocol, model: current.model, route_id: current.route_id }, cat)
+    }
+    const remembered = preferredModel()
+    if (!remembered) return undefined
+    return resolveCatalogMatch(remembered, cat)
+  })
+
+  const activeModelVariants = createMemo(() => {
+    const list = activeCatalogRow()?.variants
+    return Array.isArray(list) ? list.filter((item): item is string => typeof item === "string" && item.length > 0) : []
+  })
+
+  const cycleVariant = async () => {
+    const variants = activeModelVariants()
+    if (variants.length === 0) return
+    const current = selectedVariant()
+    const idx = current ? variants.indexOf(current) : -1
+    const next = idx + 1 < variants.length ? variants[idx + 1] : undefined
+    setSelectedVariant(next)
+    const sessionID = selected()
+    if (!sessionID) return
+    const row = activeCatalogRow()
+    const bound = state()?.modelSelection
+    const protocol = (
+      bound?.protocol ||
+      (typeof row?.protocol === "string" ? row.protocol : "") ||
+      preferredModel()?.protocol ||
+      ""
+    ).trim()
+    const model = (
+      (bound?.model && bound.model !== "model" ? bound.model : "") ||
+      (typeof row?.model === "string" ? row.model : "") ||
+      preferredModel()?.model ||
+      ""
+    ).trim()
+    const routeId =
+      bound?.route_id ||
+      (typeof row?.route_id === "string" && row.route_id ? row.route_id : undefined) ||
+      preferredModel()?.route_id ||
+      undefined
+    if (!protocol || !model) return
+    try {
+      await reader.selectModel(sessionID, {
+        protocol,
+        model,
+        route_id: routeId,
+        ...(next ? { variant: next } : {}),
+      })
+      await reader.snapshot(sessionID).then(setState).catch(fail)
+    } catch (cause) {
+      fail(cause)
+    }
+  }
+
   const pickModelValue = async (value: string, fallback?: StoredModelBinding) => {
     const binding = bindingFromValue(value, catalog(), fallback)
     if (!binding || !binding.protocol || !binding.model) return
     recordUsedModel(binding, true)
+    const matched = resolveCatalogMatch(binding, catalog())
+    const nextVariants = Array.isArray(matched?.variants) ? matched.variants : []
+    const nextVariant = selectedVariant() && nextVariants.includes(selectedVariant()!) ? selectedVariant() : undefined
+    if (nextVariant !== selectedVariant()) setSelectedVariant(nextVariant)
     const sessionID = selected()
     if (!sessionID) return
     try {
@@ -1410,6 +1603,7 @@ export function SessionSurface(props: {
         protocol: binding.protocol,
         model: binding.model,
         route_id: binding.route_id || undefined,
+        ...(nextVariant ? { variant: nextVariant } : {}),
       })
       await reader.snapshot(sessionID).then(setState).catch(fail)
     } catch (cause) {
@@ -1541,15 +1735,18 @@ export function SessionSurface(props: {
     if (!sessionID) return
     await applyRememberedModelIfNeeded(sessionID, state())
     setBusy(true)
+    const wasRunning = view().running
     try {
       await reader.admit(
         sessionID,
         trimmed,
         attached().map(({ data, mime }) => ({ data, mime })),
+        wasRunning ? { delivery: deliveryMode() } : undefined,
       )
       touchSessionTimestamp(sessionID)
       setDraft("")
       setAttached([])
+      if (wasRunning) void refreshPendingInputs(sessionID)
       void refreshSessions().catch(() => {})
     } catch (cause) {
       fail(cause)
@@ -1662,7 +1859,18 @@ export function SessionSurface(props: {
     if (initial) await open(initial, { skipWorkspaceSync: true })
   })
 
+  const activityTimer = window.setInterval(() => {
+    if (document.visibilityState !== "visible") return
+    if (!view().running && !sessions().some((item) => item.activeRun)) return
+    void refreshSessions().catch(() => {})
+    const sid = selected()
+    if (sid && inspectorOpen() && inspectorTab() === "activity") {
+      void reader.jobs(sid).then(setJobsData).catch(() => {})
+    }
+  }, 6000)
+
   onCleanup(() => {
+    window.clearInterval(activityTimer)
     detach?.()
     detachProgress?.()
     void reader.close()
@@ -2317,10 +2525,17 @@ export function SessionSurface(props: {
                                       <div class="flex w-full items-center justify-between gap-1.5">
                                         <span class="flex min-w-0 flex-1 items-center gap-1.5">
                                           <Show
-                                            when={isSelected() && view().running}
+                                            when={(isSelected() && view().running) || Boolean(session.activeRun)}
                                             fallback={
-                                              <Show when={session.pinned}>
-                                                <PinIcon class="size-3 shrink-0 miao-accent-text" />
+                                              <Show
+                                                when={finishedSessions().has(session.id)}
+                                                fallback={
+                                                  <Show when={session.pinned}>
+                                                    <PinIcon class="size-3 shrink-0 miao-accent-text" />
+                                                  </Show>
+                                                }
+                                              >
+                                                <span class="miao-accent-bg size-2 shrink-0 rounded-full" />
                                               </Show>
                                             }
                                           >
@@ -2610,6 +2825,21 @@ export function SessionSurface(props: {
                             <ChevronDownIcon class="size-3 shrink-0 text-v2-text-text-faint" />
                           </button>
                         </Show>
+                        <Show when={activeModelVariants().length > 0}>
+                          <button
+                            type="button"
+                            class="miao-press inline-flex h-7 items-center gap-1 rounded-lg px-2 text-11-medium hover:bg-v2-background-bg-layer-01"
+                            classList={{
+                              "miao-accent-pill": Boolean(selectedVariant()),
+                              "text-v2-text-text-muted hover:text-v2-text-text-base": !selectedVariant(),
+                            }}
+                            title={`${desktop.t("composer.effort")}: ${activeModelVariants().join(" / ")}`}
+                            onClick={() => void cycleVariant()}
+                          >
+                            <BrainIcon class="size-3 shrink-0 opacity-85" />
+                            <span>{selectedVariant() ?? desktop.t("composer.effortDefault")}</span>
+                          </button>
+                        </Show>
                         <button
                           type="button"
                           class="miao-press inline-flex h-7 items-center gap-1 rounded-lg px-2 text-11-medium text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
@@ -2885,6 +3115,94 @@ export function SessionSurface(props: {
 
             {/* Bottom Composer Dock */}
             <div class="shrink-0 px-6 pb-3.5 pt-1.5">
+              {/* Pending Steer / Queue Strip */}
+              <Show when={pendingQueue().length > 0}>
+                <div class="mx-auto mb-2 flex w-full max-w-[720px] flex-col gap-1.5 rounded-2xl border border-v2-border-border-muted/80 bg-v2-background-bg-deep/85 p-2.5">
+                  <div class="flex items-center justify-between px-1">
+                    <span class="miao-kicker text-v2-text-text-faint">
+                      {desktop.t("composer.pendingQueue", { count: pendingQueue().length })}
+                    </span>
+                  </div>
+                  <For each={pendingQueue()}>
+                    {(item) => {
+                      const isEditing = () => editingInput()?.id === item.id
+                      return (
+                        <div class="flex items-center gap-2 rounded-xl border border-v2-border-border-muted/70 bg-v2-background-bg-base px-2.5 py-1.5 text-11-regular">
+                          <span
+                            class="shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-medium"
+                            classList={{
+                              "miao-accent-pill": item.delivery === "steer",
+                              "bg-v2-background-bg-layer-02 text-v2-text-text-muted": item.delivery !== "steer",
+                            }}
+                          >
+                            {item.delivery === "queue" ? desktop.t("composer.queue") : desktop.t("composer.steer")}
+                          </span>
+                          <Show
+                            when={isEditing()}
+                            fallback={
+                              <>
+                                <span class="min-w-0 flex-1 truncate text-v2-text-text-base" title={item.prompt}>
+                                  {item.prompt}
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={queueBusy()}
+                                  class="miao-press shrink-0 rounded-md px-1.5 py-0.5 text-[10.5px] text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                                  onClick={() => setEditingInput({ id: item.id, text: item.prompt })}
+                                >
+                                  {desktop.t("composer.editPending")}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={queueBusy()}
+                                  class="miao-press inline-flex size-5 shrink-0 items-center justify-center rounded-md text-v2-text-text-faint hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                                  title={desktop.t("composer.cancelPending")}
+                                  onClick={() => void cancelPendingInput(item.id)}
+                                >
+                                  <XIcon class="size-3" />
+                                </button>
+                              </>
+                            }
+                          >
+                            <input
+                              type="text"
+                              class="min-w-0 flex-1 rounded-lg border border-v2-border-border-strong bg-v2-background-bg-deep px-2 py-0.5 text-11-regular outline-none"
+                              value={editingInput()?.text ?? ""}
+                              onInput={(event) => {
+                                const text = event.currentTarget.value
+                                setEditingInput((prev) => (prev ? { ...prev, text } : prev))
+                              }}
+                              onKeyDown={(event) => {
+                                if (event.key === "Enter") {
+                                  event.preventDefault()
+                                  void saveEditedInput()
+                                } else if (event.key === "Escape") {
+                                  setEditingInput(undefined)
+                                }
+                              }}
+                            />
+                            <button
+                              type="button"
+                              disabled={queueBusy() || !(editingInput()?.text.trim())}
+                              class="miao-press shrink-0 rounded-md miao-accent-bg px-2 py-0.5 text-[10.5px] font-medium text-white disabled:opacity-40"
+                              onClick={() => void saveEditedInput()}
+                            >
+                              {desktop.t("composer.savePending")}
+                            </button>
+                            <button
+                              type="button"
+                              class="miao-press shrink-0 rounded-md px-1.5 py-0.5 text-[10.5px] text-v2-text-text-muted hover:bg-v2-background-bg-layer-01"
+                              onClick={() => setEditingInput(undefined)}
+                            >
+                              {desktop.t("composer.cancelPending")}
+                            </button>
+                          </Show>
+                        </div>
+                      )
+                    }}
+                  </For>
+                </div>
+              </Show>
               <div class="miao-composer-shell relative mx-auto flex w-full max-w-[720px] flex-col rounded-2xl border border-v2-border-border-muted/90 bg-v2-background-bg-base focus-within:border-v2-border-border-strong">
                 {/* Slash Command Autocomplete */}
                 <Show when={slashSuggestions().length > 0}>
@@ -2999,6 +3317,49 @@ export function SessionSurface(props: {
                       </button>
                     </Show>
 
+                    <Show when={activeModelVariants().length > 0}>
+                      <button
+                        type="button"
+                        class="miao-press inline-flex h-7 items-center gap-1 rounded-lg px-2 text-11-medium hover:bg-v2-background-bg-layer-01"
+                        classList={{
+                          "miao-accent-pill": Boolean(selectedVariant()),
+                          "text-v2-text-text-muted hover:text-v2-text-text-base": !selectedVariant(),
+                        }}
+                        title={`${desktop.t("composer.effort")}: ${activeModelVariants().join(" / ")}`}
+                        onClick={() => void cycleVariant()}
+                      >
+                        <BrainIcon class="size-3 shrink-0 opacity-85" />
+                        <span>{selectedVariant() ?? desktop.t("composer.effortDefault")}</span>
+                      </button>
+                    </Show>
+
+                    <Show when={view().running}>
+                      <div class="inline-flex h-7 items-center rounded-lg border border-v2-border-border-muted/70 bg-v2-background-bg-deep/60 p-0.5 text-[11px]">
+                        <button
+                          type="button"
+                          class="miao-press rounded-md px-2 py-0.5 font-medium"
+                          classList={{
+                            "miao-accent-pill": deliveryMode() === "steer",
+                            "text-v2-text-text-faint hover:text-v2-text-text-base": deliveryMode() !== "steer",
+                          }}
+                          onClick={() => setDeliveryMode("steer")}
+                        >
+                          {desktop.t("composer.steer")}
+                        </button>
+                        <button
+                          type="button"
+                          class="miao-press rounded-md px-2 py-0.5 font-medium"
+                          classList={{
+                            "bg-v2-background-bg-base text-v2-text-text-base shadow-xs": deliveryMode() === "queue",
+                            "text-v2-text-text-faint hover:text-v2-text-text-base": deliveryMode() !== "queue",
+                          }}
+                          onClick={() => setDeliveryMode("queue")}
+                        >
+                          {desktop.t("composer.queue")}
+                        </button>
+                      </div>
+                    </Show>
+
                     <button
                       type="button"
                       class="inline-flex h-7 items-center gap-1 rounded-md px-2 text-11-medium text-v2-text-text-muted transition-colors hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
@@ -3039,28 +3400,50 @@ export function SessionSurface(props: {
                     </button>
                   </div>
 
-                  <button
-                    type="button"
-                    class="flex size-8 shrink-0 items-center justify-center rounded-full transition-opacity hover:opacity-85 disabled:opacity-25"
-                    classList={{
-                      "bg-v2-text-text-base text-v2-background-bg-base": !view().running,
-                      "border miao-accent-border miao-accent-text": view().running,
-                    }}
-                    title={view().running ? language.t("desktop.surface.action.stop") : language.t("desktop.surface.action.send")}
-                    disabled={!draft().trim() && attached().length === 0 && !view().running}
-                    onClick={() => {
-                      const sessionID = selected()
-                      if (view().running && sessionID) {
-                        void reader.cancel(sessionID).catch(fail)
-                        return
-                      }
-                      void submit(draft())
-                    }}
-                  >
-                    <Show when={!view().running} fallback={<StopIcon class="size-3.5" />}>
-                      <SendIcon class="size-3.5" />
+                  <div class="flex shrink-0 items-center gap-1.5">
+                    <Show when={view().running && (draft().trim().length > 0 || attached().length > 0)}>
+                      <button
+                        type="button"
+                        class="miao-press flex size-8 shrink-0 items-center justify-center rounded-full border border-v2-border-border-muted text-v2-text-text-muted hover:border-v2-border-border-strong hover:text-v2-text-text-base"
+                        title={language.t("desktop.surface.action.stop")}
+                        onClick={() => {
+                          const sessionID = selected()
+                          if (sessionID) void reader.cancel(sessionID).catch(fail)
+                        }}
+                      >
+                        <StopIcon class="size-3" />
+                      </button>
                     </Show>
-                  </button>
+                    <button
+                      type="button"
+                      class="miao-press flex size-8 shrink-0 items-center justify-center rounded-full transition-opacity hover:opacity-85 disabled:opacity-25"
+                      classList={{
+                        "bg-v2-text-text-base text-v2-background-bg-base": !view().running,
+                        "miao-accent-bg text-white": view().running && (draft().trim().length > 0 || attached().length > 0),
+                        "border miao-accent-border miao-accent-text": view().running && !draft().trim() && attached().length === 0,
+                      }}
+                      title={
+                        view().running && !draft().trim() && attached().length === 0
+                          ? language.t("desktop.surface.action.stop")
+                          : view().running
+                            ? desktop.t(deliveryMode() === "queue" ? "composer.queue" : "composer.steer")
+                            : language.t("desktop.surface.action.send")
+                      }
+                      disabled={busy() || (!draft().trim() && attached().length === 0 && !view().running)}
+                      onClick={() => {
+                        const sessionID = selected()
+                        if (view().running && !draft().trim() && attached().length === 0) {
+                          if (sessionID) void reader.cancel(sessionID).catch(fail)
+                          return
+                        }
+                        void submit(draft())
+                      }}
+                    >
+                      <Show when={!view().running || draft().trim().length > 0 || attached().length > 0} fallback={<StopIcon class="size-3.5" />}>
+                        <SendIcon class="size-3.5" />
+                      </Show>
+                    </button>
+                  </div>
                 </div>
               </div>
               <div class="pt-1.5 text-center text-10-regular text-v2-text-text-faint">
@@ -3102,6 +3485,8 @@ export function SessionSurface(props: {
           onRefreshUsage={() => void refreshUsageMetrics()}
           onOpenConfigDir={props.onOpenConfigDir}
           onRunShell={runShell}
+          onCancelJob={handleCancelJob}
+          onStopAllJobs={handleStopAllJobs}
           onOpenPath={props.onOpenPath}
           workspace={props.workspace}
         />

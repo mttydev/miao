@@ -23,6 +23,7 @@ export type EngineModelRow = {
   model_key?: unknown
   protocol?: unknown
   route_id?: unknown
+  variants?: string[]
 }
 
 /** The engine caps one `events` page at 100; a shorter page ends the tail. */
@@ -90,6 +91,15 @@ export type EngineWorktree = {
   path: string
   branch?: string
   main: boolean
+}
+
+export type EnginePendingInput = {
+  id: string
+  session_id: string
+  prompt: string
+  delivery: "steer" | "queue"
+  admitted_seq: number
+  recorded_at_ms?: number
 }
 
 export type EngineRevertPreview = {
@@ -349,6 +359,43 @@ export function createEngineReader(input: {
         subagents?: Array<Record<string, unknown>>
       }
     },
+    /** Cancel one background job owned by this Session. */
+    async cancelJob(sessionID: string, jobID: string) {
+      return (await transport.request("cancel_job", {
+        session_id: sessionID,
+        job_id: jobID,
+      })) as { accepted?: boolean }
+    },
+    /** Stop every running background job owned by this Session. */
+    async stopAllJobs(sessionID: string) {
+      return (await transport.request("stop_all_jobs", {
+        session_id: sessionID,
+      })) as { stopped?: string[] }
+    },
+    /** List pending steer/queue inputs waiting to be promoted into this Session. */
+    async pendingInputs(sessionID: string) {
+      const res = (await transport.request("pending_inputs", {
+        session_id: sessionID,
+        limit: 50,
+      })) as { inputs?: EnginePendingInput[] } | EnginePendingInput[]
+      if (Array.isArray(res)) return res
+      return Array.isArray(res?.inputs) ? res.inputs : []
+    },
+    /** Edit one pending admitted input before it is promoted. */
+    async editInput(sessionID: string, inputID: string, prompt: string) {
+      return transport.request("edit_input", {
+        session_id: sessionID,
+        input_id: inputID,
+        prompt,
+      })
+    },
+    /** Cancel one pending admitted input before it is promoted. */
+    async cancelInput(sessionID: string, inputID: string) {
+      return transport.request("cancel_input", {
+        session_id: sessionID,
+        input_id: inputID,
+      })
+    },
     /** Run one shell command inside the Session's workspace. */
     async shell(sessionID: string, command: string, timeoutMs?: number) {
       return transport.request("shell", {
@@ -426,7 +473,10 @@ export function createEngineReader(input: {
       return (await transport.request("model_catalog")) as EngineModelRow[]
     },
     /** Bind the Session's subsequent provider turns to one catalog identity. */
-    async selectModel(sessionID: string, binding: { protocol: string; model: string; route_id?: string }) {
+    async selectModel(
+      sessionID: string,
+      binding: { protocol: string; model: string; route_id?: string; variant?: string },
+    ) {
       return transport.request("select_model", { session_id: sessionID, binding })
     },
     /** Stop the Session's active run. Idle is a no-op the engine accepts. */
@@ -440,12 +490,14 @@ export function createEngineReader(input: {
       sessionID: string,
       prompt: string,
       attachments: Array<{ data: string; mime: string }> = [],
+      options?: { delivery?: "steer" | "queue" },
     ) {
       return transport.request("admit", {
         input: {
           session_id: sessionID,
           input_id: `in_${crypto.randomUUID().replaceAll("-", "").slice(0, 20)}`,
           prompt,
+          ...(options?.delivery ? { delivery: options.delivery } : {}),
         },
         resume: true,
         attachments,
