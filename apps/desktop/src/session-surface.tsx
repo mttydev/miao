@@ -271,13 +271,13 @@ function ToolCallRow(props: { call: ToolCallEntry; onInspectPath: (path: string)
           </span>
         </Show>
         <Show when={props.call.status === "running"}>
-          <span class="size-2 shrink-0 animate-pulse rounded-full bg-v2-background-bg-accent" />
+          <span class="size-2 shrink-0 animate-pulse rounded-full miao-accent-bg" />
         </Show>
         <Show when={props.call.status === "done"}>
-          <CheckCircleIcon class="size-3.5 shrink-0 text-v2-state-fg-success" />
+          <CheckCircleIcon class="size-3.5 shrink-0 miao-accent-text" />
         </Show>
         <Show when={props.call.status === "error"}>
-          <AlertCircleIcon class="size-3.5 shrink-0 text-v2-state-fg-danger" />
+          <AlertCircleIcon class="size-3.5 shrink-0 miao-rust-text" />
         </Show>
         <Show when={hasDetails()}>
           {expanded() ? <ChevronDownIcon class="size-3 shrink-0 text-v2-text-text-faint" /> : <ChevronRightIcon class="size-3 shrink-0 text-v2-text-text-faint" />}
@@ -313,7 +313,7 @@ function ToolCallRow(props: { call: ToolCallEntry; onInspectPath: (path: string)
             <pre
               class="max-h-60 overflow-auto whitespace-pre-wrap break-words rounded-md bg-v2-background-bg-layer-01 p-2 font-mono text-[11px] leading-relaxed"
               classList={{
-                "text-v2-state-fg-danger": props.call.isError,
+                "miao-rust-text": props.call.isError,
                 "text-v2-text-text-base": !props.call.isError,
               }}
             >
@@ -359,13 +359,13 @@ function ToolGroupCard(props: { calls: ToolCallEntry[]; onInspectPath: (path: st
             when={anyRunning()}
             fallback={
               anyError() ? (
-                <AlertCircleIcon class="size-3.5 shrink-0 text-v2-state-fg-danger" />
+                <AlertCircleIcon class="size-3.5 shrink-0 miao-rust-text" />
               ) : (
-                <CheckCircleIcon class="size-3.5 shrink-0 text-v2-state-fg-success" />
+                <CheckCircleIcon class="size-3.5 shrink-0 miao-accent-text" />
               )
             }
           >
-            <span class="size-2 shrink-0 animate-pulse rounded-full bg-v2-background-bg-accent" />
+            <span class="size-2 shrink-0 animate-pulse rounded-full miao-accent-bg" />
           </Show>
           <span>
             {activeCall()
@@ -1553,10 +1553,10 @@ export function SessionSurface(props: {
 
   const statusPill = () => {
     const current = view().status
-    if (current === "approval") return { label: desktop.t("status.approval"), cls: "bg-v2-state-bg-warning text-v2-state-fg-warning" }
-    if (current === "question") return { label: desktop.t("status.question"), cls: "bg-v2-state-bg-info text-v2-state-fg-info" }
-    if (current === "running") return { label: desktop.t("status.running"), cls: "bg-v2-state-bg-info text-v2-state-fg-info" }
-    if (current === "failed") return { label: desktop.t("status.failed"), cls: "bg-v2-state-bg-danger text-v2-state-fg-danger" }
+    if (current === "approval") return { label: desktop.t("status.approval"), cls: "miao-accent-pill" }
+    if (current === "question") return { label: desktop.t("status.question"), cls: "miao-accent-pill" }
+    if (current === "running") return { label: desktop.t("status.running"), cls: "miao-accent-pill" }
+    if (current === "failed") return { label: desktop.t("status.failed"), cls: "miao-rust-pill" }
     return { label: live() ? desktop.t("status.live") : desktop.t("status.idle"), cls: "bg-v2-background-bg-layer-01 text-v2-text-text-muted" }
   }
 
@@ -1697,7 +1697,7 @@ export function SessionSurface(props: {
                               <div class="truncate font-mono text-[10px] text-v2-text-text-faint">{dir}</div>
                             </div>
                             <Show when={isCurrent()}>
-                              <CheckCircleIcon class="size-3.5 shrink-0 text-v2-state-fg-success" />
+                              <CheckCircleIcon class="size-3.5 shrink-0 miao-accent-text" />
                             </Show>
                           </button>
                         )
@@ -1722,7 +1722,7 @@ export function SessionSurface(props: {
               <GitBranchIcon class="size-3 shrink-0" />
               <span class="max-w-[120px] truncate">{vcsStatus()?.branch ?? "HEAD"}</span>
               <Show when={dirtyCount() > 0}>
-                <span class="rounded-full bg-v2-state-bg-warning px-1.5 text-[10px] font-semibold text-v2-state-fg-warning">
+                <span class="miao-accent-pill rounded-full px-1.5 text-[10px] font-semibold">
                   {dirtyCount()}
                 </span>
               </Show>
@@ -1821,7 +1821,7 @@ export function SessionSurface(props: {
 
       <Show when={props.workspaceError}>
         {(message) => (
-          <div class="flex items-center justify-between gap-2 border-b border-v2-state-border-danger bg-v2-state-bg-danger px-4 py-1.5 text-11-regular text-v2-state-fg-danger">
+          <div class="miao-rust-surface flex items-center justify-between gap-2 border-b px-4 py-1.5 text-11-regular">
             <span class="truncate">{message()}</span>
             <button
               type="button"
@@ -2028,7 +2028,7 @@ export function SessionSurface(props: {
                               </button>
                               <button
                                 type="button"
-                                class="inline-flex size-5 items-center justify-center rounded text-[11px] text-v2-text-text-faint hover:bg-v2-background-bg-layer-01 hover:text-v2-state-fg-danger"
+                                class="inline-flex size-5 items-center justify-center rounded text-[11px] text-v2-text-text-faint hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
                                 title={desktop.t("sidebar.deleteGroup")}
                                 onClick={() => {
                                   if (draftGroupId() === custom().id) setDraftGroupId(undefined)
@@ -2189,7 +2189,7 @@ export function SessionSurface(props: {
                                       </MenuV2.Item>
                                       <MenuV2.Separator />
                                       <MenuV2.Item
-                                        class="text-v2-state-fg-danger"
+                                        class="miao-rust-text"
                                         onSelect={() => setDialog({ kind: "delete", session, title: displayTitle(session.title, session.preview) })}
                                       >
                                         {language.t("desktop.surface.action.delete")}
@@ -2247,7 +2247,7 @@ export function SessionSurface(props: {
           }}
         >
           <Show when={dragOver()}>
-            <div class="pointer-events-none absolute inset-3 z-30 flex items-center justify-center rounded-2xl border-2 border-dashed border-v2-background-bg-accent bg-v2-background-bg-base/90">
+            <div class="pointer-events-none absolute inset-3 z-30 flex items-center justify-center rounded-2xl border-2 border-dashed miao-accent-border bg-v2-background-bg-base/90">
               <div class="text-14-medium text-v2-text-text-base">{desktop.t("composer.dropHint")}</div>
             </div>
           </Show>
@@ -2312,7 +2312,7 @@ export function SessionSurface(props: {
                               <span class="max-w-[140px] truncate">{item.name}</span>
                               <button
                                 type="button"
-                                class="text-v2-text-text-faint hover:text-v2-state-fg-danger"
+                                class="text-v2-text-text-faint hover:text-v2-text-text-base"
                                 onClick={() => setAttached((prev) => prev.filter((_, i) => i !== idx()))}
                               >
                                 ×
@@ -2395,7 +2395,7 @@ export function SessionSurface(props: {
                           type="button"
                           class="miao-press inline-flex h-7 items-center gap-1 rounded-lg px-2 text-11-medium hover:bg-v2-background-bg-layer-01"
                           classList={{
-                            "text-v2-state-fg-warning": autoApprove(),
+                            "miao-accent-text": autoApprove(),
                             "text-v2-text-text-faint hover:text-v2-text-text-base": !autoApprove(),
                           }}
                           onClick={() => void toggleAutoApprove()}
@@ -2427,15 +2427,7 @@ export function SessionSurface(props: {
                           onClick={() => void submit(desktop.t(key))}
                         >
                           <div class="flex min-w-0 items-center gap-2.5">
-                            <span
-                              class="inline-flex size-7 shrink-0 items-center justify-center rounded-lg"
-                              classList={{
-                                "miao-accent-pill": idx() === 0,
-                                "bg-v2-state-bg-success text-v2-state-fg-success": idx() === 1,
-                                "bg-v2-state-bg-info text-v2-state-fg-info": idx() === 2,
-                                "bg-v2-state-bg-warning text-v2-state-fg-warning": idx() === 3,
-                              }}
-                            >
+                            <span class="miao-starter-icon inline-flex size-7 shrink-0 items-center justify-center rounded-lg bg-v2-background-bg-deep text-v2-text-text-muted transition-colors duration-200">
                               <Show when={idx() === 0}>
                                 <GitBranchIcon class="size-3.5" />
                               </Show>
@@ -2465,7 +2457,7 @@ export function SessionSurface(props: {
               <div class="mx-auto flex w-full max-w-[760px] flex-col gap-5 px-6 py-7">
                 <Show when={loadingSession() && view().timeline.length === 0}>
                   <div class="flex items-center justify-center py-20 text-12-regular text-v2-text-text-faint">
-                    <span class="size-2 animate-pulse rounded-full bg-v2-background-bg-accent" />
+                    <span class="size-2 animate-pulse rounded-full miao-accent-bg" />
                   </div>
                 </Show>
                 <Index each={view().timeline}>
@@ -2546,7 +2538,7 @@ export function SessionSurface(props: {
 
                       <Show when={item().kind === "failure" ? item() : undefined}>
                         {(failure) => (
-                          <div class="inline-flex items-center gap-2 rounded-xl border border-v2-state-border-danger bg-v2-state-bg-danger px-3 py-2 text-12-regular text-v2-state-fg-danger">
+                          <div class="miao-rust-surface inline-flex items-center gap-2 rounded-xl border px-3 py-2 text-12-regular">
                             <AlertCircleIcon class="size-4 shrink-0" />
                             <span>
                               {language.t("desktop.surface.transcript.runFailed", {
@@ -2603,7 +2595,7 @@ export function SessionSurface(props: {
                 {/* Running Pulse Indicator */}
                 <Show when={view().running && !streamingText() && !streamingThinking() && view().pendingApprovals.length === 0 && view().pendingQuestions.length === 0}>
                   <div class="flex items-center gap-2 py-2 text-12-regular text-v2-text-text-faint">
-                    <span class="size-2 animate-pulse rounded-full bg-v2-background-bg-accent" />
+                    <span class="size-2 animate-pulse rounded-full miao-accent-bg" />
                     {desktop.t("timeline.thinkingLive")}
                   </div>
                 </Show>
@@ -2613,7 +2605,7 @@ export function SessionSurface(props: {
             {/* Error Banner */}
             <Show when={error()}>
               {(message) => (
-                <div class="mx-6 mb-2 flex items-start gap-2 rounded-xl border border-v2-state-border-danger bg-v2-state-bg-danger px-3 py-2 text-11-regular text-v2-state-fg-danger">
+                <div class="miao-rust-surface mx-6 mb-2 flex items-start gap-2 rounded-xl border px-3 py-2 text-11-regular">
                   <span class="min-w-0 flex-1 break-words" role="alert">
                     {message()}
                   </span>
@@ -2671,7 +2663,7 @@ export function SessionSurface(props: {
                           <span class="max-w-[140px] truncate">{item.name}</span>
                           <button
                             type="button"
-                            class="text-v2-text-text-faint hover:text-v2-state-fg-danger"
+                            class="text-v2-text-text-faint hover:text-v2-text-text-base"
                             onClick={() => setAttached((prev) => prev.filter((_, i) => i !== idx()))}
                           >
                             ×
@@ -2764,7 +2756,7 @@ export function SessionSurface(props: {
                       type="button"
                       class="inline-flex h-7 items-center gap-1 rounded-md px-2 text-11-medium transition-colors hover:bg-v2-background-bg-layer-01"
                       classList={{
-                        "text-v2-state-fg-warning": autoApprove(),
+                        "miao-accent-text": autoApprove(),
                         "text-v2-text-text-faint hover:text-v2-text-text-base": !autoApprove(),
                       }}
                       onClick={() => void toggleAutoApprove()}
@@ -2790,7 +2782,7 @@ export function SessionSurface(props: {
                     class="flex size-8 shrink-0 items-center justify-center rounded-full transition-opacity hover:opacity-85 disabled:opacity-25"
                     classList={{
                       "bg-v2-text-text-base text-v2-background-bg-base": !view().running,
-                      "border border-v2-border-border-muted text-v2-state-fg-danger": view().running,
+                      "border miao-accent-border miao-accent-text": view().running,
                     }}
                     title={view().running ? language.t("desktop.surface.action.stop") : language.t("desktop.surface.action.send")}
                     disabled={!draft().trim() && attached().length === 0 && !view().running}
@@ -2899,7 +2891,7 @@ export function SessionSurface(props: {
                   type="submit"
                   class="miao-press rounded-full px-4 py-1.5 text-12-medium hover:opacity-90"
                   classList={{
-                    "border border-v2-border-border-muted text-v2-state-fg-danger": current().kind === "delete",
+                    "border border-v2-border-border-muted miao-rust-text": current().kind === "delete",
                     "bg-v2-text-text-base text-v2-background-bg-base": current().kind === "rename",
                   }}
                 >

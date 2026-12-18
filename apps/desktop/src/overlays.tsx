@@ -149,9 +149,9 @@ export function ApprovalCard(props: {
   })
 
   return (
-    <div class="rounded-xl border border-v2-state-border-warning bg-v2-background-bg-layer-01 p-4 shadow-sm">
+    <div class="miao-accent-surface rounded-xl border p-4 shadow-sm">
       <div class="flex items-start gap-3">
-        <span class="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg bg-v2-state-bg-warning text-v2-state-fg-warning">
+        <span class="miao-accent-pill mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg">
           <ShieldIcon class="size-4" />
         </span>
         <div class="min-w-0 flex-1">
@@ -199,7 +199,7 @@ export function ApprovalCard(props: {
             <button
               type="button"
               disabled={props.busy}
-              class="miao-press rounded-lg border border-v2-border-border-muted px-3 py-1.5 text-12-medium text-v2-state-fg-danger hover:bg-red-500/10 disabled:opacity-40"
+              class="miao-press rounded-lg border border-v2-border-border-muted px-3 py-1.5 text-12-medium miao-rust-text hover:bg-v2-background-bg-layer-02 disabled:opacity-40"
               onClick={() => props.onDecide("deny")}
             >
               {desktop.t("approval.deny")}
@@ -242,9 +242,9 @@ export function QuestionCard(props: {
   }
 
   return (
-    <div class="rounded-xl border border-v2-state-border-info bg-v2-background-bg-layer-01 p-4 shadow-sm">
+    <div class="miao-accent-surface rounded-xl border p-4 shadow-sm">
       <div class="flex items-start gap-3">
-        <span class="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg bg-v2-state-bg-info text-v2-state-fg-info">
+        <span class="miao-accent-pill mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg">
           <AlertCircleIcon class="size-4" />
         </span>
         <div class="min-w-0 flex-1">
@@ -266,7 +266,7 @@ export function QuestionCard(props: {
                             type="button"
                             class="miao-press rounded-lg border px-2.5 py-1.5 text-left text-11-medium"
                             classList={{
-                              "border-v2-state-border-info bg-v2-state-bg-info text-v2-state-fg-info": isPicked(),
+                              "miao-accent-border miao-accent-pill": isPicked(),
                               "border-v2-border-border-muted bg-v2-background-bg-base text-v2-text-text-muted hover:bg-v2-background-bg-layer-02": !isPicked(),
                             }}
                             onClick={() => toggleOption(idx(), opt.label, item.multiple === true)}
@@ -527,7 +527,7 @@ export function ModelPickerDialog(props: {
                                   </span>
                                 </Show>
                                 <Show when={!available()}>
-                                  <span class="shrink-0 rounded bg-v2-state-bg-warning px-1.5 py-0.5 text-[10px] text-v2-state-fg-warning">
+                                  <span class="shrink-0 rounded bg-v2-background-bg-layer-02 px-1.5 py-0.5 text-[10px] text-v2-text-text-muted">
                                     {desktop.t("models.unavailable")}
                                   </span>
                                 </Show>
