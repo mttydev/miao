@@ -38,6 +38,7 @@ import {
   RefreshIcon,
   RepeatIcon,
   SparklesIcon,
+  StopIcon,
   TargetIcon,
   TerminalIcon,
   WalletIcon,
@@ -77,8 +78,18 @@ export type InspectorProps = {
   onRefreshUsage: () => void
   onOpenConfigDir: () => void
   onRunShell: (command: string) => Promise<ShellExecutionResult>
+  onCancelJob?: (jobID: string) => Promise<void> | void
+  onStopAllJobs?: () => Promise<void> | void
   onOpenPath: (path: string) => void
   workspace?: string
+}
+
+const QUICK_SCRIPTS = ["git status", "git diff --stat", "bun test", "bun typecheck", "bun run build"] as const
+
+function isJobActive(job: Record<string, unknown>): boolean {
+  const state = String(job.state ?? job.status ?? "").toLowerCase()
+  if (!state) return true
+  return !["completed", "done", "failed", "cancelled", "canceled", "stopped", "exited", "idle"].includes(state)
 }
 
 function compactTokens(tokens: number): string {
@@ -423,14 +434,14 @@ export function InspectorPanel(props: InspectorProps) {
     return matched.length > 0 ? matched : list
   })
 
-  const runShellCommand = async () => {
-    const cmd = shellInput().trim()
+  const runShellCommand = async (overrideCmd?: string) => {
+    const cmd = (overrideCmd ?? shellInput()).trim()
     if (!cmd || shellRunning()) return
     setShellRunning(true)
     try {
       const res = await props.onRunShell(cmd)
       setShellLog((prev) => [{ cmd, out: res.output, exitCode: res.exitCode, durationMs: res.durationMs }, ...prev].slice(0, 10))
-      setShellInput("")
+      if (overrideCmd === undefined) setShellInput("")
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : String(cause)
       setShellLog((prev) => [{ cmd, out: `Error: ${message}`, exitCode: 1 }, ...prev].slice(0, 10))
@@ -1334,6 +1345,21 @@ export function InspectorPanel(props: InspectorProps) {
                     {shellRunning() ? desktop.t("inspector.shellRunning") : desktop.t("inspector.shellRun")}
                   </button>
                 </div>
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="text-[11px] text-v2-text-text-faint">{desktop.t("inspector.quickScripts")}</span>
+                  <For each={QUICK_SCRIPTS}>
+                    {(cmd) => (
+                      <button
+                        type="button"
+                        disabled={shellRunning()}
+                        class="miao-press rounded-lg border border-v2-border-border-muted/80 bg-v2-background-bg-deep/75 px-2 py-0.5 font-mono text-[11px] text-v2-text-text-muted hover:border-v2-border-border-strong hover:text-v2-text-text-base disabled:opacity-40"
+                        onClick={() => void runShellCommand(cmd)}
+                      >
+                        {cmd}
+                      </button>
+                    )}
+                  </For>
+                </div>
                 <Show when={shellLog().length > 0}>
                   <div class="flex max-h-56 flex-col gap-2 overflow-y-auto pt-1">
                     <For each={shellLog()}>
@@ -1397,9 +1423,21 @@ export function InspectorPanel(props: InspectorProps) {
 
               {/* Background Jobs & Subagents */}
               <div class="rounded-2xl border border-v2-border-border-muted/75 bg-v2-background-bg-base p-3.5">
-                <div class="flex items-center gap-1.5">
-                  <CpuIcon class="size-3.5 shrink-0 text-v2-text-text-muted" />
-                  <span class="miao-kicker text-v2-text-text-faint">{desktop.t("inspector.jobs")}</span>
+                <div class="flex items-center justify-between gap-2">
+                  <div class="flex items-center gap-1.5">
+                    <CpuIcon class="size-3.5 shrink-0 text-v2-text-text-muted" />
+                    <span class="miao-kicker text-v2-text-text-faint">{desktop.t("inspector.jobs")}</span>
+                  </div>
+                  <Show when={(props.jobs?.jobs?.some(isJobActive) ?? false) && props.onStopAllJobs}>
+                    <button
+                      type="button"
+                      class="miao-press inline-flex items-center gap-1 rounded-lg border border-v2-border-border-muted/80 px-2 py-0.5 text-[11px] font-medium miao-rust-text hover:bg-v2-background-bg-layer-01"
+                      onClick={() => void props.onStopAllJobs?.()}
+                    >
+                      <StopIcon class="size-2.5 shrink-0" />
+                      <span>{desktop.t("inspector.stopAllJobs")}</span>
+                    </button>
+                  </Show>
                 </div>
                 <Show
                   when={(props.jobs?.jobs?.length ?? 0) + (props.jobs?.subagents?.length ?? 0) > 0}
@@ -1408,10 +1446,61 @@ export function InspectorPanel(props: InspectorProps) {
                   }
                 >
                   <div class="mt-2 flex flex-col gap-1.5">
-                    <For each={[...(props.jobs?.jobs ?? []), ...(props.jobs?.subagents ?? [])]}>
-                      {(job) => (
-                        <div class="rounded-xl bg-v2-background-bg-deep/75 px-2.5 py-2 font-mono text-[11px] text-v2-text-text-muted">
-                          {String(job.id ?? job.session_id ?? job.command ?? "job")} · {String(job.state ?? job.status ?? "active")}
+                    <For each={props.jobs?.jobs ?? []}>
+                      {(job) => {
+                        const jobId = () => (typeof job.id === "string" ? job.id : undefined)
+                        const stateLabel = () => String(job.state ?? job.status ?? "active")
+                        const active = () => isJobActive(job)
+                        return (
+                          <div class="flex items-center justify-between gap-2 rounded-xl border border-v2-border-border-muted/70 bg-v2-background-bg-deep/75 px-2.5 py-2 font-mono text-[11px]">
+                            <div class="min-w-0 flex-1">
+                              <div class="truncate text-v2-text-text-base">
+                                {String(job.command ?? job.id ?? "job")}
+                              </div>
+                              <div class="mt-0.5 flex items-center gap-1.5">
+                                <span
+                                  class="rounded px-1.5 py-0.5 text-[10px]"
+                                  classList={{
+                                    "miao-accent-pill": active(),
+                                    "bg-v2-background-bg-layer-01 text-v2-text-text-faint": !active(),
+                                  }}
+                                >
+                                  {stateLabel()}
+                                </span>
+                                <Show when={job.id && job.command}>
+                                  <span class="truncate text-[10px] text-v2-text-text-faint">{String(job.id)}</span>
+                                </Show>
+                              </div>
+                            </div>
+                            <Show when={active() && jobId() && props.onCancelJob}>
+                              <button
+                                type="button"
+                                class="miao-press inline-flex shrink-0 items-center gap-1 rounded-lg border border-v2-border-border-muted px-2 py-1 text-[11px] miao-rust-text hover:bg-v2-background-bg-layer-01"
+                                onClick={() => void props.onCancelJob?.(jobId()!)}
+                              >
+                                <StopIcon class="size-2.5 shrink-0" />
+                                <span>{desktop.t("inspector.stopJob")}</span>
+                              </button>
+                            </Show>
+                          </div>
+                        )
+                      }}
+                    </For>
+                    <For each={props.jobs?.subagents ?? []}>
+                      {(sub) => (
+                        <div class="flex items-center justify-between gap-2 rounded-xl border border-v2-border-border-muted/70 bg-v2-background-bg-deep/75 px-2.5 py-2 font-mono text-[11px] text-v2-text-text-muted">
+                          <span class="min-w-0 flex-1 truncate">
+                            {String(sub.title ?? sub.session_id ?? sub.id ?? "subagent")}
+                          </span>
+                          <span
+                            class="shrink-0 rounded px-1.5 py-0.5 text-[10px]"
+                            classList={{
+                              "miao-accent-pill": isJobActive(sub),
+                              "bg-v2-background-bg-layer-01 text-v2-text-text-faint": !isJobActive(sub),
+                            }}
+                          >
+                            {String(sub.state ?? sub.status ?? "active")}
+                          </span>
                         </div>
                       )}
                     </For>

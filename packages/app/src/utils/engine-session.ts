@@ -112,7 +112,7 @@ export type EngineSessionState = {
   pending: number
   approvals: number
   /** The model identity the Session's next provider turns will use, if any. */
-  modelSelection?: { protocol: string; model: string; route_id?: string }
+  modelSelection?: { protocol: string; model: string; route_id?: string; variant?: string }
   /** Collaboration mode (`build` or `plan`) persisted on this Session. */
   mode?: "build" | "plan"
 }
@@ -138,7 +138,13 @@ function modelSelection(value: unknown) {
   const model = Reflect.get(value, "model")
   if (typeof protocol !== "string" || typeof model !== "string") return undefined
   const routeId = Reflect.get(value, "route_id")
-  return typeof routeId === "string" && routeId ? { protocol, model, route_id: routeId } : { protocol, model }
+  const variant = Reflect.get(value, "variant")
+  return {
+    protocol,
+    model,
+    ...(typeof routeId === "string" && routeId ? { route_id: routeId } : {}),
+    ...(typeof variant === "string" && variant ? { variant } : {}),
+  }
 }
 
 /** One snapshot message's sequence, or 0 when it carries none. */
