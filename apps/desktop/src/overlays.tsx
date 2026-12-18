@@ -1,4 +1,4 @@
-import type { EngineModelRow } from "@miao/app"
+import type { EngineModelRow, EngineRevertPreview } from "@miao/app"
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js"
 import type { AttachmentPreview, PendingApproval, PendingQuestion } from "./events"
 import { useDesktopText } from "./i18n"
@@ -630,6 +630,193 @@ export function ModelPickerDialog(props: {
                 </div>
               </Show>
             </Show>
+          </div>
+        </div>
+      </div>
+    </Show>
+  )
+}
+
+export function CheckpointRevertDialog(props: {
+  open: boolean
+  promptPreview: string
+  preview: EngineRevertPreview | undefined
+  loading: boolean
+  busy: boolean
+  error?: string
+  onConfirm: (options: { files: boolean; history: boolean; force: boolean }) => void
+  onClose: () => void
+}) {
+  const desktop = useDesktopText()
+  const [scope, setScope] = createSignal<"both" | "files" | "history">("both")
+  const [force, setForce] = createSignal(false)
+  useEscapeToClose(() => props.open, props.onClose)
+
+  createEffect(() => {
+    if (!props.open) return
+    setForce(false)
+    if (props.preview && !props.preview.available) {
+      setScope("history")
+    } else {
+      setScope("both")
+    }
+  })
+
+  const restoreFiles = () => props.preview?.restore ?? []
+  const removeFiles = () => props.preview?.remove ?? []
+  const conflicts = () =>
+    (props.preview?.conflicts ?? []).map((entry) =>
+      typeof entry === "string" ? entry : entry.path ?? JSON.stringify(entry),
+    )
+  const filesAvailable = () => props.preview?.available === true
+  const needsForce = () => scope() !== "history" && conflicts().length > 0 && !force()
+
+  return (
+    <Show when={props.open}>
+      <div
+        class="miao-backdrop-enter fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[4px]"
+        onClick={props.onClose}
+      >
+        <div
+          class="miao-modal-enter miao-modal-card flex w-full max-w-[460px] flex-col gap-3.5 rounded-2xl border border-v2-border-border-muted bg-v2-background-bg-base p-5"
+          onClick={(event) => event.stopPropagation()}
+        >
+          <div class="flex items-start justify-between gap-2">
+            <div class="flex items-center gap-2">
+              <span class="miao-accent-pill inline-flex size-7 shrink-0 items-center justify-center rounded-lg">
+                <HistoryIcon class="size-4" />
+              </span>
+              <div class="min-w-0">
+                <h2 class="text-14-medium text-v2-text-text-base">{desktop.t("checkpoint.title")}</h2>
+                <p class="mt-0.5 truncate text-11-regular text-v2-text-text-faint">{props.promptPreview}</p>
+              </div>
+            </div>
+            <button
+              type="button"
+              class="miao-press inline-flex size-7 shrink-0 items-center justify-center rounded-lg text-v2-text-text-faint hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+              onClick={props.onClose}
+            >
+              <XIcon class="size-3.5" />
+            </button>
+          </div>
+
+          {/* Scope selector pills */}
+          <div class="grid grid-cols-3 gap-1.5 rounded-xl bg-v2-background-bg-deep p-1">
+            {(
+              [
+                { id: "both", label: desktop.t("checkpoint.scopeBoth"), disabled: !filesAvailable() },
+                { id: "files", label: desktop.t("checkpoint.scopeFiles"), disabled: !filesAvailable() },
+                { id: "history", label: desktop.t("checkpoint.scopeHistory"), disabled: false },
+              ] as const
+            ).map((opt) => (
+              <button
+                type="button"
+                disabled={opt.disabled || props.loading}
+                class="miao-press rounded-lg px-2 py-1.5 text-[11.5px] font-medium disabled:opacity-35"
+                classList={{
+                  "bg-v2-background-bg-base text-v2-text-text-base shadow-xs": scope() === opt.id,
+                  "text-v2-text-text-muted hover:text-v2-text-text-base": scope() !== opt.id,
+                }}
+                onClick={() => setScope(opt.id)}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
+          <Show
+            when={!props.loading}
+            fallback={
+              <div class="flex items-center gap-2 rounded-xl bg-v2-background-bg-deep px-3 py-4 text-12-regular text-v2-text-text-faint">
+                <span class="size-2 animate-pulse rounded-full miao-accent-bg" />
+                <span>{desktop.t("checkpoint.loading")}</span>
+              </div>
+            }
+          >
+            <Show
+              when={filesAvailable()}
+              fallback={
+                <div class="rounded-xl border border-v2-border-border-muted bg-v2-background-bg-deep px-3 py-2.5 text-11-regular text-v2-text-text-muted">
+                  {desktop.t("checkpoint.noFileSnapshot")}
+                </div>
+              }
+            >
+              <Show when={scope() !== "history"}>
+                <div class="flex max-h-48 flex-col gap-2 overflow-y-auto rounded-xl border border-v2-border-border-muted/75 bg-v2-background-bg-deep p-3 text-[11px]">
+                  <Show when={restoreFiles().length === 0 && removeFiles().length === 0 && conflicts().length === 0}>
+                    <div class="text-v2-text-text-faint">{desktop.t("checkpoint.noFileChanges")}</div>
+                  </Show>
+                  <Show when={restoreFiles().length > 0}>
+                    <div>
+                      <div class="mb-1 font-medium text-v2-text-text-muted">
+                        {desktop.t("checkpoint.restoreFiles", { count: restoreFiles().length })}
+                      </div>
+                      <For each={restoreFiles()}>
+                        {(path) => <div class="truncate font-mono text-v2-text-text-base">↺ {path}</div>}
+                      </For>
+                    </div>
+                  </Show>
+                  <Show when={removeFiles().length > 0}>
+                    <div>
+                      <div class="mb-1 font-medium text-v2-text-text-muted">
+                        {desktop.t("checkpoint.removeFiles", { count: removeFiles().length })}
+                      </div>
+                      <For each={removeFiles()}>
+                        {(path) => <div class="truncate font-mono text-v2-text-text-muted">− {path}</div>}
+                      </For>
+                    </div>
+                  </Show>
+                  <Show when={conflicts().length > 0}>
+                    <div class="miao-rust-surface rounded-lg border p-2">
+                      <div class="mb-1 font-medium">
+                        {desktop.t("checkpoint.conflicts", { count: conflicts().length })}
+                      </div>
+                      <For each={conflicts()}>
+                        {(path) => <div class="truncate font-mono">! {path}</div>}
+                      </For>
+                      <label class="mt-2 flex cursor-pointer items-center gap-1.5 text-[11px] text-v2-text-text-base">
+                        <input
+                          type="checkbox"
+                          checked={force()}
+                          onChange={(event) => setForce(event.currentTarget.checked)}
+                        />
+                        <span>{desktop.t("checkpoint.forceOverwrite")}</span>
+                      </label>
+                    </div>
+                  </Show>
+                </div>
+              </Show>
+            </Show>
+          </Show>
+
+          <Show when={props.error}>
+            {(msg) => (
+              <div class="miao-rust-surface rounded-xl border px-3 py-2 text-11-regular">{msg()}</div>
+            )}
+          </Show>
+
+          <div class="flex items-center justify-end gap-2 pt-1">
+            <button
+              type="button"
+              class="miao-press rounded-lg border border-v2-border-border-muted px-3 py-1.5 text-12-medium text-v2-text-text-muted hover:bg-v2-background-bg-layer-01"
+              onClick={props.onClose}
+            >
+              {desktop.t("checkpoint.cancel")}
+            </button>
+            <button
+              type="button"
+              disabled={props.loading || props.busy || needsForce()}
+              class="miao-press rounded-lg miao-accent-bg px-3.5 py-1.5 text-12-medium text-white hover:opacity-90 disabled:opacity-35"
+              onClick={() =>
+                props.onConfirm({
+                  files: scope() !== "history",
+                  history: scope() !== "files",
+                  force: force(),
+                })
+              }
+            >
+              {props.busy ? desktop.t("checkpoint.reverting") : desktop.t("checkpoint.confirm")}
+            </button>
           </div>
         </div>
       </div>

@@ -12,6 +12,11 @@ export function extractSessionTodos(doc: EngineSessionStateDocument | undefined)
   return []
 }
 
+/** Count incomplete steps for tab & header badges so finished checklists clear automatically. */
+export function countOpenTodos(todos: ReadonlyArray<EngineTodoItem>): number {
+  return todos.filter((item) => item.status !== "completed" && item.status !== "cancelled").length
+}
+
 export const PLAN_PROVIDERS = new Set(["zhipuai-coding-plan", "zai", "z-ai", "opencode-go", "commandcode"])
 
 export function normalizeProviderId(raw?: string | null): string | undefined {

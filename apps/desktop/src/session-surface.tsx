@@ -4,6 +4,7 @@ import {
   type EngineHourlyUsage,
   type EngineModelRow,
   type EnginePlanQuota,
+  type EngineRevertPreview,
   type EngineSessionState,
   type EngineSessionStateDocument,
   type EngineSessionSummary,
@@ -42,6 +43,7 @@ import {
   ForkIcon,
   GitBranchIcon,
   GlobeIcon,
+  HistoryIcon,
   LayersIcon,
   ListChecksIcon,
   MiaoCatIcon,
@@ -63,7 +65,7 @@ import {
 } from "./icons"
 import { createImeGuard } from "./ime"
 import { InspectorPanel, type InspectorTab, type ShellExecutionResult } from "./inspector"
-import { extractSessionTodos } from "./inspector-usage"
+import { countOpenTodos, extractSessionTodos } from "./inspector-usage"
 import {
   bindingFromCatalogRow,
   bindingFromValue,
@@ -81,6 +83,7 @@ import {
 } from "./model-store"
 import {
   ApprovalCard,
+  CheckpointRevertDialog,
   CommandPalette,
   ImageLightbox,
   ModelPickerDialog,
@@ -509,6 +512,86 @@ export function SessionSurface(props: {
   const [worktreeDraft, setWorktreeDraft] = createSignal("")
   const [worktreeBusy, setWorktreeBusy] = createSignal(false)
   const [worktreeError, setWorktreeError] = createSignal<string>()
+  const [revertTarget, setRevertTarget] = createSignal<{ seq: number; prompt: string } | undefined>()
+  const [revertPreviewData, setRevertPreviewData] = createSignal<EngineRevertPreview | undefined>()
+  const [revertLoading, setRevertLoading] = createSignal(false)
+  const [revertBusy, setRevertBusy] = createSignal(false)
+  const [revertError, setRevertError] = createSignal<string>()
+  const [unreverting, setUnreverting] = createSignal(false)
+
+  const openRevertDialog = async (seq: number, prompt: string) => {
+    const sessionID = selected()
+    if (!sessionID || view().running) return
+    setRevertTarget({ seq, prompt })
+    setRevertPreviewData(undefined)
+    setRevertError(undefined)
+    setRevertLoading(true)
+    try {
+      const preview = await reader.revertPreview(sessionID, seq)
+      setRevertPreviewData(preview)
+    } catch (cause) {
+      setRevertError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setRevertLoading(false)
+    }
+  }
+
+  const confirmCheckpointRevert = async (options: { files: boolean; history: boolean; force: boolean }) => {
+    const sessionID = selected()
+    const target = revertTarget()
+    if (!sessionID || !target || revertBusy()) return
+    setRevertBusy(true)
+    setRevertError(undefined)
+    try {
+      await reader.revertStage(sessionID, {
+        boundarySeq: target.seq,
+        files: options.files,
+        history: options.history,
+        force: options.force,
+      })
+      await reader.revertCommit(sessionID)
+      setRevertTarget(undefined)
+      const [freshState, freshEvents] = await Promise.all([
+        reader.snapshot(sessionID).catch(() => undefined),
+        reader.events(sessionID, 0).catch(() => undefined),
+      ])
+      if (freshState) setState(freshState)
+      if (freshEvents) {
+        setEvents(freshEvents)
+        rememberSessionEvents(sessionID, freshEvents)
+      }
+      void refreshVcs(sessionID)
+      void refreshSessions().catch(() => {})
+    } catch (cause) {
+      setRevertError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setRevertBusy(false)
+    }
+  }
+
+  const handleUnrevert = async () => {
+    const sessionID = selected()
+    if (!sessionID || unreverting() || view().running) return
+    setUnreverting(true)
+    try {
+      await reader.unrevert(sessionID)
+      const [freshState, freshEvents] = await Promise.all([
+        reader.snapshot(sessionID).catch(() => undefined),
+        reader.events(sessionID, 0).catch(() => undefined),
+      ])
+      if (freshState) setState(freshState)
+      if (freshEvents) {
+        setEvents(freshEvents)
+        rememberSessionEvents(sessionID, freshEvents)
+      }
+      void refreshVcs(sessionID)
+      void refreshSessions().catch(() => {})
+    } catch (cause) {
+      fail(cause)
+    } finally {
+      setUnreverting(false)
+    }
+  }
 
   const refreshWorktrees = async () => {
     const root = vcsStatus()?.root ?? props.workspace
@@ -1604,7 +1687,7 @@ export function SessionSurface(props: {
     return language.t("desktop.surface.header.pickModel")
   }
   const dirtyCount = () => vcsStatus()?.files?.length ?? 0
-  const todoCount = () => extractSessionTodos(sessionStateDoc()).length
+  const todoCount = () => countOpenTodos(extractSessionTodos(sessionStateDoc()))
   const workspaceTitle = () => basenameOf(props.workspace) || desktop.t("workspace.default")
 
   const statusPill = () => {
@@ -2605,6 +2688,22 @@ export function SessionSurface(props: {
             {/* Scrollable Execution Timeline */}
             <div ref={scroller} class="min-h-0 flex-1 overflow-y-auto">
               <div class="mx-auto flex w-full max-w-[760px] flex-col gap-5 px-6 py-7">
+                <Show when={(state()?.revertedCount ?? 0) > 0}>
+                  <div class="miao-accent-surface flex items-center justify-between gap-3 rounded-xl border px-3.5 py-2 text-11-medium text-v2-text-text-base">
+                    <span class="inline-flex items-center gap-2">
+                      <HistoryIcon class="size-3.5 shrink-0 miao-accent-text" />
+                      <span>{desktop.t("checkpoint.revertedBanner", { count: state()?.revertedCount ?? 0 })}</span>
+                    </span>
+                    <button
+                      type="button"
+                      disabled={unreverting() || view().running}
+                      class="miao-press shrink-0 rounded-lg miao-accent-bg px-2.5 py-1 text-[11px] font-medium text-white hover:opacity-90 disabled:opacity-40"
+                      onClick={() => void handleUnrevert()}
+                    >
+                      {unreverting() ? desktop.t("checkpoint.unreverting") : desktop.t("checkpoint.unrevert")}
+                    </button>
+                  </div>
+                </Show>
                 <Show when={loadingSession() && view().timeline.length === 0}>
                   <div class="flex items-center justify-center py-20 text-12-regular text-v2-text-text-faint">
                     <span class="size-2 animate-pulse rounded-full miao-accent-bg" />
@@ -2651,7 +2750,20 @@ export function SessionSurface(props: {
                                 <div class="miao-user-bubble max-w-[82%] whitespace-pre-wrap bg-v2-background-bg-layer-02 px-4 py-2.5">
                                   {entry().text}
                                 </div>
-                                <CopyButton text={entry().text} />
+                                <div class="flex items-center gap-1">
+                                  <Show when={!view().running && entry().seq > 0}>
+                                    <button
+                                      type="button"
+                                      class="mt-1 inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-10-regular text-v2-text-text-faint opacity-0 transition-opacity hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base group-hover:opacity-100"
+                                      title={desktop.t("checkpoint.revert")}
+                                      onClick={() => void openRevertDialog(entry().seq, entry().text)}
+                                    >
+                                      <HistoryIcon class="size-3" />
+                                      <span>{desktop.t("checkpoint.revert")}</span>
+                                    </button>
+                                  </Show>
+                                  <CopyButton text={entry().text} />
+                                </div>
                               </Show>
                             </div>
                           )
@@ -3159,6 +3271,16 @@ export function SessionSurface(props: {
         onClose={() => setModelPickerOpen(false)}
       />
       <ImageLightbox image={lightbox()} onClose={() => setLightbox(undefined)} />
+      <CheckpointRevertDialog
+        open={Boolean(revertTarget())}
+        promptPreview={revertTarget()?.prompt ?? ""}
+        preview={revertPreviewData()}
+        loading={revertLoading()}
+        busy={revertBusy()}
+        error={revertError()}
+        onConfirm={(options) => void confirmCheckpointRevert(options)}
+        onClose={() => setRevertTarget(undefined)}
+      />
     </div>
   )
 }

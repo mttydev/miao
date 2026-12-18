@@ -194,6 +194,7 @@ export function deriveSessionView(events: EngineEvent[]): DerivedSessionView {
   const questions = new Map<string, PendingQuestion>()
   const resolvedQuestions = new Set<string>()
   const artifacts = new Map<string, SessionArtifact>()
+  const revertedRanges: Array<{ fromSeq: number; untilSeq: number }> = []
 
   let model: string | undefined
   let agent: string | undefined
@@ -220,6 +221,21 @@ export function deriveSessionView(events: EngineEvent[]): DerivedSessionView {
   for (const event of sorted) {
     const data = (event.data ?? {}) as Record<string, unknown>
     const recordedAt = typeof event.recorded_at_ms === "number" ? event.recorded_at_ms : undefined
+
+    if (event.kind === "revert.committed") {
+      vcsDirtySignal = event.seq
+      const scope = typeof data.scope === "string" ? data.scope : "both"
+      const boundary = typeof data.boundary_seq === "number" ? data.boundary_seq : undefined
+      if (boundary !== undefined && scope !== "files") {
+        revertedRanges.push({ fromSeq: boundary, untilSeq: event.seq })
+      }
+      continue
+    }
+
+    if (event.kind === "session.unreverted") {
+      revertedRanges.length = 0
+      continue
+    }
 
     if (event.kind === "run.started") {
       isRunning = true
@@ -541,9 +557,14 @@ export function deriveSessionView(events: EngineEvent[]): DerivedSessionView {
     }
   }
 
+  const isRevertedSeq = (seq: number) =>
+    revertedRanges.some((range) => seq >= range.fromSeq && seq < range.untilSeq)
+
   // Collapse adjacent tool entries into clean AGY-style action groups.
   const timeline: TimelineItem[] = []
   for (const item of rawItems) {
+    const seq = item.kind === "tool" ? item.call.seq : item.seq
+    if (isRevertedSeq(seq)) continue
     if (item.kind === "tool") {
       const prev = timeline[timeline.length - 1]
       if (prev && prev.kind === "toolGroup") {

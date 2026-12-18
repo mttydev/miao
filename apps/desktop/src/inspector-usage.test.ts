@@ -1,6 +1,12 @@
 import { describe, expect, test } from "bun:test"
 import type { EnginePlanQuota } from "@miao/app"
-import { extractSessionTodos, formatQuotaAmount, formatQuotaProviderTitle, resolveProviderMeters } from "./inspector-usage"
+import {
+  countOpenTodos,
+  extractSessionTodos,
+  formatQuotaAmount,
+  formatQuotaProviderTitle,
+  resolveProviderMeters,
+} from "./inspector-usage"
 
 const sampleQuota: EnginePlanQuota = {
   providers: [
@@ -94,5 +100,21 @@ describe("inspector-usage", () => {
 
     expect(extractSessionTodos({ todos: null, goal: null, plan: null })).toEqual([])
     expect(extractSessionTodos(undefined)).toEqual([])
+  })
+
+  test("counts only open todos so completed checklists clear badges", () => {
+    expect(
+      countOpenTodos([
+        { id: "1", content: "done", status: "completed", priority: "medium" },
+        { id: "2", content: "dropped", status: "cancelled", priority: "low" },
+      ]),
+    ).toBe(0)
+    expect(
+      countOpenTodos([
+        { id: "1", content: "done", status: "completed", priority: "medium" },
+        { id: "2", content: "active", status: "in_progress", priority: "high" },
+        { id: "3", content: "next", status: "pending", priority: "low" },
+      ]),
+    ).toBe(2)
   })
 })

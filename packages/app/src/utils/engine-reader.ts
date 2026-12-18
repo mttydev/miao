@@ -92,6 +92,17 @@ export type EngineWorktree = {
   main: boolean
 }
 
+export type EngineRevertPreview = {
+  available: boolean
+  reason?: string
+  boundary_seq?: number
+  snapshot_id?: string | number
+  restore?: string[]
+  remove?: string[]
+  conflicts?: Array<{ path?: string; reason?: string } | string>
+  external_side_effects?: string
+}
+
 export type EngineTodoItem = {
   id?: string
   content: string
@@ -365,6 +376,38 @@ export function createEngineReader(input: {
     /** Clear the Session's provider context (the TUI's /clear). */
     async clear(sessionID: string) {
       return transport.request("session_clear", { session_id: sessionID })
+    },
+    /** Preview which files and conflicts a checkpoint revert to `boundarySeq` would touch. */
+    async revertPreview(sessionID: string, boundarySeq: number) {
+      return (await transport.request("revert_preview", {
+        session_id: sessionID,
+        boundary_seq: boundarySeq,
+      })) as EngineRevertPreview
+    },
+    /** Stage a checkpoint revert (files and/or conversation history) at `boundarySeq`. */
+    async revertStage(
+      sessionID: string,
+      input: { boundarySeq: number; files?: boolean; history?: boolean; force?: boolean },
+    ) {
+      return transport.request("revert_stage", {
+        session_id: sessionID,
+        boundary_seq: input.boundarySeq,
+        files: input.files ?? true,
+        history: input.history ?? true,
+        force: input.force ?? false,
+      })
+    },
+    /** Commit a staged checkpoint revert. */
+    async revertCommit(sessionID: string) {
+      return transport.request("revert_commit", { session_id: sessionID })
+    },
+    /** Discard any staged checkpoint revert without modifying history. */
+    async revertClear(sessionID: string) {
+      return transport.request("revert_clear", { session_id: sessionID })
+    },
+    /** Restore previously reverted conversation messages. */
+    async unrevert(sessionID: string) {
+      return transport.request("unrevert", { session_id: sessionID })
     },
     /** Pin or unpin a Session in the shared catalog. Pinning leaves `updated_at_ms` untouched. */
     async pin(sessionID: string, pinned: boolean) {
