@@ -92,6 +92,7 @@ import {
   type SessionGroupState,
   type SidebarGroupMode,
 } from "./session-groups"
+import { initialSessionTitle, isEmptyDraftSession, resolveSessionDisplayTitle } from "./session-list"
 import { SettingsModal, type DesktopAppInfo, type DesktopUpdateCheck } from "./settings-modal"
 
 const isMac = navigator.userAgent.includes("Macintosh")
@@ -484,6 +485,7 @@ export function SessionSurface(props: {
   const [planQuota, setPlanQuota] = createSignal<EnginePlanQuota>()
   const [forking, setForking] = createSignal(false)
   const [groupState, setGroupStateRaw] = createSignal<SessionGroupState>(loadSessionGroupState())
+  const [draftGroupId, setDraftGroupId] = createSignal<string | undefined>()
   const [groupDialog, setGroupDialog] = createSignal<
     | { kind: "create"; name: string; color: SessionGroupColor; assignSessionId?: string }
     | { kind: "edit"; group: SessionGroup; name: string; color: SessionGroupColor }
@@ -523,13 +525,14 @@ export function SessionSurface(props: {
     updateGroupState((prev) => renameSessionGroup(prev, current.group.id, trimmed, current.color))
   }
 
-  const displayTitle = (title: string | undefined, preview?: string) => {
-    const trimmed = title?.trim()
-    if (trimmed) return trimmed
-    const snippet = preview?.trim()
-    if (snippet) return snippet
-    return desktop.isZh() ? "新的任务" : "New Task"
-  }
+  const displayTitle = (title: string | undefined, preview?: string) =>
+    resolveSessionDisplayTitle(title, preview, desktop.isZh() ? "新的任务" : "New Task")
+
+  const visibleSessions = createMemo(() => sessions().filter((row) => !isEmptyDraftSession(row, selected())))
+  const draftGroup = createMemo(() => {
+    const id = draftGroupId()
+    return id ? groupState().groups.find((g) => g.id === id) : undefined
+  })
 
   const welcomeIme = createImeGuard()
   const composerIme = createImeGuard()
@@ -555,7 +558,7 @@ export function SessionSurface(props: {
     const filter = sidebarFilter()
     const gState = groupState()
     const searching = needle.length > 0
-    const rows = sessions().filter((row) => {
+    const rows = visibleSessions().filter((row) => {
       const label = displayTitle(row.title, row.preview).toLowerCase()
       const folder = basenameOf(row.location).toLowerCase()
       const assignedGroup = gState.assignments[row.id]
@@ -760,6 +763,7 @@ export function SessionSurface(props: {
 
   let detach: (() => void) | undefined
   let detachProgress: (() => void) | undefined
+  let openSeq = 0
 
   const open = async (session: EngineSessionSummary, options?: { skipWorkspaceSync?: boolean }) => {
     if (
@@ -772,6 +776,8 @@ export function SessionSurface(props: {
       props.onActivateSessionWorkspace(session.location, session.id)
       return
     }
+    const seq = ++openSeq
+    setDraftGroupId(undefined)
     detach?.()
     detach = undefined
     detachProgress?.()
@@ -788,9 +794,10 @@ export function SessionSurface(props: {
     setSelectedDiff(undefined)
 
     const opened = await reader.snapshot(session.id).catch((cause: unknown) => {
-      fail(cause)
+      if (seq === openSeq) fail(cause)
       return undefined
     })
+    if (seq !== openSeq) return
     if (opened) {
       setState(opened)
       if (opened.mode) setMode(opened.mode)
@@ -815,6 +822,7 @@ export function SessionSurface(props: {
       .subscribe(
         session.id,
         (event) => {
+          if (seq !== openSeq) return
           if (event.seq > after) merge([event])
           if (event.kind === "run.started" || event.kind === "provider.started") {
             acceptingStream = true
@@ -839,24 +847,38 @@ export function SessionSurface(props: {
         after,
       )
       .catch((cause: unknown) => {
-        fail(cause)
+        if (seq === openSeq) fail(cause)
         return undefined
       })
+    if (seq !== openSeq) {
+      unsubscribe?.()
+      return
+    }
     detach = unsubscribe
     detachProgress = reader.subscribeProgress(session.id, (event) => {
+      if (seq !== openSeq) return
       if (!acceptingStream && !view().running) return
       const delta = progressDeltaText(event)
       if (delta) setStreamingText((current) => current + delta)
       const reasoning = progressReasoningDeltaText(event)
       if (reasoning) setStreamingThinking((current) => current + reasoning)
     })
-    await reader.events(session.id, after).then(merge).catch(fail)
+    await reader
+      .events(session.id, after)
+      .then((incoming) => {
+        if (seq === openSeq) merge(incoming)
+      })
+      .catch((cause: unknown) => {
+        if (seq === openSeq) fail(cause)
+      })
+    if (seq !== openSeq) return
     setLive(true)
     void refreshInspectorAux(session.id)
     void refreshVcs(session.id)
   }
 
   const closeSelected = () => {
+    openSeq += 1
     detach?.()
     detach = undefined
     detachProgress?.()
@@ -866,6 +888,11 @@ export function SessionSurface(props: {
     setSelected(undefined)
     setState(undefined)
     setEvents([])
+    setLive(false)
+    setError(undefined)
+    setSessionStateDoc(undefined)
+    setSelectedDiffPath(undefined)
+    setSelectedDiff(undefined)
   }
 
   const refreshSessions = async () => {
@@ -874,25 +901,47 @@ export function SessionSurface(props: {
     return list
   }
 
-  const newSession = async (groupId?: string) => {
+  // Enter an unsaved blank draft without persisting an empty session row in SQLite
+  // or adding a placeholder item to the sidebar (matches iOS `#3637`).
+  const startNewDraft = (groupId?: string) => {
+    closeSelected()
+    setDraftGroupId(groupId)
+    queueMicrotask(() => composer?.focus())
+  }
+
+  const ensureSession = async (initialPrompt?: string): Promise<string | undefined> => {
+    const existing = selected()
+    if (existing) return existing
     const id = `ses_${crypto.randomUUID().replaceAll("-", "").slice(0, 24)}`
-    const defaultTitle = desktop.isZh() ? "新的任务" : "New Task"
-    await reader.initialize(id, defaultTitle).catch(fail)
-    if (groupId) {
-      updateGroupState((prev) => assignSessionToGroup(prev, id, groupId))
+    const targetGroupId = draftGroupId()
+    const title = initialSessionTitle(initialPrompt)
+    try {
+      await reader.initialize(id, title)
+    } catch (cause) {
+      fail(cause)
+      return undefined
+    }
+    if (targetGroupId) {
+      updateGroupState((prev) => assignSessionToGroup(prev, id, targetGroupId))
+      setDraftGroupId(undefined)
     }
     await applyRememberedModelIfNeeded(id)
+    if (mode() !== "build") {
+      await reader.setMode(id, mode()).catch(() => {})
+    }
     const list = await refreshSessions().catch(() => sessions())
     await open(
       list.find((session) => session.id === id) ?? {
         id,
-        title: defaultTitle,
-        updatedAt: 0,
+        title,
+        updatedAt: Date.now(),
         pinned: false,
         archived: false,
+        location: props.workspace,
       },
+      { skipWorkspaceSync: true },
     )
-    composer?.focus()
+    return selected()
   }
 
   const forkCurrentSession = async (sourceID = selected()) => {
@@ -1177,7 +1226,7 @@ export function SessionSurface(props: {
     if ((!trimmed && attached().length === 0) || busy()) return
     if (trimmed === "/new") {
       setDraft("")
-      await newSession()
+      startNewDraft()
       return
     }
     if (trimmed === "/plan") {
@@ -1216,8 +1265,7 @@ export function SessionSurface(props: {
       return
     }
 
-    if (!selected()) await newSession()
-    const sessionID = selected()
+    const sessionID = await ensureSession(trimmed)
     if (!sessionID) return
     await applyRememberedModelIfNeeded(sessionID, state())
     setBusy(true)
@@ -1238,8 +1286,7 @@ export function SessionSurface(props: {
   }
 
   const runShell = async (command: string): Promise<ShellExecutionResult> => {
-    if (!selected()) await newSession()
-    const sessionID = selected()
+    const sessionID = await ensureSession(command)
     if (!sessionID) return { output: "" }
     const launched = (await reader.shell(sessionID, command, 30_000)) as {
       call_id?: string
@@ -1288,7 +1335,7 @@ export function SessionSurface(props: {
   }
 
   const paletteCommands = createMemo<PaletteCommand[]>(() => [
-    { id: "new", label: desktop.t("sidebar.newTask"), shortcut: "Ctrl+N", run: () => void newSession() },
+    { id: "new", label: desktop.t("sidebar.newTask"), shortcut: "Ctrl+N", run: () => startNewDraft() },
     { id: "workspace", label: desktop.t("workspace.open"), hint: props.workspace, run: () => props.onPickWorkspace(selected()) },
     {
       id: "mode-toggle",
@@ -1339,8 +1386,7 @@ export function SessionSurface(props: {
     const initial = props.initialSessionId
       ? list.find((item) => item.id === props.initialSessionId)
       : undefined
-    const target = initial ?? list.find((item) => !item.archived)
-    if (target) await open(target, { skipWorkspaceSync: Boolean(initial && target.id === initial.id) })
+    if (initial) await open(initial, { skipWorkspaceSync: true })
   })
 
   onCleanup(() => {
@@ -1397,7 +1443,7 @@ export function SessionSurface(props: {
           setPaletteOpen((v) => !v)
         } else if (mod && event.key.toLowerCase() === "n") {
           event.preventDefault()
-          void newSession()
+          startNewDraft()
         } else if (mod && event.key.toLowerCase() === "b") {
           event.preventDefault()
           setSidebarOpen((v) => !v)
@@ -1672,14 +1718,14 @@ export function SessionSurface(props: {
                   type="button"
                   class="miao-press inline-flex h-7 items-center gap-1 rounded-lg border border-v2-border-border-muted/80 bg-v2-background-bg-base px-2.5 text-11-medium text-v2-text-text-base hover:border-v2-border-border-strong"
                   title={`${desktop.t("sidebar.newTask")} (Ctrl+N)`}
-                  onClick={() => void newSession()}
+                  onClick={() => startNewDraft()}
                 >
                   <Icon name="plus" size="small" />
                   <span>{desktop.t("sidebar.newTask")}</span>
                 </button>
               </div>
 
-              <Show when={sessions().length > 0}>
+              <Show when={visibleSessions().length > 0}>
                 <div class="relative">
                   <span class="absolute left-2.5 top-1/2 -translate-y-1/2 text-v2-icon-icon-muted">
                     <Icon name="magnifying-glass" size="small" />
@@ -1732,7 +1778,7 @@ export function SessionSurface(props: {
                 </Show>
               </div>
 
-              <Show when={sessions().some((item) => item.pinned || item.archived)}>
+              <Show when={visibleSessions().some((item) => item.pinned || item.archived)}>
                 <div class="flex items-center gap-1 text-11-medium">
                   {(["all", "pinned", "archived"] as const).map((tab) => (
                     <button
@@ -1823,7 +1869,7 @@ export function SessionSurface(props: {
                                 type="button"
                                 class="inline-flex size-5 items-center justify-center rounded text-v2-text-text-faint hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
                                 title={desktop.t("sidebar.newTaskInGroup")}
-                                onClick={() => void newSession(custom().id)}
+                                onClick={() => startNewDraft(custom().id)}
                               >
                                 <Icon name="plus" size="small" />
                               </button>
@@ -1846,7 +1892,10 @@ export function SessionSurface(props: {
                                 type="button"
                                 class="inline-flex size-5 items-center justify-center rounded text-[11px] text-v2-text-text-faint hover:bg-v2-background-bg-layer-01 hover:text-v2-state-fg-danger"
                                 title={desktop.t("sidebar.deleteGroup")}
-                                onClick={() => updateGroupState((prev) => deleteSessionGroup(prev, custom().id))}
+                                onClick={() => {
+                                  if (draftGroupId() === custom().id) setDraftGroupId(undefined)
+                                  updateGroupState((prev) => deleteSessionGroup(prev, custom().id))
+                                }}
                               >
                                 ×
                               </button>
@@ -1868,6 +1917,11 @@ export function SessionSurface(props: {
                             {(session) => {
                               const isSelected = () => session.id === selected()
                               const assignedGroupId = () => groupState().assignments[session.id]
+                              const resolvedTitle = () => displayTitle(session.title, session.preview)
+                              const distinctPreview = () => {
+                                const text = session.preview?.replace(/\s+/g, " ").trim() ?? ""
+                                return text && text !== resolvedTitle() ? text : ""
+                              }
                               return (
                                 <MenuV2.Context>
                                   <MenuV2.Context.Trigger as="div" class="contents">
@@ -1902,17 +1956,17 @@ export function SessionSurface(props: {
                                             <span class="miao-accent-bg size-2 shrink-0 animate-pulse rounded-full" />
                                           </Show>
                                           <span class="min-w-0 flex-1 truncate text-12-medium text-v2-text-text-base">
-                                            {displayTitle(session.title, session.preview)}
+                                            {resolvedTitle()}
                                           </span>
                                         </span>
                                         <span class="shrink-0 font-mono text-[10px] text-v2-text-text-faint">
                                           {dayLabel(session.updatedAt, language.t("desktop.surface.group.justNow"), desktop.isZh())}
                                         </span>
                                       </div>
-                                      <Show when={session.preview || (session.location && groupState().mode !== "folder")}>
+                                      <Show when={distinctPreview() || (session.location && groupState().mode !== "folder")}>
                                         <div class="flex items-center justify-between gap-2">
-                                          <Show when={session.preview}>
-                                            <p class="min-w-0 flex-1 truncate text-11-regular text-v2-text-text-faint">{session.preview}</p>
+                                          <Show when={distinctPreview()}>
+                                            <p class="min-w-0 flex-1 truncate text-11-regular text-v2-text-text-faint">{distinctPreview()}</p>
                                           </Show>
                                           <Show when={session.location && groupState().mode !== "folder"}>
                                             <span
@@ -2074,6 +2128,24 @@ export function SessionSurface(props: {
                     <h1 class="miao-display-title text-center text-[32px] text-v2-text-text-base sm:text-[36px]">
                       {desktop.t("composer.welcomeTitle")}
                     </h1>
+                    <Show when={draftGroup()}>
+                      {(group) => (
+                        <div class="mt-2.5 inline-flex items-center gap-1.5 rounded-full border border-v2-border-border-muted/80 bg-v2-background-bg-layer-01/70 px-2.5 py-0.5 text-11-medium text-v2-text-text-muted">
+                          <span
+                            class="size-2 shrink-0 rounded-full"
+                            style={{ background: groupColorDot(group().color) }}
+                          />
+                          <span>{group().name}</span>
+                          <button
+                            type="button"
+                            class="ml-0.5 text-v2-text-text-faint hover:text-v2-text-text-base"
+                            onClick={() => setDraftGroupId(undefined)}
+                          >
+                            ×
+                          </button>
+                        </div>
+                      )}
+                    </Show>
                   </div>
 
                   {/* Welcome Composer */}

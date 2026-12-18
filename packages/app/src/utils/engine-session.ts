@@ -15,6 +15,7 @@ export type EngineCatalogRow = {
   archived_at_ms?: unknown
   parent_session_id?: unknown
   preview?: unknown
+  active_run?: unknown
 }
 
 export type EngineSessionSummary = {
@@ -27,6 +28,7 @@ export type EngineSessionSummary = {
   location?: string
   parentID?: string
   preview?: string
+  activeRun?: boolean
 }
 
 export class EngineSessionShapeError extends Error {
@@ -34,6 +36,13 @@ export class EngineSessionShapeError extends Error {
     super(`the engine session catalog row has no usable \`${field}\``)
     this.name = "EngineSessionShapeError"
   }
+}
+
+function catalogPreview(value: unknown): string | undefined {
+  if (typeof value === "string") return value
+  if (typeof value !== "object" || value === null) return undefined
+  const text = Reflect.get(value, "text")
+  return typeof text === "string" && text.length > 0 ? text : undefined
 }
 
 /**
@@ -44,6 +53,8 @@ export function catalogRowToSummary(row: EngineCatalogRow): EngineSessionSummary
   if (typeof row.session_id !== "string" || !row.session_id) throw new EngineSessionShapeError("session_id")
   if (typeof row.title !== "string") throw new EngineSessionShapeError("title")
   const updated = typeof row.updated_at_ms === "number" && Number.isFinite(row.updated_at_ms) ? row.updated_at_ms : 0
+  const preview = catalogPreview(row.preview)
+  const activeRun = typeof row.active_run === "string" && row.active_run.length > 0
   return {
     id: row.session_id,
     title: row.title,
@@ -52,7 +63,8 @@ export function catalogRowToSummary(row: EngineCatalogRow): EngineSessionSummary
     archived: typeof row.archived_at_ms === "number",
     ...(typeof row.location === "string" && row.location ? { location: row.location } : {}),
     ...(typeof row.parent_session_id === "string" ? { parentID: row.parent_session_id } : {}),
-    ...(typeof row.preview === "string" ? { preview: row.preview } : {}),
+    ...(preview !== undefined ? { preview } : {}),
+    ...(activeRun ? { activeRun: true } : {}),
   }
 }
 

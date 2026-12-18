@@ -61,6 +61,18 @@ describe("catalogRowToSummary", () => {
     })
   })
 
+  test("unwraps structured engine preview objects and active run flags", () => {
+    const row: EngineCatalogRow = {
+      ...live,
+      preview: { text: "帮我重新下载clash party", truncated: false },
+      active_run: "run_123",
+    }
+    expect(catalogRowToSummary(row)).toMatchObject({
+      preview: "帮我重新下载clash party",
+      activeRun: true,
+    })
+  })
+
   test("treats a session without timing as the oldest, not as an invalid row", () => {
     expect(catalogRowToSummary({ session_id: "s", title: "t" }).updatedAt).toBe(0)
   })
