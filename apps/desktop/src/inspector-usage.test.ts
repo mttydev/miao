@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import type { EnginePlanQuota } from "@miao/app"
-import { formatQuotaAmount, formatQuotaProviderTitle, resolveProviderMeters } from "./inspector-usage"
+import { extractSessionTodos, formatQuotaAmount, formatQuotaProviderTitle, resolveProviderMeters } from "./inspector-usage"
 
 const sampleQuota: EnginePlanQuota = {
   providers: [
@@ -66,5 +66,33 @@ describe("inspector-usage", () => {
   test("formats quota amounts for non-percent units", () => {
     expect(formatQuotaAmount({ unit: "credits", used: 89.3, limit: 150 })).toBe("89.3 / 150")
     expect(formatQuotaAmount({ unit: "percent", used: 41, limit: 100 })).toBeUndefined()
+  })
+
+  test("extracts todos from both nested engine state shape and flat arrays", () => {
+    expect(
+      extractSessionTodos({
+        todos: {
+          revision: 12,
+          value: {
+            todos: [
+              { id: "1", content: "测试步骤清单显示", status: "in_progress", priority: "medium" },
+              { id: "2", content: "验证完成状态", status: "completed", priority: "high" },
+            ],
+          },
+        },
+      }),
+    ).toHaveLength(2)
+
+    expect(
+      extractSessionTodos({
+        todos: {
+          revision: 4,
+          value: [{ id: "1", content: "legacy flat array", status: "pending", priority: "low" }],
+        },
+      }),
+    ).toHaveLength(1)
+
+    expect(extractSessionTodos({ todos: null, goal: null, plan: null })).toEqual([])
+    expect(extractSessionTodos(undefined)).toEqual([])
   })
 })
