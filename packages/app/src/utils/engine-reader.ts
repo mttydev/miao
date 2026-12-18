@@ -154,7 +154,9 @@ export type EngineHourlyUsage = {
 }
 
 export type EngineQuotaWindow = {
+  id?: string
   label?: string
+  unit?: string
   used?: number
   limit?: number
   percent?: number
@@ -162,13 +164,24 @@ export type EngineQuotaWindow = {
   resets_at_ms?: number | null
 }
 
+export type EngineAccountBalance = {
+  currency?: string
+  amount?: number
+  granted?: number
+  topped_up?: number
+  total?: number
+  used?: number
+}
+
 export type EnginePlanQuota = {
   pending?: boolean
   providers?: Array<{
     provider?: string
     label?: string
+    credential_id?: string
     plan?: string
     windows?: EngineQuotaWindow[]
+    balances?: EngineAccountBalance[]
   }>
 }
 

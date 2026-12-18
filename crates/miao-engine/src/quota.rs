@@ -1,11 +1,12 @@
-//! Subscription quota for providers that meter a coding plan.
+//! Subscription quota and account balance meters for configured providers.
 //!
 //! The sidebar's billed usage answers "what did this Session cost"; it cannot
-//! answer "how much of the plan is left". Three routes publish that meter: a
-//! Z.ai/智谱 coding plan under `/api/monitor/usage/quota/limit`, opencode-go
-//! under `/zen/go/v1/usage`, and Command Code under `/alpha/billing/credits`.
-//! All are read with the same stored credential the provider turns already
-//! use, and none is required for a turn to run.
+//! answer "how much of the plan or API balance is left". Subscription routes
+//! publish rolling/monthly plan windows (Z.ai/智谱 coding plan, opencode-go,
+//! Command Code), while pay-per-use API providers with key-scoped balance
+//! endpoints (DeepSeek, OpenRouter, Moonshot, SiliconFlow) publish remaining
+//! account balances. All are read with the same stored credential the provider
+//! turns already use, and none is required for a turn to run.
 
 use crate::credential::Credential;
 use serde_json::{json, Value};
@@ -16,16 +17,24 @@ const OPENCODE_GO_USAGE_PATH: &str = "/zen/go/v1/usage";
 const COMMANDCODE_CREDITS_PATH: &str = "/alpha/billing/credits";
 const COMMANDCODE_SUMMARY_PATH: &str = "/alpha/usage/summary";
 const COMMANDCODE_SUBSCRIPTION_PATH: &str = "/alpha/billing/subscriptions";
+const DEEPSEEK_BALANCE_PATH: &str = "/user/balance";
+const OPENROUTER_CREDITS_PATH: &str = "/api/v1/credits";
+const MOONSHOT_BALANCE_PATH: &str = "/v1/users/me/balance";
+const SILICONFLOW_USER_PATH: &str = "/v1/user/info";
 
 #[derive(Clone, Copy)]
 enum Flavor {
     Zai,
     OpenCodeGo,
     CommandCode,
+    DeepSeek,
+    OpenRouter,
+    Moonshot(&'static str),
+    SiliconFlow,
 }
 
-/// Where a stored integration's plan meter lives. A credential for any other
-/// integration has no endpoint to ask, so the sidebar simply has no row.
+/// Where a stored integration's plan or balance meter lives. A credential for
+/// any other integration has no endpoint to ask, so the sidebar simply has no row.
 fn plan_of(integration: &str) -> Option<(&'static str, Flavor)> {
     match integration {
         // The CN coding plan (open.bigmodel.cn) and the international Z.ai
@@ -34,6 +43,13 @@ fn plan_of(integration: &str) -> Option<(&'static str, Flavor)> {
         "zai" | "z-ai" => Some(("https://api.z.ai", Flavor::Zai)),
         "opencode-go" => Some(("https://opencode.ai", Flavor::OpenCodeGo)),
         "commandcode" => Some(("https://api.commandcode.ai", Flavor::CommandCode)),
+        "deepseek" => Some(("https://api.deepseek.com", Flavor::DeepSeek)),
+        "openrouter" => Some(("https://openrouter.ai", Flavor::OpenRouter)),
+        "moonshotai-cn" | "moonshot" => Some(("https://api.moonshot.cn", Flavor::Moonshot("CNY"))),
+        "moonshotai" => Some(("https://api.moonshot.ai", Flavor::Moonshot("USD"))),
+        "siliconflow" | "siliconflow-cn" => {
+            Some(("https://api.siliconflow.cn", Flavor::SiliconFlow))
+        }
         _ => None,
     }
 }
@@ -121,6 +137,66 @@ pub(crate) async fn fetch(
                 subscription.as_ref(),
             )
         }
+        Flavor::DeepSeek => {
+            let response = meter_request(
+                client,
+                format!("{host}{DEEPSEEK_BALANCE_PATH}"),
+                bearer,
+                false,
+            )
+            .send()
+            .await
+            .ok()?;
+            if !response.status().is_success() {
+                return None;
+            }
+            parse_deepseek(integration, &response.json().await.ok()?)
+        }
+        Flavor::OpenRouter => {
+            let response = meter_request(
+                client,
+                format!("{host}{OPENROUTER_CREDITS_PATH}"),
+                bearer,
+                false,
+            )
+            .send()
+            .await
+            .ok()?;
+            if !response.status().is_success() {
+                return None;
+            }
+            parse_openrouter(integration, &response.json().await.ok()?)
+        }
+        Flavor::Moonshot(currency) => {
+            let response = meter_request(
+                client,
+                format!("{host}{MOONSHOT_BALANCE_PATH}"),
+                bearer,
+                false,
+            )
+            .send()
+            .await
+            .ok()?;
+            if !response.status().is_success() {
+                return None;
+            }
+            parse_moonshot(integration, currency, &response.json().await.ok()?)
+        }
+        Flavor::SiliconFlow => {
+            let response = meter_request(
+                client,
+                format!("{host}{SILICONFLOW_USER_PATH}"),
+                bearer,
+                false,
+            )
+            .send()
+            .await
+            .ok()?;
+            if !response.status().is_success() {
+                return None;
+            }
+            parse_siliconflow(integration, &response.json().await.ok()?)
+        }
     }
 }
 
@@ -167,6 +243,10 @@ fn parse(integration: &str, flavor: Flavor, body: &Value) -> Option<Value> {
         Flavor::OpenCodeGo => parse_opencode_go(integration, body),
         // Command Code reads three documents; see `parse_commandcode`.
         Flavor::CommandCode => None,
+        Flavor::DeepSeek => parse_deepseek(integration, body),
+        Flavor::OpenRouter => parse_openrouter(integration, body),
+        Flavor::Moonshot(currency) => parse_moonshot(integration, currency, body),
+        Flavor::SiliconFlow => parse_siliconflow(integration, body),
     }
 }
 
@@ -371,6 +451,105 @@ fn parse_opencode_go(integration: &str, body: &Value) -> Option<Value> {
     }))
 }
 
+fn parse_number(value: &Value) -> Option<f64> {
+    value
+        .as_f64()
+        .or_else(|| {
+            value
+                .as_str()
+                .and_then(|raw| raw.trim().parse::<f64>().ok())
+        })
+        .filter(|amount| amount.is_finite())
+}
+
+fn balance_report(integration: &str, balances: Vec<Value>) -> Option<Value> {
+    if balances.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "provider": integration,
+        "plan": "",
+        "windows": [],
+        "balances": balances,
+        "fetched_at_ms": crate::approval::now_ms(),
+    }))
+}
+
+fn parse_deepseek(integration: &str, body: &Value) -> Option<Value> {
+    let balances = body["balance_infos"]
+        .as_array()?
+        .iter()
+        .filter_map(|info| {
+            let amount = parse_number(&info["total_balance"])?;
+            let currency = info["currency"]
+                .as_str()
+                .map(|c| c.trim().to_ascii_uppercase())
+                .filter(|c| !c.is_empty())
+                .unwrap_or_else(|| "CNY".to_owned());
+            let mut entry = json!({
+                "currency": currency,
+                "amount": amount,
+            });
+            if let Some(granted) = parse_number(&info["granted_balance"]) {
+                entry["granted"] = json!(granted);
+            }
+            if let Some(topped_up) = parse_number(&info["topped_up_balance"]) {
+                entry["topped_up"] = json!(topped_up);
+            }
+            Some(entry)
+        })
+        .collect::<Vec<_>>();
+    balance_report(integration, balances)
+}
+
+fn parse_openrouter(integration: &str, body: &Value) -> Option<Value> {
+    let data = &body["data"];
+    let total = parse_number(&data["total_credits"])?;
+    let used = parse_number(&data["total_usage"]).unwrap_or(0.0);
+    let remaining = (total - used).max(0.0);
+    balance_report(
+        integration,
+        vec![json!({
+            "currency": "USD",
+            "amount": remaining,
+            "total": total,
+            "used": used,
+        })],
+    )
+}
+
+fn parse_moonshot(integration: &str, currency: &str, body: &Value) -> Option<Value> {
+    let data = &body["data"];
+    let amount = parse_number(&data["available_balance"])?;
+    let mut entry = json!({
+        "currency": currency,
+        "amount": amount,
+    });
+    if let Some(voucher) = parse_number(&data["voucher_balance"]) {
+        entry["granted"] = json!(voucher);
+    }
+    if let Some(cash) = parse_number(&data["cash_balance"]) {
+        entry["topped_up"] = json!(cash);
+    }
+    balance_report(integration, vec![entry])
+}
+
+fn parse_siliconflow(integration: &str, body: &Value) -> Option<Value> {
+    let data = &body["data"];
+    let amount = parse_number(&data["totalBalance"]).or_else(|| parse_number(&data["balance"]))?;
+    let mut entry = json!({
+        "currency": "CNY",
+        "amount": amount,
+    });
+    if let Some(granted) = parse_number(&data["balance"]) {
+        entry["granted"] = json!(granted);
+    }
+    if let Some(charge) = parse_number(&data["chargeBalance"]) {
+        entry["topped_up"] = json!(charge);
+    }
+    balance_report(integration, vec![entry])
+}
+
 fn plural(count: u64, unit: &str) -> String {
     if count == 1 {
         unit.to_owned()
@@ -523,10 +702,68 @@ mod tests {
     }
 
     #[test]
+    fn deepseek_balance_parses_string_amounts_and_currencies() {
+        let body = json!({
+            "is_available": true,
+            "balance_infos": [
+                {"currency": "CNY", "total_balance": "18.42", "granted_balance": "0.00", "topped_up_balance": "18.42"}
+            ]
+        });
+        let report = parse("deepseek", Flavor::DeepSeek, &body).expect("report");
+        assert_eq!(report["windows"].as_array().unwrap().len(), 0);
+        let balances = report["balances"].as_array().unwrap();
+        assert_eq!(balances.len(), 1);
+        assert_eq!(balances[0]["currency"], "CNY");
+        assert!((balances[0]["amount"].as_f64().unwrap() - 18.42).abs() < 0.001);
+        assert!((balances[0]["topped_up"].as_f64().unwrap() - 18.42).abs() < 0.001);
+    }
+
+    #[test]
+    fn openrouter_credits_reports_remaining_usd() {
+        let body = json!({"data": {"total_credits": 25.0, "total_usage": 6.25}});
+        let report = parse("openrouter", Flavor::OpenRouter, &body).expect("report");
+        let balances = report["balances"].as_array().unwrap();
+        assert_eq!(balances[0]["currency"], "USD");
+        assert!((balances[0]["amount"].as_f64().unwrap() - 18.75).abs() < 0.001);
+        assert!((balances[0]["total"].as_f64().unwrap() - 25.0).abs() < 0.001);
+        assert!((balances[0]["used"].as_f64().unwrap() - 6.25).abs() < 0.001);
+    }
+
+    #[test]
+    fn moonshot_and_siliconflow_balances_parse_numeric_and_string_fields() {
+        let moonshot = json!({
+            "data": {
+                "available_balance": 42.5,
+                "voucher_balance": 2.5,
+                "cash_balance": 40.0
+            }
+        });
+        let m_report =
+            parse("moonshotai-cn", Flavor::Moonshot("CNY"), &moonshot).expect("moonshot");
+        assert_eq!(m_report["balances"][0]["currency"], "CNY");
+        assert!((m_report["balances"][0]["amount"].as_f64().unwrap() - 42.5).abs() < 0.001);
+
+        let sf = json!({
+            "data": {
+                "totalBalance": "15.80",
+                "chargeBalance": "10.00",
+                "balance": "5.80"
+            }
+        });
+        let sf_report = parse("siliconflow", Flavor::SiliconFlow, &sf).expect("siliconflow");
+        assert_eq!(sf_report["balances"][0]["currency"], "CNY");
+        assert!((sf_report["balances"][0]["amount"].as_f64().unwrap() - 15.80).abs() < 0.001);
+    }
+
+    #[test]
     fn an_unknown_integration_is_not_asked() {
         assert!(plan_of("openai").is_none());
         assert!(plan_of("zhipuai-coding-plan").is_some());
         assert!(plan_of("opencode-go").is_some());
         assert!(plan_of("commandcode").is_some());
+        assert!(plan_of("deepseek").is_some());
+        assert!(plan_of("openrouter").is_some());
+        assert!(plan_of("moonshotai-cn").is_some());
+        assert!(plan_of("siliconflow").is_some());
     }
 }

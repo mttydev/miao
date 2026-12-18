@@ -65,6 +65,7 @@ import {
   rowValue,
   saveLastModel,
   saveModelHistory,
+  splitProviderAndModel,
   upsertModelHistory,
   type StoredModelBinding,
 } from "./model-store"
@@ -1205,14 +1206,52 @@ export function SessionSurface(props: {
   const modelValue = () => {
     const current = state()?.modelSelection
     if (current && current.model && current.model !== "model") {
-      const matched = resolveCatalogMatch({ protocol: current.protocol, model: current.model }, catalog())
-      return matched ? rowValue(matched) : `${current.protocol}|${current.model}|`
+      const matched = resolveCatalogMatch(
+        { protocol: current.protocol, model: current.model, route_id: current.route_id },
+        catalog(),
+      )
+      return matched ? rowValue(matched) : `${current.protocol}|${current.model}|${current.route_id ?? ""}`
     }
     const remembered = preferredModel()
     if (!remembered) return ""
     const matched = resolveCatalogMatch(remembered, catalog())
     return matched ? rowValue(matched) : remembered.value
   }
+
+  const activeProvider = createMemo(() => {
+    const cat = catalog()
+    const current = state()?.modelSelection
+    if (current && current.model && current.model !== "model" && current.model !== "unavailable/model") {
+      const fromRoute = current.route_id ? splitProviderAndModel(current.route_id).provider : undefined
+      if (fromRoute) return fromRoute
+      const matched = resolveCatalogMatch(
+        { protocol: current.protocol, model: current.model, route_id: current.route_id },
+        cat,
+      )
+      const fromCatalog = matched ? bindingFromCatalogRow(matched)?.provider : undefined
+      if (fromCatalog) return fromCatalog
+      const fromModel = splitProviderAndModel(current.model).provider
+      if (fromModel) return fromModel
+    }
+    const remembered = preferredModel()
+    if (remembered) {
+      if (remembered.provider) return remembered.provider
+      const matched = resolveCatalogMatch(remembered, cat)
+      const fromCatalog = matched ? bindingFromCatalogRow(matched)?.provider : undefined
+      if (fromCatalog) return fromCatalog
+      const fromKey = splitProviderAndModel(remembered.model_key ?? remembered.route_id ?? remembered.model).provider
+      if (fromKey) return fromKey
+    }
+    const viewModel = view().model
+    if (viewModel) {
+      const fromModel = splitProviderAndModel(viewModel).provider
+      if (fromModel) return fromModel
+      const matched = resolveCatalogMatch({ protocol: "", model: viewModel }, cat)
+      const fromCatalog = matched ? bindingFromCatalogRow(matched)?.provider : undefined
+      if (fromCatalog) return fromCatalog
+    }
+    return undefined
+  })
 
   const pickModelValue = async (value: string, fallback?: StoredModelBinding) => {
     const binding = bindingFromValue(value, catalog(), fallback)
@@ -2754,6 +2793,7 @@ export function SessionSurface(props: {
           usage={usageData()}
           hourlyUsage={hourlyUsage()}
           quota={planQuota()}
+          activeProvider={activeProvider()}
           contextUsage={view().latestContext}
           onRefreshUsage={() => void refreshUsageMetrics()}
           onOpenConfigDir={props.onOpenConfigDir}
