@@ -45,9 +45,7 @@ fn plan_of(integration: &str) -> Option<(&'static str, Flavor)> {
         "commandcode" => Some(("https://api.commandcode.ai", Flavor::CommandCode)),
         "deepseek" => Some(("https://api.deepseek.com", Flavor::DeepSeek)),
         "openrouter" => Some(("https://openrouter.ai", Flavor::OpenRouter)),
-        "moonshotai-cn" | "moonshot" => {
-            Some(("https://api.moonshot.cn", Flavor::Moonshot("CNY")))
-        }
+        "moonshotai-cn" | "moonshot" => Some(("https://api.moonshot.cn", Flavor::Moonshot("CNY"))),
         "moonshotai" => Some(("https://api.moonshot.ai", Flavor::Moonshot("USD"))),
         "siliconflow" | "siliconflow-cn" => {
             Some(("https://api.siliconflow.cn", Flavor::SiliconFlow))
@@ -456,7 +454,11 @@ fn parse_opencode_go(integration: &str, body: &Value) -> Option<Value> {
 fn parse_number(value: &Value) -> Option<f64> {
     value
         .as_f64()
-        .or_else(|| value.as_str().and_then(|raw| raw.trim().parse::<f64>().ok()))
+        .or_else(|| {
+            value
+                .as_str()
+                .and_then(|raw| raw.trim().parse::<f64>().ok())
+        })
         .filter(|amount| amount.is_finite())
 }
 
@@ -534,8 +536,7 @@ fn parse_moonshot(integration: &str, currency: &str, body: &Value) -> Option<Val
 
 fn parse_siliconflow(integration: &str, body: &Value) -> Option<Value> {
     let data = &body["data"];
-    let amount = parse_number(&data["totalBalance"])
-        .or_else(|| parse_number(&data["balance"]))?;
+    let amount = parse_number(&data["totalBalance"]).or_else(|| parse_number(&data["balance"]))?;
     let mut entry = json!({
         "currency": "CNY",
         "amount": amount,
