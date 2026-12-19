@@ -469,6 +469,14 @@ fn remote_status(as_json: bool) -> Result<(), String> {
         .get("accountID")
         .and_then(|value| value.as_str())
         .map(str::to_owned);
+    let account_name = parsed
+        .get("accountName")
+        .and_then(|value| value.as_str())
+        .map(str::to_owned);
+    let account_email = parsed
+        .get("accountEmail")
+        .and_then(|value| value.as_str())
+        .map(str::to_owned);
     let name = parsed
         .get("name")
         .and_then(|value| value.as_str())
@@ -485,6 +493,8 @@ fn remote_status(as_json: bool) -> Result<(), String> {
                 "signedIn": signed_in,
                 "hubURL": hub_url,
                 "accountID": account_id,
+                "accountName": account_name,
+                "accountEmail": account_email,
                 "name": name,
                 "configPath": path.display().to_string(),
             })
@@ -493,9 +503,14 @@ fn remote_status(as_json: bool) -> Result<(), String> {
     }
     if signed_in {
         let label = name.as_deref().unwrap_or("miao");
+        let who = account_name
+            .as_deref()
+            .or(account_email.as_deref())
+            .or(account_id.as_deref())
+            .unwrap_or(label);
         let hub = hub_url.as_deref().unwrap_or("https://hub.mtty.dev");
         println!(
-            "remote    signed in as {label} on {hub} ({})",
+            "remote    signed in as {who} (host: {label}) on {hub} ({})",
             path.display()
         );
     } else {

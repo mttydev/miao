@@ -62,6 +62,14 @@ public actor ConnectionCoordinator {
         start()
     }
 
+    /// Explicit user-initiated reconnect: clears exponential backoff and retries
+    /// immediately from offline, quiescent, draining, or authorization-blocked states.
+    public func forceReconnect() {
+        guard scenes.values.contains(.active), state != .ready, state != .syncing else { return }
+        attempts = 0
+        start()
+    }
+
     /// Called only after explicit successful re-pairing/unlock, never by retry().
     public func authorizationRestored() {
         guard state == .authorizationBlocked else { return }

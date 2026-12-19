@@ -32,6 +32,7 @@ struct LocalView: View {
     @State private var streamingPinTask: Task<Void, Never>?
     @State private var lastStreamingPinAt: CFAbsoluteTime = 0
     @State private var appearance = false
+    @State private var accountPresented = false
     @State private var settingsPresented = false
     @State private var guidePresented = false
     @State private var renamingCurrent = false
@@ -143,12 +144,26 @@ struct LocalView: View {
                         guidePresented = true
                     },
                     onSyncRemote: {
-                        Task { await syncRemoteConnections() }
+                        Task { await manualRefreshRemote() }
                     }
                 )
             }
             .sheet(isPresented: $guidePresented) {
                 UserGuideView()
+            }
+            .sheet(isPresented: $accountPresented) {
+                AccountSheetView(
+                    remote: remote,
+                    remoteEnabled: $remoteEnabled,
+                    activeRemote: $activeRemote,
+                    onRefresh: {
+                        Task { await manualRefreshRemote() }
+                    },
+                    onOpenGuide: {
+                        accountPresented = false
+                        guidePresented = true
+                    }
+                )
             }
             .sheet(isPresented: Binding(get: { creatingRemoteForHost != nil }, set: { if !$0 { creatingRemoteForHost = nil } })) {
                 if let hostID = creatingRemoteForHost, let client = remote.clients[hostID] {
@@ -305,12 +320,13 @@ struct LocalView: View {
                         remoteEnabled: $remoteEnabled,
                         activeRemote: $activeRemote,
                         close: close,
+                        onAccount: { accountPresented = true },
                         onSettings: { settingsPresented = true },
                         onProviders: { configuring = true },
                         onAppearance: { appearance = true },
                         onGuide: { guidePresented = true },
                         onCreateRemoteSession: { hostID in creatingRemoteForHost = hostID },
-                        onSyncRemote: { Task { await syncRemoteConnections() } }
+                        onSyncRemote: { Task { await manualRefreshRemote() } }
                     )
                         .frame(width: drawerWidth)
                         .frame(maxHeight: .infinity)
@@ -328,8 +344,10 @@ struct LocalView: View {
                                 removal: .move(edge: .leading)
                             )
                         )
-                        .gesture(DragGesture().onEnded { value in
-                            if value.translation.width < -60 { close() }
+                        .simultaneousGesture(DragGesture(minimumDistance: 24).onEnded { value in
+                            if value.translation.width < -60 && abs(value.translation.width) > abs(value.translation.height) {
+                                close()
+                            }
                         })
                 }
             }
@@ -494,7 +512,6 @@ struct LocalView: View {
 
     private func syncRemoteConnections() async {
         guard remoteEnabled, remote.accountSignedIn else { return }
-        remote.scene(sceneID, phase: .active)
         await remote.refreshDirectory()
         for client in remote.clients.values {
             await client.scene(sceneID, phase: .active)
@@ -504,6 +521,12 @@ struct LocalView: View {
             }
         }
         await remote.refreshBadge()
+    }
+
+    private func manualRefreshRemote() async {
+        guard remote.accountSignedIn else { return }
+        if !remoteEnabled { remoteEnabled = true }
+        await remote.manualRefreshRemote(sceneID: sceneID)
     }
 
     private func updateRemotePhase(_ value: ScenePhase) async {
@@ -2769,6 +2792,7 @@ private struct SessionDrawer: View {
     @Binding var remoteEnabled: Bool
     @Binding var activeRemote: RemoteSelection?
     var close: () -> Void
+    var onAccount: () -> Void
     var onSettings: () -> Void
     var onProviders: () -> Void
     var onAppearance: () -> Void
@@ -2950,6 +2974,11 @@ private struct SessionDrawer: View {
         return remote.discoveredHosts.filter { $0.revokedAt == nil && $0.online && !connectedIDs.contains($0.hostID) }
     }
 
+    private var offlineDiscoveredHosts: [HubDirectoryHost] {
+        let connectedIDs = Set(remote.hosts.map(\.host.target.hostID))
+        return remote.discoveredHosts.filter { $0.revokedAt == nil && !$0.online && !connectedIDs.contains($0.hostID) }
+    }
+
     private var remoteToggleBinding: Binding<Bool> {
         Binding(
             get: { remoteEnabled },
@@ -3040,6 +3069,33 @@ private struct SessionDrawer: View {
             }
 
             VStack(spacing: 0) {
+                Button {
+                    close()
+                    onAccount()
+                } label: {
+                    HStack(spacing: 8) {
+                        Label("账号", systemImage: "person.crop.circle")
+                            .font(.system(size: 16))
+                        Spacer(minLength: 4)
+                        if remote.accountSignedIn {
+                            Text(remote.accountProfile?.displayName ?? "已登录")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        } else {
+                            Text("未登录")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 11)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("localAccountMenu")
                 drawerRow("服务商与模型", "key.horizontal") {
                     close()
                     onProviders()
@@ -3126,36 +3182,60 @@ private struct SessionDrawer: View {
 
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 10) {
-                    Image(systemName: "desktopcomputer")
-                        .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(remoteEnabled && remote.accountSignedIn ? Color.blue : .secondary)
-                        .frame(width: 22)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("远程控制")
-                            .font(.subheadline.weight(.semibold))
-                        if remote.accountBusy {
-                            HStack(spacing: 6) {
-                                ProgressView().controlSize(.mini)
-                                Text("正在登录 GitHub…")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
+                    Button {
+                        close()
+                        onAccount()
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "desktopcomputer")
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundStyle(remoteEnabled && remote.accountSignedIn ? Color.blue : .secondary)
+                                .frame(width: 22)
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 4) {
+                                    Text("远程控制")
+                                        .font(.subheadline.weight(.semibold))
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.tertiary)
+                                }
+                                if remote.accountBusy {
+                                    HStack(spacing: 6) {
+                                        ProgressView().controlSize(.mini)
+                                        Text("正在登录 GitHub…")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                } else if let error = remote.accountError {
+                                    Text(error)
+                                        .font(.caption2)
+                                        .foregroundStyle(.red)
+                                        .lineLimit(2)
+                                } else if remoteEnabled && remote.accountSignedIn {
+                                    Text(remote.accountProfile.map { "已登录 · \($0.displayName)" } ?? "已通过 GitHub 连接")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                } else if remote.accountSignedIn {
+                                    Text(remote.accountProfile.map { "账号：\($0.displayName)" } ?? "已登录 GitHub，点右侧开启")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                } else {
+                                    Text("用 GitHub 登录连接电脑")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
                             }
-                        } else if let error = remote.accountError {
-                            Text(error)
-                                .font(.caption2)
-                                .foregroundStyle(.red)
-                                .lineLimit(2)
-                        } else if remoteEnabled && remote.accountSignedIn {
-                            Text("已通过 GitHub 连接")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        } else {
-                            Text("用 GitHub 登录连接电脑")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
+                            Spacer(minLength: 4)
                         }
+                        .contentShape(Rectangle())
                     }
-                    Spacer(minLength: 6)
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("remoteControlAccountButton")
+
                     Toggle("", isOn: remoteToggleBinding)
                         .labelsHidden()
                         .disabled(remote.accountBusy)
@@ -3165,6 +3245,12 @@ private struct SessionDrawer: View {
                 .contentShape(Rectangle())
                 .contextMenu {
                     if remote.accountSignedIn {
+                        Button {
+                            close()
+                            onAccount()
+                        } label: {
+                            Label("账号与电脑管理", systemImage: "person.crop.circle")
+                        }
                         Button { onSyncRemote() } label: {
                             Label("刷新电脑列表", systemImage: "arrow.clockwise")
                         }
@@ -3278,6 +3364,34 @@ private struct SessionDrawer: View {
 
     @ViewBuilder
     private var remoteComputersSection: some View {
+        HStack(spacing: 6) {
+            Text("远程电脑")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 4)
+            Button {
+                onSyncRemote()
+            } label: {
+                Group {
+                    if remote.directoryRefreshing {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .frame(width: 34, height: 34)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .disabled(remote.directoryRefreshing)
+            .accessibilityLabel("刷新电脑列表")
+            .accessibilityIdentifier("refreshRemoteHostsHeader")
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 2)
+
         ForEach(remote.hosts) { record in
             if let client = remote.clients[record.id] {
                 let items = remoteSessions(for: client)
@@ -3340,7 +3454,27 @@ private struct SessionDrawer: View {
             .padding(.vertical, 8)
         }
 
-        if remote.hosts.isEmpty && pendingDiscoveredHosts.isEmpty {
+        ForEach(offlineDiscoveredHosts) { host in
+            HStack(spacing: 8) {
+                Image(systemName: "desktopcomputer")
+                    .font(.subheadline)
+                    .foregroundStyle(.tertiary)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(host.name)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Text("离线 · 请在电脑端 mtty 开启远程控制")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+                Spacer(minLength: 4)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+        }
+
+        if remote.hosts.isEmpty && pendingDiscoveredHosts.isEmpty && offlineDiscoveredHosts.isEmpty {
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("暂无在线电脑")
@@ -3349,26 +3483,46 @@ private struct SessionDrawer: View {
                     Text("在电脑端 mtty 右上角打开远程控制")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                    Button {
-                        close()
-                        onGuide()
-                    } label: {
-                        Text("查看新手连接手册 →")
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(Color.blue)
+                    HStack(spacing: 12) {
+                        Button {
+                            close()
+                            onAccount()
+                        } label: {
+                            Text("查看当前账号 →")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(Color.blue)
+                        }
+                        .buttonStyle(.borderless)
+                        Button {
+                            close()
+                            onGuide()
+                        } label: {
+                            Text("新手手册 →")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.borderless)
                     }
-                    .buttonStyle(.plain)
                     .padding(.top, 2)
                 }
                 Spacer(minLength: 4)
                 Button { onSyncRemote() } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 28, height: 28)
+                    Group {
+                        if remote.directoryRefreshing {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(width: 36, height: 36)
+                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.borderless)
+                .disabled(remote.directoryRefreshing)
                 .accessibilityLabel("刷新电脑列表")
+                .accessibilityIdentifier("refreshRemoteHostsEmpty")
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
@@ -3405,6 +3559,20 @@ private struct SessionDrawer: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+
+            if !client.ready {
+                Button {
+                    Task { await client.reconnectNow() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 30, height: 30)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("重新连接「\(record.host.label)」")
+            }
 
             if client.ready && client.record.grant.permissions.contains(.sessionCreate) {
                 Button {
@@ -4421,5 +4589,237 @@ private struct LocalFileCard: View {
             )
         }
         .buttonStyle(.borderless)
+    }
+}
+
+/// Dedicated Account & Remote Control page showing the exact signed-in GitHub
+/// account, every registered computer (online & offline), live diagnostics, and
+/// one-tap refresh/reconnect or account switching.
+private struct AccountSheetView: View {
+    @Bindable var remote: AppModel
+    @Binding var remoteEnabled: Bool
+    @Binding var activeRemote: RemoteSelection?
+    var onRefresh: () -> Void
+    var onOpenGuide: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var confirmSignOut = false
+    @State private var advancedHubPresented = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("当前账号") {
+                    if remote.accountSignedIn {
+                        HStack(spacing: 12) {
+                            Image(systemName: "person.crop.circle.fill")
+                                .font(.system(size: 36))
+                                .foregroundStyle(Color.blue)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(remote.accountProfile?.displayName ?? "GitHub 账号")
+                                    .font(.headline)
+                                if let email = remote.accountProfile?.email,
+                                   email != remote.accountProfile?.displayName {
+                                    Text(email)
+                                        .font(.subheadline)
+                                        .foregroundStyle(.secondary)
+                                        .textSelection(.enabled)
+                                }
+                                if let id = remote.accountProfile?.id {
+                                    Text("ID: \(id)")
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.tertiary)
+                                        .textSelection(.enabled)
+                                }
+                            }
+                        }
+                        .padding(.vertical, 4)
+
+                        LabeledContent("中继地址") {
+                            Text(remote.accountURL.isEmpty ? remote.defaultAccountURL : remote.accountURL)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .textSelection(.enabled)
+                        }
+
+                        Button(role: .destructive) {
+                            confirmSignOut = true
+                        } label: {
+                            Label("退出登录 / 切换账号", systemImage: "rectangle.portrait.and.arrow.right")
+                        }
+                        .disabled(remote.accountBusy)
+                    } else {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("尚未登录中继账号")
+                                .font(.headline)
+                            Text("手机端和电脑端 mtty 登录同一个 GitHub 账号后，即可直接远程控制电脑上的终端与会话。")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 4)
+
+                        Button {
+                            remoteEnabled = true
+                            Task {
+                                remote.accountURL = ""
+                                await remote.signInWithOAuth(provider: "github")
+                                if remote.accountSignedIn {
+                                    onRefresh()
+                                } else {
+                                    remoteEnabled = false
+                                }
+                            }
+                        } label: {
+                            HStack {
+                                Label("使用 GitHub 登录", systemImage: "person.crop.circle.badge.checkmark")
+                                if remote.accountBusy {
+                                    Spacer()
+                                    ProgressView().controlSize(.small)
+                                }
+                            }
+                        }
+                        .disabled(remote.accountBusy)
+                    }
+
+                    if let error = remote.accountError {
+                        Label(error, systemImage: "exclamationmark.triangle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
+                }
+
+                if remote.accountSignedIn {
+                    Section("远程控制") {
+                        Toggle(isOn: Binding(
+                            get: { remoteEnabled },
+                            set: { next in
+                                remoteEnabled = next
+                                if next {
+                                    onRefresh()
+                                } else {
+                                    activeRemote = nil
+                                }
+                            }
+                        )) {
+                            Label("开启远程控制", systemImage: "desktopcomputer")
+                        }
+
+                        Button {
+                            onRefresh()
+                        } label: {
+                            HStack {
+                                Label("刷新电脑列表并重连", systemImage: "arrow.clockwise")
+                                Spacer()
+                                if remote.directoryRefreshing {
+                                    ProgressView().controlSize(.small)
+                                }
+                            }
+                        }
+                        .disabled(remote.directoryRefreshing || remote.accountBusy)
+                        .accessibilityIdentifier("accountRefreshRemote")
+                    }
+
+                    Section {
+                        if remote.discoveredHosts.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("该账号下暂无已注册电脑")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                Text("请确认电脑端 mtty 已使用上方同一个 GitHub 账号登录，并打开右上角「远程控制」开关。")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.vertical, 4)
+                        } else {
+                            ForEach(remote.discoveredHosts) { host in
+                                let client = remote.hosts
+                                    .first(where: { $0.host.target.hostID == host.hostID })
+                                    .flatMap { remote.clients[$0.id] }
+                                HStack(spacing: 10) {
+                                    Image(systemName: "desktopcomputer")
+                                        .foregroundStyle(host.online && host.revokedAt == nil ? Color.blue : .secondary)
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(host.name)
+                                            .font(.subheadline.weight(.semibold))
+                                        if host.revokedAt != nil {
+                                            Text("已撤销")
+                                                .font(.caption)
+                                                .foregroundStyle(.red)
+                                        } else if let client, client.ready {
+                                            Text("在线 · 已连接")
+                                                .font(.caption)
+                                                .foregroundStyle(.green)
+                                        } else if host.online {
+                                            Text(client?.connectionDescription ?? "在线 · 正在连接…")
+                                                .font(.caption)
+                                                .foregroundStyle(.orange)
+                                        } else {
+                                            Text("离线 · 请在电脑端 mtty 打开远程控制")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        if let error = client?.error {
+                                            Text(error)
+                                                .font(.caption2)
+                                                .foregroundStyle(.red)
+                                        }
+                                    }
+                                    Spacer(minLength: 4)
+                                    if host.online, let client, !client.ready {
+                                        Button("重连") {
+                                            Task { await client.reconnectNow() }
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                    }
+                                }
+                                .padding(.vertical, 2)
+                            }
+                        }
+                    } header: {
+                        Text("账号中的电脑（\(remote.discoveredHosts.count)）")
+                    }
+
+                    Section {
+                        Button {
+                            advancedHubPresented = true
+                        } label: {
+                            Label("高级中继与扫码配对", systemImage: "qrcode.viewfinder")
+                        }
+                        Button {
+                            onOpenGuide()
+                        } label: {
+                            Label("查看连接排查手册", systemImage: "book.closed")
+                        }
+                    }
+                }
+            }
+            .navigationTitle("账号与远程控制")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .onAppear {
+                if remote.accountSignedIn {
+                    onRefresh()
+                }
+            }
+            .sheet(isPresented: $advancedHubPresented) {
+                HubAccountView(model: remote)
+            }
+            .alert("退出当前账号？", isPresented: $confirmSignOut) {
+                Button("退出登录", role: .destructive) {
+                    remoteEnabled = false
+                    activeRemote = nil
+                    Task { await remote.signOut() }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("退出后将断开所有远程电脑连接，你可以随时重新登录或切换其他 GitHub 账号。")
+            }
+        }
     }
 }

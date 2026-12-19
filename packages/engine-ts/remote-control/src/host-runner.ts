@@ -163,6 +163,9 @@ export async function start(options: Options): Promise<Runner> {
           const panes = await mtty.listPanes().catch(() => [])
           for (const pane of panes) sessionIDs.push(pane.sessionID)
         }
+        if (projectSet.size === 0 && sessionIDs.length === 0) {
+          projectSet.add("default")
+        }
         return { projectIDs: [...projectSet], sessionIDs }
       }
       const sessionIDs = [...published]

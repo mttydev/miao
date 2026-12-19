@@ -12,39 +12,102 @@ use std::process::{Child, Command, Stdio};
 
 /// Locate the `miao-remote` sidecar binary (or dev script via
 /// `MIAO_REMOTE_HOST_SCRIPT`).
+///
+/// The official installer places `miao` inside `~/.miao/bin/.versions/<id>/miao`
+/// and symlinks `~/.miao/bin/miao` while placing `miao-remote` directly in
+/// `~/.miao/bin/miao-remote`. Checking both the resolved executable directory,
+/// the `argv[0]` symlink directory, the `.versions/<id>` ancestor, and
+/// `~/.miao/bin` ensures packaged macOS/Linux installs always find the sidecar.
 pub fn resolve_sidecar() -> Result<(PathBuf, Vec<String>), String> {
     let name = if cfg!(windows) {
         "miao-remote.exe"
     } else {
         "miao-remote"
     };
-    let explicit = std::env::var_os("MIAO_REMOTE_HOST_BIN").map(PathBuf::from);
-    let script = std::env::var_os("MIAO_REMOTE_HOST_SCRIPT").map(PathBuf::from);
-    let binary = explicit.or_else(|| {
-        std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(|directory| directory.join(name)))
-    });
-    match (&binary, &script) {
-        (Some(binary), _) if binary.is_file() => Ok((binary.clone(), Vec::new())),
-        (_, Some(script)) if script.is_file() => Ok((
-            PathBuf::from("bun"),
-            vec!["run".to_string(), script.display().to_string()],
-        )),
-        (Some(binary), _) => Err(format!(
-            "Remote Control needs {} beside miao (or set MIAO_REMOTE_HOST_BIN)",
+    let explicit = std::env::var_os("MIAO_REMOTE_HOST_BIN")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let script = std::env::var_os("MIAO_REMOTE_HOST_SCRIPT")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+
+    if let Some(binary) = &explicit {
+        if binary.is_file() {
+            return Ok((binary.clone(), Vec::new()));
+        }
+        return Err(format!(
+            "Remote Control needs {} (from MIAO_REMOTE_HOST_BIN)",
             binary.display()
-        )),
-        (None, Some(script)) => Err(format!(
+        ));
+    }
+
+    let candidates = sidecar_candidates(name);
+    if let Some(found) = candidates.iter().find(|path| path.is_file()) {
+        return Ok((found.clone(), Vec::new()));
+    }
+
+    if let Some(script) = script {
+        if script.is_file() {
+            return Ok((
+                PathBuf::from("bun"),
+                vec!["run".to_string(), script.display().to_string()],
+            ));
+        }
+        return Err(format!(
             "MIAO_REMOTE_HOST_SCRIPT {} is not a file",
             script.display()
-        )),
-        (None, None) => Err(
-            "cannot locate miao-remote beside miao; build it with `bun script/build-remote.ts` \
-                 or set MIAO_REMOTE_HOST_BIN"
-                .into(),
-        ),
+        ));
     }
+
+    if let Some(first) = candidates.first() {
+        return Err(format!(
+            "Remote Control needs {} beside miao (or set MIAO_REMOTE_HOST_BIN)",
+            first.display()
+        ));
+    }
+
+    Err(
+        "cannot locate miao-remote beside miao; build it with `bun script/build-remote.ts` \
+             or set MIAO_REMOTE_HOST_BIN"
+            .into(),
+    )
+}
+
+fn sidecar_candidates(name: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut push = |candidate: PathBuf| {
+        if !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    };
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            push(dir.join(name));
+            // Handle `~/.miao/bin/.versions/<build_id>/miao` where `miao-remote`
+            // lives two directories up in `~/.miao/bin/`.
+            if let Some(versions_dir) = dir.parent() {
+                if versions_dir.file_name().and_then(|n| n.to_str()) == Some(".versions") {
+                    if let Some(bin_dir) = versions_dir.parent() {
+                        push(bin_dir.join(name));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(arg0) = std::env::args_os().next().map(PathBuf::from) {
+        if let Some(dir) = arg0.parent() {
+            if !dir.as_os_str().is_empty() {
+                push(dir.join(name));
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|value| !value.is_empty())
+    {
+        push(PathBuf::from(home).join(".miao").join("bin").join(name));
+    }
+    out
 }
 
 /// Start the sidecar for one Runtime.

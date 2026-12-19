@@ -25,10 +25,19 @@ struct HubAccountView: View {
             Form {
                 Section("中继账号") {
                     if model.accountSignedIn {
-                        Label("已登录", systemImage: "checkmark.circle")
+                        Label(
+                            model.accountProfile.map { "已登录 · \($0.displayName)" } ?? "已登录",
+                            systemImage: "checkmark.circle"
+                        )
+                        if let email = model.accountProfile?.email, email != model.accountProfile?.displayName {
+                            Text(email).font(.footnote).foregroundStyle(.secondary).textSelection(.enabled)
+                        }
+                        if let id = model.accountProfile?.id {
+                            Text("账号 ID：\(id)").font(.caption2.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
+                        }
                         Text(model.accountURL).font(.footnote).foregroundStyle(.secondary).textSelection(.enabled)
                         Button("刷新电脑列表") { Task { await model.refreshDirectory() } }
-                            .disabled(model.accountBusy)
+                            .disabled(model.accountBusy || model.directoryRefreshing)
                         Button("退出登录", role: .destructive) { password = ""; Task { await model.signOut() } }
                             .disabled(model.accountBusy)
                     } else {

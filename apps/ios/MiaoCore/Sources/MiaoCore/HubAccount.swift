@@ -7,6 +7,28 @@ public enum HubAccountError: Error, Equatable {
     case storage(Int32)
 }
 
+public struct HubAccountProfile: Codable, Sendable, Equatable {
+    public let id: String
+    public let name: String?
+    public let email: String?
+
+    public init(id: String, name: String? = nil, email: String? = nil) {
+        self.id = id
+        self.name = name
+        self.email = email
+    }
+
+    public var displayName: String {
+        if let name, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return name
+        }
+        if let email, !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return email
+        }
+        return String(id.prefix(12))
+    }
+}
+
 public struct HubDirectoryHost: Decodable, Sendable, Equatable, Identifiable {
     public let hostID: String
     public let name: String
@@ -37,7 +59,7 @@ public actor HubAccount {
     private var pendingLogout: String?
     private var access: (value: String, until: Date)?
     private var generation: UInt64 = 0
-    private var verifiedAccount: (generation: UInt64, id: String)?
+    private var verifiedProfile: (generation: UInt64, profile: HubAccountProfile)?
     private var cachedHosts: (generation: UInt64, at: Date, hosts: [HubDirectoryHost])?
     private var relaySockets: [URLSessionWebSocketTask] = []
 
@@ -212,21 +234,38 @@ public actor HubAccount {
         return try await hosts()
     }
 
-    /// Account identity comes from authenticated session metadata, not JWT claims or a device request.
-    public func authenticatedAccountID() async throws -> String {
+    /// Account identity and non-secret display metadata come from authenticated
+    /// session metadata, never JWT claims or an untrusted device request.
+    public func authenticatedProfile() async throws -> HubAccountProfile {
         let expected = generation
-        if login != nil, let verifiedAccount, verifiedAccount.generation == expected { return verifiedAccount.id }
+        if login != nil, let verifiedProfile, verifiedProfile.generation == expected {
+            return verifiedProfile.profile
+        }
         _ = try await bearer()
         guard generation == expected, let credential = login else { throw HubAccountError.superseded }
         let (data, _) = try await send("/api/auth/get-session", credential: credential)
         guard generation == expected else { throw HubAccountError.superseded }
         guard let object = try JSONDecoder().decode(JSONValue.self, from: data).object,
-              let id = object["user"]?["id"]?.string,
+              let user = object["user"]?.object,
+              let id = user["id"]?.string,
               id.range(of: "^[A-Za-z0-9_-]{16,128}$", options: .regularExpression) != nil else {
             throw HubAccountError.authenticationRequired
         }
-        verifiedAccount = (expected, id)
-        return id
+        let rawName = user["name"]?.string ?? user["login"]?.string ?? user["username"]?.string
+        let name = rawName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawEmail = user["email"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let profile = HubAccountProfile(
+            id: id,
+            name: (name?.isEmpty == false) ? name : nil,
+            email: (rawEmail?.isEmpty == false) ? rawEmail : nil
+        )
+        verifiedProfile = (expected, profile)
+        return profile
+    }
+
+    /// Account identity comes from authenticated session metadata, not JWT claims or a device request.
+    public func authenticatedAccountID() async throws -> String {
+        try await authenticatedProfile().id
     }
 
     func enrollmentContext() async throws -> (generation: UInt64, accountID: String) {
@@ -344,6 +383,7 @@ public actor HubAccount {
         login = nil
         pendingLogout = nil
         access = nil
+        verifiedProfile = nil
         cachedHosts = nil
         relaySockets.forEach { $0.cancel(with: .policyViolation, reason: nil) }
         relaySockets.removeAll()
@@ -541,6 +581,7 @@ public actor HubAccount {
         generation &+= 1
         login = nil
         access = nil
+        verifiedProfile = nil
         cachedHosts = nil
         let status = SecItemDelete(keychainQuery as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else { throw HubAccountError.storage(status) }
