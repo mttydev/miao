@@ -2808,6 +2808,8 @@ private struct SessionDrawer: View {
     @State private var groupNameDraft = ""
     @State private var closingRemoteTarget: RemoteCloseTarget?
     @State private var closingRemoteError: String?
+    @State private var revokingOfflineHost: HubDirectoryHost?
+    @State private var revokingHostBusy = false
     @AppStorage("miao.sidebar.collapsedGroups") private var collapsedGroupsRaw = ""
     @AppStorage("miao.sidebar.collapsedHosts") private var collapsedHostsRaw = ""
     @AppStorage("miao.sidebar.collapsedClosedHosts") private var collapsedClosedHostsRaw = ""
@@ -3360,6 +3362,24 @@ private struct SessionDrawer: View {
                 Text(message)
             }
         }
+        .alert(
+            revokingOfflineHost.map { "从账号中删除「\($0.name)」？" } ?? "删除电脑？",
+            isPresented: Binding(get: { revokingOfflineHost != nil }, set: { if !$0 { revokingOfflineHost = nil } })
+        ) {
+            Button("删除", role: .destructive) {
+                guard let target = revokingOfflineHost else { return }
+                revokingOfflineHost = nil
+                revokingHostBusy = true
+                Task {
+                    let err = await remote.revokeAccountHost(target.hostID)
+                    revokingHostBusy = false
+                    if let err { closingRemoteError = err }
+                }
+            }
+            Button("取消", role: .cancel) { revokingOfflineHost = nil }
+        } message: {
+            Text("将从当前 GitHub 账号的远程控制列表中永久移除这台离线电脑。如后续仍需使用，在电脑端重新登录即可。")
+        }
     }
 
     @ViewBuilder
@@ -3469,9 +3489,28 @@ private struct SessionDrawer: View {
                         .foregroundStyle(.tertiary)
                 }
                 Spacer(minLength: 4)
+                Button {
+                    revokingOfflineHost = host
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                        .frame(width: 30, height: 30)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .disabled(revokingHostBusy)
+                .accessibilityLabel("从账号中删除「\(host.name)」")
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
+            .contextMenu {
+                Button(role: .destructive) {
+                    revokingOfflineHost = host
+                } label: {
+                    Label("从账号中删除", systemImage: "trash")
+                }
+            }
         }
 
         if remote.hosts.isEmpty && pendingDiscoveredHosts.isEmpty && offlineDiscoveredHosts.isEmpty {
@@ -4604,6 +4643,13 @@ private struct AccountSheetView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var confirmSignOut = false
     @State private var advancedHubPresented = false
+    @State private var revokingHost: HubDirectoryHost?
+    @State private var revokingBusy = false
+    @State private var revokeError: String?
+
+    private var activeDiscoveredHosts: [HubDirectoryHost] {
+        remote.discoveredHosts.filter { $0.revokedAt == nil }
+    }
 
     var body: some View {
         NavigationStack {
@@ -4721,7 +4767,7 @@ private struct AccountSheetView: View {
                     }
 
                     Section {
-                        if remote.discoveredHosts.isEmpty {
+                        if activeDiscoveredHosts.isEmpty {
                             VStack(alignment: .leading, spacing: 6) {
                                 Text("该账号下暂无已注册电脑")
                                     .font(.subheadline.weight(.medium))
@@ -4732,21 +4778,17 @@ private struct AccountSheetView: View {
                             }
                             .padding(.vertical, 4)
                         } else {
-                            ForEach(remote.discoveredHosts) { host in
+                            ForEach(activeDiscoveredHosts) { host in
                                 let client = remote.hosts
                                     .first(where: { $0.host.target.hostID == host.hostID })
                                     .flatMap { remote.clients[$0.id] }
                                 HStack(spacing: 10) {
                                     Image(systemName: "desktopcomputer")
-                                        .foregroundStyle(host.online && host.revokedAt == nil ? Color.blue : .secondary)
+                                        .foregroundStyle(host.online ? Color.blue : .secondary)
                                     VStack(alignment: .leading, spacing: 3) {
                                         Text(host.name)
                                             .font(.subheadline.weight(.semibold))
-                                        if host.revokedAt != nil {
-                                            Text("已撤销")
-                                                .font(.caption)
-                                                .foregroundStyle(.red)
-                                        } else if let client, client.ready {
+                                        if let client, client.ready {
                                             Text("在线 · 已连接")
                                                 .font(.caption)
                                                 .foregroundStyle(.green)
@@ -4772,13 +4814,26 @@ private struct AccountSheetView: View {
                                         }
                                         .buttonStyle(.bordered)
                                         .controlSize(.small)
+                                    } else if !host.online {
+                                        Button("删除", role: .destructive) {
+                                            revokingHost = host
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                        .disabled(revokingBusy)
                                     }
                                 }
                                 .padding(.vertical, 2)
+                                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                    Button("删除", role: .destructive) {
+                                        revokingHost = host
+                                    }
+                                    .disabled(revokingBusy)
+                                }
                             }
                         }
                     } header: {
-                        Text("账号中的电脑（\(remote.discoveredHosts.count)）")
+                        Text("账号中的电脑（\(activeDiscoveredHosts.count)）")
                     }
 
                     Section {
@@ -4819,6 +4874,33 @@ private struct AccountSheetView: View {
                 Button("取消", role: .cancel) {}
             } message: {
                 Text("退出后将断开所有远程电脑连接，你可以随时重新登录或切换其他 GitHub 账号。")
+            }
+            .alert(
+                revokingHost.map { "从账号中删除「\($0.name)」？" } ?? "删除电脑？",
+                isPresented: Binding(get: { revokingHost != nil }, set: { if !$0 { revokingHost = nil } })
+            ) {
+                Button("删除", role: .destructive) {
+                    guard let target = revokingHost else { return }
+                    revokingHost = nil
+                    revokingBusy = true
+                    if let matching = remote.hosts.first(where: { $0.host.target.hostID == target.hostID }),
+                       activeRemote?.hostID == matching.id {
+                        activeRemote = nil
+                    }
+                    Task {
+                        let err = await remote.revokeAccountHost(target.hostID)
+                        revokingBusy = false
+                        if let err { revokeError = err }
+                    }
+                }
+                Button("取消", role: .cancel) { revokingHost = nil }
+            } message: {
+                Text("将从当前 GitHub 账号的远程控制列表中永久移除这台电脑。如后续仍需使用，在电脑端重新登录即可。")
+            }
+            .alert("删除失败", isPresented: Binding(get: { revokeError != nil }, set: { if !$0 { revokeError = nil } })) {
+                Button("知道了", role: .cancel) { revokeError = nil }
+            } message: {
+                if let revokeError { Text(revokeError) }
             }
         }
     }

@@ -598,6 +598,26 @@ final class AppModel {
         await refreshBadge()
     }
 
+    func revokeAccountHost(_ hostID: String) async -> String? {
+        guard accountSignedIn, let account else { return "请先登录中继账号" }
+        let generation = accountEpoch
+        do {
+            try await account.revokeHost(hostID)
+            guard generation == accountEpoch, accountSignedIn else { return nil }
+            let matchingLocal = hosts.filter { $0.host.target.hostID == hostID }
+            for record in matchingLocal {
+                await forget(record.id)
+            }
+            discoveredHosts.removeAll { $0.hostID == hostID }
+            await refreshDirectory()
+            return nil
+        } catch {
+            let message = accountMessage(error)
+            accountError = message
+            return message
+        }
+    }
+
     private func admitSignedInHosts(_ directory: [HubDirectoryHost], account: HubAccount, epoch: Int) async throws {
         guard let registry else { return }
         let profile = try await account.authenticatedProfile()
