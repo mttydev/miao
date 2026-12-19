@@ -1833,6 +1833,14 @@ export function SessionSurface(props: {
     },
   }))
 
+  const activeModelLabel = () => {
+    const bound = state()?.modelSelection?.model
+    if (bound && bound !== "model" && bound !== "unavailable/model") return bound
+    if (preferredModel()?.model) return preferredModel()!.model
+    if (view().model) return view().model!
+    return language.t("desktop.surface.header.pickModel")
+  }
+
   const paletteCommands = createMemo<PaletteCommand[]>(() => [
     { id: "new", label: desktop.t("sidebar.newTask"), shortcut: "Ctrl+N", run: () => startNewDraft() },
     {
@@ -1931,13 +1939,6 @@ export function SessionSurface(props: {
       view().pendingQuestions.length === 0)
 
   const sendDisabled = () => (!draft().trim() && attached().length === 0) || busy()
-  const activeModelLabel = () => {
-    const bound = state()?.modelSelection?.model
-    if (bound && bound !== "model" && bound !== "unavailable/model") return bound
-    if (preferredModel()?.model) return preferredModel()!.model
-    if (view().model) return view().model!
-    return language.t("desktop.surface.header.pickModel")
-  }
   const dirtyCount = () => vcsStatus()?.files?.length ?? 0
   const todoCount = () => countOpenTodos(extractSessionTodos(sessionStateDoc()))
   const workspaceTitle = () => basenameOf(props.workspace) || desktop.t("workspace.default")
