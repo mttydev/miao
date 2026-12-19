@@ -553,11 +553,7 @@ fn model_supports_reasoning(model_id: &str, model: &serde_json::Value) -> bool {
     {
         return true;
     }
-    if model
-        .get("reasoning")
-        .and_then(serde_json::Value::as_bool)
-        == Some(true)
-    {
+    if model.get("reasoning").and_then(serde_json::Value::as_bool) == Some(true) {
         return true;
     }
     let lower = model_id.to_ascii_lowercase();
@@ -2254,11 +2250,7 @@ mod tests {
             24576
         );
 
-        let chat = route_variants(
-            "openai-chat",
-            "deepseek-v4-1-flash-261017",
-            &plain_model,
-        );
+        let chat = route_variants("openai-chat", "deepseek-v4-1-flash-261017", &plain_model);
         assert_eq!(chat.len(), 3);
         assert_eq!(chat[1]["body"]["reasoning_effort"], "medium");
 
