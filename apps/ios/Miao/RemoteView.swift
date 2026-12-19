@@ -5396,14 +5396,30 @@ struct MiaoSettingsView: View {
                 if remote.accountBusy {
                     ProgressView().controlSize(.small)
                 } else if remote.accountSignedIn {
-                    Text("已通过 GitHub 登录")
+                    Text(remote.accountProfile?.displayName ?? "已通过 GitHub 登录")
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 } else {
                     Text("未登录")
                         .foregroundStyle(.secondary)
                 }
             } label: {
-                settingsRowLabel("登录状态", icon: "person.crop.circle", color: .indigo)
+                settingsRowLabel("当前账号", icon: "person.crop.circle", color: .indigo)
+            }
+
+            if remote.accountSignedIn,
+               let email = remote.accountProfile?.email,
+               email != remote.accountProfile?.displayName {
+                LabeledContent {
+                    Text(email)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                } label: {
+                    settingsRowLabel("账号邮箱", icon: "envelope", color: .blue)
+                }
             }
 
             if remote.accountSignedIn {
@@ -5428,8 +5444,15 @@ struct MiaoSettingsView: View {
                     Button {
                         onSyncRemote()
                     } label: {
-                        settingsRowLabel("刷新电脑列表", icon: "arrow.clockwise", color: .teal)
+                        HStack {
+                            settingsRowLabel("刷新电脑列表并重连", icon: "arrow.clockwise", color: .teal)
+                            if remote.directoryRefreshing {
+                                Spacer()
+                                ProgressView().controlSize(.small)
+                            }
+                        }
                     }
+                    .disabled(remote.directoryRefreshing)
                 }
 
                 Button(role: .destructive) {

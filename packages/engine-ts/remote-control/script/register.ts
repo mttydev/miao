@@ -30,6 +30,7 @@ export async function register() {
   const grants = await DeviceGrants.load(grantFile)
   const existing = await readConfiguration(filename)
   let configuration: { hubURL: string; hostToken: string; accountID?: string } | undefined
+  let accountProfile: HubSetup.AccountProfile | undefined
   const runtime: HubSetup.Runtime = {
     get: async () => ({
       enabled: configuration !== undefined,
@@ -44,6 +45,8 @@ export async function register() {
         ...existing,
         ...input,
         name,
+        ...(accountProfile?.name ? { accountName: accountProfile.name } : {}),
+        ...(accountProfile?.email ? { accountEmail: accountProfile.email } : {}),
         publishAll: true,
         grantFile: path.relative(path.dirname(filename), grantFile) || path.basename(grantFile),
       }
@@ -57,9 +60,28 @@ export async function register() {
   }
 
   if (email && password) {
-    await HubSetup.connect({ hubURL, email, password, name, runtime, allowLoopbackHTTP })
+    await HubSetup.connect({
+      hubURL,
+      email,
+      password,
+      name,
+      runtime,
+      onAccountProfile: (profile) => {
+        accountProfile = profile
+      },
+      allowLoopbackHTTP,
+    })
   } else {
-    await registerWithOAuth({ hubURL, provider, name, runtime, allowLoopbackHTTP })
+    await registerWithOAuth({
+      hubURL,
+      provider,
+      name,
+      runtime,
+      onAccountProfile: (profile) => {
+        accountProfile = profile
+      },
+      allowLoopbackHTTP,
+    })
   }
   console.log(`registered host ${grants.hostID} (${name}) in ${filename}`)
   console.log(`run: miao serve --remote-host ${filename}`)
@@ -72,6 +94,7 @@ async function registerWithOAuth(input: {
   provider: string
   name: string
   runtime: HubSetup.Runtime
+  onAccountProfile?: (profile: HubSetup.AccountProfile) => void
   allowLoopbackHTTP: boolean
 }) {
   let resolveCode!: (code: string) => void
@@ -119,6 +142,7 @@ async function registerWithOAuth(input: {
       provider: input.provider,
       name: input.name,
       runtime: input.runtime,
+      onAccountProfile: input.onAccountProfile,
       callbackURL,
       allowLoopbackHTTP: input.allowLoopbackHTTP,
       open: async (authorizeURL) => {

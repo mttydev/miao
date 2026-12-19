@@ -29,6 +29,8 @@ final class AppModel {
     }
     var accountSignedIn = false
     var accountBusy = false
+    var directoryRefreshing = false
+    var accountProfile: HubAccountProfile?
     var revocationPending = false
     var accountError: String?
     var discoveredHosts: [HubDirectoryHost] = []
@@ -341,7 +343,23 @@ final class AppModel {
     }
 
     private var accountPreference: String { AppTestConfiguration.runID.map { "miao.remote.ui-test-origin." + $0 } ?? "miao.remote.hub-origin" }
+    private var accountProfilePreference: String { AppTestConfiguration.runID.map { "miao.remote.ui-test-profile." + $0 } ?? "miao.remote.hub-profile" }
     private var accountService: String { AppTestConfiguration.runID.map { "miao.remote.ui-test-account." + $0 } ?? "miao.remote.hub-account" }
+
+    private func persistAccountProfile(_ profile: HubAccountProfile?) {
+        accountProfile = profile
+        accountIdentityID = profile?.id
+        if let profile, let data = try? JSONEncoder().encode(profile) {
+            UserDefaults.standard.set(data, forKey: accountProfilePreference)
+        } else {
+            UserDefaults.standard.removeObject(forKey: accountProfilePreference)
+        }
+    }
+
+    private func loadPersistedAccountProfile() -> HubAccountProfile? {
+        guard let data = UserDefaults.standard.data(forKey: accountProfilePreference) else { return nil }
+        return try? JSONDecoder().decode(HubAccountProfile.self, from: data)
+    }
 
     private func accountFor(_ url: URL) -> HubAccount? {
         guard accountSignedIn, let accountOrigin,
@@ -363,7 +381,13 @@ final class AppModel {
             let restored = try HubAccount(origin: url, keychainService: accountService, allowLoopbackHTTP: AppTestConfiguration.allowLoopbackHTTP)
             account = restored; accountOrigin = await restored.origin
             accountSignedIn = try await restored.restore()
-            if accountSignedIn { await refreshDirectory() }
+            if accountSignedIn {
+                if let cached = loadPersistedAccountProfile() {
+                    accountProfile = cached
+                    accountIdentityID = cached.id
+                }
+                await refreshDirectory()
+            }
         } catch { accountError = "中继登录未恢复，请重新登录" }
     }
 
@@ -379,7 +403,7 @@ final class AppModel {
             let resolved = raw.isEmpty ? defaultAccountURL : raw
             guard let url = URL(string: resolved) else { throw HubAccountError.invalidEndpoint }
             let next = try HubAccount(origin: url, keychainService: accountService, allowLoopbackHTTP: AppTestConfiguration.allowLoopbackHTTP)
-            accountIdentityID = nil
+            persistAccountProfile(nil)
             accountSignedIn = false; discoveredHosts = []
             await clearEnrollment()
             let pendingPair = pairTask
@@ -421,7 +445,7 @@ final class AppModel {
             let raw = (accountURL.isEmpty ? defaultAccountURL : accountURL).trimmingCharacters(in: .whitespacesAndNewlines)
             guard let url = URL(string: raw) else { throw HubAccountError.invalidEndpoint }
             let next = try HubAccount(origin: url, keychainService: accountService, allowLoopbackHTTP: AppTestConfiguration.allowLoopbackHTTP)
-            accountIdentityID = nil
+            persistAccountProfile(nil)
             accountSignedIn = false; discoveredHosts = []
             await clearEnrollment()
             let pendingPair = pairTask
@@ -492,7 +516,7 @@ final class AppModel {
         accountBusy = true; accountEpoch += 1
         notificationOpenTask?.cancel()
         notificationHostID = nil; notificationDestination = nil; notificationOpening = false
-        accountIdentityID = nil
+        persistAccountProfile(nil)
         accountSignedIn = false; discoveredHosts = []
         await clearEnrollment()
         notificationEpoch += 1; notificationsRegistered = false
@@ -512,7 +536,6 @@ final class AppModel {
         accountBusy = false
     }
 
-    private var directoryRefreshing = false
     func refreshDirectory() async {
         guard !directoryRefreshing else { return }
         guard accountSignedIn, let account else { return }
@@ -521,8 +544,13 @@ final class AppModel {
         accountError = nil
         let generation = accountEpoch
         do {
+            if let profile = try? await account.authenticatedProfile(),
+               generation == accountEpoch, accountSignedIn {
+                persistAccountProfile(profile)
+            }
             let hosts = try await account.hosts()
             guard generation == accountEpoch, accountSignedIn else { return }
+            discoveredHosts = hosts
             if let registry {
                 let origin = await account.origin
                 try? await registry.rename(hosts, hubURL: origin)
@@ -535,7 +563,7 @@ final class AppModel {
             guard generation == accountEpoch else { return }
             accountError = accountMessage(error)
             if error as? HubAccountError == .authenticationRequired {
-                accountIdentityID = nil
+                persistAccountProfile(nil)
                 accountSignedIn = false; discoveredHosts = []
                 for client in clients.values { await client.close() }
                 connectionEpoch += 1
@@ -543,10 +571,38 @@ final class AppModel {
         }
     }
 
+    /// Explicit user-triggered refresh from the sidebar or account page: avoids
+    /// racing with `scene(_:phase:)`'s detached refresh, restores hidden account
+    /// hosts, refreshes directory/profile, and immediately reconnects any offline
+    /// or stuck clients without waiting for exponential backoff.
+    func manualRefreshRemote(sceneID: UUID) async {
+        guard accountSignedIn, let account else { return }
+        scenes[sceneID] = .active
+        if let registry {
+            if let profile = try? await account.authenticatedProfile() {
+                persistAccountProfile(profile)
+                let origin = await account.origin
+                try? await registry.restoreAccountHosts(hubURL: origin, accountID: profile.id)
+            }
+        }
+        await refreshDirectory()
+        for client in clients.values {
+            await client.scene(sceneID, phase: .active)
+            if client.ready {
+                await client.refreshLists()
+                await client.loadInbox()
+            } else {
+                await client.reconnectNow()
+            }
+        }
+        await refreshBadge()
+    }
+
     private func admitSignedInHosts(_ directory: [HubDirectoryHost], account: HubAccount, epoch: Int) async throws {
         guard let registry else { return }
-        let accountID = try await account.authenticatedAccountID()
-        accountIdentityID = accountID
+        let profile = try await account.authenticatedProfile()
+        let accountID = profile.id
+        persistAccountProfile(profile)
         let origin = await account.origin
         let key = try await identity.loadOrCreate()
         try await registry.synchronizeAccount(hubURL: origin, accountID: accountID, directory: directory)
@@ -555,8 +611,12 @@ final class AppModel {
             guard epoch == accountEpoch, accountSignedIn else { throw HubAccountError.superseded }
             let existing = hosts.first { $0.host.hubURL == origin && $0.host.target.hostID == host.hostID && $0.accountID == accountID }
             if let existing, existing.host.target.runtimeID == host.runtimeID, !existing.expired {
-                if clients[existing.id]?.state == .authorizationBlocked {
-                    await clients[existing.id]?.authorizationRestored()
+                if let client = clients[existing.id], !client.ready {
+                    if client.state == .authorizationBlocked {
+                        await client.authorizationRestored()
+                    } else if client.state == .offline {
+                        await client.reconnectNow()
+                    }
                 }
                 continue
             }
@@ -1120,6 +1180,12 @@ final class HostClient {
     func authorizationRestored() async {
         guard !closed else { return }
         await coordinator.authorizationRestored()
+    }
+
+    func reconnectNow() async {
+        guard !closed else { return }
+        error = nil
+        await coordinator.forceReconnect()
     }
 
     func close() async {

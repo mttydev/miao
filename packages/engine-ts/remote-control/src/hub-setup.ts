@@ -43,6 +43,11 @@ export async function providers(input: {
   return { providers: body.providers.filter((value): value is string => typeof value === "string") }
 }
 
+export type AccountProfile = {
+  readonly name?: string
+  readonly email?: string
+}
+
 /** Account credentials stay in memory; only the host-scoped relay token reaches the Runtime. */
 export async function connect(input: {
   hubURL: string
@@ -50,6 +55,7 @@ export async function connect(input: {
   password: string
   name: string
   runtime: Runtime
+  onAccountProfile?: (profile: AccountProfile) => void
   fetch?: FetchLike
   allowLoopbackHTTP?: boolean
 }): Promise<RemoteAccess.Status> {
@@ -66,6 +72,8 @@ export async function connect(input: {
     if (!signedIn.ok || !login) throw new Error("Relay login failed")
     const signedInBody: unknown = await signedIn.json().catch(() => undefined)
     const accountID = authAccount(signedInBody)
+    const profile = extractAccountProfile(signedInBody) ?? { email: input.email }
+    input.onAccountProfile?.(profile)
     const accessResponse = await request("/api/auth/token", login)
     if (!accessResponse.ok) throw new Error("Relay login failed")
     const access: unknown = await accessResponse.json()
@@ -101,6 +109,7 @@ export async function connectWithOAuth(input: {
   callbackURL: string
   open: (authorizeURL: string) => Promise<void>
   waitForCode: () => Promise<string>
+  onAccountProfile?: (profile: AccountProfile) => void
   fetch?: FetchLike
   allowLoopbackHTTP?: boolean
 }): Promise<RemoteAccess.Status> {
@@ -136,6 +145,15 @@ export async function connectWithOAuth(input: {
     const access: unknown = await exchanged.json()
     if (!isToken(access)) throw new Error("Relay login failed")
     token = access.token
+    let profile = extractAccountProfile(access)
+    if (!profile && input.onAccountProfile) {
+      const sessionResponse = await request("/api/auth/get-session", token).catch(() => undefined)
+      if (sessionResponse?.ok) {
+        const sessionBody: unknown = await sessionResponse.json().catch(() => undefined)
+        profile = extractAccountProfile(sessionBody)
+      }
+    }
+    if (profile) input.onAccountProfile?.(profile)
     return await registerHost({
       origin,
       name: input.name,
@@ -264,4 +282,22 @@ function authAccount(body: unknown): string | undefined {
   const user = body.user
   if (typeof user !== "object" || user === null || !("id" in user) || !validAccount(user.id)) return undefined
   return user.id
+}
+
+function extractAccountProfile(body: unknown): AccountProfile | undefined {
+  if (typeof body !== "object" || body === null || !("user" in body)) return undefined
+  const user = body.user
+  if (typeof user !== "object" || user === null) return undefined
+  const record = user as Record<string, unknown>
+  const name =
+    typeof record.name === "string" && record.name.trim()
+      ? record.name.trim()
+      : typeof record.login === "string" && record.login.trim()
+        ? record.login.trim()
+        : typeof record.username === "string" && record.username.trim()
+          ? record.username.trim()
+          : undefined
+  const email = typeof record.email === "string" && record.email.trim() ? record.email.trim() : undefined
+  if (!name && !email) return undefined
+  return { ...(name ? { name } : {}), ...(email ? { email } : {}) }
 }
