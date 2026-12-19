@@ -16,6 +16,87 @@ at `docs/releases/vX.Y.Z.md` and `docs/releases/vX.Y.Z.zh.md`; both are required
 
 ## [Unreleased]
 
+## [0.5.39] - 2026-12-19
+
+### Added
+- **desktop**: add provider configuration, OAuth device login, and model search (#3692) (`530574be10`)
+- **desktop**: add reasoning effort picker, steer/queue controls, quick commands, and multi-session activity indicators (#3690) (`d5fd84b4a1`)
+- **desktop**: add T3-style turn checkpoints (preview/revert/unrevert) and clear completed step badges (#3689) (`ed8b83f453`)
+- **desktop**: add T3-style Git workflow actions and isolated worktree switcher (#3688) (`14117c12f0`)
+- **desktop**: unify entire desktop UI onto a monochrome black-white-orange palette (#3687) (`c62e12a60e`)
+- **desktop**: show provider-matched API billing/balance or plan quota (#3684) (`6ba7a0f9b8`)
+- **android**: sync recent iOS local chat, LaTeX math, drawer, and remote session updates (#3680) (`d7ef3a1004`)
+- **ios**: add local effort/speed pickers and remove duplicate remote status row (#3678) (`2349c044f4`)
+- **ios**: render inline and display LaTeX math natively via SwiftMath (#3673) (`c3edf0cffa`)
+- **desktop**: collapse bash tool cards by default and add conversation groups (#3664) (`37ca2ea4dc`)
+- **desktop**: per-conversation workspace folder with unified session sidebar (#3663) (`11c5b8e963`)
+- **desktop**: unify app icon, NSIS banners, and in-page cat mark with mobile cross-eyed cat (#3659) (`6a2f766981`)
+- **desktop**: mtty.dev editorial polish, fluid motion, model history persistence, and detailed billing (#3657) (`fddc52afec`)
+- **desktop**: add settings, software updater, usage/cost sidebar, and fix streaming tail race (#3656) (`1c789c365f`)
+- **ios**: support videos, files, and up to 20 attachments in local chat (#3655) (`9c67f27cd7`)
+- **desktop**: redesign desktop studio UI and add Windows NSIS packaging (#3651) (`7c3058b19c`)
+- **android**: sync local file cards, native document generators, live model catalog, and OAuth providers (#3644) (`0d5ce79c5e`)
+- **android**: sync remote file preview, cache, sent image thumbnails, and raw terminal snapshots (#3643) (`b8bdebb7f2`)
+- **ios**: capture Google OAuth localhost:51121 callback automatically in-app (#3641) (`b29e20b750`)
+- **ios,remote**: add live model catalog, full OAuth providers, sent image previews, and reply wait indicator (#3640) (`d3cac5f4b5`)
+- **ios**: add GitHub Copilot and OpenAI ChatGPT OAuth device-flow model configuration (#3639) (`991a69b656`)
+- **ios**: avoid persisting empty local chats and add native PPTX/DOCX/XLSX/PDF generation tools (#3637) (`aac3670ad8`)
+- **ios**: add ChatGPT-style file preview and download cards for local Miao (#3636) (`0f546915ae`)
+- **android**: restore remote sessions latest-first with reverse chronological backfill (#3628) (`dd0ee6d649`)
+- **remote-control,ios**: add ChatGPT-style remote file preview/download and fix typing dots order (#3625) (`f58b589dc1`)
+- **android**: align GitHub OAuth sign-in and default mhub auto-connect with iOS (#3619) (`b9f7fa57e1`)
+- **android**: align Android UI layout and full features with iOS (#3618) (`bee49723e8`)
+- **remote-control,ios**: restore sessions latest-first with reverse chronological backfill (#3617) (`ef64e20183`)
+
+### Changed
+- **ios**: use native iOS text selection directly instead of custom double-tap mode (#3670) (`96cbe6b04f`)
+
+### Fixed
+- **remote**: fix macOS sidecar lookup, iOS refresh/reconnect, and add account page (#3693) (`9289ed1d5d`)
+- **desktop**: crisp Windows sidebar rendering and cohesive UI icon accents (#3686) (`a4a284c511`)
+- **desktop**: unwrap engine state.todos.value.todos so steps checklist renders (#3685) (`e36ca00f63`)
+- **desktop**: make Enter reliably send after IME commit and support Alt+Enter / Shift+Enter newline (#3683) (`8aad743637`)
+- **desktop**: backfill session updated_at_ms and fix sidebar timestamp formatting (#3681) (`b8cef2d2bf`)
+- **desktop**: prevent empty draft sessions, close leaked SSE streams, and unwrap catalog previews (#3679) (`f7350714a9`)
+- **ios**: extend drawer background into top and bottom safe areas (#3677) (`73159bb2bf`)
+- **ios**: harden long-text streaming and add seamless auto-resume (#3676) (`907fca618a`)
+- **ios**: eliminate streaming scroll jitter and sort sessions by last input with setting (#3675) (`286e030ce4`)
+- **ios**: run local sessions independently so switching or sending elsewhere never truncates output (#3674) (`099a93d30b`)
+- **ios**: match inline selection font size and reflow UICollectionView cell heights (#3672) (`c3c123a7a7`)
+- **ios**: replace ScrollView VStack with chunked List to eliminate white screen (#3671) (`84a4fadced`)
+- **ios**: make local Edit & Resend work while busy, restore attachments, and focus composer (#3667) (`7af38cce12`)
+- **ios**: eliminate white screen on scroll by replacing LazyVStack with windowed VStack and chunked Markdown (#3666) (`3400e4c28a`)
+- **ios**: fix ChatGPT long-article SSE timeouts and local Stop/session-switch lockup (#3665) (`4be421c433`)
+- **desktop**: preserve default workspace db and await sidecar exit when switching workspaces (#3662) (`1c4d5a2e7f`)
+- **desktop**: remove orange focus flash and give forked sessions proper titles (#3661) (`4f9a2c8ce9`)
+- **desktop**: clean welcome copy, up-right cat icon & taskbar HICON, 12px radius, focus flash, and stable timeline (#3660) (`336d6abcdf`)
+- **ios,remote**: eliminate post-send white screen and duplicate stuck question banners (#3658) (`694a85448e`)
+- **desktop**: fix Windows workspace picker, use cat-head icon, and simplify studio UI (#3654) (`a491287409`)
+- **ios**: prevent local model timeouts and remote history white screen (#3653) (`d21bcce74c`)
+- **ios**: revalidate mutable remote files by size and mtime before preview (#3649) (`7c4483b125`)
+- **ios**: escape lone tildes in Markdown to prevent accidental strikethrough (#3648) (`aef0693991`)
+- **remote**: ignore stale terminal spinner after agy transcript settles (#3647) (`e0cb68528b`)
+- **ios**: render mtty terminal screen snapshots as raw monospaced text instead of Markdown (#3638) (`1620f485ca`)
+- **mobile**: eliminate pull-down scroll jitter on iOS and Android remote sessions (#3635) (`1dc1342ad8`)
+- **ios**: render RemoteFileCard reliably and fix SwiftUI task trigger (#3633) (`1eec22e5fe`)
+- **remote-control**: keep mtty transcript event seq strictly monotonic across live activity (#3632) (`98f0bd1c8d`)
+- **android**: fix WebSocket keepalive/reconnect, RPC payloads, Back navigation, and UI bugs found in device QA (#3629) (`66c24a02b0`)
+- **android**: render remote SessionTimeline messages using type/content schema (#3627) (`2140a73068`)
+- **android**: skip broken OEM Custom Tabs providers and fall back to system browser (#3626) (`83aa8e963a`)
+- **android**: use Chrome Custom Tabs for RFC 8252 OAuth with Google SSO support (#3624) (`1326426a72`)
+- **android**: run GitHub OAuth inside in-app WebView to avoid external browser double-fetch (#3623) (`890c45eee5`)
+- **android**: align daily 30-day session sliding and OAuth callback stability with iOS (#3622) (`77e3200fdd`)
+- **android**: preserve ASN.1 DER positive sign byte in ECDSA verify (#3621) (`9a5c59b0c2`)
+- **android**: omit null roster in accountClaim and unblock closed WebSockets (#3620) (`92b3d5fbcf`)
+- **remote-control,ios**: sync agy runtime banner immediately and avoid blocking getSelection (#3616) (`3715080c90`)
+
+### Performance
+- **desktop**: eliminate SSE history replay storm and adopt ChatGPT Chinese typography (#3682) (`64b15717e3`)
+- **ios**: isolate composer input state and add character-budgeted message window (#3669) (`42baa961a0`)
+- **ios**: isolate live streaming buffer and skip re-parsing settled Markdown chunks (#3668) (`126f135448`)
+- **ios**: seed uploaded image cache, persist file cache, and pipeline relay chunks (#3642) (`303d8d3e01`)
+- **remote-control,ios**: instant small-file preview, native renderers, and filter inline code citations (#3634) (`1928bfbaf7`)
+
 ## [0.5.38] - 2026-12-11
 
 ### Added
