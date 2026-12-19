@@ -35,6 +35,7 @@ import {
   GitBranchIcon,
   LayersIcon,
   ListChecksIcon,
+  ProviderIcon,
   RefreshIcon,
   RepeatIcon,
   SparklesIcon,
@@ -587,7 +588,7 @@ export function InspectorPanel(props: InspectorProps) {
                 <div class="rounded-2xl border border-v2-border-border-muted/75 bg-v2-background-bg-base p-3.5">
                   <div class="flex items-center justify-between gap-2">
                     <div class="flex items-center gap-1.5">
-                      <SparklesIcon class="size-3.5 shrink-0 miao-accent-text opacity-85" />
+                      <ProviderIcon provider={activeProviderId()} class="size-3.5 shrink-0 miao-accent-text opacity-85" />
                       <span class="miao-kicker text-v2-text-text-faint">{desktop.t("inspector.quota")}</span>
                     </div>
                     <Show when={activeProviderId()}>

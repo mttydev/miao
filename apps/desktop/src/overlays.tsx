@@ -4,10 +4,12 @@ import type { AttachmentPreview, PendingApproval, PendingQuestion } from "./even
 import { useDesktopText } from "./i18n"
 import {
   AlertCircleIcon,
+  BrainIcon,
   CheckCircleIcon,
   CommandIcon,
   HistoryIcon,
   KeyIcon,
+  ProviderIcon,
   SearchIcon,
   ShieldIcon,
   XIcon,
@@ -570,7 +572,7 @@ export function ModelPickerDialog(props: {
                   {(prov) => (
                     <button
                       type="button"
-                      class="miao-press shrink-0 rounded-full border px-2.5 py-0.5 font-mono text-[10px] transition-colors"
+                      class="miao-press inline-flex shrink-0 items-center gap-1 rounded-full border px-2.5 py-0.5 font-mono text-[10px] transition-colors"
                       classList={{
                         "miao-accent-border miao-accent-pill": providerFilter() === prov.id,
                         "border-v2-border-border-muted/70 text-v2-text-text-faint hover:text-v2-text-text-base":
@@ -581,7 +583,8 @@ export function ModelPickerDialog(props: {
                         setHighlightIndex(0)
                       }}
                     >
-                      {prov.id} ({prov.count})
+                      <ProviderIcon provider={prov.id} class="size-3 shrink-0" />
+                      <span>{prov.id} ({prov.count})</span>
                     </button>
                   )}
                 </For>
@@ -620,6 +623,11 @@ export function ModelPickerDialog(props: {
                           >
                             <div class="min-w-0 flex-1">
                               <div class="flex items-center gap-2">
+                                <ProviderIcon
+                                  provider={entry.provider}
+                                  model={entry.model}
+                                  class="size-3.5 shrink-0 text-v2-text-text-muted"
+                                />
                                 <span class="truncate text-12-medium text-v2-text-text-base">{entry.model}</span>
                                 <Show when={entry.provider}>
                                   <span class="shrink-0 rounded border border-v2-border-border-muted/80 bg-v2-background-bg-deep px-1.5 py-0.5 font-mono text-[10px] text-v2-text-text-muted">
@@ -683,7 +691,8 @@ export function ModelPickerDialog(props: {
                   <For each={groupedCatalog()}>
                     {(group) => (
                       <div>
-                        <div class="px-2.5 py-1.5">
+                        <div class="flex items-center gap-1.5 px-2.5 py-1.5">
+                          <ProviderIcon provider={group.provider} class="size-3.5 shrink-0 miao-accent-text" />
                           <span class="miao-kicker text-v2-text-text-faint">{group.provider}</span>
                         </div>
                         <div class="flex flex-col gap-0.5">
@@ -694,6 +703,7 @@ export function ModelPickerDialog(props: {
                               const highlighted = () => isItemHighlighted({ kind: "catalog", row })
                               const parsed = () => splitProviderAndModel(String(row.model_key ?? row.model ?? ""))
                               const protocol = () => String(row.protocol ?? "")
+                              const hasVariants = () => Array.isArray(row.variants) && row.variants.length > 0
                               return (
                                 <button
                                   type="button"
@@ -701,8 +711,20 @@ export function ModelPickerDialog(props: {
                                   classList={{ "bg-v2-background-bg-layer-01/80": active() || highlighted() }}
                                   onClick={() => pickCatalogRow(row)}
                                 >
+                                  <ProviderIcon
+                                    provider={group.provider}
+                                    model={parsed().model}
+                                    class="size-3.5 shrink-0 text-v2-text-text-muted"
+                                  />
                                   <div class="min-w-0 flex-1">
-                                    <div class="truncate text-12-medium text-v2-text-text-base">{parsed().model}</div>
+                                    <div class="flex items-center gap-1.5">
+                                      <span class="truncate text-12-medium text-v2-text-text-base">{parsed().model}</span>
+                                      <Show when={hasVariants()}>
+                                        <span class="inline-flex shrink-0 items-center gap-0.5 rounded border border-v2-border-border-muted/70 px-1 py-0.2 text-[9px] text-v2-text-text-faint">
+                                          <BrainIcon class="size-2.5" />
+                                        </span>
+                                      </Show>
+                                    </div>
                                     <Show when={protocol()}>
                                       <div class="truncate font-mono text-[10px] text-v2-text-text-faint">
                                         {String(row.model_key ?? row.model ?? "")} · {protocol()}

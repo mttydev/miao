@@ -398,6 +398,10 @@ pub async fn config_routes_manifest(
                 if !input.is_empty() {
                     entry["input_modalities"] = serde_json::json!(input);
                 }
+                let variants = route_variants(transport, model_id, model);
+                if !variants.is_empty() {
+                    entry["variants"] = serde_json::Value::Array(variants);
+                }
                 entries.push(entry);
             }
         }
@@ -516,6 +520,10 @@ pub async fn config_routes_manifest(
                     if !input.is_empty() {
                         entry["input_modalities"] = serde_json::json!(input);
                     }
+                    let variants = route_variants(transport, model_id, model);
+                    if !variants.is_empty() {
+                        entry["variants"] = serde_json::Value::Array(variants);
+                    }
                     entries.push(entry);
                 }
             }
@@ -534,6 +542,119 @@ async fn finish_manifest(
     let path = std::env::temp_dir().join(format!("miao-routes-{}.json", std::process::id()));
     tokio::fs::write(&path, serde_json::to_vec(&entries)?).await?;
     Ok(Some(path))
+}
+
+fn model_supports_reasoning(model_id: &str, model: &serde_json::Value) -> bool {
+    if model
+        .get("capabilities")
+        .and_then(|caps| caps.get("reasoning"))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        return true;
+    }
+    if model
+        .get("reasoning")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        return true;
+    }
+    let lower = model_id.to_ascii_lowercase();
+    let tail = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    tail.starts_with("gpt-5")
+        || tail.starts_with("o1")
+        || tail.starts_with("o3")
+        || tail.starts_with("o4")
+        || tail.contains("reasoner")
+        || tail.contains("thinking")
+        || tail.contains("deepseek-r1")
+        || tail.contains("deepseek-v3.2")
+        || tail.contains("deepseek-v4")
+        || tail.contains("claude-sonnet-4")
+        || tail.contains("claude-opus-4")
+        || tail.contains("claude-3-7")
+        || tail.contains("claude-3.7")
+        || tail.contains("gemini-2.5")
+        || tail.contains("gemini-3")
+        || tail.contains("qwen3")
+        || tail.contains("qwq")
+        || tail.contains("glm-4.5")
+        || tail.contains("glm-4.6")
+        || tail.contains("glm-5")
+        || tail.contains("minimax-m2")
+        || tail.contains("minimax-m3")
+        || tail.contains("doubao-seed")
+        || tail.contains("kimi-k2")
+        || tail.contains("grok-3")
+        || tail.contains("grok-4")
+}
+
+/// Derive reasoning-effort variants for a route from explicit model config or
+/// transport defaults when the model supports reasoning.
+fn route_variants(
+    transport: &str,
+    model_id: &str,
+    model: &serde_json::Value,
+) -> Vec<serde_json::Value> {
+    if let Some(configured) = model
+        .get("variants")
+        .and_then(serde_json::Value::as_array)
+        .filter(|list| !list.is_empty())
+    {
+        let mut out = Vec::new();
+        for item in configured {
+            let Some(id) = item
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            else {
+                continue;
+            };
+            let mut variant = serde_json::json!({ "id": id });
+            if let Some(body) = item.get("body").and_then(serde_json::Value::as_object) {
+                variant["body"] = serde_json::Value::Object(body.clone());
+            }
+            if let Some(headers) = item.get("headers").and_then(serde_json::Value::as_object) {
+                variant["headers"] = serde_json::Value::Object(headers.clone());
+            }
+            out.push(variant);
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
+    if !model_supports_reasoning(model_id, model) {
+        return Vec::new();
+    }
+
+    match transport {
+        "openai-responses" | "subscription-responses" => vec![
+            serde_json::json!({ "id": "low", "body": { "reasoning": { "effort": "low" } } }),
+            serde_json::json!({ "id": "medium", "body": { "reasoning": { "effort": "medium" } } }),
+            serde_json::json!({ "id": "high", "body": { "reasoning": { "effort": "high" } } }),
+            serde_json::json!({ "id": "xhigh", "body": { "reasoning": { "effort": "xhigh" } } }),
+        ],
+        "anthropic" => vec![
+            serde_json::json!({ "id": "low", "body": { "thinking": { "type": "enabled", "budget_tokens": 4096 } } }),
+            serde_json::json!({ "id": "medium", "body": { "thinking": { "type": "enabled", "budget_tokens": 10000 } } }),
+            serde_json::json!({ "id": "high", "body": { "thinking": { "type": "enabled", "budget_tokens": 24000 } } }),
+            serde_json::json!({ "id": "max", "body": { "thinking": { "type": "enabled", "budget_tokens": 48000 } } }),
+        ],
+        "gemini" => vec![
+            serde_json::json!({ "id": "low", "body": { "generationConfig": { "thinkingConfig": { "thinkingBudget": 2048 } } } }),
+            serde_json::json!({ "id": "medium", "body": { "generationConfig": { "thinkingConfig": { "thinkingBudget": 8192 } } } }),
+            serde_json::json!({ "id": "high", "body": { "generationConfig": { "thinkingConfig": { "thinkingBudget": 24576 } } } }),
+        ],
+        "openai-chat" => vec![
+            serde_json::json!({ "id": "low", "body": { "reasoning_effort": "low" } }),
+            serde_json::json!({ "id": "medium", "body": { "reasoning_effort": "medium" } }),
+            serde_json::json!({ "id": "high", "body": { "reasoning_effort": "high" } }),
+        ],
+        _ => Vec::new(),
+    }
 }
 
 /// The provider catalog snapshot the product ships and caches, in the order
@@ -2103,5 +2224,44 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("no model is configured"), "{message}");
         assert!(message.contains("miao auth login"), "{message}");
+    }
+
+    #[test]
+    fn route_variants_synthesizes_reasoning_efforts_per_transport() {
+        let reasoning_model = serde_json::json!({ "reasoning": true });
+        let plain_model = serde_json::json!({ "reasoning": false });
+
+        let responses = route_variants("openai-responses", "gpt-5.3-codex", &plain_model);
+        let ids: Vec<&str> = responses
+            .iter()
+            .filter_map(|v| v.get("id").and_then(serde_json::Value::as_str))
+            .collect();
+        assert_eq!(ids, vec!["low", "medium", "high", "xhigh"]);
+        assert_eq!(responses[2]["body"]["reasoning"]["effort"], "high");
+
+        let anthropic = route_variants("anthropic", "claude-sonnet-4-5", &reasoning_model);
+        let ids: Vec<&str> = anthropic
+            .iter()
+            .filter_map(|v| v.get("id").and_then(serde_json::Value::as_str))
+            .collect();
+        assert_eq!(ids, vec!["low", "medium", "high", "max"]);
+        assert_eq!(anthropic[1]["body"]["thinking"]["type"], "enabled");
+
+        let gemini = route_variants("gemini", "gemini-2.5-pro", &reasoning_model);
+        assert_eq!(gemini.len(), 3);
+        assert_eq!(
+            gemini[2]["body"]["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            24576
+        );
+
+        let chat = route_variants(
+            "openai-chat",
+            "deepseek-v4-1-flash-261017",
+            &plain_model,
+        );
+        assert_eq!(chat.len(), 3);
+        assert_eq!(chat[1]["body"]["reasoning_effort"], "medium");
+
+        assert!(route_variants("openai-responses", "gpt-4o-mini", &plain_model).is_empty());
     }
 }
