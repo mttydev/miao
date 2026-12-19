@@ -2939,7 +2939,7 @@ export function SessionSurface(props: {
                             class="miao-press inline-flex h-7 max-w-[220px] items-center gap-1.5 rounded-lg border border-v2-border-border-muted/70 bg-v2-background-bg-deep/60 px-2.5 text-11-medium text-v2-text-text-base hover:border-v2-border-border-strong hover:bg-v2-background-bg-layer-01"
                             onClick={() => setModelPickerOpen(true)}
                           >
-                            <ProviderIcon provider={activeModelProvider()} model={activeModelLabel()} class="size-3.5 shrink-0 miao-accent-text" />
+                            <ProviderIcon provider={activeProvider()} model={activeModelLabel()} class="size-3.5 shrink-0 miao-accent-text" />
                             <span class="truncate">{activeModelLabel()}</span>
                             <ChevronDownIcon class="size-3 shrink-0 text-v2-text-text-faint" />
                           </button>
@@ -3485,7 +3485,7 @@ export function SessionSurface(props: {
                         class="miao-press inline-flex h-7 max-w-[220px] items-center gap-1.5 rounded-lg border border-v2-border-border-muted/70 bg-v2-background-bg-deep/60 px-2.5 text-11-medium text-v2-text-text-base hover:border-v2-border-border-strong hover:bg-v2-background-bg-layer-01"
                         onClick={() => setModelPickerOpen(true)}
                       >
-                        <ProviderIcon provider={activeModelProvider()} model={activeModelLabel()} class="size-3.5 shrink-0 miao-accent-text" />
+                        <ProviderIcon provider={activeProvider()} model={activeModelLabel()} class="size-3.5 shrink-0 miao-accent-text" />
                         <span class="truncate">{activeModelLabel()}</span>
                         <ChevronDownIcon class="size-3 shrink-0 text-v2-text-text-faint" />
                       </button>
