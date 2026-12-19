@@ -7,6 +7,7 @@ pub mod linux_windowing;
 mod logging;
 mod markdown;
 mod os;
+mod providers;
 mod server;
 mod window_customizer;
 mod windows;
@@ -668,6 +669,7 @@ pub fn run() {
             // Hold the guard in managed state so it lives for the app's lifetime,
             // ensuring all buffered logs are flushed on shutdown.
             handle.manage(logging::init(&log_dir));
+            handle.manage(providers::OAuthFlowStore::default());
 
             builder.mount_events(&handle);
             tauri::async_runtime::spawn(initialize(handle));
@@ -714,7 +716,15 @@ fn make_specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             open_config_dir,
             check_desktop_update,
             install_desktop_update,
-            open_path
+            open_path,
+            providers::list_stored_credentials,
+            providers::list_custom_providers,
+            providers::save_provider_api_key,
+            providers::remove_provider_credential,
+            providers::start_provider_oauth,
+            providers::poll_provider_oauth,
+            providers::cancel_provider_oauth,
+            providers::open_external_url
         ])
         .events(tauri_specta::collect_events![
             LoadingWindowComplete,

@@ -1,4 +1,4 @@
-import type { EngineModelRow } from "@miao/app"
+import type { EngineModelRow, EngineProviderCatalogRow } from "@miao/app"
 import { useLanguage } from "@miao/app"
 import { useTheme } from "@miao/ui/theme/context"
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js"
@@ -9,15 +9,19 @@ import {
   ExternalLinkIcon,
   FolderIcon,
   HistoryIcon,
+  KeyIcon,
   MiaoCatIcon,
   RefreshIcon,
+  SearchIcon,
   XIcon,
 } from "./icons"
+import { filterCatalogModels, filterHistoryModels } from "./model-search"
 import {
   formatRelativeModelTime,
   resolveCatalogMatch,
   type StoredModelBinding,
 } from "./model-store"
+import { ProvidersPanel, type ProviderBridge } from "./providers-modal"
 
 export type DesktopAppInfo = {
   version: string
@@ -37,7 +41,7 @@ export type DesktopUpdateCheck = {
   published_at?: string | null
 }
 
-type SettingsTab = "general" | "models" | "updates" | "shortcuts"
+export type SettingsTab = "general" | "providers" | "models" | "updates" | "shortcuts"
 
 export function SettingsModal(props: {
   open: boolean
@@ -47,6 +51,9 @@ export function SettingsModal(props: {
   mode: "build" | "plan"
   autoApprove: boolean
   models: EngineModelRow[]
+  providerCatalog: EngineProviderCatalogRow[]
+  providerBridge: ProviderBridge
+  onRefreshProviderCatalog?: () => Promise<void>
   modelHistory: StoredModelBinding[]
   rememberedModel?: StoredModelBinding
   currentModelValue: string
@@ -116,6 +123,7 @@ export function SettingsModal(props: {
 
   const navItems: Array<{ id: SettingsTab; label: () => string }> = [
     { id: "general", label: () => desktop.t("settings.general") },
+    { id: "providers", label: () => desktop.t("settings.providers") },
     { id: "models", label: () => desktop.t("settings.models") },
     { id: "updates", label: () => desktop.t("settings.updates") },
     { id: "shortcuts", label: () => desktop.t("settings.shortcuts") },
@@ -132,29 +140,9 @@ export function SettingsModal(props: {
     ["Esc", desktop.isZh() ? "停止生成 / 关闭弹窗" : "Stop Run / Close Dialog"],
   ]
 
-  const deduplicatedModels = createMemo(() => {
-    const byKey = new Map<string, EngineModelRow>()
-    for (const row of props.models) {
-      const key = String(row.model_key ?? row.model ?? "")
-      if (!key) continue
-      const existing = byKey.get(key)
-      if (!existing || (!existing.route_id && row.route_id)) byKey.set(key, row)
-    }
-    const q = modelQuery().trim().toLowerCase()
-    const list = Array.from(byKey.values())
-    if (!q) return list
-    return list.filter((row) =>
-      `${String(row.model_key ?? "")} ${String(row.model ?? "")} ${String(row.protocol ?? "")}`.toLowerCase().includes(q),
-    )
-  })
+  const deduplicatedModels = createMemo(() => filterCatalogModels(props.models, modelQuery()))
 
-  const filteredHistory = createMemo(() => {
-    const q = modelQuery().trim().toLowerCase()
-    if (!q) return props.modelHistory
-    return props.modelHistory.filter((entry) =>
-      `${entry.label} ${entry.model} ${entry.provider ?? ""} ${entry.protocol}`.toLowerCase().includes(q),
-    )
-  })
+  const filteredHistory = createMemo(() => filterHistoryModels(props.modelHistory, modelQuery()))
 
   const isHistoryActive = (entry: StoredModelBinding) => {
     const matched = resolveCatalogMatch(entry, props.models)
@@ -369,6 +357,21 @@ export function SettingsModal(props: {
                 </div>
               </Show>
 
+              {/* Providers & OAuth */}
+              <Show when={tab() === "providers"}>
+                <ProvidersPanel
+                  active={props.open && tab() === "providers"}
+                  bridge={props.providerBridge}
+                  providerCatalog={props.providerCatalog}
+                  models={props.models}
+                  currentModelValue={props.currentModelValue}
+                  rowValue={props.rowValue}
+                  onSelectModel={(value) => props.onSelectModel(value)}
+                  onRefreshCatalog={props.onRefreshProviderCatalog}
+                  onOpenConfigDir={props.onOpenConfigDir}
+                />
+              </Show>
+
               {/* Models & History */}
               <Show when={tab() === "models"}>
                 <div class="miao-tab-enter flex flex-col gap-4">
@@ -388,13 +391,35 @@ export function SettingsModal(props: {
                     )}
                   </Show>
 
-                  <input
-                    type="search"
-                    class="w-full rounded-xl border border-v2-border-border-muted/80 bg-v2-background-bg-deep/60 px-3 py-2 text-12-regular outline-none placeholder:text-v2-text-text-faint focus:border-v2-border-border-strong"
-                    placeholder={desktop.isZh() ? "筛选历史或可用模型…" : "Filter model history or catalog…"}
-                    value={modelQuery()}
-                    onInput={(event) => setModelQuery(event.currentTarget.value)}
-                  />
+                  <div class="flex items-center gap-2">
+                    <div class="flex min-w-0 flex-1 items-center gap-2 rounded-xl border border-v2-border-border-muted/80 bg-v2-background-bg-deep/60 px-3 py-2 focus-within:border-v2-border-border-strong">
+                      <SearchIcon class="size-3.5 shrink-0 text-v2-text-text-faint" />
+                      <input
+                        type="text"
+                        class="min-w-0 flex-1 bg-transparent text-12-regular outline-none placeholder:text-v2-text-text-faint"
+                        placeholder={desktop.isZh() ? "搜索模型或服务商（支持多关键词）…" : "Search models or providers…"}
+                        value={modelQuery()}
+                        onInput={(event) => setModelQuery(event.currentTarget.value)}
+                      />
+                      <Show when={modelQuery().trim()}>
+                        <button
+                          type="button"
+                          class="text-v2-text-text-faint hover:text-v2-text-text-base"
+                          onClick={() => setModelQuery("")}
+                        >
+                          <XIcon class="size-3.5" />
+                        </button>
+                      </Show>
+                    </div>
+                    <button
+                      type="button"
+                      class="miao-press inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-v2-border-border-muted px-3 py-2 text-11-medium text-v2-text-text-base hover:bg-v2-background-bg-layer-01"
+                      onClick={() => setTab("providers")}
+                    >
+                      <KeyIcon class="size-3.5 miao-accent-text" />
+                      <span>{desktop.t("providers.configureCta")}</span>
+                    </button>
+                  </div>
 
                   {/* Previously Used Models */}
                   <div class="flex flex-col gap-1.5">

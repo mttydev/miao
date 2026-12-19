@@ -813,8 +813,21 @@ pub fn serve(
     tracing::info!(port, "Spawning sidecar");
 
     // The engine's loopback control plane authenticates with a bearer token read
-    // from MIAO_SERVER_PASSWORD; it has no basic-auth username.
-    let envs = [("MIAO_SERVER_PASSWORD", password.to_string())];
+    // from MIAO_SERVER_PASSWORD; it has no basic-auth username. For local
+    // (non-WSL) launches, also ensure the sidecar sees the exact same
+    // credential DB & home config directory as the desktop provider manager
+    // (especially on Windows where HOME is often unset).
+    let mut envs = vec![("MIAO_SERVER_PASSWORD", password.to_string())];
+    if !is_wsl_enabled(app) {
+        if let Ok(cred_db) = crate::providers::credential_db_path() {
+            envs.push(("MIAO_ENGINE_CREDENTIAL_DB", cred_db.display().to_string()));
+        }
+        if std::env::var_os("HOME").is_none()
+            && let Some(home) = dirs::home_dir()
+        {
+            envs.push(("HOME", home.display().to_string()));
+        }
+    }
 
     // The engine refuses a database that sits inside its workspace. Keep every
     // workspace's database under the app's own data directory so opening any

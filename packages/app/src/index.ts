@@ -45,6 +45,7 @@ export {
   type EngineModelRow,
   type EnginePendingInput,
   type EnginePlanQuota,
+  type EngineProviderCatalogRow,
   type EngineProviderSpend,
   type EngineQuotaWindow,
   type EngineRevertPreview,

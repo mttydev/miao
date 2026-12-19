@@ -5,6 +5,7 @@ import {
   type EngineModelRow,
   type EnginePendingInput,
   type EnginePlanQuota,
+  type EngineProviderCatalogRow,
   type EngineRevertPreview,
   type EngineSessionState,
   type EngineSessionStateDocument,
@@ -45,6 +46,7 @@ import {
   GitBranchIcon,
   GlobeIcon,
   HistoryIcon,
+  KeyIcon,
   LayersIcon,
   ListChecksIcon,
   MiaoCatIcon,
@@ -115,7 +117,8 @@ import {
   isSessionToday,
   resolveSessionDisplayTitle,
 } from "./session-list"
-import { SettingsModal, type DesktopAppInfo, type DesktopUpdateCheck } from "./settings-modal"
+import { ProvidersModal, type ProviderBridge } from "./providers-modal"
+import { SettingsModal, type DesktopAppInfo, type DesktopUpdateCheck, type SettingsTab } from "./settings-modal"
 
 const isMac = navigator.userAgent.includes("Macintosh")
 const isWindows = navigator.userAgent.includes("Windows")
@@ -400,6 +403,9 @@ export function SessionSurface(props: {
   token: string
   workspace?: string
   initialSessionId?: string
+  initialProvidersOpen?: boolean
+  onConsumeInitialProvidersOpen?: () => void
+  providerBridge: ProviderBridge
   appInfo?: DesktopAppInfo
   switchingWorkspace?: boolean
   workspaceError?: string
@@ -407,6 +413,7 @@ export function SessionSurface(props: {
   onPickWorkspace: (sessionId?: string) => void
   onSelectWorkspace: (path?: string, sessionId?: string) => void
   onActivateSessionWorkspace: (path: string, sessionId: string) => void
+  onReloadEngine?: (sessionId?: string, keepProviders?: boolean) => Promise<void>
   onOpenPath: (path: string) => void
   onOpenConfigDir: () => void
   onCheckUpdate: () => Promise<DesktopUpdateCheck>
@@ -441,6 +448,7 @@ export function SessionSurface(props: {
   const [query, setQuery] = createSignal("")
   const [dialog, setDialog] = createSignal<{ kind: "rename" | "delete"; session: EngineSessionSummary; title: string }>()
   const [catalog, setCatalog] = createSignal<EngineModelRow[]>([])
+  const [providerCatalog, setProviderCatalog] = createSignal<EngineProviderCatalogRow[]>([])
   const [preferredModel, setPreferredModel] = createSignal<StoredModelBinding | undefined>(loadLastModel())
   const [modelHistory, setModelHistory] = createSignal<StoredModelBinding[]>(loadModelHistory())
   const [mode, setMode] = createSignal<"build" | "plan">("build")
@@ -464,7 +472,8 @@ export function SessionSurface(props: {
   const [inspectorTab, setInspectorTab] = createSignal<InspectorTab>("usage")
   const [paletteOpen, setPaletteOpen] = createSignal(false)
   const [settingsOpen, setSettingsOpen] = createSignal(false)
-  const [settingsTab, setSettingsTab] = createSignal<"general" | "models" | "updates" | "shortcuts">("general")
+  const [settingsTab, setSettingsTab] = createSignal<SettingsTab>("general")
+  const [providersOpen, setProvidersOpen] = createSignal(Boolean(props.initialProvidersOpen))
   const [modelPickerOpen, setModelPickerOpen] = createSignal(false)
   const [workspaceMenuOpen, setWorkspaceMenuOpen] = createSignal(false)
   const [lightbox, setLightbox] = createSignal<AttachmentPreview>()
@@ -1804,8 +1813,40 @@ export function SessionSurface(props: {
     language.setLocale(desktop.isZh() ? "en" : "zh")
   }
 
+  const refreshProviderAndModelCatalog = async () => {
+    const [models, providers] = await Promise.all([
+      reader.modelCatalog().catch(() => [] as EngineModelRow[]),
+      reader.providerCatalog().catch(() => [] as EngineProviderCatalogRow[]),
+    ])
+    setCatalog(models)
+    setProviderCatalog(providers)
+  }
+
+  const effectiveProviderBridge = createMemo<ProviderBridge>(() => ({
+    ...props.providerBridge,
+    reloadEngine: async () => {
+      if (props.onReloadEngine) {
+        await props.onReloadEngine(selected(), providersOpen())
+        return
+      }
+      await props.providerBridge.reloadEngine()
+    },
+  }))
+
   const paletteCommands = createMemo<PaletteCommand[]>(() => [
     { id: "new", label: desktop.t("sidebar.newTask"), shortcut: "Ctrl+N", run: () => startNewDraft() },
+    {
+      id: "models-search",
+      label: desktop.isZh() ? "搜索并切换模型" : "Search & Switch Model",
+      hint: activeModelLabel(),
+      run: () => setModelPickerOpen(true),
+    },
+    {
+      id: "providers",
+      label: desktop.t("providers.title"),
+      hint: desktop.t("providers.oauthSection"),
+      run: () => setProvidersOpen(true),
+    },
     { id: "workspace", label: desktop.t("workspace.open"), hint: props.workspace, run: () => props.onPickWorkspace(selected()) },
     {
       id: "mode-toggle",
@@ -1846,12 +1887,15 @@ export function SessionSurface(props: {
   ])
 
   onMount(async () => {
+    if (props.initialProvidersOpen) {
+      props.onConsumeInitialProvidersOpen?.()
+    }
     setRecentWorkspaces(rememberWorkspace(props.workspace))
     const list = await refreshSessions().catch((cause: unknown) => {
       fail(cause)
       return [] as EngineSessionSummary[]
     })
-    reader.modelCatalog().then(setCatalog).catch(() => setCatalog([]))
+    void refreshProviderAndModelCatalog()
     void refreshUsageMetrics(undefined)
     const initial = props.initialSessionId
       ? list.find((item) => item.id === props.initialSessionId)
@@ -2226,6 +2270,19 @@ export function SessionSurface(props: {
           >
             <GlobeIcon class="size-3.5 shrink-0 opacity-80" />
             <span>{desktop.isZh() ? "EN" : "中"}</span>
+          </button>
+
+          <button
+            type="button"
+            class="miao-press relative inline-flex h-8 items-center justify-center gap-1.5 rounded-lg px-2 text-11-medium text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+            title={desktop.t("providers.title")}
+            onClick={() => setProvidersOpen(true)}
+          >
+            <KeyIcon class="size-3.5 shrink-0 miao-accent-text" />
+            <span class="hidden md:inline">{desktop.t("providers.headerButton")}</span>
+            <Show when={catalog().length === 0}>
+              <span class="size-1.5 rounded-full miao-accent-bg" />
+            </Show>
           </button>
 
           <button
@@ -2814,7 +2871,19 @@ export function SessionSurface(props: {
                         >
                           <PaperclipIcon class="size-3.5" />
                         </button>
-                        <Show when={catalog().length > 0 || modelHistory().length > 0}>
+                        <Show
+                          when={catalog().length > 0 || modelHistory().length > 0}
+                          fallback={
+                            <button
+                              type="button"
+                              class="miao-press miao-accent-pill inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-11-medium hover:opacity-90"
+                              onClick={() => setProvidersOpen(true)}
+                            >
+                              <KeyIcon class="size-3 shrink-0" />
+                              <span>{desktop.t("providers.configureCta")}</span>
+                            </button>
+                          }
+                        >
                           <button
                             type="button"
                             class="miao-press inline-flex h-7 max-w-[220px] items-center gap-1.5 rounded-lg border border-v2-border-border-muted/70 bg-v2-background-bg-deep/60 px-2.5 text-11-medium text-v2-text-text-base hover:border-v2-border-border-strong hover:bg-v2-background-bg-layer-01"
@@ -3305,7 +3374,19 @@ export function SessionSurface(props: {
                       <PaperclipIcon class="size-3.5" />
                     </button>
 
-                    <Show when={catalog().length > 0 || modelHistory().length > 0}>
+                    <Show
+                      when={catalog().length > 0 || modelHistory().length > 0}
+                      fallback={
+                        <button
+                          type="button"
+                          class="miao-press miao-accent-pill inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-11-medium hover:opacity-90"
+                          onClick={() => setProvidersOpen(true)}
+                        >
+                          <KeyIcon class="size-3 shrink-0" />
+                          <span>{desktop.t("providers.configureCta")}</span>
+                        </button>
+                      }
+                    >
                       <button
                         type="button"
                         class="miao-press inline-flex h-7 max-w-[220px] items-center gap-1.5 rounded-lg border border-v2-border-border-muted/70 bg-v2-background-bg-deep/60 px-2.5 text-11-medium text-v2-text-text-base hover:border-v2-border-border-strong hover:bg-v2-background-bg-layer-01"
@@ -3626,6 +3707,9 @@ export function SessionSurface(props: {
         mode={mode()}
         autoApprove={autoApprove()}
         models={catalog()}
+        providerCatalog={providerCatalog()}
+        providerBridge={effectiveProviderBridge()}
+        onRefreshProviderCatalog={refreshProviderAndModelCatalog}
         modelHistory={modelHistory()}
         rememberedModel={preferredModel()}
         currentModelValue={modelValue()}
@@ -3643,6 +3727,18 @@ export function SessionSurface(props: {
         onInstallUpdate={props.onInstallUpdate}
         onOpenExternal={props.onOpenExternal}
       />
+      <ProvidersModal
+        open={providersOpen()}
+        onClose={() => setProvidersOpen(false)}
+        bridge={effectiveProviderBridge()}
+        providerCatalog={providerCatalog()}
+        models={catalog()}
+        currentModelValue={modelValue()}
+        rowValue={rowValue}
+        onSelectModel={(value) => void pickModelValue(value)}
+        onRefreshCatalog={refreshProviderAndModelCatalog}
+        onOpenConfigDir={props.onOpenConfigDir}
+      />
       <ModelPickerDialog
         open={modelPickerOpen()}
         models={catalog()}
@@ -3653,6 +3749,7 @@ export function SessionSurface(props: {
         onSelect={(value, fallback) => void pickModelValue(value, fallback)}
         onRemoveHistory={removeHistoryEntry}
         onClearHistory={clearModelHistory}
+        onOpenProviders={() => setProvidersOpen(true)}
         onClose={() => setModelPickerOpen(false)}
       />
       <ImageLightbox image={lightbox()} onClose={() => setLightbox(undefined)} />
