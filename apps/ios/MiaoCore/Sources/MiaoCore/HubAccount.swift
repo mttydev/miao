@@ -347,6 +347,18 @@ public actor HubAccount {
         return notice
     }
 
+    public func revokeHost(_ hostID: String) async throws {
+        guard hostID.range(of: "^[A-Za-z0-9_-]{16,128}$", options: .regularExpression) != nil else {
+            throw HubAccountError.malformed
+        }
+        let expected = generation
+        let token = try await bearer()
+        let (data, _) = try await send("/api/hub/hosts/\(hostID)/revoke", credential: token, body: Data("{}".utf8))
+        guard generation == expected else { throw HubAccountError.superseded }
+        guard try JSONDecoder().decode(PushRevoked.self, from: data).revoked else { throw HubAccountError.malformed }
+        cachedHosts = nil
+    }
+
     public func revokePush(deviceID: String) async throws {
         guard let key = try? decodeBase64URL(deviceID), key.count == 65, key.base64URL == deviceID,
               (try? P256.Signing.PublicKey(x963Representation: key)) != nil else { throw HubAccountError.malformed }
