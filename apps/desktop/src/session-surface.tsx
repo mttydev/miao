@@ -54,6 +54,7 @@ import {
   MoonIcon,
   PaperclipIcon,
   PinIcon,
+  ProviderIcon,
   SendIcon,
   SettingsIcon,
   ShieldIcon,
@@ -122,6 +123,26 @@ import { SettingsModal, type DesktopAppInfo, type DesktopUpdateCheck, type Setti
 
 const isMac = navigator.userAgent.includes("Macintosh")
 const isWindows = navigator.userAgent.includes("Windows")
+const EFFORT_STORAGE_KEY = "miao.desktop.effort.v1"
+
+function loadRememberedEffort(): string | undefined {
+  try {
+    const raw = window.localStorage.getItem(EFFORT_STORAGE_KEY)?.trim()
+    return raw || undefined
+  } catch {
+    return undefined
+  }
+}
+
+function rememberEffort(variant: string | undefined) {
+  try {
+    if (variant) {
+      window.localStorage.setItem(EFFORT_STORAGE_KEY, variant)
+    } else {
+      window.localStorage.removeItem(EFFORT_STORAGE_KEY)
+    }
+  } catch {}
+}
 
 const RECENT_WORKSPACES_KEY = "miao.desktop.recentWorkspaces"
 const SIDEBAR_OPEN_KEY = "miao.desktop.sidebarOpen"
@@ -529,7 +550,8 @@ export function SessionSurface(props: {
   const [revertBusy, setRevertBusy] = createSignal(false)
   const [revertError, setRevertError] = createSignal<string>()
   const [unreverting, setUnreverting] = createSignal(false)
-  const [selectedVariant, setSelectedVariant] = createSignal<string | undefined>(undefined)
+  const [selectedVariant, setSelectedVariant] = createSignal<string | undefined>(loadRememberedEffort())
+  const [effortMenuOpen, setEffortMenuOpen] = createSignal(false)
   const [deliveryMode, setDeliveryMode] = createSignal<"steer" | "queue">("steer")
   const [pendingQueue, setPendingQueue] = createSignal<EnginePendingInput[]>([])
   const [editingInput, setEditingInput] = createSignal<{ id: string; text: string } | undefined>()
@@ -1550,18 +1572,45 @@ export function SessionSurface(props: {
     return resolveCatalogMatch(remembered, cat)
   })
 
+  const effortOrder = (name: string) => {
+    const rank: Record<string, number> = {
+      minimal: 0,
+      low: 1,
+      medium: 2,
+      high: 3,
+      xhigh: 4,
+      max: 5,
+    }
+    return rank[name.toLowerCase()] ?? 100
+  }
+
   const activeModelVariants = createMemo(() => {
     const list = activeCatalogRow()?.variants
-    return Array.isArray(list) ? list.filter((item): item is string => typeof item === "string" && item.length > 0) : []
+    if (!Array.isArray(list)) return []
+    return list
+      .filter((item): item is string => typeof item === "string" && item.length > 0)
+      .slice()
+      .sort((a, b) => effortOrder(a) - effortOrder(b) || a.localeCompare(b))
   })
 
-  const cycleVariant = async () => {
-    const variants = activeModelVariants()
-    if (variants.length === 0) return
-    const current = selectedVariant()
-    const idx = current ? variants.indexOf(current) : -1
-    const next = idx + 1 < variants.length ? variants[idx + 1] : undefined
+  const formatEffortLabel = (variant: string | undefined) => {
+    if (!variant) return desktop.t("composer.effortDefault")
+    const lower = variant.toLowerCase()
+    if (desktop.isZh()) {
+      if (lower === "low") return "低"
+      if (lower === "medium") return "中"
+      if (lower === "high") return "高"
+      if (lower === "xhigh") return "极高"
+      if (lower === "max") return "最大"
+      if (lower === "minimal") return "极低"
+    }
+    return variant
+  }
+
+  const selectVariant = async (next: string | undefined) => {
+    setEffortMenuOpen(false)
     setSelectedVariant(next)
+    rememberEffort(next)
     const sessionID = selected()
     if (!sessionID) return
     const row = activeCatalogRow()
@@ -2890,25 +2939,68 @@ export function SessionSurface(props: {
                             class="miao-press inline-flex h-7 max-w-[220px] items-center gap-1.5 rounded-lg border border-v2-border-border-muted/70 bg-v2-background-bg-deep/60 px-2.5 text-11-medium text-v2-text-text-base hover:border-v2-border-border-strong hover:bg-v2-background-bg-layer-01"
                             onClick={() => setModelPickerOpen(true)}
                           >
-                            <SparklesIcon class="size-3 shrink-0 miao-accent-text" />
+                            <ProviderIcon provider={activeModelProvider()} model={activeModelLabel()} class="size-3.5 shrink-0 miao-accent-text" />
                             <span class="truncate">{activeModelLabel()}</span>
                             <ChevronDownIcon class="size-3 shrink-0 text-v2-text-text-faint" />
                           </button>
                         </Show>
                         <Show when={activeModelVariants().length > 0}>
-                          <button
-                            type="button"
-                            class="miao-press inline-flex h-7 items-center gap-1 rounded-lg px-2 text-11-medium hover:bg-v2-background-bg-layer-01"
-                            classList={{
-                              "miao-accent-pill": Boolean(selectedVariant()),
-                              "text-v2-text-text-muted hover:text-v2-text-text-base": !selectedVariant(),
-                            }}
-                            title={`${desktop.t("composer.effort")}: ${activeModelVariants().join(" / ")}`}
-                            onClick={() => void cycleVariant()}
-                          >
-                            <BrainIcon class="size-3 shrink-0 opacity-85" />
-                            <span>{selectedVariant() ?? desktop.t("composer.effortDefault")}</span>
-                          </button>
+                          <div class="relative">
+                            <button
+                              type="button"
+                              class="miao-press inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-11-medium transition-colors"
+                              classList={{
+                                "miao-accent-border miao-accent-pill": Boolean(selectedVariant()),
+                                "border-v2-border-border-muted/70 bg-v2-background-bg-deep/60 text-v2-text-text-muted hover:border-v2-border-border-strong hover:text-v2-text-text-base": !selectedVariant(),
+                              }}
+                              title={`${desktop.t("composer.effort")}: ${activeModelVariants().join(" / ")}`}
+                              onClick={() => setEffortMenuOpen((v) => !v)}
+                            >
+                              <BrainIcon class="size-3 shrink-0 opacity-85" />
+                              <span>{formatEffortLabel(selectedVariant())}</span>
+                              <ChevronDownIcon class="size-2.5 shrink-0 opacity-65" />
+                            </button>
+                            <Show when={effortMenuOpen()}>
+                              <div class="fixed inset-0 z-30" onClick={() => setEffortMenuOpen(false)} />
+                              <div class="miao-popover-enter absolute bottom-full left-0 z-40 mb-1.5 min-w-[144px] rounded-xl border border-v2-border-border-muted bg-v2-background-bg-base p-1 shadow-xl">
+                                <div class="px-2 py-1 text-[10px] font-medium text-v2-text-text-faint">
+                                  {desktop.t("composer.effort")}
+                                </div>
+                                <button
+                                  type="button"
+                                  class="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-11-medium hover:bg-v2-background-bg-layer-01"
+                                  classList={{
+                                    "miao-accent-text bg-v2-background-bg-layer-01/70": !selectedVariant(),
+                                    "text-v2-text-text-base": Boolean(selectedVariant()),
+                                  }}
+                                  onClick={() => void selectVariant(undefined)}
+                                >
+                                  <span>{desktop.t("composer.effortDefault")}</span>
+                                  <Show when={!selectedVariant()}>
+                                    <CheckCircleIcon class="size-3 shrink-0 miao-accent-text" />
+                                  </Show>
+                                </button>
+                                <For each={activeModelVariants()}>
+                                  {(variant) => (
+                                    <button
+                                      type="button"
+                                      class="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-11-medium hover:bg-v2-background-bg-layer-01"
+                                      classList={{
+                                        "miao-accent-text bg-v2-background-bg-layer-01/70": selectedVariant() === variant,
+                                        "text-v2-text-text-base": selectedVariant() !== variant,
+                                      }}
+                                      onClick={() => void selectVariant(variant)}
+                                    >
+                                      <span>{formatEffortLabel(variant)}</span>
+                                      <Show when={selectedVariant() === variant}>
+                                        <CheckCircleIcon class="size-3 shrink-0 miao-accent-text" />
+                                      </Show>
+                                    </button>
+                                  )}
+                                </For>
+                              </div>
+                            </Show>
+                          </div>
                         </Show>
                         <button
                           type="button"
@@ -3393,26 +3485,69 @@ export function SessionSurface(props: {
                         class="miao-press inline-flex h-7 max-w-[220px] items-center gap-1.5 rounded-lg border border-v2-border-border-muted/70 bg-v2-background-bg-deep/60 px-2.5 text-11-medium text-v2-text-text-base hover:border-v2-border-border-strong hover:bg-v2-background-bg-layer-01"
                         onClick={() => setModelPickerOpen(true)}
                       >
-                        <SparklesIcon class="size-3 shrink-0 miao-accent-text" />
+                        <ProviderIcon provider={activeModelProvider()} model={activeModelLabel()} class="size-3.5 shrink-0 miao-accent-text" />
                         <span class="truncate">{activeModelLabel()}</span>
                         <ChevronDownIcon class="size-3 shrink-0 text-v2-text-text-faint" />
                       </button>
                     </Show>
 
                     <Show when={activeModelVariants().length > 0}>
-                      <button
-                        type="button"
-                        class="miao-press inline-flex h-7 items-center gap-1 rounded-lg px-2 text-11-medium hover:bg-v2-background-bg-layer-01"
-                        classList={{
-                          "miao-accent-pill": Boolean(selectedVariant()),
-                          "text-v2-text-text-muted hover:text-v2-text-text-base": !selectedVariant(),
-                        }}
-                        title={`${desktop.t("composer.effort")}: ${activeModelVariants().join(" / ")}`}
-                        onClick={() => void cycleVariant()}
-                      >
-                        <BrainIcon class="size-3 shrink-0 opacity-85" />
-                        <span>{selectedVariant() ?? desktop.t("composer.effortDefault")}</span>
-                      </button>
+                      <div class="relative">
+                        <button
+                          type="button"
+                          class="miao-press inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-11-medium transition-colors"
+                          classList={{
+                            "miao-accent-border miao-accent-pill": Boolean(selectedVariant()),
+                            "border-v2-border-border-muted/70 bg-v2-background-bg-deep/60 text-v2-text-text-muted hover:border-v2-border-border-strong hover:text-v2-text-text-base": !selectedVariant(),
+                          }}
+                          title={`${desktop.t("composer.effort")}: ${activeModelVariants().join(" / ")}`}
+                          onClick={() => setEffortMenuOpen((v) => !v)}
+                        >
+                          <BrainIcon class="size-3 shrink-0 opacity-85" />
+                          <span>{formatEffortLabel(selectedVariant())}</span>
+                          <ChevronDownIcon class="size-2.5 shrink-0 opacity-65" />
+                        </button>
+                        <Show when={effortMenuOpen()}>
+                          <div class="fixed inset-0 z-30" onClick={() => setEffortMenuOpen(false)} />
+                          <div class="miao-popover-enter absolute bottom-full left-0 z-40 mb-1.5 min-w-[144px] rounded-xl border border-v2-border-border-muted bg-v2-background-bg-base p-1 shadow-xl">
+                            <div class="px-2 py-1 text-[10px] font-medium text-v2-text-text-faint">
+                              {desktop.t("composer.effort")}
+                            </div>
+                            <button
+                              type="button"
+                              class="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-11-medium hover:bg-v2-background-bg-layer-01"
+                              classList={{
+                                "miao-accent-text bg-v2-background-bg-layer-01/70": !selectedVariant(),
+                                "text-v2-text-text-base": Boolean(selectedVariant()),
+                              }}
+                              onClick={() => void selectVariant(undefined)}
+                            >
+                              <span>{desktop.t("composer.effortDefault")}</span>
+                              <Show when={!selectedVariant()}>
+                                <CheckCircleIcon class="size-3 shrink-0 miao-accent-text" />
+                              </Show>
+                            </button>
+                            <For each={activeModelVariants()}>
+                              {(variant) => (
+                                <button
+                                  type="button"
+                                  class="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-11-medium hover:bg-v2-background-bg-layer-01"
+                                  classList={{
+                                    "miao-accent-text bg-v2-background-bg-layer-01/70": selectedVariant() === variant,
+                                    "text-v2-text-text-base": selectedVariant() !== variant,
+                                  }}
+                                  onClick={() => void selectVariant(variant)}
+                                >
+                                  <span>{formatEffortLabel(variant)}</span>
+                                  <Show when={selectedVariant() === variant}>
+                                    <CheckCircleIcon class="size-3 shrink-0 miao-accent-text" />
+                                  </Show>
+                                </button>
+                              )}
+                            </For>
+                          </div>
+                        </Show>
+                      </div>
                     </Show>
 
                     <Show when={view().running}>

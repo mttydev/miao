@@ -11,6 +11,7 @@ import {
   KeyIcon,
   PlugIcon,
   PlusIcon,
+  ProviderIcon,
   RefreshIcon,
   SearchIcon,
   SparklesIcon,
@@ -481,9 +482,13 @@ export function ProvidersPanel(props: {
         <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
           {/* OpenAI ChatGPT OAuth */}
           <div class="flex items-center justify-between gap-3 rounded-xl border border-v2-border-border-muted/80 bg-v2-background-bg-deep/55 px-3.5 py-3">
-            <div class="min-w-0">
-              <div class="flex items-center gap-1.5">
-                <span class="truncate text-12-medium text-v2-text-text-base">OpenAI</span>
+            <div class="flex min-w-0 items-center gap-2.5">
+              <span class="flex size-8 shrink-0 items-center justify-center rounded-lg border border-v2-border-border-muted/70 bg-v2-background-bg-base text-v2-text-text-base">
+                <ProviderIcon provider="openai" class="size-4" />
+              </span>
+              <div class="min-w-0">
+                <div class="flex items-center gap-1.5">
+                  <span class="truncate text-12-medium text-v2-text-text-base">OpenAI</span>
                 <span class="rounded border border-v2-border-border-muted/80 px-1.5 py-0.2 font-mono text-[9.5px] text-v2-text-text-faint">
                   OAuth
                 </span>
@@ -500,6 +505,7 @@ export function ProvidersPanel(props: {
                     </span>
                   )}
                 </Show>
+              </div>
               </div>
             </div>
             <button
@@ -519,17 +525,22 @@ export function ProvidersPanel(props: {
 
           {/* GitHub Copilot OAuth */}
           <div class="flex items-center justify-between gap-3 rounded-xl border border-v2-border-border-muted/80 bg-v2-background-bg-deep/55 px-3.5 py-3">
-            <div class="min-w-0">
-              <div class="flex items-center gap-1.5">
-                <span class="truncate text-12-medium text-v2-text-text-base">GitHub Copilot</span>
-                <span class="rounded border border-v2-border-border-muted/80 px-1.5 py-0.2 font-mono text-[9.5px] text-v2-text-text-faint">
-                  OAuth
-                </span>
-              </div>
-              <div class="mt-0.5 truncate text-[10.5px] text-v2-text-text-faint">
-                <Show when={oauthCredFor("github-copilot")} fallback={desktop.t("providers.copilotOAuthHint")}>
-                  <span class="miao-accent-text">{desktop.t("providers.connected")}</span>
-                </Show>
+            <div class="flex min-w-0 items-center gap-2.5">
+              <span class="flex size-8 shrink-0 items-center justify-center rounded-lg border border-v2-border-border-muted/70 bg-v2-background-bg-base text-v2-text-text-base">
+                <ProviderIcon provider="github-copilot" class="size-4" />
+              </span>
+              <div class="min-w-0">
+                <div class="flex items-center gap-1.5">
+                  <span class="truncate text-12-medium text-v2-text-text-base">GitHub Copilot</span>
+                  <span class="rounded border border-v2-border-border-muted/80 px-1.5 py-0.2 font-mono text-[9.5px] text-v2-text-text-faint">
+                    OAuth
+                  </span>
+                </div>
+                <div class="mt-0.5 truncate text-[10.5px] text-v2-text-text-faint">
+                  <Show when={oauthCredFor("github-copilot")} fallback={desktop.t("providers.copilotOAuthHint")}>
+                    <span class="miao-accent-text">{desktop.t("providers.connected")}</span>
+                  </Show>
+                </div>
               </div>
             </div>
             <button
@@ -558,7 +569,7 @@ export function ProvidersPanel(props: {
           >
             <div class="flex items-center justify-between gap-2">
               <div class="flex items-center gap-2">
-                <KeyIcon class="size-3.5 miao-accent-text" />
+                <ProviderIcon provider={form().integration} class="size-4 miao-accent-text" />
                 <span class="text-12-medium text-v2-text-text-base">
                   {form().mode === "custom"
                     ? desktop.t("providers.customTitle")
@@ -766,6 +777,11 @@ export function ProvidersPanel(props: {
                     onClick={() => props.onSelectModel?.(value())}
                   >
                     <div class="flex min-w-0 items-center gap-2">
+                      <ProviderIcon
+                        provider={extractRowProvider(row)}
+                        model={String(row.model ?? row.model_key ?? "")}
+                        class="size-3.5 shrink-0 text-v2-text-text-muted"
+                      />
                       <span class="truncate text-12-medium text-v2-text-text-base">
                         {String(row.model ?? row.model_key ?? "")}
                       </span>
@@ -808,10 +824,13 @@ export function ProvidersPanel(props: {
                 return (
                   <div class="flex flex-col gap-2 rounded-xl border border-v2-border-border-muted/80 bg-v2-background-bg-deep/45 px-3.5 py-2.5">
                     <div class="flex items-center justify-between gap-3">
-                      <div class="min-w-0 flex-1">
-                        <div class="flex flex-wrap items-center gap-1.5">
-                          <span class="size-1.5 shrink-0 rounded-full miao-accent-bg" />
-                          <span class="truncate text-12-medium text-v2-text-text-base">{item.name}</span>
+                      <div class="flex min-w-0 flex-1 items-center gap-2.5">
+                        <span class="flex size-7 shrink-0 items-center justify-center rounded-lg border border-v2-border-border-muted/70 bg-v2-background-bg-base text-v2-text-text-base">
+                          <ProviderIcon provider={item.id} class="size-3.5 miao-accent-text" />
+                        </span>
+                        <div class="min-w-0 flex-1">
+                          <div class="flex flex-wrap items-center gap-1.5">
+                            <span class="truncate text-12-medium text-v2-text-text-base">{item.name}</span>
                           <span class="font-mono text-[10px] text-v2-text-text-faint">{item.id}</span>
                           <Show when={hasOAuth()}>
                             <span class="miao-accent-pill rounded-full px-1.5 py-0.2 text-[9.5px] font-medium">
@@ -836,6 +855,7 @@ export function ProvidersPanel(props: {
                           <Show when={custom()?.base_url}>
                             <span class="truncate">{custom()!.base_url}</span>
                           </Show>
+                        </div>
                         </div>
                       </div>
 
@@ -920,9 +940,13 @@ export function ProvidersPanel(props: {
             <For each={availableProviders()}>
               {(item) => (
                 <div class="flex items-center justify-between gap-3 rounded-xl border border-v2-border-border-muted/65 px-3.5 py-2.5 transition-colors hover:bg-v2-background-bg-layer-01/60">
-                  <div class="min-w-0 flex-1">
-                    <div class="flex items-center gap-2">
-                      <span class="truncate text-12-medium text-v2-text-text-base">{item.name}</span>
+                  <div class="flex min-w-0 flex-1 items-center gap-2.5">
+                    <span class="flex size-7 shrink-0 items-center justify-center rounded-lg border border-v2-border-border-muted/60 bg-v2-background-bg-deep text-v2-text-text-muted">
+                      <ProviderIcon provider={item.id} class="size-3.5" />
+                    </span>
+                    <div class="min-w-0 flex-1">
+                      <div class="flex items-center gap-2">
+                        <span class="truncate text-12-medium text-v2-text-text-base">{item.name}</span>
                       <span class="font-mono text-[10px] text-v2-text-text-faint">{item.id}</span>
                       <Show when={item.models > 0}>
                         <span class="rounded bg-v2-background-bg-deep px-1.5 py-0.2 font-mono text-[9.5px] text-v2-text-text-faint">
@@ -937,6 +961,7 @@ export function ProvidersPanel(props: {
                         </div>
                       )}
                     </Show>
+                    </div>
                   </div>
 
                   <div class="flex shrink-0 items-center gap-1.5">
@@ -978,7 +1003,7 @@ export function ProvidersPanel(props: {
               <div class="flex items-center justify-between gap-2">
                 <div class="flex items-center gap-2">
                   <span class="miao-accent-pill flex size-7 items-center justify-center rounded-lg">
-                    <PlugIcon class="size-4" />
+                    <ProviderIcon provider={flow().provider} class="size-4" />
                   </span>
                   <div>
                     <div class="text-13-medium text-v2-text-text-base">{flow().title}</div>

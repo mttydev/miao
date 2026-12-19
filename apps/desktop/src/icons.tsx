@@ -395,3 +395,208 @@ export const PlugIcon = make("plug", () => (
     <path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z" />
   </>
 ))
+
+export type ProviderIconKey =
+  | "openai"
+  | "anthropic"
+  | "google"
+  | "github-copilot"
+  | "deepseek"
+  | "volcengine"
+  | "zhipu"
+  | "qwen"
+  | "minimax"
+  | "moonshot"
+  | "xai"
+  | "openrouter"
+  | "groq"
+  | "ollama"
+  | "mistral"
+  | "bedrock"
+  | "terminal"
+  | "generic"
+
+export function resolveProviderIconKey(provider?: string, model?: string): ProviderIconKey {
+  const p = (provider ?? "").trim().toLowerCase()
+  const m = (model ?? "").trim().toLowerCase()
+  const match = (s: string): ProviderIconKey | undefined => {
+    if (!s) return undefined
+    if (s.includes("copilot") || s.includes("github")) return "github-copilot"
+    if (s.includes("openai") || s.includes("chatgpt") || s.includes("codex") || /(^|\/)(gpt-|o1|o3|o4)/.test(s)) {
+      return "openai"
+    }
+    if (s.includes("anthropic") || s.includes("claude")) return "anthropic"
+    if (s.includes("google") || s.includes("gemini") || s.includes("vertex")) return "google"
+    if (s.includes("volc") || s.includes("doubao") || s.includes("ark") || s.includes("coze") || s.includes("bytedance")) {
+      return "volcengine"
+    }
+    if (s.includes("deepseek")) return "deepseek"
+    if (s.includes("zhipu") || s.includes("bigmodel") || s.includes("glm")) return "zhipu"
+    if (s.includes("qwen") || s.includes("qwq") || s.includes("dashscope") || s.includes("alibaba") || s.includes("tongyi")) {
+      return "qwen"
+    }
+    if (s.includes("minimax")) return "minimax"
+    if (s.includes("moonshot") || s.includes("kimi")) return "moonshot"
+    if (s.includes("xai") || s.includes("grok")) return "xai"
+    if (s.includes("openrouter")) return "openrouter"
+    if (s.includes("groq")) return "groq"
+    if (s.includes("ollama")) return "ollama"
+    if (s.includes("mistral") || s.includes("codestral") || s.includes("devstral")) return "mistral"
+    if (s.includes("bedrock") || s.includes("amazon")) return "bedrock"
+    if (s.includes("commandcode") || s.includes("opencode")) return "terminal"
+    return undefined
+  }
+  return match(p) ?? match(m) ?? "generic"
+}
+
+export function ProviderIcon(props: { provider?: string; model?: string; class?: string }) {
+  const kind = () => resolveProviderIconKey(props.provider, props.model)
+  const cls = () => props.class ?? "size-3.5"
+
+  const renderGlyph = () => {
+    switch (kind()) {
+      case "openai":
+        return (
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class={cls()} aria-hidden="true">
+            <path d="M12 3.2a4.3 4.3 0 0 1 3.7 2.1l2.8 4.8a4.3 4.3 0 0 1-1.6 5.9l-2.6 1.5" />
+            <path d="M20.2 12a4.3 4.3 0 0 1-2.1 3.7l-4.8 2.8a4.3 4.3 0 0 1-5.9-1.6l-1.5-2.6" />
+            <path d="M12 20.8a4.3 4.3 0 0 1-3.7-2.1L5.5 13.9A4.3 4.3 0 0 1 7.1 8l2.6-1.5" />
+            <path d="M3.8 12a4.3 4.3 0 0 1 2.1-3.7l4.8-2.8a4.3 4.3 0 0 1 5.9 1.6l1.5 2.6" />
+            <polygon points="12,8.8 14.8,10.4 14.8,13.6 12,15.2 9.2,13.6 9.2,10.4" />
+          </svg>
+        )
+      case "anthropic":
+        return (
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class={cls()} aria-hidden="true">
+            <path d="M4.5 19L10.2 5h2.2l5.7 14" />
+            <path d="M7.2 14.2h7.6" />
+            <path d="M15.4 5l4.1 14" />
+          </svg>
+        )
+      case "google":
+        return (
+          <svg viewBox="0 0 24 24" fill="currentColor" class={cls()} aria-hidden="true">
+            <path d="M12 2c.7 5.2 4.8 9.3 10 10-5.2.7-9.3 4.8-10 10-.7-5.2-4.8-9.3-10-10 5.2-.7 9.3-4.8 10-10Z" />
+          </svg>
+        )
+      case "github-copilot":
+        return (
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class={cls()} aria-hidden="true">
+            <path d="M4 11.5C4 7.8 7 5 12 5s8 2.8 8 6.5v3c0 2-1.8 3.5-4 3.5H8c-2.2 0-4-1.5-4-3.5v-3Z" />
+            <rect x="6.8" y="9.5" width="4.2" height="4.2" rx="1.4" />
+            <rect x="13" y="9.5" width="4.2" height="4.2" rx="1.4" />
+            <path d="M11 11.6h2" />
+            <path d="M9.5 15.6h5" />
+          </svg>
+        )
+      case "deepseek":
+        return (
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class={cls()} aria-hidden="true">
+            <path d="M3.5 13.5c1.5-4.8 5.2-7.5 9.8-7.5 3.6 0 6.4 2.1 7.2 5.4-1.7.3-3.1-.4-4.1-1.5.5 2.5-.3 5.1-2.5 6.8-2.6 2-6.5 2-9.2.2-.8-.6-1.5-1.8-1.2-3.4Z" />
+            <circle cx="13.8" cy="11.2" r="1" fill="currentColor" stroke="none" />
+            <path d="M4.5 18.8c2.2 1.1 5 1.4 8 .6" />
+          </svg>
+        )
+      case "volcengine":
+        return (
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" class={cls()} aria-hidden="true">
+            <path d="M3 18.5 9.2 6.8a1.4 1.4 0 0 1 2.4 0l2.3 4.3 2-3.2a1.2 1.2 0 0 1 2.1.1L21 18.5Z" />
+            <path d="M8.5 18.5 12 12.2l3.5 6.3" />
+          </svg>
+        )
+      case "zhipu":
+        return (
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class={cls()} aria-hidden="true">
+            <rect x="3.5" y="3.5" width="17" height="17" rx="4" />
+            <path d="M8 8.5h8L8 15.5h8" />
+          </svg>
+        )
+      case "qwen":
+        return (
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class={cls()} aria-hidden="true">
+            <polygon points="12,3 19.5,7.5 19.5,16.5 12,21 4.5,16.5 4.5,7.5" />
+            <circle cx="12" cy="12" r="3.2" />
+            <path d="M14.3 14.3 17.5 17.5" />
+          </svg>
+        )
+      case "minimax":
+        return (
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class={cls()} aria-hidden="true">
+            <path d="M3.5 17V7l4.2 6.5L12 7l4.3 6.5L20.5 7v10" />
+          </svg>
+        )
+      case "moonshot":
+        return (
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" class={cls()} aria-hidden="true">
+            <path d="M19.5 14.5A8 8 0 0 1 9.5 4.5a8.2 8.2 0 1 0 10 10Z" />
+            <circle cx="16.5" cy="7.5" r="1.2" fill="currentColor" stroke="none" />
+          </svg>
+        )
+      case "xai":
+        return (
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" class={cls()} aria-hidden="true">
+            <path d="M5 19 19 5" />
+            <path d="M6.5 6.5 11.5 11.5" />
+            <path d="M14 14 19 19" />
+          </svg>
+        )
+      case "openrouter":
+        return (
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" class={cls()} aria-hidden="true">
+            <circle cx="5" cy="12" r="2.2" />
+            <circle cx="19" cy="6.5" r="2" />
+            <circle cx="19" cy="17.5" r="2" />
+            <path d="M7.2 12h4.2c1.6 0 2.5-1.1 3.3-2.7.5-1.1 1.2-2.2 2.3-2.6" />
+            <path d="M11.4 12c1.6 0 2.5 1.1 3.3 2.7.5 1.1 1.2 2.2 2.3 2.6" />
+          </svg>
+        )
+      case "groq":
+        return (
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class={cls()} aria-hidden="true">
+            <polygon points="13 2 4 14 11.5 14 10.5 22 20 10 12.5 10 13 2" />
+          </svg>
+        )
+      case "ollama":
+        return (
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class={cls()} aria-hidden="true">
+            <path d="M8.5 9V4.8a1.3 1.3 0 0 1 2.4-.7L12 6.5l1.1-2.4a1.3 1.3 0 0 1 2.4.7V9" />
+            <rect x="6" y="9" width="12" height="11" rx="5" />
+            <circle cx="10" cy="14" r="1" fill="currentColor" stroke="none" />
+            <circle cx="14" cy="14" r="1" fill="currentColor" stroke="none" />
+          </svg>
+        )
+      case "mistral":
+        return (
+          <svg viewBox="0 0 24 24" fill="currentColor" class={cls()} aria-hidden="true">
+            <rect x="3" y="4" width="3.5" height="3.5" rx="0.5" />
+            <rect x="17.5" y="4" width="3.5" height="3.5" rx="0.5" />
+            <rect x="3" y="8.5" width="7.2" height="3.5" rx="0.5" />
+            <rect x="13.8" y="8.5" width="7.2" height="3.5" rx="0.5" />
+            <rect x="3" y="13" width="18" height="3.5" rx="0.5" />
+            <rect x="3" y="17.5" width="3.5" height="3.5" rx="0.5" />
+            <rect x="10.25" y="17.5" width="3.5" height="3.5" rx="0.5" />
+            <rect x="17.5" y="17.5" width="3.5" height="3.5" rx="0.5" />
+          </svg>
+        )
+      case "bedrock":
+        return (
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class={cls()} aria-hidden="true">
+            <path d="M12 3 4 7.5v9L12 21l8-4.5v-9L12 3Z" />
+            <path d="M12 12 20 7.5M12 12 4 7.5M12 12v9" />
+          </svg>
+        )
+      case "terminal":
+        return (
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" class={cls()} aria-hidden="true">
+            <rect x="3" y="4" width="18" height="16" rx="3.5" />
+            <path d="m7.5 10 3 2.5-3 2.5" />
+            <path d="M13 15h3.5" />
+          </svg>
+        )
+      default:
+        return <SparklesIcon class={cls()} />
+    }
+  }
+
+  return <>{renderGlyph()}</>
+}
