@@ -7,7 +7,7 @@ import { open } from "@tauri-apps/plugin-dialog"
 import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification"
 import { openUrl } from "@tauri-apps/plugin-opener"
 import { relaunch } from "@tauri-apps/plugin-process"
-import { createResource, createSignal, Show } from "solid-js"
+import { createResource, createSignal, ErrorBoundary, Show } from "solid-js"
 import { render } from "solid-js/web"
 import { SessionSurface } from "./session-surface"
 import type {
@@ -220,31 +220,40 @@ function Desktop() {
       {(data) => (
         <Show when={data()} keyed>
           {(current) => (
-            <SessionSurface
-              url={current.url}
-              token={current.password ?? ""}
-              workspace={current.workspace ?? undefined}
-              initialSessionId={targetSessionId()}
-              initialProvidersOpen={reopenProviders()}
-              onConsumeInitialProvidersOpen={() => setReopenProviders(false)}
-              providerBridge={makeProviderBridge(current.workspace)}
-              appInfo={appInfo()}
-              switchingWorkspace={switching()}
-              workspaceError={switchError()}
-              onClearWorkspaceError={() => setSwitchError(undefined)}
-              onPickWorkspace={(sessionId) => void pickWorkspace(sessionId)}
-              onSelectWorkspace={(dir, sessionId) => void switchWorkspace(dir, sessionId, true, false)}
-              onActivateSessionWorkspace={(dir, sessionId) => void switchWorkspace(dir, sessionId, false, false)}
-              onReloadEngine={(sessionId, keepProviders) =>
-                switchWorkspace(current.workspace ?? undefined, sessionId, false, keepProviders)
-              }
-              onOpenPath={openPath}
-              onOpenConfigDir={openConfigDir}
-              onCheckUpdate={checkUpdate}
-              onInstallUpdate={installUpdate}
-              onOpenExternal={openExternal}
-              onNotify={(title, body) => void platform.notify?.(title, body)}
-            />
+            <ErrorBoundary
+              fallback={(err, reset) => (
+                <StartupError
+                  message={err instanceof Error ? err.message : String(err)}
+                  onRetry={reset}
+                />
+              )}
+            >
+              <SessionSurface
+                url={current.url}
+                token={current.password ?? ""}
+                workspace={current.workspace ?? undefined}
+                initialSessionId={targetSessionId()}
+                initialProvidersOpen={reopenProviders()}
+                onConsumeInitialProvidersOpen={() => setReopenProviders(false)}
+                providerBridge={makeProviderBridge(current.workspace)}
+                appInfo={appInfo()}
+                switchingWorkspace={switching()}
+                workspaceError={switchError()}
+                onClearWorkspaceError={() => setSwitchError(undefined)}
+                onPickWorkspace={(sessionId) => void pickWorkspace(sessionId)}
+                onSelectWorkspace={(dir, sessionId) => void switchWorkspace(dir, sessionId, true, false)}
+                onActivateSessionWorkspace={(dir, sessionId) => void switchWorkspace(dir, sessionId, false, false)}
+                onReloadEngine={(sessionId, keepProviders) =>
+                  switchWorkspace(current.workspace ?? undefined, sessionId, false, keepProviders)
+                }
+                onOpenPath={openPath}
+                onOpenConfigDir={openConfigDir}
+                onCheckUpdate={checkUpdate}
+                onInstallUpdate={installUpdate}
+                onOpenExternal={openExternal}
+                onNotify={(title, body) => void platform.notify?.(title, body)}
+              />
+            </ErrorBoundary>
           )}
         </Show>
       )}
