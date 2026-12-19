@@ -26,6 +26,15 @@ export type EngineModelRow = {
   variants?: string[]
 }
 
+/** One `provider_catalog` row returned by the engine. */
+export type EngineProviderCatalogRow = {
+  id: string
+  name: string
+  models: number
+  configured: boolean
+  accounts: number
+}
+
 /** The engine caps one `events` page at 100; a shorter page ends the tail. */
 const EVENT_PAGE = 100
 
@@ -471,6 +480,14 @@ export function createEngineReader(input: {
     /** The models the host can bind this Session to. */
     async modelCatalog() {
       return (await transport.request("model_catalog")) as EngineModelRow[]
+    },
+    /** All built-in & configured providers known to the engine, with connection state. */
+    async providerCatalog() {
+      const res = (await transport.request("provider_catalog")) as
+        | { providers?: EngineProviderCatalogRow[] }
+        | EngineProviderCatalogRow[]
+      if (Array.isArray(res)) return res
+      return Array.isArray(res?.providers) ? res.providers : []
     },
     /** Bind the Session's subsequent provider turns to one catalog identity. */
     async selectModel(

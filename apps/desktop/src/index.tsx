@@ -10,6 +10,13 @@ import { relaunch } from "@tauri-apps/plugin-process"
 import { createResource, createSignal, Show } from "solid-js"
 import { render } from "solid-js/web"
 import { SessionSurface } from "./session-surface"
+import type {
+  CustomProviderConfig,
+  OAuthPollResult,
+  OAuthStartResult,
+  ProviderBridge,
+  StoredCredentialSummary,
+} from "./providers-modal"
 import type { DesktopAppInfo, DesktopUpdateCheck } from "./settings-modal"
 
 // The shell hands the renderer one sidecar and nothing else: the loopback URL,
@@ -61,6 +68,7 @@ function Desktop() {
   })
   const [override, setOverride] = createSignal<ServerReadyData>()
   const [targetSessionId, setTargetSessionId] = createSignal<string>()
+  const [reopenProviders, setReopenProviders] = createSignal(false)
   const [switching, setSwitching] = createSignal(false)
   const [switchError, setSwitchError] = createSignal<string>()
 
@@ -70,7 +78,7 @@ function Desktop() {
     return cause instanceof Error ? cause.message : String(cause ?? "")
   }
 
-  const switchWorkspace = async (path?: string, sessionId?: string, relink = true) => {
+  const switchWorkspace = async (path?: string, sessionId?: string, relink = true, keepProviders = false) => {
     if (!isTauri || switching()) return
     setSwitching(true)
     setSwitchError(undefined)
@@ -80,6 +88,7 @@ function Desktop() {
         sessionId: sessionId ?? null,
         relink,
       })
+      setReopenProviders(keepProviders)
       setTargetSessionId(sessionId)
       setOverride(next)
     } catch (cause) {
@@ -141,6 +150,62 @@ function Desktop() {
     void openUrl(url)
   }
 
+  const makeProviderBridge = (workspace?: string | null): ProviderBridge => ({
+    listStoredCredentials: async () => {
+      if (!isTauri) return []
+      return invoke<StoredCredentialSummary[]>("list_stored_credentials")
+    },
+    listCustomProviders: async () => {
+      if (!isTauri) return []
+      return invoke<CustomProviderConfig[]>("list_custom_providers")
+    },
+    saveProviderApiKey: async (input) => {
+      if (!isTauri) throw new Error("Provider configuration requires MiaoDesktop native shell")
+      await invoke("save_provider_api_key", {
+        integration: input.integration,
+        apiKey: input.apiKey,
+        label: input.label ?? null,
+        baseUrl: input.baseUrl ?? null,
+        apiType: input.apiType ?? null,
+        customModels: input.customModels ?? null,
+      })
+    },
+    removeProviderCredential: async (integration, credentialId) => {
+      if (!isTauri) return 0
+      return invoke<number>("remove_provider_credential", {
+        integration,
+        credentialId: credentialId ?? null,
+      })
+    },
+    startProviderOAuth: async (provider) => {
+      if (!isTauri) throw new Error("OAuth login requires MiaoDesktop native shell")
+      return invoke<OAuthStartResult>("start_provider_oauth", { provider })
+    },
+    pollProviderOAuth: async (flowId, label) => {
+      if (!isTauri) {
+        return { status: "error", message: "OAuth login requires MiaoDesktop native shell" }
+      }
+      return invoke<OAuthPollResult>("poll_provider_oauth", {
+        flowId,
+        label: label ?? null,
+      })
+    },
+    cancelProviderOAuth: async (flowId) => {
+      if (!isTauri) return
+      await invoke("cancel_provider_oauth", { flowId })
+    },
+    openExternalUrl: async (url) => {
+      if (!isTauri) {
+        window.open(url, "_blank", "noopener,noreferrer")
+        return
+      }
+      await invoke("open_external_url", { url })
+    },
+    reloadEngine: async () => {
+      await switchWorkspace(workspace ?? undefined, targetSessionId(), false, true)
+    },
+  })
+
   return (
     <Show
       when={active()}
@@ -160,13 +225,19 @@ function Desktop() {
               token={current.password ?? ""}
               workspace={current.workspace ?? undefined}
               initialSessionId={targetSessionId()}
+              initialProvidersOpen={reopenProviders()}
+              onConsumeInitialProvidersOpen={() => setReopenProviders(false)}
+              providerBridge={makeProviderBridge(current.workspace)}
               appInfo={appInfo()}
               switchingWorkspace={switching()}
               workspaceError={switchError()}
               onClearWorkspaceError={() => setSwitchError(undefined)}
               onPickWorkspace={(sessionId) => void pickWorkspace(sessionId)}
-              onSelectWorkspace={(dir, sessionId) => void switchWorkspace(dir, sessionId, true)}
-              onActivateSessionWorkspace={(dir, sessionId) => void switchWorkspace(dir, sessionId, false)}
+              onSelectWorkspace={(dir, sessionId) => void switchWorkspace(dir, sessionId, true, false)}
+              onActivateSessionWorkspace={(dir, sessionId) => void switchWorkspace(dir, sessionId, false, false)}
+              onReloadEngine={(sessionId, keepProviders) =>
+                switchWorkspace(current.workspace ?? undefined, sessionId, false, keepProviders)
+              }
               onOpenPath={openPath}
               onOpenConfigDir={openConfigDir}
               onCheckUpdate={checkUpdate}

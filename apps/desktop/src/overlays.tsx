@@ -7,9 +7,18 @@ import {
   CheckCircleIcon,
   CommandIcon,
   HistoryIcon,
+  KeyIcon,
+  SearchIcon,
   ShieldIcon,
   XIcon,
 } from "./icons"
+import {
+  deduplicateCatalogModels,
+  extractRowProvider,
+  filterCatalogModels,
+  filterHistoryModels,
+  listCatalogProviders,
+} from "./model-search"
 import {
   formatRelativeModelTime,
   resolveCatalogMatch,
@@ -325,63 +334,63 @@ export function ModelPickerDialog(props: {
   onSelect: (value: string, fallback?: StoredModelBinding) => void
   onRemoveHistory?: (entry: StoredModelBinding) => void
   onClearHistory?: () => void
+  onOpenProviders?: () => void
   onClose: () => void
 }) {
   const desktop = useDesktopText()
   const [query, setQuery] = createSignal("")
   const [scope, setScope] = createSignal<"all" | "history">("all")
+  const [providerFilter, setProviderFilter] = createSignal<string>("all")
+  const [highlightIndex, setHighlightIndex] = createSignal(0)
   let inputRef: HTMLInputElement | undefined
   useEscapeToClose(() => props.open, props.onClose)
   createEffect(() => {
     if (props.open) {
       setQuery("")
       setScope("all")
+      setProviderFilter("all")
+      setHighlightIndex(0)
       queueMicrotask(() => inputRef?.focus())
     }
   })
 
-  const deduplicated = createMemo(() => {
-    const byKey = new Map<string, EngineModelRow>()
-    for (const row of props.models) {
-      const key = String(row.model_key ?? row.model ?? "")
-      if (!key) continue
-      const existing = byKey.get(key)
-      if (!existing || (!existing.route_id && row.route_id)) {
-        byKey.set(key, row)
-      }
-    }
-    return Array.from(byKey.values())
-  })
+  const deduplicated = createMemo(() => deduplicateCatalogModels(props.models))
+  const providers = createMemo(() => listCatalogProviders(props.models))
 
-  const filteredHistory = createMemo(() => {
-    const q = query().trim().toLowerCase()
-    const list = props.history
-    if (!q) return list
-    return list.filter((entry) => {
-      const hay = `${entry.label} ${entry.model} ${entry.provider ?? ""} ${entry.protocol}`.toLowerCase()
-      return hay.includes(q)
-    })
-  })
-
-  const filteredCatalog = createMemo(() => {
-    const q = query().trim().toLowerCase()
-    if (!q) return deduplicated()
-    return deduplicated().filter((row) => {
-      const label = `${String(row.model_key ?? "")} ${String(row.model ?? "")} ${String(row.protocol ?? "")}`.toLowerCase()
-      return label.includes(q)
-    })
-  })
+  const filteredHistory = createMemo(() => filterHistoryModels(props.history, query(), providerFilter()))
+  const filteredCatalog = createMemo(() => filterCatalogModels(props.models, query(), providerFilter()))
 
   const groupedCatalog = createMemo(() => {
     const map = new Map<string, EngineModelRow[]>()
     for (const row of filteredCatalog()) {
-      const parsed = splitProviderAndModel(String(row.model_key ?? row.route_id ?? row.model ?? ""))
-      const provider = parsed.provider ?? (typeof row.account === "string" && row.account ? row.account : "default")
+      const provider = extractRowProvider(row)
       const bucket = map.get(provider) ?? []
       bucket.push(row)
       map.set(provider, bucket)
     }
     return Array.from(map.entries()).map(([provider, rows]) => ({ provider, rows }))
+  })
+
+  type FlatItem =
+    | { kind: "history"; entry: StoredModelBinding }
+    | { kind: "catalog"; row: EngineModelRow }
+
+  const flatItems = createMemo<FlatItem[]>(() => {
+    if (scope() === "history") {
+      return filteredHistory().map((entry) => ({ kind: "history" as const, entry }))
+    }
+    const items: FlatItem[] = filteredHistory().map((entry) => ({ kind: "history" as const, entry }))
+    for (const group of groupedCatalog()) {
+      for (const row of group.rows) {
+        items.push({ kind: "catalog", row })
+      }
+    }
+    return items
+  })
+
+  createEffect(() => {
+    const total = flatItems().length
+    if (highlightIndex() >= total) setHighlightIndex(0)
   })
 
   const isHistoryEntryActive = (entry: StoredModelBinding) => {
@@ -398,6 +407,31 @@ export function ModelPickerDialog(props: {
     props.onSelect(value, entry)
   }
 
+  const pickCatalogRow = (row: EngineModelRow) => {
+    const picked = props.rowValue(row)
+    props.onClose()
+    props.onSelect(picked)
+  }
+
+  const pickHighlighted = () => {
+    const list = flatItems()
+    const target = list[highlightIndex()] ?? list[0]
+    if (!target) return
+    if (target.kind === "history") {
+      pickHistoryEntry(target.entry)
+    } else {
+      pickCatalogRow(target.row)
+    }
+  }
+
+  const isItemHighlighted = (item: FlatItem) => {
+    const target = flatItems()[highlightIndex()]
+    if (!target || target.kind !== item.kind) return false
+    if (target.kind === "history" && item.kind === "history") return target.entry.value === item.entry.value
+    if (target.kind === "catalog" && item.kind === "catalog") return props.rowValue(target.row) === props.rowValue(item.row)
+    return false
+  }
+
   return (
     <Show when={props.open}>
       <div
@@ -405,11 +439,12 @@ export function ModelPickerDialog(props: {
         onClick={props.onClose}
       >
         <div
-          class="miao-modal-enter miao-modal-card w-[560px] max-w-[calc(100vw-2rem)] overflow-hidden rounded-2xl border border-v2-border-border-muted bg-v2-background-bg-base"
+          class="miao-modal-enter miao-modal-card w-[580px] max-w-[calc(100vw-2rem)] overflow-hidden rounded-2xl border border-v2-border-border-muted bg-v2-background-bg-base"
           onClick={(event) => event.stopPropagation()}
         >
           {/* Search Header */}
           <div class="flex items-center gap-2.5 border-b border-v2-border-border-muted/70 px-4 py-3.5">
+            <SearchIcon class="size-4 shrink-0 text-v2-text-text-faint" />
             <input
               ref={inputRef}
               type="text"
@@ -417,83 +452,145 @@ export function ModelPickerDialog(props: {
               class="min-w-0 flex-1 bg-transparent text-13-regular outline-none placeholder:text-v2-text-text-faint"
               placeholder={
                 desktop.isZh()
-                  ? `搜索模型（${deduplicated().length} 个可用 · ${props.history.length} 个历史）…`
-                  : `Search ${deduplicated().length} available · ${props.history.length} recent models…`
+                  ? `搜索模型或服务商（${deduplicated().length} 个可用 · ${props.history.length} 个历史）…`
+                  : `Search models or providers (${deduplicated().length} available · ${props.history.length} recent)…`
               }
               value={query()}
-              onInput={(event) => setQuery(event.currentTarget.value)}
+              onInput={(event) => {
+                setQuery(event.currentTarget.value)
+                setHighlightIndex(0)
+              }}
               onKeyDown={(event) => {
                 if (event.key === "Escape") {
                   event.preventDefault()
                   props.onClose()
+                  return
+                }
+                if (event.key === "ArrowDown") {
+                  event.preventDefault()
+                  const total = flatItems().length
+                  if (total > 0) setHighlightIndex((idx) => (idx + 1) % total)
+                  return
+                }
+                if (event.key === "ArrowUp") {
+                  event.preventDefault()
+                  const total = flatItems().length
+                  if (total > 0) setHighlightIndex((idx) => (idx - 1 + total) % total)
+                  return
                 }
                 if (event.key === "Enter") {
-                  if (scope() === "history" && filteredHistory()[0]) {
-                    event.preventDefault()
-                    pickHistoryEntry(filteredHistory()[0])
-                    return
-                  }
-                  if (filteredHistory()[0] && query().trim().length > 0) {
-                    event.preventDefault()
-                    pickHistoryEntry(filteredHistory()[0])
-                    return
-                  }
-                  if (filteredCatalog()[0]) {
-                    event.preventDefault()
-                    const picked = props.rowValue(filteredCatalog()[0])
-                    props.onClose()
-                    props.onSelect(picked)
-                  }
+                  event.preventDefault()
+                  pickHighlighted()
                 }
               }}
             />
+            <Show when={query().trim()}>
+              <button
+                type="button"
+                class="inline-flex size-6 items-center justify-center rounded-md text-v2-text-text-faint hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                onClick={() => {
+                  setQuery("")
+                  setHighlightIndex(0)
+                  inputRef?.focus()
+                }}
+              >
+                <XIcon class="size-3.5" />
+              </button>
+            </Show>
             <span class="rounded border border-v2-border-border-muted px-1.5 py-0.5 font-mono text-[10px] text-v2-text-text-faint">
               ESC
             </span>
           </div>
 
-          {/* Scope Tabs */}
-          <div class="flex items-center justify-between border-b border-v2-border-border-muted/60 bg-v2-background-bg-deep/60 px-3 py-2">
-            <div class="flex items-center gap-1">
-              <button
-                type="button"
-                class="miao-press rounded-lg px-2.5 py-1 text-11-medium"
-                classList={{
-                  "bg-v2-background-bg-base text-v2-text-text-base shadow-xs": scope() === "all",
-                  "text-v2-text-text-muted hover:text-v2-text-text-base": scope() !== "all",
-                }}
-                onClick={() => setScope("all")}
-              >
-                {desktop.t("models.filterAll")} ({deduplicated().length})
-              </button>
-              <button
-                type="button"
-                class="miao-press inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-11-medium"
-                classList={{
-                  "bg-v2-background-bg-base text-v2-text-text-base shadow-xs": scope() === "history",
-                  "text-v2-text-text-muted hover:text-v2-text-text-base": scope() !== "history",
-                }}
-                onClick={() => setScope("history")}
-              >
-                <HistoryIcon class="size-3" />
-                <span>
-                  {desktop.t("models.filterHistory")} ({props.history.length})
-                </span>
-              </button>
+          {/* Scope & Provider Filter Bar */}
+          <div class="flex flex-col gap-2 border-b border-v2-border-border-muted/60 bg-v2-background-bg-deep/60 px-3 py-2">
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center gap-1">
+                <button
+                  type="button"
+                  class="miao-press rounded-lg px-2.5 py-1 text-11-medium"
+                  classList={{
+                    "bg-v2-background-bg-base text-v2-text-text-base shadow-xs": scope() === "all",
+                    "text-v2-text-text-muted hover:text-v2-text-text-base": scope() !== "all",
+                  }}
+                  onClick={() => {
+                    setScope("all")
+                    setHighlightIndex(0)
+                  }}
+                >
+                  {desktop.t("models.filterAll")} ({filteredCatalog().length})
+                </button>
+                <button
+                  type="button"
+                  class="miao-press inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-11-medium"
+                  classList={{
+                    "bg-v2-background-bg-base text-v2-text-text-base shadow-xs": scope() === "history",
+                    "text-v2-text-text-muted hover:text-v2-text-text-base": scope() !== "history",
+                  }}
+                  onClick={() => {
+                    setScope("history")
+                    setHighlightIndex(0)
+                  }}
+                >
+                  <HistoryIcon class="size-3" />
+                  <span>
+                    {desktop.t("models.filterHistory")} ({filteredHistory().length})
+                  </span>
+                </button>
+              </div>
+              <Show when={props.history.length > 0 && props.onClearHistory}>
+                <button
+                  type="button"
+                  class="miao-press rounded px-2 py-0.5 text-[10px] text-v2-text-text-faint hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                  onClick={() => props.onClearHistory?.()}
+                >
+                  {desktop.t("models.clearHistory")}
+                </button>
+              </Show>
             </div>
-            <Show when={props.history.length > 0 && props.onClearHistory}>
-              <button
-                type="button"
-                class="miao-press rounded px-2 py-0.5 text-[10px] text-v2-text-text-faint hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
-                onClick={() => props.onClearHistory?.()}
-              >
-                {desktop.t("models.clearHistory")}
-              </button>
+
+            <Show when={providers().length > 1}>
+              <div class="flex items-center gap-1 overflow-x-auto pb-0.5">
+                <button
+                  type="button"
+                  class="miao-press shrink-0 rounded-full border px-2.5 py-0.5 font-mono text-[10px] transition-colors"
+                  classList={{
+                    "miao-accent-border miao-accent-pill": providerFilter() === "all",
+                    "border-v2-border-border-muted/70 text-v2-text-text-faint hover:text-v2-text-text-base":
+                      providerFilter() !== "all",
+                  }}
+                  onClick={() => {
+                    setProviderFilter("all")
+                    setHighlightIndex(0)
+                  }}
+                >
+                  {desktop.t("models.allProviders")}
+                </button>
+                <For each={providers()}>
+                  {(prov) => (
+                    <button
+                      type="button"
+                      class="miao-press shrink-0 rounded-full border px-2.5 py-0.5 font-mono text-[10px] transition-colors"
+                      classList={{
+                        "miao-accent-border miao-accent-pill": providerFilter() === prov.id,
+                        "border-v2-border-border-muted/70 text-v2-text-text-faint hover:text-v2-text-text-base":
+                          providerFilter() !== prov.id,
+                      }}
+                      onClick={() => {
+                        setProviderFilter(prov.id)
+                        setHighlightIndex(0)
+                      }}
+                    >
+                      {prov.id} ({prov.count})
+                    </button>
+                  )}
+                </For>
+              </div>
             </Show>
           </div>
 
           {/* Model List */}
-          <div class="max-h-[420px] overflow-y-auto p-2">
+          <div class="max-h-[400px] overflow-y-auto p-2">
             {/* History Section */}
             <Show when={filteredHistory().length > 0}>
               <div class="mb-2">
@@ -507,10 +604,13 @@ export function ModelPickerDialog(props: {
                       const matched = () => resolveCatalogMatch(entry, props.models)
                       const available = () => Boolean(matched() || entry.protocol)
                       const active = () => isHistoryEntryActive(entry)
+                      const highlighted = () => isItemHighlighted({ kind: "history", entry })
                       return (
                         <div
                           class="group flex items-center gap-2 rounded-xl px-3 py-2 transition-colors hover:bg-v2-background-bg-layer-01"
-                          classList={{ "bg-v2-background-bg-layer-01/80": active() }}
+                          classList={{
+                            "bg-v2-background-bg-layer-01/80": active() || highlighted(),
+                          }}
                         >
                           <button
                             type="button"
@@ -591,17 +691,15 @@ export function ModelPickerDialog(props: {
                             {(row) => {
                               const value = () => props.rowValue(row)
                               const active = () => value() === props.currentValue
+                              const highlighted = () => isItemHighlighted({ kind: "catalog", row })
                               const parsed = () => splitProviderAndModel(String(row.model_key ?? row.model ?? ""))
                               const protocol = () => String(row.protocol ?? "")
                               return (
                                 <button
                                   type="button"
                                   class="miao-press flex w-full items-center justify-between gap-3 rounded-xl px-3 py-2 text-left hover:bg-v2-background-bg-layer-01"
-                                  classList={{ "bg-v2-background-bg-layer-01/80": active() }}
-                                  onClick={() => {
-                                    props.onClose()
-                                    props.onSelect(value())
-                                  }}
+                                  classList={{ "bg-v2-background-bg-layer-01/80": active() || highlighted() }}
+                                  onClick={() => pickCatalogRow(row)}
                                 >
                                   <div class="min-w-0 flex-1">
                                     <div class="truncate text-12-medium text-v2-text-text-base">{parsed().model}</div>
@@ -625,12 +723,51 @@ export function ModelPickerDialog(props: {
                 </div>
               </Show>
               <Show when={filteredCatalog().length === 0 && filteredHistory().length === 0}>
-                <div class="px-3 py-10 text-center text-12-regular text-v2-text-text-faint">
-                  {desktop.isZh() ? "没有匹配的模型" : "No matching models"}
+                <div class="flex flex-col items-center gap-3 px-4 py-10 text-center">
+                  <div class="text-12-regular text-v2-text-text-faint">
+                    {deduplicated().length === 0
+                      ? desktop.t("models.emptyNoProviders")
+                      : desktop.isZh()
+                        ? "没有匹配的模型"
+                        : "No matching models"}
+                  </div>
+                  <Show when={props.onOpenProviders}>
+                    <button
+                      type="button"
+                      class="miao-press inline-flex items-center gap-1.5 rounded-xl miao-accent-bg px-3.5 py-2 text-12-medium text-white hover:opacity-90"
+                      onClick={() => {
+                        props.onClose()
+                        props.onOpenProviders?.()
+                      }}
+                    >
+                      <KeyIcon class="size-3.5" />
+                      <span>{desktop.t("providers.configureCta")}</span>
+                    </button>
+                  </Show>
                 </div>
               </Show>
             </Show>
           </div>
+
+          {/* Dedicated Footer Shortcut to Providers & OAuth */}
+          <Show when={props.onOpenProviders}>
+            <div class="flex items-center justify-between gap-2 border-t border-v2-border-border-muted/60 bg-v2-background-bg-deep/70 px-3.5 py-2.5">
+              <span class="font-mono text-[10px] text-v2-text-text-faint">
+                ↑↓ {desktop.isZh() ? "选择 · Enter 确认" : "navigate · Enter select"}
+              </span>
+              <button
+                type="button"
+                class="miao-press inline-flex items-center gap-1.5 rounded-lg border border-v2-border-border-muted bg-v2-background-bg-base px-2.5 py-1 text-11-medium text-v2-text-text-base hover:bg-v2-background-bg-layer-01"
+                onClick={() => {
+                  props.onClose()
+                  props.onOpenProviders?.()
+                }}
+              >
+                <KeyIcon class="size-3 miao-accent-text" />
+                <span>{desktop.t("providers.configureCta")}</span>
+              </button>
+            </div>
+          </Show>
         </div>
       </div>
     </Show>
