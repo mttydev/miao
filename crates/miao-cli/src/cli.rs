@@ -437,8 +437,9 @@ fn remote(rest: &[String]) -> Result<(), String> {
         Some("--json") => remote_status(true),
         Some("login") => remote_login(&rest[1..]),
         Some("logout") => remote_logout(),
+        Some("sync-wallet") => remote_sync_wallet(false),
         Some(other) => Err(format!(
-            "unknown subcommand `{other}` (expected login, status, or logout)"
+            "unknown subcommand `{other}` (expected login, status, sync-wallet, or logout)"
         )),
     }
 }
@@ -568,7 +569,198 @@ fn remote_login(rest: &[String]) -> Result<(), String> {
     if !status.success() {
         return Err("GitHub sign-in did not complete".into());
     }
+    let _ = remote_sync_wallet(true);
     remote_status(rest.iter().any(|arg| arg == "--json"))
+}
+
+fn remote_sync_wallet(silent_if_unsupported: bool) -> Result<(), String> {
+    let path = remote_host_config_path()?;
+    if !path.is_file() {
+        if silent_if_unsupported {
+            return Ok(());
+        }
+        return Err("not signed in (run `miao remote login --hub https://hub.miao.biz` first)".into());
+    }
+    let text = std::fs::read_to_string(&path)
+        .map_err(|error| format!("read {}: {error}", path.display()))?;
+    let parsed: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|error| format!("parse {}: {error}", path.display()))?;
+    let hub_url = parsed
+        .get("hubURL")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let host_token = parsed
+        .get("hostToken")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let host_name = parsed
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("cli");
+
+    if !hub_url.to_ascii_lowercase().contains("miao.biz") || host_token.is_empty() {
+        if silent_if_unsupported {
+            return Ok(());
+        }
+        return Err(format!("hub `{hub_url}` does not support automatic miao.biz wallet sync"));
+    }
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?;
+    let payload: serde_json::Value = runtime.block_on(async {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(20))
+            .build()
+            .map_err(|e| format!("init http client: {e}"))?;
+        let body = serde_json::json!({ "deviceName": host_name }).to_string();
+        let resp = client
+            .post("https://miao.biz/portal/api/client-key")
+            .header("Authorization", format!("Host {host_token}"))
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| format!("request miao.biz wallet: {e}"))?;
+        let status = resp.status();
+        let raw = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(format!("miao.biz wallet sync failed ({status}): {raw}"));
+        }
+        serde_json::from_str(&raw).map_err(|e| format!("parse wallet response: {e}"))
+    })?;
+
+    let api_key = payload
+        .get("apiKey")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or("miao.biz returned empty apiKey")?;
+    let integration = payload
+        .get("providerId")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("miao-cn");
+    let base_url = payload
+        .get("baseUrl")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("https://miao.biz/v1");
+    let api_type = payload
+        .get("apiType")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("openai");
+    let models: Vec<String> = payload
+        .get("models")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let user_name = payload
+        .get("wallet")
+        .and_then(|w| w.get("userName"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("miao-user");
+
+    let db_path = path
+        .parent()
+        .ok_or("unable to resolve miao data directory")?
+        .join("miao.db");
+    let conn = rusqlite::Connection::open(&db_path)
+        .map_err(|e| format!("open {}: {e}", db_path.display()))?;
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS credential(
+            id text primary key,
+            integration_id text,
+            label text,
+            value text,
+            active integer,
+            time_created integer,
+            time_updated integer
+        )",
+        [],
+    )
+    .map_err(|e| format!("init credential table: {e}"))?;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
+    let stored = serde_json::json!({
+        "type": "key",
+        "key": api_key,
+        "metadata": {
+            "accountID": user_name,
+            "managedBy": "miao-account",
+            "hubURL": hub_url,
+        }
+    })
+    .to_string();
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT id FROM credential WHERE integration_id = ?1 AND COALESCE(label, '') = '' LIMIT 1",
+            rusqlite::params![integration],
+            |row| row.get(0),
+        )
+        .ok();
+    let cred_id = existing.unwrap_or_else(|| format!("cred_{}", uuid::Uuid::new_v4().simple()));
+    conn.execute(
+        "INSERT INTO credential(id, integration_id, label, value, active, time_created, time_updated)
+         VALUES(?1, ?2, '', ?3, 1, ?4, ?4)
+         ON CONFLICT(id) DO UPDATE SET value = excluded.value, active = 1, time_updated = excluded.time_updated",
+        rusqlite::params![cred_id, integration, stored, now_ms],
+    )
+    .map_err(|e| format!("save wallet credential: {e}"))?;
+
+    let config_dir = std::env::var_os("MIAO_CONFIG_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home_dir().map(|h| h.join(".config").join("miao")))
+        .ok_or("unable to determine miao config directory")?;
+    std::fs::create_dir_all(&config_dir)
+        .map_err(|e| format!("create {}: {e}", config_dir.display()))?;
+    let cfg_path = config_dir.join("miao.json");
+    let mut root: serde_json::Value = if cfg_path.is_file() {
+        std::fs::read_to_string(&cfg_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| serde_json::json!({}))
+    } else {
+        serde_json::json!({})
+    };
+    if !root.is_object() {
+        root = serde_json::json!({});
+    }
+    let providers = root
+        .as_object_mut()
+        .unwrap()
+        .entry("providers")
+        .or_insert_with(|| serde_json::json!({}));
+    if !providers.is_object() {
+        *providers = serde_json::json!({});
+    }
+    let mut model_map = serde_json::Map::new();
+    for m in &models {
+        model_map.insert(m.clone(), serde_json::json!({}));
+    }
+    providers.as_object_mut().unwrap().insert(
+        integration.to_string(),
+        serde_json::json!({
+            "api": { "type": api_type, "url": base_url },
+            "models": model_map,
+        }),
+    );
+    let formatted = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
+    std::fs::write(&cfg_path, format!("{formatted}\n"))
+        .map_err(|e| format!("write {}: {e}", cfg_path.display()))?;
+
+    println!(
+        "wallet    miao.biz synced ({user_name} · {base_url} · {} models ready)",
+        models.len()
+    );
+    Ok(())
 }
 
 fn remote_logout() -> Result<(), String> {

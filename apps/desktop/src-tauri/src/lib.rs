@@ -724,7 +724,11 @@ fn make_specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             providers::start_provider_oauth,
             providers::poll_provider_oauth,
             providers::cancel_provider_oauth,
-            providers::open_external_url
+            providers::open_external_url,
+            providers::sync_miao_account_wallet,
+            providers::login_miao_account_github,
+            providers::login_miao_account_phone,
+            providers::logout_miao_account_wallet
         ])
         .events(tauri_specta::collect_events![
             LoadingWindowComplete,

@@ -11,7 +11,24 @@ const OPENAI_ISSUER: &str = "https://auth.openai.com";
 const OPENAI_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const GITHUB_COPILOT_ISSUER: &str = "https://github.com";
 const GITHUB_COPILOT_CLIENT_ID: &str = "Ov23li8tweQw6odWQebz";
+const MIAO_CN_HUB_ORIGIN: &str = "https://hub.miao.biz";
+const MIAO_CN_WALLET_ORIGIN: &str = "https://miao.biz";
+const MIAO_CN_INTEGRATION: &str = "miao-cn";
 const USER_AGENT: &str = concat!("miao-desktop/", env!("CARGO_PKG_VERSION"));
+
+#[derive(Clone, Serialize, specta::Type, Debug)]
+pub struct MiaoAccountStatus {
+    pub connected: bool,
+    pub user_name: Option<String>,
+    pub hub_url: String,
+    pub currency: String,
+    pub used: f64,
+    pub limit: Option<f64>,
+    pub models: Vec<String>,
+    pub topup_url: String,
+    pub source: String,
+    pub newly_synced: bool,
+}
 
 #[derive(Clone, Serialize, specta::Type, Debug)]
 pub struct StoredCredentialSummary {
@@ -1104,6 +1121,538 @@ pub fn open_external_url(url: String) -> Result<(), String> {
         .map_err(|e| format!("Failed to open URL: {e}"))
 }
 
+fn data_dir_path() -> Result<PathBuf, String> {
+    if let Some(dir) = std::env::var_os("MIAO_DATA_HOME").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(dir));
+    }
+    if let Some(dir) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(dir).join("miao"));
+    }
+    let home = dirs::home_dir().ok_or_else(|| "Unable to determine home directory".to_string())?;
+    Ok(home.join(".local").join("share").join("miao"))
+}
+
+fn miao_account_token_path() -> Result<PathBuf, String> {
+    Ok(data_dir_path()?.join("miao-account.json"))
+}
+
+fn remote_host_json_path() -> Result<PathBuf, String> {
+    Ok(data_dir_path()?.join("remote-host.json"))
+}
+
+fn wallet_origin_for_hub(hub_url: &str) -> Option<&'static str> {
+    let lower = hub_url.trim().to_ascii_lowercase();
+    if lower.contains("miao.biz") {
+        return Some(MIAO_CN_WALLET_ORIGIN);
+    }
+    None
+}
+
+fn percent_decode_query(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                    && let Ok(val) = u8::from_str_radix(hex, 16)
+                {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+                out.push(bytes[i]);
+                i += 1;
+            }
+            other => {
+                out.push(other);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn extract_callback_code(request_line: &str) -> Result<String, String> {
+    let target = request_line
+        .split_whitespace()
+        .nth(1)
+        .ok_or_else(|| "Invalid OAuth callback request".to_string())?;
+    let query = target.split_once('?').map(|(_, q)| q).unwrap_or("");
+    let mut code: Option<String> = None;
+    let mut err: Option<String> = None;
+    for pair in query.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        if k == "code" && !v.is_empty() {
+            code = Some(percent_decode_query(v));
+        } else if k == "error" && !v.is_empty() {
+            err = Some(percent_decode_query(v));
+        }
+    }
+    if let Some(reason) = err {
+        return Err(format!("Sign-in cancelled or denied ({reason})"));
+    }
+    code.ok_or_else(|| "Missing OAuth authorization code".to_string())
+}
+
+fn wait_for_loopback_code(
+    listener: std::net::TcpListener,
+    timeout: Duration,
+) -> Result<String, String> {
+    use std::io::{Read, Write};
+
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("Failed to configure callback listener: {e}"))?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let text = String::from_utf8_lossy(&buf[..n]);
+                let first_line = text.lines().next().unwrap_or("");
+                let result = extract_callback_code(first_line);
+                let html = match &result {
+                    Ok(_) => {
+                        "<!doctype html><meta charset=\"utf-8\"><title>miao.biz</title><body style=\"font-family:system-ui,sans-serif;display:grid;place-items:center;height:100vh;margin:0;color:#111\"><div style=\"text-align:center\"><h2>登录成功</h2><p>已自动同步 miao.biz 充值钱包，现在可以关闭此标签页并返回 Miao。</p></div></body>"
+                    }
+                    Err(_) => {
+                        "<!doctype html><meta charset=\"utf-8\"><title>miao.biz</title><body style=\"font-family:system-ui,sans-serif;display:grid;place-items:center;height:100vh;margin:0;color:#b91c1c\"><div style=\"text-align:center\"><h2>登录未完成</h2><p>请返回 Miao 重试。</p></div></body>"
+                    }
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    html.len(),
+                    html
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                return result;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return Err("Timed out waiting for browser sign-in".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            Err(err) => return Err(format!("Callback accept failed: {err}")),
+        }
+    }
+}
+
+fn default_device_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "desktop".to_string())
+}
+
+fn persist_miao_account_token(hub_url: &str, token: &str, user_name: &str) -> Result<(), String> {
+    let path = miao_account_token_path()?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create miao data directory: {e}"))?;
+    }
+    let payload = json!({
+        "hubURL": hub_url,
+        "token": token,
+        "userName": user_name,
+        "updatedAt": now_ms(),
+    });
+    let encoded = serde_json::to_string_pretty(&payload)
+        .map_err(|e| format!("Failed to serialize account file: {e}"))?;
+    std::fs::write(&path, format!("{encoded}\n"))
+        .map_err(|e| format!("Failed to write {}: {e}", path.display()))
+}
+
+async fn sync_miao_wallet_with_auth(
+    auth_header: &str,
+    hub_url: &str,
+    wallet_origin: &str,
+    device_name: Option<&str>,
+    source: &str,
+    store_bearer: Option<&str>,
+) -> Result<MiaoAccountStatus, String> {
+    let client = reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| format!("Failed to initialize HTTP client: {e}"))?;
+
+    let body = serde_json::to_string(&json!({
+        "deviceName": device_name.filter(|s| !s.trim().is_empty()).unwrap_or("desktop"),
+    }))
+    .map_err(|e| format!("Failed to encode request: {e}"))?;
+
+    let resp = client
+        .post(format!("{wallet_origin}/portal/api/client-key"))
+        .header("Authorization", auth_header)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to reach {wallet_origin}: {e}"))?;
+
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    let payload: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    if !status.is_success() {
+        let code = payload
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("wallet_sync_failed");
+        return Err(format!("miao.biz wallet sync failed ({status}): {code}"));
+    }
+
+    let api_key = payload
+        .get("apiKey")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "miao.biz returned an empty wallet API key".to_string())?;
+    let integration = payload
+        .get("providerId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(MIAO_CN_INTEGRATION);
+    let base_url = payload
+        .get("baseUrl")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("https://miao.biz/v1");
+    let api_type = payload
+        .get("apiType")
+        .and_then(Value::as_str)
+        .unwrap_or("openai");
+    let models: Vec<String> = payload
+        .get("models")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let wallet = payload.get("wallet").unwrap_or(&Value::Null);
+    let user_name = wallet
+        .get("userName")
+        .and_then(Value::as_str)
+        .unwrap_or("miao-user")
+        .to_string();
+    let currency = wallet
+        .get("currency")
+        .and_then(Value::as_str)
+        .unwrap_or("CNY")
+        .to_string();
+    let used = wallet.get("used").and_then(Value::as_f64).unwrap_or(0.0);
+    let limit = wallet.get("limit").and_then(Value::as_f64);
+    let topup_url = payload
+        .get("topupUrl")
+        .and_then(Value::as_str)
+        .unwrap_or("https://miao.biz/zh/account/topup/")
+        .to_string();
+
+    let db_path = credential_db_path()?;
+    let existed = list_credentials_in(&db_path)
+        .unwrap_or_default()
+        .iter()
+        .any(|c| c.integration == integration);
+
+    let stored = json!({
+        "type": "key",
+        "key": api_key,
+        "metadata": {
+            "accountID": user_name,
+            "managedBy": "miao-account",
+            "hubURL": hub_url,
+            "currency": currency,
+            "used": used,
+            "limit": limit,
+            "topupURL": topup_url,
+        }
+    });
+    upsert_credential_in(&db_path, integration, "", &stored)?;
+
+    let config_dir = config_dir_path()?;
+    merge_custom_provider_in(
+        &config_dir,
+        integration,
+        Some(base_url),
+        Some(api_type),
+        Some(&models),
+    )?;
+
+    if let Some(bearer) = store_bearer {
+        let _ = persist_miao_account_token(hub_url, bearer, &user_name);
+    }
+
+    Ok(MiaoAccountStatus {
+        connected: true,
+        user_name: Some(user_name),
+        hub_url: hub_url.to_string(),
+        currency,
+        used,
+        limit,
+        models,
+        topup_url,
+        source: source.to_string(),
+        newly_synced: !existed,
+    })
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn sync_miao_account_wallet() -> Result<MiaoAccountStatus, String> {
+    // 1. Auto-detect existing `miao remote login --hub https://hub.miao.biz` host registration.
+    if let Ok(path) = remote_host_json_path()
+        && path.is_file()
+        && let Ok(text) = std::fs::read_to_string(&path)
+        && let Ok(parsed) = serde_json::from_str::<Value>(&text)
+    {
+        let hub_url = parsed
+            .get("hubURL")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let host_token = parsed
+            .get("hostToken")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let host_name = parsed.get("name").and_then(Value::as_str);
+        if !host_token.is_empty()
+            && let Some(wallet_origin) = wallet_origin_for_hub(hub_url)
+        {
+            return sync_miao_wallet_with_auth(
+                &format!("Host {host_token}"),
+                hub_url,
+                wallet_origin,
+                host_name,
+                "remote-host",
+                None,
+            )
+            .await;
+        }
+    }
+
+    // 2. Otherwise check stored Desktop miao.biz account session token.
+    if let Ok(path) = miao_account_token_path()
+        && path.is_file()
+        && let Ok(text) = std::fs::read_to_string(&path)
+        && let Ok(parsed) = serde_json::from_str::<Value>(&text)
+    {
+        let hub_url = parsed
+            .get("hubURL")
+            .and_then(Value::as_str)
+            .unwrap_or(MIAO_CN_HUB_ORIGIN);
+        let token = parsed
+            .get("token")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !token.is_empty()
+            && let Some(wallet_origin) = wallet_origin_for_hub(hub_url)
+        {
+            let dev = default_device_name();
+            return sync_miao_wallet_with_auth(
+                &format!("Bearer {token}"),
+                hub_url,
+                wallet_origin,
+                Some(&dev),
+                "account-token",
+                None,
+            )
+            .await;
+        }
+    }
+
+    Ok(MiaoAccountStatus {
+        connected: false,
+        user_name: None,
+        hub_url: MIAO_CN_HUB_ORIGIN.to_string(),
+        currency: "CNY".to_string(),
+        used: 0.0,
+        limit: None,
+        models: Vec::new(),
+        topup_url: format!("{MIAO_CN_WALLET_ORIGIN}/zh/account/topup/"),
+        source: "none".to_string(),
+        newly_synced: false,
+    })
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn login_miao_account_github() -> Result<MiaoAccountStatus, String> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("Failed to bind local OAuth callback port: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("Failed to inspect callback address: {e}"))?
+        .port();
+    let callback_url = format!("http://127.0.0.1:{port}/callback");
+
+    let client = reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| format!("Failed to initialize HTTP client: {e}"))?;
+
+    let start_body = serde_json::to_string(&json!({
+        "provider": "github",
+        "callbackURL": callback_url,
+    }))
+    .map_err(|e| format!("Failed to encode OAuth start request: {e}"))?;
+
+    let start_resp = client
+        .post(format!("{MIAO_CN_HUB_ORIGIN}/api/auth/sign-in/social"))
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .body(start_body)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to start GitHub login on hub.miao.biz: {e}"))?;
+
+    let start_status = start_resp.status();
+    let start_text = start_resp.text().await.unwrap_or_default();
+    let start_json: Value = serde_json::from_str(&start_text).unwrap_or(Value::Null);
+    let auth_url = start_json
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|s| s.starts_with("https://"))
+        .ok_or_else(|| format!("hub.miao.biz did not return a login URL ({start_status})"))?
+        .to_string();
+
+    tauri_plugin_opener::open_url(&auth_url, None::<&str>)
+        .map_err(|e| format!("Failed to open browser for sign-in: {e}"))?;
+
+    let code = tokio::task::spawn_blocking(move || {
+        wait_for_loopback_code(listener, Duration::from_secs(180))
+    })
+    .await
+    .map_err(|e| format!("Callback task failed: {e}"))??;
+
+    let ex_body = serde_json::to_string(&json!({
+        "code": code,
+        "client": "desktop",
+    }))
+    .map_err(|e| format!("Failed to encode exchange request: {e}"))?;
+
+    let ex_resp = client
+        .post(format!("{MIAO_CN_HUB_ORIGIN}/api/auth/exchange"))
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .body(ex_body)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to exchange sign-in code: {e}"))?;
+
+    let ex_status = ex_resp.status();
+    let ex_text = ex_resp.text().await.unwrap_or_default();
+    let ex_json: Value = serde_json::from_str(&ex_text).unwrap_or(Value::Null);
+    let token = ex_json
+        .get("token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("hub.miao.biz token exchange failed ({ex_status})"))?;
+
+    let dev = default_device_name();
+    sync_miao_wallet_with_auth(
+        &format!("Bearer {token}"),
+        MIAO_CN_HUB_ORIGIN,
+        MIAO_CN_WALLET_ORIGIN,
+        Some(&dev),
+        "account-token",
+        Some(token),
+    )
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn login_miao_account_phone(
+    phone: String,
+    password: String,
+) -> Result<MiaoAccountStatus, String> {
+    let clean_phone = phone.trim();
+    if clean_phone.is_empty() || password.is_empty() {
+        return Err("请输入手机号和密码".to_string());
+    }
+
+    let client = reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| format!("Failed to initialize HTTP client: {e}"))?;
+
+    let body = serde_json::to_string(&json!({
+        "phone": clean_phone,
+        "password": password,
+        "client": "desktop",
+    }))
+    .map_err(|e| format!("Failed to encode login request: {e}"))?;
+
+    let resp = client
+        .post(format!("{MIAO_CN_HUB_ORIGIN}/api/auth/phone/login-password"))
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to contact hub.miao.biz: {e}"))?;
+
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    if !status.is_success() {
+        let code = parsed
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or("login_failed");
+        let msg = match code {
+            "invalid_credentials" => "手机号或密码错误",
+            "invalid_phone" => "手机号格式不正确",
+            other => other,
+        };
+        return Err(msg.to_string());
+    }
+
+    let token = parsed
+        .get("token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "hub.miao.biz returned an empty token".to_string())?;
+
+    let dev = default_device_name();
+    sync_miao_wallet_with_auth(
+        &format!("Bearer {token}"),
+        MIAO_CN_HUB_ORIGIN,
+        MIAO_CN_WALLET_ORIGIN,
+        Some(&dev),
+        "account-token",
+        Some(token),
+    )
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn logout_miao_account_wallet() -> Result<(), String> {
+    if let Ok(path) = miao_account_token_path()
+        && path.is_file()
+    {
+        let _ = std::fs::remove_file(path);
+    }
+    let db_path = credential_db_path()?;
+    let _ = remove_credential_in(&db_path, MIAO_CN_INTEGRATION, None);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1198,5 +1747,19 @@ mod tests {
         assert_eq!(listed[0].models, vec!["claude-sonnet-4", "gpt-5"]);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extracts_oauth_callback_code_and_maps_hub_origin() {
+        assert_eq!(
+            extract_callback_code("GET /callback?code=abc%2D123&state=xyz HTTP/1.1").unwrap(),
+            "abc-123"
+        );
+        assert!(extract_callback_code("GET /callback?error=access_denied HTTP/1.1").is_err());
+        assert_eq!(
+            wallet_origin_for_hub("https://hub.miao.biz"),
+            Some("https://miao.biz")
+        );
+        assert_eq!(wallet_origin_for_hub("https://hub.mtty.dev"), None);
     }
 }
