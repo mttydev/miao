@@ -721,7 +721,11 @@ fn remote_sync_wallet(silent_if_unsupported: bool) -> Result<(), String> {
     let config_dir = std::env::var_os("MIAO_CONFIG_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| home_dir().map(|h| h.join(".config").join("miao")))
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(|h| PathBuf::from(h).join(".config").join("miao"))
+        })
         .ok_or("unable to determine miao config directory")?;
     std::fs::create_dir_all(&config_dir)
         .map_err(|e| format!("create {}: {e}", config_dir.display()))?;
