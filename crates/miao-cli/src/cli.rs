@@ -579,7 +579,9 @@ fn remote_sync_wallet(silent_if_unsupported: bool) -> Result<(), String> {
         if silent_if_unsupported {
             return Ok(());
         }
-        return Err("not signed in (run `miao remote login --hub https://hub.miao.biz` first)".into());
+        return Err(
+            "not signed in (run `miao remote login --hub https://hub.miao.biz` first)".into(),
+        );
     }
     let text = std::fs::read_to_string(&path)
         .map_err(|error| format!("read {}: {error}", path.display()))?;
@@ -602,7 +604,9 @@ fn remote_sync_wallet(silent_if_unsupported: bool) -> Result<(), String> {
         if silent_if_unsupported {
             return Ok(());
         }
-        return Err(format!("hub `{hub_url}` does not support automatic miao.biz wallet sync"));
+        return Err(format!(
+            "hub `{hub_url}` does not support automatic miao.biz wallet sync"
+        ));
     }
 
     let runtime = tokio::runtime::Builder::new_current_thread()
