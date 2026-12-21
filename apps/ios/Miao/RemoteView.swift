@@ -165,7 +165,16 @@ struct RemoteView: View {
         }) { HubAccountView(model: model) }
         .sheet(isPresented: $pairing, onDismiss: { invitation = "" }) { PairingView(model: model, initialURI: $invitation) }
         .fullScreenCover(isPresented: $settingsPresented) {
-            MiaoSettingsView(showsArchived: true, remote: model)
+            MiaoSettingsView(
+                showsArchived: true,
+                remote: model,
+                onOpenRemoteSession: { targetHostID, targetSessionID in
+                    settingsPresented = false
+                    self.hostID = targetHostID
+                    self.sessionID = targetSessionID
+                    setSidebar(false)
+                }
+            )
         }
         .sheet(isPresented: $creating) {
             if let hostID, let client = model.clients[hostID] {
@@ -1995,6 +2004,20 @@ struct SessionView: View {
             if action == "usage" { runInspectionCommand("/usage") }
             if action == "search" { searchPresented = true }
             if action == "diff" { Task { await session.loadDiff(); diffPresented = session.diff != nil } }
+            if action == "toggleArchive" {
+                let targetArchived = !isSessionArchived
+                Task {
+                    let ok = await session.command(
+                        .sessionArchive,
+                        kind: .sessionArchive,
+                        payload: .object(["archived": .bool(targetArchived)])
+                    )
+                    if ok {
+                        await client.refreshLists()
+                        if targetArchived { onClosed?() }
+                    }
+                }
+            }
             if action == "closeTerminal" || action == "closeOnly" || action == "deleteSession" {
                 closeConfirmMode = action
             }
@@ -2010,6 +2033,17 @@ struct SessionView: View {
                     Button("查看文件变化") { selectedAction = "diff"; menuPresented = false }
                     if client.record.grant.permissions.contains(.sessionRename) {
                         Button("重命名") { selectedAction = "rename"; menuPresented = false }
+                        if session.summary.projectID != "mtty" {
+                            Button {
+                                selectedAction = "toggleArchive"
+                                menuPresented = false
+                            } label: {
+                                Label(
+                                    isSessionArchived ? "取消归档" : "归档会话",
+                                    systemImage: isSessionArchived ? "tray.and.arrow.up" : "archivebox"
+                                )
+                            }
+                        }
                     }
                     ShareLink(item: transcriptText) {
                         Label("导出对话", systemImage: "square.and.arrow.up")
@@ -2270,9 +2304,35 @@ struct SessionView: View {
     /// A banner that survives scrolling. Shows the current runtime environment
     /// (mtty terminal / agy / codex / claude / gemini / miao) plus any urgent
     /// connection, error, question or approval notice.
+    private var isSessionArchived: Bool {
+        for list in client.lists.values {
+            if let latest = list.first(where: { $0.id == session.summary.id }) {
+                return latest.archived
+            }
+        }
+        return session.summary.archived
+    }
+
     @ViewBuilder private func sessionBanner(_ proxy: ScrollViewProxy) -> some View {
         VStack(spacing: 0) {
             runtimeStatusBar
+            if isSessionArchived {
+                bannerRow(
+                    icon: "archivebox.fill",
+                    text: "该会话已归档",
+                    tint: .brown,
+                    action: client.record.grant.permissions.contains(.sessionRename) ? "取消归档" : nil
+                ) {
+                    Task {
+                        let ok = await session.command(
+                            .sessionArchive,
+                            kind: .sessionArchive,
+                            payload: .object(["archived": .bool(false)])
+                        )
+                        if ok { await client.refreshLists() }
+                    }
+                }
+            }
             if !client.ready {
                 bannerRow(icon: "wifi.slash", text: client.connectionDescription, tint: .orange)
             } else if let error = session.error ?? client.error {
@@ -5303,11 +5363,12 @@ struct MiaoSettingsView: View {
     var onOpenProviders: (() -> Void)? = nil
     var onOpenGuide: (() -> Void)? = nil
     var onSyncRemote: (() -> Void)? = nil
+    var onOpenLocalSession: ((UUID) -> Void)? = nil
+    var onOpenRemoteSession: ((UUID, String) -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
     @AppStorage("miao.language") private var language = ""
     @AppStorage("miao.appearance") private var appearance = ""
-    @AppStorage("miao.showArchived") private var showArchived = false
     @AppStorage("localAccent") private var accent = 0
     @AppStorage("miao.fontScale") private var fontScale = 0
     @AppStorage("miao.keepAwake") private var keepAwake = false
@@ -5533,6 +5594,23 @@ struct MiaoSettingsView: View {
         }
     }
 
+    private var totalArchivedCount: Int {
+        let localCount = agent?.archivedSessions.count ?? 0
+        var remoteCount = 0
+        if let remote {
+            for host in remote.hosts {
+                guard let client = remote.clients[host.id] else { continue }
+                var seen = Set<String>()
+                for list in client.lists.values {
+                    for item in list where item.archived && seen.insert(item.id).inserted {
+                        remoteCount += 1
+                    }
+                }
+            }
+        }
+        return localCount + remoteCount
+    }
+
     private var interactionSection: some View {
         Section {
             Toggle(isOn: $keepAwake) {
@@ -5553,10 +5631,37 @@ struct MiaoSettingsView: View {
             .accessibilityIdentifier("sessionSortOrder")
 
             if showsArchived {
-                Toggle(isOn: $showArchived) {
-                    settingsRowLabel("显示已归档会话", icon: "archivebox.fill", color: .brown)
+                NavigationLink {
+                    ArchivedSessionsView(
+                        agent: agent,
+                        remote: remote,
+                        onSyncRemote: onSyncRemote,
+                        onOpenLocalSession: { id in
+                            if let onOpenLocalSession {
+                                onOpenLocalSession(id)
+                            } else {
+                                agent?.selectSession(id)
+                                dismiss()
+                            }
+                        },
+                        onOpenRemoteSession: { hostID, sessionID in
+                            if let onOpenRemoteSession {
+                                onOpenRemoteSession(hostID, sessionID)
+                            } else {
+                                dismiss()
+                            }
+                        }
+                    )
+                } label: {
+                    HStack {
+                        settingsRowLabel("已归档会话", icon: "archivebox.fill", color: .brown)
+                        Spacer()
+                        Text(totalArchivedCount > 0 ? "\(totalArchivedCount)" : "暂无")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
                 }
-                .accessibilityIdentifier("showArchived")
+                .accessibilityIdentifier("archivedSessionsLink")
             }
 
             if let agent {
@@ -5709,6 +5814,354 @@ struct MiaoSettingsView: View {
             return String(format: "已清理 %.1f MB", mb)
         }
         return "已清理 \(removedCount) 项"
+    }
+}
+
+/// Dedicated archive manager inside Settings for browsing, reopening, unarchiving,
+/// and deleting archived local and remote sessions.
+@MainActor
+private struct ArchivedSessionsView: View {
+    var agent: LocalAgent?
+    var remote: AppModel?
+    var onSyncRemote: (() -> Void)?
+    var onOpenLocalSession: (UUID) -> Void
+    var onOpenRemoteSession: (UUID, String) -> Void
+
+    @State private var query = ""
+    @State private var busyIDs: Set<String> = []
+    @State private var actionError: String?
+    @State private var pendingRemoteDelete: (hostID: UUID, summary: SessionSummary)?
+
+    private var trimmedQuery: String {
+        query.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var filteredLocalSessions: [LocalSession] {
+        guard let agent else { return [] }
+        let archived = agent.archivedSessions
+        guard !trimmedQuery.isEmpty else { return archived }
+        let groupNames = Dictionary(uniqueKeysWithValues: agent.groups.map { ($0.id, $0.name) })
+        return archived.filter { session in
+            session.title.localizedCaseInsensitiveContains(trimmedQuery)
+                || session.messages.contains { $0.text.localizedCaseInsensitiveContains(trimmedQuery) }
+                || (session.groupID.flatMap { groupNames[$0] }?.localizedCaseInsensitiveContains(trimmedQuery) ?? false)
+        }
+    }
+
+    private struct ArchivedHostSection: Identifiable {
+        let hostID: UUID
+        let hostName: String
+        let client: HostClient
+        let sessions: [SessionSummary]
+        var id: UUID { hostID }
+    }
+
+    private var filteredRemoteSections: [ArchivedHostSection] {
+        guard let remote else { return [] }
+        var sections: [ArchivedHostSection] = []
+        for record in remote.hosts {
+            guard let client = remote.clients[record.id] else { continue }
+            var seen = Set<String>()
+            var archived: [SessionSummary] = []
+            for list in client.lists.values {
+                for item in list where item.archived && seen.insert(item.id).inserted {
+                    archived.append(item)
+                }
+            }
+            archived.sort { lhs, rhs in
+                let lDate = lhs.updated ?? lhs.created ?? .distantPast
+                let rDate = rhs.updated ?? rhs.created ?? .distantPast
+                return lDate > rDate
+            }
+            if !trimmedQuery.isEmpty {
+                archived = archived.filter {
+                    $0.title.localizedCaseInsensitiveContains(trimmedQuery)
+                        || record.host.label.localizedCaseInsensitiveContains(trimmedQuery)
+                }
+            }
+            if !archived.isEmpty {
+                sections.append(ArchivedHostSection(
+                    hostID: record.id,
+                    hostName: record.host.label,
+                    client: client,
+                    sessions: archived
+                ))
+            }
+        }
+        return sections
+    }
+
+    private var isEmpty: Bool {
+        filteredLocalSessions.isEmpty && filteredRemoteSections.isEmpty
+    }
+
+    var body: some View {
+        Group {
+            if isEmpty {
+                ContentUnavailableView {
+                    Label(
+                        trimmedQuery.isEmpty ? "暂无已归档会话" : "没有找到匹配的归档会话",
+                        systemImage: "archivebox"
+                    )
+                } description: {
+                    Text(
+                        trimmedQuery.isEmpty
+                            ? "在侧栏长按任意会话，或点聊天页右上角「…」，即可将不常用的会话归档到这里。"
+                            : "试试更换关键词搜索。"
+                    )
+                }
+            } else {
+                List {
+                    if !filteredLocalSessions.isEmpty, let agent {
+                        Section {
+                            ForEach(filteredLocalSessions) { session in
+                                localRow(session, agent: agent)
+                            }
+                        } header: {
+                            Text("本机会话 · \(filteredLocalSessions.count)")
+                        }
+                    }
+
+                    ForEach(filteredRemoteSections) { section in
+                        Section {
+                            ForEach(section.sessions) { summary in
+                                remoteRow(summary, hostID: section.hostID, client: section.client)
+                            }
+                        } header: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "desktopcomputer")
+                                Text("\(section.hostName) · \(section.sessions.count)")
+                            }
+                        }
+                    }
+                }
+                .listStyle(.insetGrouped)
+            }
+        }
+        .navigationTitle("已归档会话")
+        .navigationBarTitleDisplayMode(.inline)
+        .searchable(text: $query, prompt: "搜索已归档会话")
+        .toolbar {
+            if let remote, remote.accountSignedIn {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        onSyncRemote?()
+                        Task {
+                            for client in remote.clients.values where client.ready {
+                                await client.refreshLists()
+                            }
+                        }
+                    } label: {
+                        if remote.directoryRefreshing {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                    }
+                    .disabled(remote.directoryRefreshing)
+                    .accessibilityLabel("刷新已归档会话")
+                }
+            }
+        }
+        .alert("操作失败", isPresented: Binding(get: { actionError != nil }, set: { if !$0 { actionError = nil } })) {
+            Button("知道了", role: .cancel) { actionError = nil }
+        } message: {
+            if let actionError { Text(actionError) }
+        }
+        .alert(
+            "永久删除远程会话？",
+            isPresented: Binding(get: { pendingRemoteDelete != nil }, set: { if !$0 { pendingRemoteDelete = nil } })
+        ) {
+            if let target = pendingRemoteDelete {
+                Button("永久删除", role: .destructive) {
+                    pendingRemoteDelete = nil
+                    Task { await deleteRemoteSession(hostID: target.hostID, summary: target.summary) }
+                }
+            }
+            Button("取消", role: .cancel) { pendingRemoteDelete = nil }
+        } message: {
+            if let target = pendingRemoteDelete {
+                let name = target.summary.title.isEmpty ? "新会话" : target.summary.title
+                Text("将从电脑永久删除会话「\(name)」，此操作无法撤销。")
+            }
+        }
+    }
+
+    private func localRow(_ session: LocalSession, agent: LocalAgent) -> some View {
+        let groupName = session.groupID.flatMap { id in agent.groups.first(where: { $0.id == id })?.name }
+        let visibleMessageCount = session.messages.filter { $0.role != .tool }.count
+        return Button {
+            onOpenLocalSession(session.id)
+        } label: {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(session.title.isEmpty ? "新会话" : session.title)
+                        .font(.body)
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    HStack(spacing: 6) {
+                        if let groupName, !groupName.isEmpty {
+                            Text(groupName)
+                            Text("·")
+                        }
+                        Text("\(visibleMessageCount) 条消息")
+                        if let archivedAt = session.archivedAt {
+                            Text("·")
+                            Text(archivedAt, style: .relative)
+                        }
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            Button(role: .destructive) {
+                agent.deleteSession(session.id)
+            } label: {
+                Label("删除", systemImage: "trash")
+            }
+            Button {
+                agent.unarchiveSession(session.id)
+            } label: {
+                Label("取消归档", systemImage: "tray.and.arrow.up")
+            }
+            .tint(.blue)
+        }
+        .contextMenu {
+            Button {
+                onOpenLocalSession(session.id)
+            } label: {
+                Label("查看会话", systemImage: "bubble.left.and.bubble.right")
+            }
+            Button {
+                agent.unarchiveSession(session.id)
+            } label: {
+                Label("取消归档", systemImage: "tray.and.arrow.up")
+            }
+            Button(role: .destructive) {
+                agent.deleteSession(session.id)
+            } label: {
+                Label("删除", systemImage: "trash")
+            }
+        }
+    }
+
+    private func remoteRow(_ summary: SessionSummary, hostID: UUID, client: HostClient) -> some View {
+        let key = "\(hostID.uuidString):\(summary.id)"
+        let isBusy = busyIDs.contains(key)
+        let canUnarchive = client.ready && client.record.grant.permissions.contains(.sessionRename)
+        let canDelete = client.ready && client.record.grant.permissions.contains(.sessionDelete)
+        return Button {
+            onOpenRemoteSession(hostID, summary.id)
+        } label: {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(summary.title.isEmpty ? "新会话" : summary.title)
+                        .font(.body)
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    HStack(spacing: 6) {
+                        Text(client.ready ? "已连接" : "离线")
+                            .foregroundStyle(client.ready ? Color.green : Color.secondary)
+                        if let date = summary.updated ?? summary.created {
+                            Text("·")
+                            Text(date, style: .relative)
+                        }
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                if isBusy {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isBusy)
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            if canDelete {
+                Button(role: .destructive) {
+                    pendingRemoteDelete = (hostID, summary)
+                } label: {
+                    Label("删除", systemImage: "trash")
+                }
+            }
+            if canUnarchive {
+                Button {
+                    Task { await unarchiveRemoteSession(hostID: hostID, client: client, summary: summary) }
+                } label: {
+                    Label("取消归档", systemImage: "tray.and.arrow.up")
+                }
+                .tint(.blue)
+            }
+        }
+        .contextMenu {
+            Button {
+                onOpenRemoteSession(hostID, summary.id)
+            } label: {
+                Label("查看会话", systemImage: "bubble.left.and.bubble.right")
+            }
+            if canUnarchive {
+                Button {
+                    Task { await unarchiveRemoteSession(hostID: hostID, client: client, summary: summary) }
+                } label: {
+                    Label("取消归档", systemImage: "tray.and.arrow.up")
+                }
+            }
+            if canDelete {
+                Button(role: .destructive) {
+                    pendingRemoteDelete = (hostID, summary)
+                } label: {
+                    Label("永久删除会话", systemImage: "trash")
+                }
+            }
+        }
+    }
+
+    private func unarchiveRemoteSession(hostID: UUID, client: HostClient, summary: SessionSummary) async {
+        let key = "\(hostID.uuidString):\(summary.id)"
+        busyIDs.insert(key)
+        defer { busyIDs.remove(key) }
+        let remoteSession = client.session(summary)
+        let ok = await remoteSession.command(
+            .sessionArchive,
+            kind: .sessionArchive,
+            payload: .object(["archived": .bool(false)])
+        )
+        if ok {
+            await client.refreshLists()
+        } else {
+            actionError = remoteSession.error ?? "取消归档失败，请稍后重试。"
+        }
+    }
+
+    private func deleteRemoteSession(hostID: UUID, summary: SessionSummary) async {
+        guard let client = remote?.clients[hostID] else { return }
+        let key = "\(hostID.uuidString):\(summary.id)"
+        busyIDs.insert(key)
+        defer { busyIDs.remove(key) }
+        let remoteSession = client.session(summary)
+        let ok = await remoteSession.command(.sessionRemove, kind: .sessionRemove, payload: .object([:]))
+        if ok {
+            await client.refreshLists()
+        } else {
+            actionError = remoteSession.error ?? "删除会话失败，请稍后重试。"
+        }
     }
 }
 

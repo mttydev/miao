@@ -145,6 +145,16 @@ struct LocalView: View {
                     },
                     onSyncRemote: {
                         Task { await manualRefreshRemote() }
+                    },
+                    onOpenLocalSession: { sessionID in
+                        settingsPresented = false
+                        activeRemote = nil
+                        agent.selectSession(sessionID)
+                    },
+                    onOpenRemoteSession: { hostID, sessionID in
+                        settingsPresented = false
+                        remoteEnabled = true
+                        activeRemote = RemoteSelection(hostID: hostID, sessionID: sessionID)
                     }
                 )
             }
@@ -358,6 +368,25 @@ struct LocalView: View {
 
     private var localChatSurface: some View {
         VStack(spacing: 0) {
+            if let current = agent.currentSession, current.isArchived {
+                HStack(spacing: 8) {
+                    Image(systemName: "archivebox.fill")
+                    Text("该会话已归档")
+                        .font(.footnote)
+                    Spacer(minLength: 4)
+                    Button("取消归档") {
+                        agent.unarchiveSession(current.id)
+                        tap()
+                    }
+                    .font(.footnote.weight(.semibold))
+                }
+                .foregroundStyle(.brown)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.bar)
+                .overlay(Color.brown.opacity(0.10))
+            }
             if !agent.ready {
                 setup
             } else {
@@ -479,6 +508,19 @@ struct LocalView: View {
                             }
                         } label: {
                             Label("移动到分组", systemImage: "folder")
+                        }
+                        Button {
+                            if current.isArchived {
+                                agent.unarchiveSession(current.id)
+                            } else {
+                                agent.archiveSession(current.id)
+                            }
+                            tap()
+                        } label: {
+                            Label(
+                                current.isArchived ? "取消归档" : "归档会话",
+                                systemImage: current.isArchived ? "tray.and.arrow.up" : "archivebox"
+                            )
                         }
                     }
                     Divider()
@@ -2926,7 +2968,7 @@ private struct SessionDrawer: View {
     }
 
     private var shown: [LocalSession] {
-        let base = sortedLocalSessions(agent.sessions)
+        let base = sortedLocalSessions(agent.activeSessions)
         guard !trimmedQuery.isEmpty else { return base }
         let groupNames = Dictionary(uniqueKeysWithValues: agent.groups.map { ($0.id, $0.name) })
         return base.filter { session in
@@ -3665,6 +3707,7 @@ private struct SessionDrawer: View {
         let isSelected = activeRemote == RemoteSelection(hostID: hostID, sessionID: summary.id)
         let isTerminal = summary.projectID == "mtty"
         let client = remote.clients[hostID]
+        let canArchive = !isTerminal && client?.ready == true && client?.record.grant.permissions.contains(.sessionRename) == true
         let canDelete = client?.ready == true && client?.record.grant.permissions.contains(.sessionDelete) == true
         let displayTitle = summary.title.isEmpty ? "新会话" : summary.title
         return HStack(spacing: 4) {
@@ -3712,6 +3755,34 @@ private struct SessionDrawer: View {
         )
         .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .contextMenu {
+            if canArchive {
+                Button {
+                    Task {
+                        guard let client else { return }
+                        let targetArchived = !summary.archived
+                        let remoteSession = client.session(summary)
+                        let ok = await remoteSession.command(
+                            .sessionArchive,
+                            kind: .sessionArchive,
+                            payload: .object(["archived": .bool(targetArchived)])
+                        )
+                        if ok {
+                            if targetArchived,
+                               activeRemote == RemoteSelection(hostID: hostID, sessionID: summary.id) {
+                                activeRemote = nil
+                            }
+                            await client.refreshLists()
+                        } else {
+                            closingRemoteError = remoteSession.error ?? "归档会话失败，请稍后重试。"
+                        }
+                    }
+                } label: {
+                    Label(
+                        summary.archived ? "取消归档" : "归档会话",
+                        systemImage: summary.archived ? "tray.and.arrow.up" : "archivebox"
+                    )
+                }
+            }
             if canDelete {
                 if isTerminal {
                     Button(role: .destructive) {
@@ -3872,6 +3943,11 @@ private struct SessionDrawer: View {
             }
             Button { renaming = item; title = item.title } label: {
                 Label("重命名", systemImage: "pencil")
+            }
+            Button {
+                agent.archiveSession(item.id)
+            } label: {
+                Label("归档", systemImage: "archivebox")
             }
             Button(role: .destructive) { agent.deleteSession(item.id) } label: {
                 Label("删除", systemImage: "trash")

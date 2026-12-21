@@ -2442,7 +2442,7 @@ final class RemoteSession {
             "data": .string(bytes.base64EncodedString()),
             "done": .bool(done),
         ])
-        for attempt in 0..<3 {
+        for attempt in 0..<5 {
             do {
                 return try await client.request(
                     .sessionUpload,
@@ -2450,14 +2450,25 @@ final class RemoteSession {
                     operationID: UUID(),
                     payload: payload
                 )
-            } catch RemoteRPCError.timeout where attempt < 2 && client.ready {
+            } catch RemoteRPCError.timeout where attempt < 4 && client.ready {
                 if let idx = outbox.firstIndex(where: { $0.id == outboxID }) {
-                    outbox[idx].detail = "网络波动，正在重试上传 \(attachment.name) (\(attempt + 2)/3)…"
+                    outbox[idx].detail = "网络较慢，正在重试上传 \(attachment.name) (\(attempt + 2)/5)…"
                 }
-                try await Task.sleep(for: .seconds(attempt + 1))
-            } catch RemoteRPCError.overloaded where attempt < 2 && client.ready {
+                let backoff = [2, 3, 5, 8][min(attempt, 3)]
+                try await Task.sleep(for: .seconds(backoff))
+            } catch RemoteRPCError.overloaded where attempt < 4 && client.ready {
                 // Retry briefly if concurrent polling temporarily filled the 8-request window.
                 try await Task.sleep(for: .milliseconds((attempt + 1) * 500))
+            } catch RemoteRPCError.disconnected where attempt < 4 {
+                if let idx = outbox.firstIndex(where: { $0.id == outboxID }) {
+                    outbox[idx].detail = "连接中断，等待重连后续传 \(attachment.name)…"
+                }
+                let deadline = Date().addingTimeInterval(20)
+                while !client.ready && Date() < deadline {
+                    try Task.checkCancellation()
+                    try await Task.sleep(for: .milliseconds(500))
+                }
+                guard client.ready else { throw RemoteRPCError.disconnected }
             }
         }
         throw RemoteRPCError.timeout
@@ -2643,10 +2654,13 @@ final class RemoteSession {
                 if let saved = response["path"]?.string { return saved }
                 throw RemoteRPCError.malformed
             }
+            let chunk0Start = CFAbsoluteTimeGetCurrent()
             _ = try await sendUploadChunk(
                 uploadID: uploadID, attachment: attachment, offset: 0,
                 bytes: firstChunk, total: total, done: false, client: client, outboxID: outboxID
             )
+            let chunk0Duration = CFAbsoluteTimeGetCurrent() - chunk0Start
+            let maxInFlight = chunk0Duration >= 3.0 ? 1 : 2
             uploadedBytes += Int64(firstChunk.count)
             reportUploadProgress(outboxID: outboxID, name: attachment.name, uploaded: uploadedBytes, total: total, done: false)
 
@@ -2664,7 +2678,7 @@ final class RemoteSession {
                         finalSlice = (currentOffset, chunk)
                         break
                     }
-                    if inFlight >= 2, let completed = try await group.next() {
+                    if inFlight >= maxInFlight, let completed = try await group.next() {
                         inFlight -= 1
                         uploadedBytes += completed
                         reportUploadProgress(outboxID: outboxID, name: attachment.name, uploaded: uploadedBytes, total: total, done: false)
@@ -2704,10 +2718,13 @@ final class RemoteSession {
             if let saved = response["path"]?.string { return saved }
             throw RemoteRPCError.malformed
         }
+        let chunk0Start = CFAbsoluteTimeGetCurrent()
         _ = try await sendUploadChunk(
             uploadID: uploadID, attachment: attachment, offset: 0,
             bytes: firstChunk, total: total, done: false, client: client, outboxID: outboxID
         )
+        let chunk0Duration = CFAbsoluteTimeGetCurrent() - chunk0Start
+        let maxInFlight = chunk0Duration >= 3.0 ? 1 : 2
         uploadedBytes += Int64(firstChunk.count)
         reportUploadProgress(outboxID: outboxID, name: attachment.name, uploaded: uploadedBytes, total: total, done: false)
 
@@ -2723,7 +2740,7 @@ final class RemoteSession {
             var inFlight = 0
             for slice in slices {
                 try Task.checkCancellation()
-                if inFlight >= 2, let completed = try await group.next() {
+                if inFlight >= maxInFlight, let completed = try await group.next() {
                     inFlight -= 1
                     uploadedBytes += completed
                     reportUploadProgress(outboxID: outboxID, name: attachment.name, uploaded: uploadedBytes, total: total, done: false)

@@ -202,9 +202,11 @@ struct LocalSession: Codable, Sendable, Equatable, Identifiable {
     var updated = Date()
     var created: Date? = nil
     var lastInputAt: Date? = nil
+    var archivedAt: Date? = nil
 
     var effectiveLastInput: Date { lastInputAt ?? updated }
     var effectiveCreated: Date { created ?? updated }
+    var isArchived: Bool { archivedAt != nil }
 }
 
 struct LocalApproval: Identifiable, Sendable, Equatable {
@@ -829,12 +831,39 @@ final class LocalAgent {
         persist()
     }
 
+    var activeSessions: [LocalSession] {
+        sessions.filter { !$0.isArchived }
+    }
+
+    var archivedSessions: [LocalSession] {
+        sessions
+            .filter { $0.isArchived }
+            .sorted { ($0.archivedAt ?? $0.updated) > ($1.archivedAt ?? $1.updated) }
+    }
+
+    func archiveSession(_ id: UUID) {
+        guard let index = sessions.firstIndex(where: { $0.id == id }) else { return }
+        sessions[index].archivedAt = Date()
+        if currentID == id {
+            currentID = nil
+            draftGroupID = nil
+        }
+        persist()
+    }
+
+    func unarchiveSession(_ id: UUID) {
+        guard let index = sessions.firstIndex(where: { $0.id == id }) else { return }
+        sessions[index].archivedAt = nil
+        sessions[index].updated = Date()
+        persist()
+    }
+
     func deleteSession(_ id: UUID) {
         stop(sessionID: id)
         sessions.removeAll { $0.id == id }
         sessionErrors.removeValue(forKey: id)
         if currentID == id {
-            currentID = sessions.first?.id
+            currentID = sessions.first(where: { !$0.isArchived })?.id
             draftGroupID = nil
         }
         persist()
@@ -994,6 +1023,7 @@ final class LocalAgent {
         let targetSessionID: UUID
         if let sid = preferredSessionID, let index = sessions.firstIndex(where: { $0.id == sid }) {
             sessions[index].messages.append(userMessage)
+            sessions[index].archivedAt = nil
             sessions[index].lastInputAt = now
             sessions[index].updated = now
             if sessions[index].title.isEmpty {
