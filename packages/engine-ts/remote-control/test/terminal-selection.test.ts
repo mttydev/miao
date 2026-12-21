@@ -176,4 +176,21 @@ describe("terminal-selection", () => {
     })
     expect(backAtRealShell.id).toBe("terminal")
   })
+
+  test("detects Antigravity CLI 1.6+ banner with Gemini Neon and Helium modal as agy, not gemini", () => {
+    const screen = [
+      "(base) dingzg@host:~$ agy",
+      "Antigravity CLI 1.6.1",
+      "user@gmail.com (Google AI)",
+      "Gemini Neon (High)",
+      "~",
+      "Introducing Gemini Helium",
+      "The next evolution of Gemini models for efficient,",
+      "esc to dismiss",
+    ].join("\n")
+    expect(detectTerminalRuntime({ title: "shell 4", plainScreen: screen })).toEqual({
+      id: "agy",
+      name: "Antigravity (agy)",
+    })
+  })
 })
