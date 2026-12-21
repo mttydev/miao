@@ -49,7 +49,7 @@ const AGY_MODE_SET = new Set<string>(["skip-permissions", "default", "auto", "ac
 const ANSI_RE = /\x1b(?:\][^\x07]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])/g
 
 const AGY_MODEL_NAME_RE =
-  /\b(?:Gemini\s+4\s+(?:Neon|Carbon|Hydrogen|Argon)|Gemini\s+3\.\d+\s+(?:Pro|Flash)|Orchestrator(?:\s*\([^)]+\))?|Claude\s+(?:Opus|Sonnet)\s+5\.5)\b/i
+  /\b(?:Gemini\s+(?:4\s+)?(?:Neon|Carbon|Hydrogen|Argon|Helium)|Gemini\s+3\.\d+\s+(?:Pro|Flash)|Orchestrator(?:\s*\([^)]+\))?|Claude\s+(?:Opus|Sonnet)\s+5\.5)\b/i
 
 const AGY_AGENTS: readonly SelectionAgentOption[] = [
   {
@@ -387,7 +387,12 @@ export function detectTerminalRuntime(input: {
     .map((line) => line.trim())
     .filter(Boolean)
   const bottomChunk = nonEmptyLines.slice(-6).join("\n")
-  if (AGY_MODEL_NAME_RE.test(bottomChunk) || /antigravity|\bagy\b/i.test(bottomChunk)) {
+  const recentChunk = nonEmptyLines.slice(-20).join("\n")
+  if (
+    AGY_MODEL_NAME_RE.test(bottomChunk) ||
+    /antigravity|\bagy\b/i.test(bottomChunk) ||
+    /antigravity\s+cli/i.test(recentChunk)
+  ) {
     return runtimeForID("agy")
   }
   if (MIAO_TUI_FOOTER_RE.test(bottomChunk)) {
@@ -399,7 +404,12 @@ export function detectTerminalRuntime(input: {
   if (/claude code|bypass permissions|\bclaude\b/i.test(bottomChunk)) {
     return runtimeForID("claude")
   }
-  if (/gemini cli|\bgemini\b/i.test(bottomChunk)) {
+  if (
+    /gemini cli|\bgemini\b/i.test(bottomChunk) &&
+    !/antigravity/i.test(recentChunk) &&
+    !AGY_MODEL_NAME_RE.test(recentChunk) &&
+    !input.hasAgyTranscript
+  ) {
     return runtimeForID("gemini")
   }
   if (input.hasAgyTranscript) {
