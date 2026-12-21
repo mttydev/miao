@@ -2455,6 +2455,9 @@ final class RemoteSession {
                     outbox[idx].detail = "网络波动，正在重试上传 \(attachment.name) (\(attempt + 2)/3)…"
                 }
                 try await Task.sleep(for: .seconds(attempt + 1))
+            } catch RemoteRPCError.overloaded where attempt < 2 && client.ready {
+                // Retry briefly if concurrent polling temporarily filled the 8-request window.
+                try await Task.sleep(for: .milliseconds((attempt + 1) * 500))
             }
         }
         throw RemoteRPCError.timeout
@@ -2568,7 +2571,9 @@ final class RemoteSession {
             if let advertised = initResult["maxChunkBytes"]?.number {
                 let bounded = Int(advertised)
                 if bounded >= 16 * 1024 {
-                    negotiatedChunkSize = min(bounded, 92 * 1024)
+                    // Cap at 90 KiB (~120 KiB base64) so JSON metadata + long UTF-8 filenames
+                    // always retain >8 KiB headroom beneath the 128 KiB secure-channel cap.
+                    negotiatedChunkSize = min(bounded, 90 * 1024)
                 }
             }
             if let rawURLs = initResult["directURLs"]?.array?.compactMap(\.string),

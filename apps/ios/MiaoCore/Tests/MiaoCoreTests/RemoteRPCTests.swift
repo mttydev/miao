@@ -65,6 +65,36 @@ final class RemoteRPCTests: XCTestCase {
         XCTAssertEqual(HostCapabilities(.object([:])), .legacy)
     }
 
+    func testUploadRequestEncodingDoesNotEscapeBase64Slashes() throws {
+        // 0xFF bytes encode as `////` in base64; escaping `/` would double the payload
+        // and exceed HubConnection's 128 KiB plaintext frame cap.
+        let chunk = Data(repeating: 0xFF, count: 90 * 1024)
+        let request = RemoteRequest(
+            requestID: UUID().uuidString.lowercased(),
+            hostID: UUID().uuidString.lowercased(),
+            runtimeID: UUID().uuidString.lowercased(),
+            grantID: UUID().uuidString.lowercased(),
+            grantVersion: 1,
+            method: .sessionUpload,
+            sessionID: "mtty:pane:12345678-1234-1234-1234-1234567890ab",
+            projectID: nil,
+            operationID: UUID().uuidString.lowercased(),
+            payload: .object([
+                "uploadID": .string("up_" + String(repeating: "a", count: 32)),
+                "name": .string("高等数学教程 上册 上海大学理学院数学系编,2005_ (z-library.sk, 1lib.sk, z-lib.sk).pdf"),
+                "mimeType": .string("application/pdf"),
+                "offset": .number(92_160),
+                "totalBytes": .number(25_000_000),
+                "data": .string(chunk.base64EncodedString()),
+                "done": .bool(false),
+            ])
+        )
+        let encoded = try HubConnection.encodeRequest(request)
+        XCTAssertLessThanOrEqual(encoded.count, 128 * 1024)
+        let text = String(decoding: encoded, as: UTF8.self)
+        XCTAssertFalse(text.contains("\\/"))
+    }
+
     private func chunk(_ transferID: String, _ index: Int, _ total: Int, _ value: Data) throws -> Data {
         try JSONSerialization.data(withJSONObject: ["version": 1, "type": "chunk", "transferID": transferID,
                                                     "index": index, "total": total, "payload": value.base64URL])

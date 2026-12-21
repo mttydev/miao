@@ -82,6 +82,15 @@ public actor HubConnection: ClientConnection {
         try await reconcile(self)
     }
 
+    static func encodeRequest(_ request: RemoteRequest) throws -> Data {
+        let encoder = JSONEncoder()
+        // Base64 payloads contain `/` (e.g. scanned PDF white runs encode as `////`);
+        // Foundation's default JSONEncoder escapes every `/` to `\/`, which can double
+        // chunk size and push a 92 KiB upload chunk past the 128 KiB secure frame cap.
+        encoder.outputFormatting = .withoutEscapingSlashes
+        return try encoder.encode(request)
+    }
+
     public func request(_ method: RemoteMethod, sessionID: String? = nil, projectID: String? = nil,
                         operationID: UUID? = nil, payload: JSONValue = .object([:])) async throws -> JSONValue {
         guard !stopped else { throw RemoteRPCError.disconnected }
@@ -91,7 +100,7 @@ public actor HubConnection: ClientConnection {
                                     grantID: host.grantID, grantVersion: host.grantVersion, method: method,
                                     sessionID: sessionID, projectID: projectID,
                                     operationID: operationID?.uuidString.lowercased(), payload: payload)
-        let bytes = try JSONEncoder().encode(request)
+        let bytes = try Self.encodeRequest(request)
         guard bytes.count <= 128 * 1024 else { throw RemoteRPCError.overloaded }
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
