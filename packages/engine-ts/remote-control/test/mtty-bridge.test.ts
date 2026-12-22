@@ -948,4 +948,65 @@ PY
     expect(reopened?.length).toBe(1)
     expect(reopened![0]!.id).not.toBe(first![0]!.id)
   })
+
+  test("readTranscript matches wrapped upload ID instead of hijacking another pane's attachment boilerplate", async () => {
+    const screen = [
+      "> 能收到文件吗",
+      "  [附件已保存到电脑:",
+      "  /home/dingzg/.local/share/miao/uploads/up_a690325f61d64fcb964cc8bb0cd28",
+      "  979/高等数学(上).pdf]",
+      "esc to cancel            Gemini Neon · high",
+    ].join("\n")
+    const { dir, cliPath } = await createFakeCli({ screenText: screen })
+    const agyRoot = path.join(dir, "agy")
+    const writeTranscript = async (id: string, entries: Record<string, unknown>[]) => {
+      const logDir = path.join(agyRoot, "brain", id, ".system_generated", "logs")
+      await mkdir(logDir, { recursive: true })
+      await writeFile(path.join(logDir, "transcript.jsonl"), entries.map((e) => JSON.stringify(e)).join("\n"))
+    }
+    // Older/busier pane1 transcript with multiple `[附件已保存到电脑: /home/dingzg/...` messages
+    await writeTranscript("pane1-other-conv", [
+      {
+        step_index: 1,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        content: "<USER_REQUEST>\n图1\n[附件已保存到电脑: /home/dingzg/.local/share/miao/uploads/up_1111111111111111/a.jpg]\n</USER_REQUEST>",
+      },
+      {
+        step_index: 2,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        content: "<USER_REQUEST>\n图2\n[附件已保存到电脑: /home/dingzg/.local/share/miao/uploads/up_2222222222222222/b.jpg]\n</USER_REQUEST>",
+      },
+      {
+        step_index: 3,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        content: "<USER_REQUEST>\n图3\n[附件已保存到电脑: /home/dingzg/.local/share/miao/uploads/up_3333333333333333/c.jpg]\n</USER_REQUEST>",
+      },
+    ])
+    // Brand-new pane7 transcript with only 1 turn carrying the wrapped upload ID
+    await writeTranscript("pane7-target-conv", [
+      {
+        step_index: 0,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        content:
+          "<USER_REQUEST>\n能收到文件吗\n[附件已保存到电脑: /home/dingzg/.local/share/miao/uploads/up_a690325f61d64fcb964cc8bb0cd28979/高等数学(上).pdf]\n</USER_REQUEST>",
+      },
+    ])
+
+    const bridge = MttyBridge.make({ cli: cliPath, scrollbackDir: path.join(dir, "scrollback"), agyRoot })
+    const snapshot = await bridge.readTranscript?.({
+      sessionID: "mtty:pane7",
+      paneID: "pane7",
+      title: "[终端] shell 4",
+      rawTitle: "shell 4",
+    })
+    expect(snapshot?.id).toBe("pane7-target-conv")
+  })
 })

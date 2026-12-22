@@ -2090,23 +2090,51 @@ export function make(
   }
 }
 
+const UPLOAD_ID_RE = /\bup_[a-f0-9]{12,}\b/gi
+const ATTACHMENT_NOTE_LINE_RE = /^\[附件已保存到电脑:/i
+
 function screenMatchScore(plainScreen: string, turns: readonly TranscriptTurn[]): number {
   const tail = plainScreen.slice(-4000).trim()
   if (!tail) return 0
   const compactScreen = tail.replace(/\s+/g, " ")
+  const noSpaceScreen = tail.replace(/\s+/g, "")
   let score = 0
   for (const turn of turns.slice(-10).reverse()) {
+    // Match unique upload IDs (e.g. `up_a690325f61d64fcb...`) across terminal wraps
+    // so attachment-only turns pin accurately to their exact conversation instead of
+    // matching generic `[附件已保存到电脑: /home/...` prefixes from other panes.
+    const uploadIDs = turn.text.match(UPLOAD_ID_RE)
+    if (uploadIDs) {
+      let matchedUpload = false
+      for (const id of uploadIDs) {
+        if (noSpaceScreen.includes(id)) {
+          score += 50
+          matchedUpload = true
+          break
+        }
+      }
+      if (matchedUpload) continue
+    }
     const lines = turn.text
       .split("\n")
       .map((line) => line.replace(/^[#>*`\-\s•●]+/, "").trim())
-      .filter((line) => line.length >= 12 && !/^(?:[A-Za-z]:\\|~\/|\/)/.test(line))
+      .filter((line) => !ATTACHMENT_NOTE_LINE_RE.test(line) && !/^(?:[A-Za-z]:\\|~\/|\/)/.test(line))
+    let matchedLine = false
     for (const line of lines.slice(0, 3)) {
-      const probe = line.slice(0, 28).replace(/\s+/g, " ").trim()
-      if (probe.length >= 12 && compactScreen.includes(probe)) {
-        score += 1
+      if (line.length >= 12) {
+        const probe = line.slice(0, 28).replace(/\s+/g, " ").trim()
+        if (probe.length >= 12 && compactScreen.includes(probe)) {
+          score += 1
+          matchedLine = true
+          break
+        }
+      } else if (turn.role === "user" && line.length >= 4 && compactScreen.includes(`> ${line}`)) {
+        score += 2
+        matchedLine = true
         break
       }
     }
+    if (matchedLine) continue
   }
   return score
 }
