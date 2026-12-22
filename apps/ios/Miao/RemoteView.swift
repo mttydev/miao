@@ -2429,6 +2429,7 @@ struct SessionView: View {
     private func syncPendingQuestionPopup() {
         guard let pending = activePendingQuestion else {
             activeQuestionSheet = nil
+            dismissedQuestionIDs.removeAll()
             questionSubmitting = false
             questionSubmitted = false
             questionError = nil

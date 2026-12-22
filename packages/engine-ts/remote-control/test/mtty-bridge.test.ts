@@ -896,4 +896,56 @@ PY
     await bridge.sendPrompt("pane1", "还有shell3也卡住了")
     expect(sentDataPayloads(await readCalls())).toEqual(["还有shell3也卡住了", "\r"])
   })
+
+  test("detects permission prompt even when wrapped bash command mentions /.gemini path", () => {
+    const screen = [
+      "Requesting permission for:",
+      "   ls -la /home/dingzg/.gemini /home/dingzg/data",
+      "Run this command?",
+      "> 1. Yes, run command",
+      "  2. Yes, and always allow in this conversation for commands that start",
+      "with 'ls -la /home/dingzg/.gemini /home/dingzg/data /home/dingzg/Desktop",
+      "/home/dingzg/...'",
+      "  3. Yes, and always allow for commands that start with 'ls -la",
+      "/home/dingzg/.gemini /home/dingzg/data /home/dingzg/Desktop",
+      "/home/dingzg/...' (Persist to settings.json)",
+      "  4. No, cancel",
+      "  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command",
+      "esc to cancel                                         Gemini 4 Neon · high",
+    ].join("\n")
+    const detected = MttyBridge.detectTerminalScreenQuestion(screen, "pane6")
+    expect(detected).toBeDefined()
+    expect(detected?.request.id.startsWith("term_perm_")).toBe(true)
+    expect(detected?.request.questions[0]?.options.length).toBe(4)
+    expect(detected?.request.questions[0]?.options[3]?.label).toBe("No, cancel")
+  })
+
+  test("sending /resume while picker is already open keeps it open with a fresh question ID", async () => {
+    const resumeScreen = [
+      "  Conversations",
+      "  Type to search conversations...",
+      "> Greeting And Hello                              5204 steps      just now",
+      "  [CURRENT] Resume Memory Check                     17 steps        Dec 12",
+      "Keyboard: enter Select  f2 Rename  f4 Delete  tab Switch Tab",
+      "  esc Go back / Clear search",
+    ].join("\n")
+    const { dir, cliPath, readCalls } = await createFakeCli({ screenText: resumeScreen })
+    const bridge = MttyBridge.make({ cli: cliPath, scrollbackDir: path.join(dir, "scrollback") })
+
+    const first = await bridge.listQuestions?.("pane1")
+    expect(first?.length).toBe(1)
+    await bridge.replyQuestion?.("pane1", { requestID: first![0]!.id, reject: true })
+    // Suppressed immediately after reply while screen hasn't updated yet
+    expect(await bridge.listQuestions?.("pane1")).toEqual([])
+
+    // Re-running /resume while picker is visible must NOT send Escape and must re-expose a fresh ID
+    const callsBefore = (await readCalls()).length
+    await bridge.sendPrompt("pane1", "/resume")
+    const callsAfter = (await readCalls()).slice(callsBefore)
+    expect(sentDataPayloads(callsAfter)).toEqual([])
+
+    const reopened = await bridge.listQuestions?.("pane1")
+    expect(reopened?.length).toBe(1)
+    expect(reopened![0]!.id).not.toBe(first![0]!.id)
+  })
 })
