@@ -344,7 +344,7 @@ fn discover_sessions(source: &str, home: &Path) -> (PathBuf, Vec<DiscoveredSessi
                     workspace: None,
                 });
             }
-            list.sort_by(|a, b| b.mtime_ms.cmp(&a.mtime_ms));
+            list.sort_by_key(|a| std::cmp::Reverse(a.mtime_ms));
             list.truncate(MAX_SESSIONS_PER_SOURCE);
             (root, list)
         }
@@ -398,7 +398,7 @@ fn discover_sessions(source: &str, home: &Path) -> (PathBuf, Vec<DiscoveredSessi
                     });
                 }
             }
-            list.sort_by(|a, b| b.mtime_ms.cmp(&a.mtime_ms));
+            list.sort_by_key(|a| std::cmp::Reverse(a.mtime_ms));
             list.truncate(MAX_SESSIONS_PER_SOURCE);
             (gemini_dir.join("antigravity-cli"), list)
         }
@@ -417,7 +417,7 @@ fn discover_sessions(source: &str, home: &Path) -> (PathBuf, Vec<DiscoveredSessi
                     workspace: ws.is_dir().then_some(entry.workspace),
                 });
             }
-            list.sort_by(|a, b| b.mtime_ms.cmp(&a.mtime_ms));
+            list.sort_by_key(|a| std::cmp::Reverse(a.mtime_ms));
             list.truncate(MAX_SESSIONS_PER_SOURCE);
             (home.join(".claude"), list)
         }
@@ -449,7 +449,7 @@ fn discover_sessions(source: &str, home: &Path) -> (PathBuf, Vec<DiscoveredSessi
                     });
                 }
             }
-            list.sort_by(|a, b| b.mtime_ms.cmp(&a.mtime_ms));
+            list.sort_by_key(|a| std::cmp::Reverse(a.mtime_ms));
             list.truncate(MAX_SESSIONS_PER_SOURCE);
             (display_root, list)
         }
@@ -475,7 +475,7 @@ fn discover_sessions(source: &str, home: &Path) -> (PathBuf, Vec<DiscoveredSessi
                     workspace: None,
                 });
             }
-            list.sort_by(|a, b| b.mtime_ms.cmp(&a.mtime_ms));
+            list.sort_by_key(|a| std::cmp::Reverse(a.mtime_ms));
             list.truncate(MAX_SESSIONS_PER_SOURCE);
             (root, list)
         }
