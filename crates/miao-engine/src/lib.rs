@@ -38,6 +38,7 @@ mod edit_recovery;
 pub mod embed;
 pub mod events;
 pub mod export;
+pub mod external_sync;
 mod file_mutation;
 pub mod formatter;
 pub mod gemini;

@@ -102,6 +102,40 @@ export type EngineWorktree = {
   main: boolean
 }
 
+export type EngineExternalSyncSource = {
+  id: string
+  label: string
+  description: string
+  detected: boolean
+  enabled: boolean
+  session_count: number
+  synced_count: number
+  rule_count: number
+  base_path: string
+}
+
+export type EngineExternalSyncStatus = {
+  config: {
+    enabled: string[]
+    auto_sync_on_startup: boolean
+    sync_memories: boolean
+  }
+  sources: EngineExternalSyncSource[]
+}
+
+export type EngineExternalSyncRunReport = {
+  synced_sessions: number
+  skipped_sessions: number
+  synced_memories: number
+  by_source: Array<{
+    id: string
+    synced_sessions: number
+    skipped_sessions: number
+    synced_memories: number
+    error?: string
+  }>
+}
+
 export type EnginePendingInput = {
   id: string
   session_id: string
@@ -341,6 +375,34 @@ export function createEngineReader(input: {
         removed: string
         migrated: number
       }
+    },
+    /** Read opt-in external coding-agent sync status and detected sources. */
+    async externalSyncStatus(workspace?: string) {
+      return (await transport.request(
+        "external_sync_status",
+        workspace ? { workspace } : {},
+      )) as EngineExternalSyncStatus
+    },
+    /** Save opted-in external coding-agent sync preferences. */
+    async externalSyncConfigure(input: {
+      enabled: string[]
+      autoSyncOnStartup?: boolean
+      syncMemories?: boolean
+      workspace?: string
+    }) {
+      return (await transport.request("external_sync_configure", {
+        enabled: input.enabled,
+        ...(input.autoSyncOnStartup !== undefined ? { auto_sync_on_startup: input.autoSyncOnStartup } : {}),
+        ...(input.syncMemories !== undefined ? { sync_memories: input.syncMemories } : {}),
+        ...(input.workspace ? { workspace: input.workspace } : {}),
+      })) as EngineExternalSyncStatus
+    },
+    /** Run idempotent sync for opted-in (or explicitly selected) external tools. */
+    async externalSyncRun(input?: { sources?: string[]; workspace?: string }) {
+      return (await transport.request("external_sync_run", {
+        ...(input?.sources ? { sources: input.sources } : {}),
+        ...(input?.workspace ? { workspace: input.workspace } : {}),
+      })) as EngineExternalSyncRunReport
     },
     /** Move an idle Session's workspace Location to another directory or worktree. */
     async moveSession(sessionID: string, targetDirectory: string) {

@@ -81,6 +81,8 @@ Usage:
   miao db blob-gc       report or remove blob files nothing references (--db PATH, --apply)
   miao db backup        copy the ledger and its blobs into a verified backup (--db PATH, --to PATH)
   miao import-claude    list or import Claude Code sessions (--session ID, --db PATH, --base DIR, --settings; credentials are never read)
+  miao sync [status|enable ID|disable ID|run]
+                        opt-in sync of external agent sessions & rules (codex, antigravity, claude, deepseek, cursor)
   miao completion SHELL print a completion script (bash or zsh)
   miao debug paths|info|mcp|lsp|routes
                         read-only diagnostics
@@ -4316,6 +4318,115 @@ fn providers() -> Result<(), String> {
     Ok(())
 }
 
+/// `miao sync`: opt-in sync for external coding agents (Codex, Antigravity/Gemini,
+/// Claude Code, DeepSeek Harness, Cursor/Copilot). Everything defaults to disabled;
+/// enabling a source syncs its sessions and workspace rules/memories idempotently
+/// without ever reading credential files.
+fn external_sync_cli(args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("status");
+    let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    match sub {
+        "status" => {
+            let st = miao_engine::external_sync::status(Some(&workspace));
+            println!(
+                "external-sync  auto_startup={}  sync_memories={}",
+                st.config.auto_sync_on_startup, st.config.sync_memories
+            );
+            for src in st.sources {
+                println!(
+                    "  {:<12} enabled={:<5} detected={:<5} sessions={:>3} synced={:>3} rules={:>2}  {}",
+                    src.id,
+                    src.enabled,
+                    src.detected,
+                    src.session_count,
+                    src.synced_count,
+                    src.rule_count,
+                    src.label
+                );
+            }
+            println!("note  credentials are never read; enable with `miao sync enable <id>`");
+            Ok(())
+        }
+        "enable" | "disable" => {
+            let target = args.get(1).map(String::as_str).ok_or_else(|| {
+                format!("usage: miao sync {sub} <codex|antigravity|claude|deepseek|cursor|all>")
+            })?;
+            let current = miao_engine::external_sync::status(Some(&workspace));
+            let mut enabled = current.config.enabled;
+            let targets: Vec<String> = if target.eq_ignore_ascii_case("all") {
+                miao_engine::external_sync::ALL_SOURCES
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect()
+            } else {
+                miao_engine::external_sync::sanitize_enabled(&[target.to_owned()])
+            };
+            if targets.is_empty() {
+                return Err(format!("unknown sync source: {target}"));
+            }
+            if sub == "enable" {
+                for id in targets {
+                    if !enabled.contains(&id) {
+                        enabled.push(id);
+                    }
+                }
+            } else {
+                enabled.retain(|id| !targets.contains(id));
+            }
+            let updated =
+                miao_engine::external_sync::configure(enabled, None, None, Some(&workspace))
+                    .map_err(|e| e.to_string())?;
+            println!("external-sync  enabled={:?}", updated.config.enabled);
+            Ok(())
+        }
+        "run" => {
+            let mut explicit: Option<Vec<String>> = None;
+            let mut db: Option<PathBuf> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--source" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or_else(|| "--source requires a value".to_owned())?;
+                        explicit.get_or_insert_with(Vec::new).push(val.clone());
+                        i += 2;
+                    }
+                    "--db" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or_else(|| "--db requires a path".to_owned())?;
+                        db = Some(PathBuf::from(val));
+                        i += 2;
+                    }
+                    other => return Err(format!("unknown flag {other}")),
+                }
+            }
+            let db_path = db.unwrap_or_else(|| default_db(&workspace));
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?;
+            let report = runtime.block_on(async {
+                let store = miao_engine::store::Store::open(&db_path)
+                    .await
+                    .map_err(|e| format!("cannot open store: {e}"))?;
+                miao_engine::external_sync::run_sync(&store, &workspace, explicit)
+                    .await
+                    .map_err(|e| e.to_string())
+            })?;
+            println!(
+                "synced  {} session(s) ({} skipped), {} rule/memory note(s)",
+                report.synced_sessions, report.skipped_sessions, report.synced_memories
+            );
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown subcommand `{other}` (use status, enable, disable, or run)"
+        )),
+    }
+}
+
 /// `miao import-claude`: list or import Claude Code sessions from
 /// `~/.claude/projects` into native Sessions in the store. The list is the
 /// default; `--session` imports one; `--settings` reports Claude's settings
@@ -7239,6 +7350,13 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(message) => {
                 eprintln!("miao import-claude: {message}");
+                std::process::ExitCode::from(1)
+            }
+        },
+        Some("sync") => match external_sync_cli(&args.collect::<Vec<_>>()) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(message) => {
+                eprintln!("miao sync: {message}");
                 std::process::ExitCode::from(1)
             }
         },

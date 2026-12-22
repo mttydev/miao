@@ -391,6 +391,42 @@ impl Host {
                 crate::worktree::remove(checkout, &name)?;
                 Ok(json!({ "removed": name, "migrated": anchored }))
             }
+            Command::ExternalSyncStatus { workspace } => {
+                let ws = workspace
+                    .as_deref()
+                    .map(std::path::PathBuf::from)
+                    .or_else(|| std::env::current_dir().ok());
+                serde_json::to_value(crate::external_sync::status(ws.as_deref()))
+                    .map_err(Error::from)
+            }
+            Command::ExternalSyncConfigure {
+                enabled,
+                auto_sync_on_startup,
+                sync_memories,
+                workspace,
+            } => {
+                let ws = workspace
+                    .as_deref()
+                    .map(std::path::PathBuf::from)
+                    .or_else(|| std::env::current_dir().ok());
+                let updated = crate::external_sync::configure(
+                    enabled,
+                    auto_sync_on_startup,
+                    sync_memories,
+                    ws.as_deref(),
+                )?;
+                serde_json::to_value(updated).map_err(Error::from)
+            }
+            Command::ExternalSyncRun { sources, workspace } => {
+                let ws = workspace
+                    .as_deref()
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| {
+                        std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+                    });
+                let report = crate::external_sync::run_sync(runtime.store(), &ws, sources).await?;
+                serde_json::to_value(report).map_err(Error::from)
+            }
             Command::Devices => Ok(parse_export(
                 std::env::var("MIAO_DEVICES_JSON").ok().as_deref(),
             )),

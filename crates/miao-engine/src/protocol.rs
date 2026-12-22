@@ -631,6 +631,30 @@ pub enum Command {
         #[serde(default)]
         force: bool,
     },
+    /// Report opt-in sync configuration and detected external agent sources
+    /// (Codex, Antigravity/Gemini, Claude Code, DeepSeek Harness, Cursor/Copilot).
+    ExternalSyncStatus {
+        #[serde(default)]
+        workspace: Option<String>,
+    },
+    /// Persist which external agent sources the operator opted into syncing.
+    ExternalSyncConfigure {
+        enabled: Vec<String>,
+        #[serde(default)]
+        auto_sync_on_startup: Option<bool>,
+        #[serde(default)]
+        sync_memories: Option<bool>,
+        #[serde(default)]
+        workspace: Option<String>,
+    },
+    /// Idempotently sync opted-in (or explicitly named) external agent sessions
+    /// and workspace rules/memories into the engine store.
+    ExternalSyncRun {
+        #[serde(default)]
+        sources: Option<Vec<String>>,
+        #[serde(default)]
+        workspace: Option<String>,
+    },
     /// Sessions forked from or delegated to by this one, with the latest run
     /// that decides whether a child is still working (AGT-01). A Session with
     /// no children answers an empty list; an unknown Session is an error.

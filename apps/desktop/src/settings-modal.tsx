@@ -1,4 +1,9 @@
-import type { EngineModelRow, EngineProviderCatalogRow } from "@miao/app"
+import type {
+  EngineExternalSyncRunReport,
+  EngineExternalSyncStatus,
+  EngineModelRow,
+  EngineProviderCatalogRow,
+} from "@miao/app"
 import { useLanguage } from "@miao/app"
 import { useTheme } from "@miao/ui/theme/context"
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js"
@@ -41,7 +46,7 @@ export type DesktopUpdateCheck = {
   published_at?: string | null
 }
 
-export type SettingsTab = "general" | "providers" | "models" | "updates" | "shortcuts"
+export type SettingsTab = "general" | "providers" | "models" | "sync" | "updates" | "shortcuts"
 
 export function SettingsModal(props: {
   open: boolean
@@ -71,6 +76,13 @@ export function SettingsModal(props: {
   onCheckUpdate: () => Promise<DesktopUpdateCheck>
   onInstallUpdate: (downloadUrl: string) => Promise<void>
   onOpenExternal: (url: string) => void
+  onExternalSyncStatus?: () => Promise<EngineExternalSyncStatus>
+  onExternalSyncConfigure?: (input: {
+    enabled: string[]
+    autoSyncOnStartup?: boolean
+    syncMemories?: boolean
+  }) => Promise<EngineExternalSyncStatus>
+  onExternalSyncRun?: (sources?: string[]) => Promise<EngineExternalSyncRunReport>
 }) {
   const desktop = useDesktopText()
   const language = useLanguage()
@@ -82,10 +94,83 @@ export function SettingsModal(props: {
   const [installing, setInstalling] = createSignal(false)
   const [updateInfo, setUpdateInfo] = createSignal<DesktopUpdateCheck>()
   const [updateError, setUpdateError] = createSignal<string>()
+  const [syncStatus, setSyncStatus] = createSignal<EngineExternalSyncStatus>()
+  const [syncLoading, setSyncLoading] = createSignal(false)
+  const [syncRunning, setSyncRunning] = createSignal(false)
+  const [syncBanner, setSyncBanner] = createSignal<string>()
+  const [syncError, setSyncError] = createSignal<string>()
+
+  const loadSyncStatus = async () => {
+    if (!props.onExternalSyncStatus) return
+    setSyncLoading(true)
+    setSyncError(undefined)
+    try {
+      setSyncStatus(await props.onExternalSyncStatus())
+    } catch (cause) {
+      setSyncError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setSyncLoading(false)
+    }
+  }
+
+  const runSyncSources = async (sources?: string[]) => {
+    if (!props.onExternalSyncRun || syncRunning()) return
+    setSyncRunning(true)
+    setSyncError(undefined)
+    try {
+      const report = await props.onExternalSyncRun(sources)
+      setSyncBanner(
+        desktop.t("sync.result", {
+          sessions: report.synced_sessions,
+          skipped: report.skipped_sessions,
+          memories: report.synced_memories,
+        }),
+      )
+      await loadSyncStatus()
+    } catch (cause) {
+      setSyncError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setSyncRunning(false)
+    }
+  }
+
+  const toggleSyncSource = async (id: string) => {
+    const current = syncStatus()
+    if (!current || !props.onExternalSyncConfigure || syncRunning()) return
+    const wasEnabled = current.config.enabled.includes(id)
+    const nextEnabled = wasEnabled
+      ? current.config.enabled.filter((item) => item !== id)
+      : [...current.config.enabled, id]
+    setSyncError(undefined)
+    try {
+      const updated = await props.onExternalSyncConfigure({ enabled: nextEnabled })
+      setSyncStatus(updated)
+      if (!wasEnabled) {
+        await runSyncSources([id])
+      }
+    } catch (cause) {
+      setSyncError(cause instanceof Error ? cause.message : String(cause))
+    }
+  }
+
+  const updateSyncOption = async (patch: { autoSyncOnStartup?: boolean; syncMemories?: boolean }) => {
+    const current = syncStatus()
+    if (!current || !props.onExternalSyncConfigure) return
+    try {
+      const updated = await props.onExternalSyncConfigure({
+        enabled: current.config.enabled,
+        ...patch,
+      })
+      setSyncStatus(updated)
+    } catch (cause) {
+      setSyncError(cause instanceof Error ? cause.message : String(cause))
+    }
+  }
 
   createEffect(() => {
     if (!props.open) return
     if (props.initialTab) setTab(props.initialTab)
+    if ((props.initialTab ?? tab()) === "sync") void loadSyncStatus()
     setModelQuery("")
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
@@ -126,6 +211,7 @@ export function SettingsModal(props: {
     { id: "general", label: () => desktop.t("settings.general") },
     { id: "providers", label: () => desktop.t("settings.providers") },
     { id: "models", label: () => desktop.t("settings.models") },
+    { id: "sync", label: () => desktop.t("settings.sync") },
     { id: "updates", label: () => desktop.t("settings.updates") },
     { id: "shortcuts", label: () => desktop.t("settings.shortcuts") },
   ]
@@ -185,6 +271,7 @@ export function SettingsModal(props: {
                       }}
                       onClick={() => {
                         setTab(item.id)
+                        if (item.id === "sync") void loadSyncStatus()
                         if (item.id === "updates" && !updateInfo() && !checking()) {
                           void runCheckUpdate()
                         }
@@ -541,6 +628,138 @@ export function SettingsModal(props: {
                   <p class="text-11-regular leading-relaxed text-v2-text-text-faint">
                     {desktop.t("settings.modelsHint")}
                   </p>
+                </div>
+              </Show>
+
+              {/* External Tool Sync (Opt-in) */}
+              <Show when={tab() === "sync"}>
+                <div class="miao-tab-enter flex flex-col gap-4">
+                  <div class="flex items-start justify-between gap-3 rounded-2xl border border-v2-border-border-muted/80 bg-v2-background-bg-deep/70 p-4">
+                    <div class="min-w-0">
+                      <div class="text-13-medium text-v2-text-text-base">{desktop.t("sync.title")}</div>
+                      <p class="mt-1 text-11-regular leading-relaxed text-v2-text-text-muted">
+                        {desktop.t("sync.subtitle")}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={syncLoading() || syncRunning()}
+                      class="miao-press inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-v2-border-border-muted bg-v2-background-bg-base px-2.5 py-1.5 text-11-medium text-v2-text-text-base hover:bg-v2-background-bg-layer-01 disabled:opacity-50"
+                      onClick={() => void loadSyncStatus()}
+                    >
+                      <RefreshIcon class={`size-3.5 ${syncLoading() ? "animate-spin" : ""}`} />
+                      <span>{desktop.t("sync.refresh")}</span>
+                    </button>
+                  </div>
+
+                  <Show when={syncError()}>
+                    {(msg) => (
+                      <div class="miao-rust-surface rounded-xl border px-3.5 py-2 text-11-regular">{msg()}</div>
+                    )}
+                  </Show>
+
+                  <Show when={syncBanner()}>
+                    {(msg) => (
+                      <div class="miao-accent-surface flex items-center gap-2 rounded-xl border px-3.5 py-2 text-11-medium text-v2-text-text-base">
+                        <CheckCircleIcon class="size-3.5 shrink-0 miao-accent-text" />
+                        <span>{msg()}</span>
+                      </div>
+                    )}
+                  </Show>
+
+                  <div class="flex flex-col gap-2">
+                    <For each={syncStatus()?.sources ?? []}>
+                      {(src) => (
+                        <div class="flex items-center justify-between gap-3 rounded-2xl border border-v2-border-border-muted/75 bg-v2-background-bg-base px-4 py-3">
+                          <div class="min-w-0 flex-1">
+                            <div class="flex flex-wrap items-center gap-1.5">
+                              <span class="text-12-medium text-v2-text-text-base">{src.label}</span>
+                              <span
+                                class="rounded-full px-2 py-0.5 text-[10px] font-medium"
+                                classList={{
+                                  "miao-accent-pill": src.detected,
+                                  "bg-v2-background-bg-layer-01 text-v2-text-text-faint": !src.detected,
+                                }}
+                              >
+                                {src.detected ? desktop.t("sync.detected") : desktop.t("sync.notDetected")}
+                              </span>
+                            </div>
+                            <div class="mt-0.5 text-[11px] text-v2-text-text-faint">{src.description}</div>
+                            <div class="mt-1 flex flex-wrap items-center gap-2 font-mono text-[10.5px] text-v2-text-text-muted">
+                              <span>{desktop.t("sync.sessions", { count: src.session_count })}</span>
+                              <span>·</span>
+                              <span>{desktop.t("sync.synced", { count: src.synced_count })}</span>
+                              <Show when={src.rule_count > 0}>
+                                <span>·</span>
+                                <span>{desktop.t("sync.rules", { count: src.rule_count })}</span>
+                              </Show>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={src.enabled}
+                            disabled={syncRunning()}
+                            class="relative inline-flex h-6 w-10 shrink-0 items-center rounded-full transition-colors disabled:opacity-45"
+                            classList={{
+                              "miao-accent-bg": src.enabled,
+                              "bg-v2-background-bg-layer-02 border border-v2-border-border-strong": !src.enabled,
+                            }}
+                            onClick={() => void toggleSyncSource(src.id)}
+                          >
+                            <span
+                              class="inline-block size-4 rounded-full bg-white shadow transition-transform"
+                              classList={{
+                                "translate-x-5": src.enabled,
+                                "translate-x-1": !src.enabled,
+                              }}
+                            />
+                          </button>
+                        </div>
+                      )}
+                    </For>
+                  </div>
+
+                  <Show when={syncStatus()}>
+                    {(st) => (
+                      <div class="flex flex-col gap-2.5 border-t border-v2-border-border-muted/60 pt-3">
+                        <label class="flex cursor-pointer items-center justify-between gap-3 text-12-regular text-v2-text-text-muted">
+                          <span>{desktop.t("sync.autoStartup")}</span>
+                          <input
+                            type="checkbox"
+                            checked={st().config.auto_sync_on_startup}
+                            onChange={(event) =>
+                              void updateSyncOption({ autoSyncOnStartup: event.currentTarget.checked })
+                            }
+                          />
+                        </label>
+                        <label class="flex cursor-pointer items-center justify-between gap-3 text-12-regular text-v2-text-text-muted">
+                          <span>{desktop.t("sync.includeMemories")}</span>
+                          <input
+                            type="checkbox"
+                            checked={st().config.sync_memories}
+                            onChange={(event) =>
+                              void updateSyncOption({ syncMemories: event.currentTarget.checked })
+                            }
+                          />
+                        </label>
+                        <div class="flex items-center justify-between gap-3 pt-1">
+                          <span class="text-11-regular text-v2-text-text-faint">
+                            {st().config.enabled.length === 0 ? desktop.t("sync.noneEnabled") : ""}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={syncRunning() || st().config.enabled.length === 0}
+                            class="miao-press inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-v2-text-text-base px-3.5 py-2 text-12-medium text-v2-background-bg-base hover:opacity-90 disabled:opacity-40"
+                            onClick={() => void runSyncSources()}
+                          >
+                            <RefreshIcon class={`size-3.5 ${syncRunning() ? "animate-spin" : ""}`} />
+                            <span>{syncRunning() ? desktop.t("sync.running") : desktop.t("sync.runNow")}</span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </Show>
                 </div>
               </Show>
 
