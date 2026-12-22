@@ -87,4 +87,48 @@ final class HubAccountTests: XCTestCase {
         XCTAssertEqual(loopback.absoluteString, "http://localhost")
         XCTAssertThrowsError(try HubAccount(origin: URL(string: "https://example.invalid:0")!))
     }
+
+    func testMiaoWalletSnapshotAndHubMapping() {
+        XCTAssertEqual(
+            HubAccount.walletOrigin(for: URL(string: "https://hub.miao.biz")!)?.absoluteString,
+            "https://miao.biz"
+        )
+        XCTAssertNil(HubAccount.walletOrigin(for: URL(string: "https://hub.mtty.dev")!))
+
+        let limited = MiaoWalletSnapshot(
+            providerID: "miao-cn",
+            displayName: "miao.biz 余额",
+            baseURL: "https://miao.biz/v1",
+            apiType: "openai",
+            apiKey: "sk-test",
+            models: ["deepseek-v4-1-flash-261214", "glm-5.4"],
+            userName: "dingzg",
+            currency: "CNY",
+            used: 12.5,
+            limit: 100.0,
+            topupURL: "https://miao.biz/zh/account/topup/"
+        )
+        XCTAssertEqual(limited.currencySymbol, "¥")
+        XCTAssertEqual(limited.remaining, 87.5)
+        XCTAssertEqual(limited.headlineLabel, "可用余额")
+        XCTAssertEqual(limited.formattedHeadlineAmount, "¥87.50")
+        XCTAssertEqual(limited.detailSummary, "已用 ¥12.50 / 总额度 ¥100.00")
+
+        let payg = MiaoWalletSnapshot(
+            providerID: "miao-cn",
+            displayName: "miao.biz 余额",
+            baseURL: "https://miao.biz/v1",
+            apiType: "openai",
+            apiKey: "sk-test",
+            models: ["deepseek-v4-1-flash-261214"],
+            userName: "dingzg",
+            currency: "CNY",
+            used: 3.25,
+            limit: nil,
+            topupURL: "https://miao.biz/zh/account/topup/"
+        )
+        XCTAssertNil(payg.remaining)
+        XCTAssertEqual(payg.headlineLabel, "累计已用")
+        XCTAssertEqual(payg.formattedHeadlineAmount, "¥3.25")
+    }
 }

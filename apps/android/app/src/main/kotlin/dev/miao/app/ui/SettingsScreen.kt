@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.AccountBalanceWallet
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronRight
@@ -119,10 +120,20 @@ fun SettingsScreen(
                     SettingsNavRow(
                         icon = Icons.Rounded.Person,
                         badgeColor = MiaoBlue,
-                        title = "GitHub 账号",
+                        title = "miao 账号",
                         trailingText = if (model.accountSignedIn) "已登录 · mhub" else "未登录",
                         onClick = onOpenAccount,
                     )
+                    model.walletSnapshot?.let { wallet ->
+                        SettingsDivider()
+                        SettingsNavRow(
+                            icon = Icons.Rounded.AccountBalanceWallet,
+                            badgeColor = MiaoOrange,
+                            title = "miao.biz 钱包",
+                            trailingText = "${wallet.headlineLabel} ${wallet.formattedHeadlineAmount}",
+                            onClick = onOpenAccount,
+                        )
+                    }
                     SettingsDivider()
                     SettingsNavRow(
                         icon = Icons.Rounded.QrCodeScanner,

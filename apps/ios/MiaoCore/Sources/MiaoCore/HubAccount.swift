@@ -40,6 +40,87 @@ public struct HubDirectoryHost: Decodable, Sendable, Equatable, Identifiable {
     public var id: String { hostID + ":" + (runtimeID ?? "offline") }
 }
 
+public struct MiaoWalletSnapshot: Codable, Sendable, Equatable {
+    public let providerID: String
+    public let displayName: String
+    public let baseURL: String
+    public let apiType: String
+    public let apiKey: String
+    public let models: [String]
+    public let userName: String
+    public let currency: String
+    public let used: Double
+    public let limit: Double?
+    public let topupURL: String
+
+    public init(
+        providerID: String,
+        displayName: String,
+        baseURL: String,
+        apiType: String,
+        apiKey: String,
+        models: [String],
+        userName: String,
+        currency: String,
+        used: Double,
+        limit: Double?,
+        topupURL: String
+    ) {
+        self.providerID = providerID
+        self.displayName = displayName
+        self.baseURL = baseURL
+        self.apiType = apiType
+        self.apiKey = apiKey
+        self.models = models
+        self.userName = userName
+        self.currency = currency
+        self.used = used
+        self.limit = limit
+        self.topupURL = topupURL
+    }
+
+    public var remaining: Double? {
+        guard let limit, limit.isFinite, limit >= 0 else { return nil }
+        return max(0, limit - max(0, used))
+    }
+
+    public var usedFraction: Double? {
+        guard let limit, limit.isFinite, limit > 0 else { return nil }
+        return min(1, max(0, max(0, used) / limit))
+    }
+
+    public var currencySymbol: String {
+        let code = currency.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if code == "CNY" || code == "RMB" { return "¥" }
+        if code == "EUR" { return "€" }
+        if code == "USD" { return "$" }
+        return code.isEmpty ? "¥" : code + " "
+    }
+
+    public var headlineLabel: String {
+        remaining != nil ? "可用余额" : "累计已用"
+    }
+
+    public var formattedHeadlineAmount: String {
+        Self.formatAmount(remaining ?? max(0, used), symbol: currencySymbol)
+    }
+
+    public var detailSummary: String {
+        if let limit, limit.isFinite, limit >= 0 {
+            return "已用 \(Self.formatAmount(max(0, used), symbol: currencySymbol)) / 总额度 \(Self.formatAmount(limit, symbol: currencySymbol))"
+        }
+        return "按量计费 · 免配 API Key"
+    }
+
+    private static func formatAmount(_ value: Double, symbol: String) -> String {
+        let safe = value.isFinite ? max(0, value) : 0
+        if safe > 0 && safe < 0.01 {
+            return String(format: "%@%.4f", symbol, safe)
+        }
+        return String(format: "%@%.2f", symbol, safe)
+    }
+}
+
 private final class HubAccountRedirects: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
@@ -173,6 +254,84 @@ public actor HubAccount {
         try save(token)
         login = token
         access = (token, Self.accessDeadline(for: token))
+    }
+
+    /// Sign in with phone number and password on mhub instances that support phone auth (`hub.miao.biz`).
+    public func signInWithPhone(phone: String, password: String) async throws {
+        let cleanPhone = phone.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanPhone.isEmpty, cleanPhone.utf8.count <= 32, !password.isEmpty, password.utf8.count <= 1024 else {
+            throw HubAccountError.invalidCredentials
+        }
+        if pendingLogout != nil { try await signOut() }
+        generation &+= 1
+        let expected = generation
+        let body = try JSONEncoder().encode(PhoneSignIn(phone: cleanPhone, password: password, client: "ios"))
+        let (data, _) = try await send("/api/auth/phone/login-password", body: body)
+        let token = try JSONDecoder().decode(ExchangeResult.self, from: data).token
+        guard generation == expected else { throw HubAccountError.superseded }
+        guard Self.validCredential(token) else { throw HubAccountError.malformed }
+        try save(token)
+        login = token
+        access = (token, Self.accessDeadline(for: token))
+    }
+
+    public static func walletOrigin(for hubOrigin: URL) -> URL? {
+        guard let host = hubOrigin.host?.lowercased(), host.contains("miao.biz") else { return nil }
+        return URL(string: "https://miao.biz")
+    }
+
+    /// Fetch the miao.biz CNY wallet balance and auto-provisioned API key/models using the signed-in bearer token.
+    public func fetchMiaoWallet(deviceName: String = "ios") async throws -> MiaoWalletSnapshot? {
+        guard let walletOrigin = Self.walletOrigin(for: origin) else { return nil }
+        let expected = generation
+        let token = try await bearer()
+        guard generation == expected else { throw HubAccountError.superseded }
+        guard let endpoint = URL(string: walletOrigin.absoluteString + "/portal/api/client-key") else {
+            throw HubAccountError.invalidEndpoint
+        }
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        let cleanDevice = deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        request.httpBody = try JSONEncoder().encode(WalletKeyRequest(deviceName: cleanDevice.isEmpty ? "ios" : cleanDevice))
+        let (data, rawResponse) = try await session.data(for: request)
+        guard generation == expected else { throw HubAccountError.superseded }
+        guard let response = rawResponse as? HTTPURLResponse else { throw HubAccountError.malformed }
+        guard (200..<300).contains(response.statusCode) else {
+            if response.statusCode == 401 { throw HubAccountError.authenticationRequired }
+            throw HubAccountError.rejected(response.statusCode)
+        }
+        guard data.count < 128 * 1024 else { throw HubAccountError.malformed }
+        let decoded = try JSONDecoder().decode(WalletKeyResponse.self, from: data)
+        guard let apiKey = decoded.apiKey, !apiKey.isEmpty else { throw HubAccountError.malformed }
+        let baseURL = decoded.baseUrl?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedBase = (baseURL?.isEmpty == false) ? baseURL! : "https://miao.biz/v1"
+        let displayName = decoded.displayName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedName = (displayName?.isEmpty == false) ? displayName! : "miao.biz 钱包"
+        let providerID = decoded.providerId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedProvider = (providerID?.isEmpty == false) ? providerID! : "miao-cn"
+        let apiType = decoded.apiType?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedApiType = (apiType?.isEmpty == false) ? apiType! : "openai"
+        let topup = decoded.topupUrl?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedTopup = (topup?.isEmpty == false) ? topup! : "https://miao.biz/zh/account/topup/"
+        let wallet = decoded.wallet
+        let userName = wallet?.userName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let currency = wallet?.currency?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return MiaoWalletSnapshot(
+            providerID: resolvedProvider,
+            displayName: resolvedName,
+            baseURL: resolvedBase,
+            apiType: resolvedApiType,
+            apiKey: apiKey,
+            models: (decoded.models ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty },
+            userName: (userName?.isEmpty == false) ? userName! : "miao-user",
+            currency: (currency?.isEmpty == false) ? currency! : "CNY",
+            used: wallet?.used ?? 0,
+            limit: wallet?.limit,
+            topupURL: resolvedTopup
+        )
     }
 
     public func bearer() async throws -> String {
@@ -474,6 +633,28 @@ public actor HubAccount {
     }
     private struct PushRevocation: Encodable { let deviceID: String }
     private struct PushRevoked: Decodable { let revoked: Bool }
+    private struct PhoneSignIn: Encodable {
+        let phone: String
+        let password: String
+        let client: String
+    }
+    private struct WalletKeyRequest: Encodable { let deviceName: String }
+    private struct WalletKeyWallet: Decodable {
+        let userName: String?
+        let currency: String?
+        let used: Double?
+        let limit: Double?
+    }
+    private struct WalletKeyResponse: Decodable {
+        let providerId: String?
+        let displayName: String?
+        let baseUrl: String?
+        let apiType: String?
+        let apiKey: String?
+        let models: [String]?
+        let topupUrl: String?
+        let wallet: WalletKeyWallet?
+    }
 
     private static func isTransientTransportError(_ error: Error) -> Bool {
         guard let urlError = error as? URLError else { return false }

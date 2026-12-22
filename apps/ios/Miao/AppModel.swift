@@ -31,9 +31,17 @@ final class AppModel {
     var accountBusy = false
     var directoryRefreshing = false
     var accountProfile: HubAccountProfile?
+    var walletSnapshot: MiaoWalletSnapshot?
+    var walletBusy = false
+    var walletError: String?
     var revocationPending = false
     var accountError: String?
     var discoveredHosts: [HubDirectoryHost] = []
+
+    var isMiaoBizAccount: Bool {
+        let host = accountOrigin?.host ?? URL(string: accountURL)?.host ?? ""
+        return host.lowercased().contains("miao.biz")
+    }
     var connectionEpoch = 0
     var notificationsBusy = false
     var notificationsRegistered = false
@@ -387,6 +395,7 @@ final class AppModel {
                     accountIdentityID = cached.id
                 }
                 await refreshDirectory()
+                await syncMiaoWallet()
             }
         } catch { accountError = "中继登录未恢复，请重新登录" }
     }
@@ -423,6 +432,7 @@ final class AppModel {
             try await reload()
             connectionEpoch += 1
             await refreshDirectory()
+            await syncMiaoWallet()
             await restoreNotifications()
         } catch {
             if generation == accountEpoch {
@@ -430,6 +440,80 @@ final class AppModel {
                 try? await reload()
                 connectionEpoch += 1
             }
+        }
+    }
+
+    /// Sign in with phone number and password (for `hub.miao.biz` accounts).
+    func signInWithPhone(origin: String = "https://hub.miao.biz", phone: String, password: String) async {
+        guard !accountBusy else { return }
+        accountBusy = true; accountError = nil
+        accountEpoch += 1
+        let generation = accountEpoch
+        defer { if generation == accountEpoch { accountBusy = false } }
+        do {
+            let raw = origin.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolved = raw.isEmpty ? "https://hub.miao.biz" : raw
+            guard let url = URL(string: resolved) else { throw HubAccountError.invalidEndpoint }
+            let next = try HubAccount(origin: url, keychainService: accountService, allowLoopbackHTTP: AppTestConfiguration.allowLoopbackHTTP)
+            persistAccountProfile(nil)
+            walletSnapshot = nil; walletError = nil
+            accountSignedIn = false; discoveredHosts = []
+            await clearEnrollment()
+            let pendingPair = pairTask
+            pendingPair?.cancel(); await pendingPair?.value
+            for client in clients.values { await client.close() }
+            clients.removeAll()
+            if let previous = account {
+                account = nil
+                await previous.close()
+            }
+            try? await next.clearLocal()
+            try await next.signInWithPhone(phone: phone, password: password)
+            guard generation == accountEpoch else { try? await next.signOut(); await next.close(); return }
+            let canonical = await next.origin
+            account = next; accountOrigin = canonical
+            accountURL = canonical.absoluteString
+            accountSignedIn = true; revocationPending = false
+            UserDefaults.standard.set(accountURL, forKey: accountPreference)
+            try await reload()
+            connectionEpoch += 1
+            await refreshDirectory()
+            await syncMiaoWallet()
+            await restoreNotifications()
+        } catch {
+            if generation == accountEpoch {
+                accountError = accountMessage(error)
+                try? await reload()
+                connectionEpoch += 1
+            }
+        }
+    }
+
+    func syncMiaoWallet() async {
+        guard !walletBusy else { return }
+        guard accountSignedIn, let account else {
+            walletSnapshot = nil
+            walletError = nil
+            return
+        }
+        let origin = await account.origin
+        guard HubAccount.walletOrigin(for: origin) != nil else {
+            walletSnapshot = nil
+            walletError = nil
+            return
+        }
+        walletBusy = true
+        walletError = nil
+        let generation = accountEpoch
+        defer { if generation == accountEpoch { walletBusy = false } }
+        do {
+            let snap = try await account.fetchMiaoWallet(deviceName: UIDevice.current.name)
+            guard generation == accountEpoch, accountSignedIn else { return }
+            walletSnapshot = snap
+            walletError = nil
+        } catch {
+            guard generation == accountEpoch else { return }
+            walletError = "钱包余额同步失败，请稍后重试"
         }
     }
 
@@ -469,6 +553,7 @@ final class AppModel {
             try await reload()
             connectionEpoch += 1
             await refreshDirectory()
+            await syncMiaoWallet()
             await restoreNotifications()
         } catch {
             if generation == accountEpoch {
@@ -517,6 +602,7 @@ final class AppModel {
         notificationOpenTask?.cancel()
         notificationHostID = nil; notificationDestination = nil; notificationOpening = false
         persistAccountProfile(nil)
+        walletSnapshot = nil; walletError = nil
         accountSignedIn = false; discoveredHosts = []
         await clearEnrollment()
         notificationEpoch += 1; notificationsRegistered = false
@@ -564,6 +650,7 @@ final class AppModel {
             accountError = accountMessage(error)
             if error as? HubAccountError == .authenticationRequired {
                 persistAccountProfile(nil)
+                walletSnapshot = nil; walletError = nil
                 accountSignedIn = false; discoveredHosts = []
                 for client in clients.values { await client.close() }
                 connectionEpoch += 1
@@ -586,6 +673,7 @@ final class AppModel {
             }
         }
         await refreshDirectory()
+        await syncMiaoWallet()
         for client in clients.values {
             await client.scene(sceneID, phase: .active)
             if client.ready {
