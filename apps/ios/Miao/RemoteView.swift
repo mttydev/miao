@@ -5536,6 +5536,25 @@ struct MiaoSettingsView: View {
                         settingsRowLabel("miao.biz 钱包", icon: "creditcard.fill", color: .orange)
                     }
 
+                    if !wallet.models.isEmpty {
+                        DisclosureGroup {
+                            ForEach(wallet.models, id: \.self) { modelID in
+                                HStack(spacing: 8) {
+                                    Image(systemName: "cpu")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    Text(modelID)
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(.primary)
+                                        .textSelection(.enabled)
+                                    Spacer(minLength: 4)
+                                }
+                            }
+                        } label: {
+                            settingsRowLabel("可用模型清单（\(wallet.models.count)）", icon: "list.bullet.rectangle", color: .green)
+                        }
+                    }
+
                     if let topupURL = URL(string: wallet.topupURL) {
                         Button {
                             openURL(topupURL)

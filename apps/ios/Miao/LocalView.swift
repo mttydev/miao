@@ -4752,6 +4752,8 @@ private struct AccountSheetView: View {
     @State private var phoneNumber = ""
     @State private var phonePassword = ""
     @State private var showPhoneLogin = false
+    @State private var showWalletModels = true
+    @State private var copiedWalletModel: String?
 
     private var selectedHubOrigin: String {
         selectedHubRegion == "cn" ? "https://hub.miao.biz" : "https://hub.mtty.dev"
@@ -4896,12 +4898,23 @@ private struct AccountSheetView: View {
                                             .font(.title2.bold().monospacedDigit())
                                     }
                                     Spacer()
-                                    Text("\(wallet.models.count) 个模型已就绪")
+                                    Button {
+                                        withAnimation(.easeInOut(duration: 0.2)) {
+                                            showWalletModels.toggle()
+                                        }
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Text("\(wallet.models.count) 个模型已就绪")
+                                            Image(systemName: showWalletModels ? "chevron.up" : "chevron.down")
+                                                .font(.caption2.weight(.semibold))
+                                        }
                                         .font(.caption.weight(.medium))
                                         .padding(.horizontal, 8)
                                         .padding(.vertical, 4)
                                         .background(Color.green.opacity(0.14), in: Capsule())
                                         .foregroundStyle(.green)
+                                    }
+                                    .buttonStyle(.plain)
                                 }
                                 if let fraction = wallet.usedFraction {
                                     ProgressView(value: fraction)
@@ -4915,6 +4928,53 @@ private struct AccountSheetView: View {
                                     .foregroundStyle(.secondary)
                             }
                             .padding(.vertical, 4)
+
+                            DisclosureGroup(isExpanded: $showWalletModels) {
+                                if wallet.models.isEmpty {
+                                    Text("当前暂无可用模型，请点击下方「刷新钱包余额」同步。")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                } else {
+                                    ForEach(wallet.models, id: \.self) { modelID in
+                                        Button {
+                                            UIPasteboard.general.string = modelID
+                                            copiedWalletModel = modelID
+                                            Task {
+                                                try? await Task.sleep(for: .seconds(1.5))
+                                                if copiedWalletModel == modelID {
+                                                    copiedWalletModel = nil
+                                                }
+                                            }
+                                        } label: {
+                                            HStack(spacing: 8) {
+                                                Image(systemName: "cpu")
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
+                                                Text(modelID)
+                                                    .font(.subheadline.monospaced())
+                                                    .foregroundStyle(.primary)
+                                                    .lineLimit(1)
+                                                    .truncationMode(.middle)
+                                                Spacer(minLength: 6)
+                                                if copiedWalletModel == modelID {
+                                                    Text("已复制")
+                                                        .font(.caption2.weight(.medium))
+                                                        .foregroundStyle(.green)
+                                                } else {
+                                                    Image(systemName: "doc.on.doc")
+                                                        .font(.caption2)
+                                                        .foregroundStyle(.tertiary)
+                                                }
+                                            }
+                                            .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            } label: {
+                                Label("可用模型清单（\(wallet.models.count)）", systemImage: "list.bullet.rectangle")
+                                    .font(.subheadline)
+                            }
 
                             if let topupURL = URL(string: wallet.topupURL) {
                                 Button {
