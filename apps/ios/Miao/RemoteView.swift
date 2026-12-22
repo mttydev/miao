@@ -2363,10 +2363,10 @@ struct SessionView: View {
         }
     }
 
-    private var runtimeStatusBar: some View {
+    @ViewBuilder private var runtimeStatusBar: some View {
         let info = effectiveSelectionSummary
         let canSelect = client.ready && client.record.grant.permissions.contains(.sessionSelection) && info.runtimeID != "terminal"
-        return HStack(spacing: 6) {
+        let rowContent = HStack(spacing: 6) {
             Image(systemName: info.statusIcon)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(info.statusTint)
@@ -2386,24 +2386,37 @@ struct SessionView: View {
             }
             Spacer(minLength: 4)
             if canSelect {
-                Button {
-                    selectionPresented = true
-                } label: {
-                    Image(systemName: "chevron.right")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("切换模型")
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 6)
+        .padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.bar)
-        .overlay(info.statusTint.opacity(0.08))
+        .contentShape(Rectangle())
+
+        Group {
+            if canSelect {
+                Button {
+                    composing = false
+                    selectionPresented = true
+                } label: {
+                    rowContent
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(info.statusTitle)，切换模型与模式")
+            } else {
+                rowContent
+            }
+        }
+        .background {
+            Rectangle()
+                .fill(.bar)
+                .overlay(info.statusTint.opacity(0.08))
+        }
         .overlay(alignment: .bottom) {
-            Divider().opacity(0.45)
+            Divider().opacity(0.45).allowsHitTesting(false)
         }
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("runtimeStatusBanner")
@@ -2422,8 +2435,11 @@ struct SessionView: View {
         .foregroundStyle(tint)
         .padding(.horizontal, 12).padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.bar)
-        .overlay(tint.opacity(0.12))
+        .background {
+            Rectangle()
+                .fill(.bar)
+                .overlay(tint.opacity(0.12))
+        }
     }
 
     private func syncPendingQuestionPopup() {
