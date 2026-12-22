@@ -411,7 +411,7 @@ final class LocalAgent {
     }()
 
     private static let trackedCatalogProviders: Set<String> = [
-        "openai", "github-copilot", "google", "deepseek",
+        "openai", "github-copilot", "google", "deepseek", "volcengine",
         "zhipuai", "moonshotai", "alibaba", "siliconflow", "openrouter",
     ]
 
@@ -450,7 +450,8 @@ final class LocalAgent {
     func refreshModelCatalog(force: Bool = false) async {
         guard !catalogLoading else { return }
         let now = Date().timeIntervalSince1970
-        if !force, !catalogModels.isEmpty, now - catalogFetchedAt < 6 * 3600 {
+        let hasAllTracked = Self.trackedCatalogProviders.isSubset(of: Set(catalogModels.keys))
+        if !force, hasAllTracked, now - catalogFetchedAt < 6 * 3600 {
             return
         }
         catalogLoading = true
