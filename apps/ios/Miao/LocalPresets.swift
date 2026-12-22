@@ -66,8 +66,15 @@ enum LocalPresets {
             id: "volcengine",
             name: "火山引擎",
             baseURL: "https://ark.cn-beijing.volces.com/api/v3",
-            models: ["deepseek-v4-1-flash-261017", "doubao-seed-2-1-pro-260915", "kimi-k3-1-pro-261024"],
-            catalogProviderID: nil
+            models: [
+                "deepseek-v4-1-flash-261214",
+                "doubao-seed-2-2-turbo-261215",
+                "glm-5-4-261123",
+                "kimi-k3-1-pro-261024",
+                "deepseek-v4-1-flash-261017",
+                "doubao-seed-2-1-pro-260915",
+            ],
+            catalogProviderID: "volcengine"
         ),
         LocalPreset(
             id: "zhipu",
@@ -132,9 +139,14 @@ enum LocalPresets {
                 return byKind
             }
         }
-        let url = provider.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let url = provider.baseURL
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard !url.isEmpty else { return nil }
-        return all.first { $0.baseURL.caseInsensitiveCompare(url) == .orderedSame }
+        return all.first {
+            $0.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                .caseInsensitiveCompare(url) == .orderedSame
+        }
     }
 
     static func catalogProviderID(for provider: LocalProvider) -> String? {
@@ -183,6 +195,14 @@ enum LocalPresets {
         "mai-code-2-flash": "MAI Code 2 Flash",
         "deepseek-v4-pro": "DeepSeek V4 Pro",
         "deepseek-v4-flash": "DeepSeek V4 Flash",
+        "deepseek-v4-1-flash-261214": "DeepSeek V4.1 Flash 1214",
+        "deepseek-v4-1-flash-economy-261214": "DeepSeek V4.1 Flash 1214 Economy",
+        "deepseek-v4-1-flash-261017": "DeepSeek V4.1 Flash 1017",
+        "doubao-seed-2-2-turbo-261215": "Seed 2.2 Turbo",
+        "coze-2-2-turbo-261215": "Coze 2.2 Turbo",
+        "doubao-seed-2-1-pro-260915": "Seed 2.1 Pro",
+        "glm-5-4-261123": "GLM-5.4",
+        "kimi-k3-1-pro-261024": "Kimi K3.1 Pro",
         "deepseek-v4-flash-vision-exp": "DeepSeek V4 Flash Vision Exp",
         "deepseek-chat": "DeepSeek Chat",
         "deepseek-reasoner": "DeepSeek Reasoner",
