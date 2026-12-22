@@ -1048,12 +1048,80 @@ function extractCwdFromPaneTitle(rawTitle: string | undefined): string | undefin
   return undefined
 }
 
-async function detectLinuxAgySkipPermissions(pane: Pane): Promise<boolean> {
+async function detectLinuxAgySkipPermissions(pane: Pane, scrollbackDir?: string): Promise<boolean> {
   if (process.platform !== "linux") return false
+
+  // 1. Prefer exact per-pane process tree lookup via `<paneID>.host.json`'s
+  // mtty-ptyhost socket so multiple panes sharing the same cwd (e.g. `~`) or
+  // custom titles (e.g. `shell 4`) never leak `--dangerously-skip-permissions`
+  // across panes.
+  let paneSocket: string | undefined
+  if (scrollbackDir) {
+    const rawHost = await readFile(path.join(scrollbackDir, `${pane.paneID}.host.json`), "utf8").catch(() => "")
+    const parsedHost = rawHost ? parseJson(rawHost) : undefined
+    if (typeof parsedHost?.socket === "string" && parsedHost.socket.length > 0) {
+      paneSocket = parsedHost.socket
+    }
+  }
+
+  const entries = await readdir("/proc").catch(() => [])
+  if (paneSocket) {
+    const procs = new Map<number, { ppid: number; args: string[] }>()
+    const childrenByParent = new Map<number, number[]>()
+    let ptyHostPid: number | undefined
+
+    await Promise.all(
+      entries.map(async (entry) => {
+        if (!/^\d+$/.test(entry)) return
+        const pid = Number(entry)
+        const [rawCmdline, rawStat] = await Promise.all([
+          readFile(`/proc/${entry}/cmdline`, "utf8").catch(() => ""),
+          readFile(`/proc/${entry}/stat`, "utf8").catch(() => ""),
+        ])
+        if (!rawCmdline || !rawStat) return
+        const closeParen = rawStat.lastIndexOf(")")
+        if (closeParen < 0) return
+        const rest = rawStat.slice(closeParen + 1).trim().split(/\s+/)
+        const ppid = Number(rest[1])
+        if (!Number.isFinite(ppid)) return
+        const args = rawCmdline.split("\0").filter(Boolean)
+        procs.set(pid, { ppid, args })
+        const list = childrenByParent.get(ppid)
+        if (list) list.push(pid)
+        else childrenByParent.set(ppid, [pid])
+        if (ptyHostPid === undefined && args.includes(paneSocket!)) {
+          ptyHostPid = pid
+        }
+      }),
+    )
+
+    if (ptyHostPid !== undefined) {
+      const queue = [...(childrenByParent.get(ptyHostPid) ?? [])]
+      const visited = new Set<number>([ptyHostPid])
+      let foundAgy = false
+      while (queue.length > 0) {
+        const current = queue.shift()!
+        if (visited.has(current)) continue
+        visited.add(current)
+        const proc = procs.get(current)
+        if (proc) {
+          const bin = path.basename(proc.args[0] ?? "")
+          if (bin === "agy") {
+            foundAgy = true
+            if (proc.args.includes("--dangerously-skip-permissions")) return true
+          }
+        }
+        const kids = childrenByParent.get(current)
+        if (kids) queue.push(...kids)
+      }
+      if (foundAgy) return false
+    }
+  }
+
+  // 2. Fallback for environments without mtty host snapshots: match by pane cwd.
   const paneCwd = extractCwdFromPaneTitle(pane.rawTitle ?? pane.title)
   if (!paneCwd) return false
   const normalizedTarget = path.resolve(paneCwd)
-  const entries = await readdir("/proc").catch(() => [])
   for (const entry of entries) {
     if (!/^\d+$/.test(entry)) continue
     const rawCmdline = await readFile(`/proc/${entry}/cmdline`, "utf8").catch(() => "")
@@ -1151,8 +1219,10 @@ export function make(
     if (!pane) return false
     const cached = paneSkipPermissions.get(pane.paneID)
     if (cached !== undefined) return cached
-    const detector = options.detectPaneSkipPermissions ?? detectLinuxAgySkipPermissions
-    return detector(pane).catch(() => false)
+    if (options.detectPaneSkipPermissions) {
+      return options.detectPaneSkipPermissions(pane).catch(() => false)
+    }
+    return detectLinuxAgySkipPermissions(pane, scrollback).catch(() => false)
   }
 
   const readCachedTranscript = async (candidate: { file: string; size: number; mtimeMs: number }) => {
