@@ -21,7 +21,7 @@ import {
   resolveCatalogMatch,
   type StoredModelBinding,
 } from "./model-store"
-import { ProvidersPanel, type ProviderBridge } from "./providers-modal"
+import { ProvidersPanel, type MiaoAccountStatus, type ProviderBridge } from "./providers-modal"
 
 export type DesktopAppInfo = {
   version: string
@@ -54,6 +54,7 @@ export function SettingsModal(props: {
   providerCatalog: EngineProviderCatalogRow[]
   providerBridge: ProviderBridge
   onRefreshProviderCatalog?: () => Promise<void>
+  onWalletChange?: (wallet: MiaoAccountStatus | undefined) => void
   modelHistory: StoredModelBinding[]
   rememberedModel?: StoredModelBinding
   currentModelValue: string
@@ -369,6 +370,7 @@ export function SettingsModal(props: {
                   onSelectModel={(value) => props.onSelectModel(value)}
                   onRefreshCatalog={props.onRefreshProviderCatalog}
                   onOpenConfigDir={props.onOpenConfigDir}
+                  onWalletChange={props.onWalletChange}
                 />
               </Show>
 

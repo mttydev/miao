@@ -73,6 +73,7 @@ import {
   SunIcon,
   TerminalIcon,
   TrashIcon,
+  WalletIcon,
   WrenchIcon,
   XIcon,
 } from "./icons"
@@ -134,8 +135,9 @@ import {
   isSessionToday,
   resolveSessionDisplayTitle,
 } from "./session-list"
-import { ProvidersModal, type ProviderBridge } from "./providers-modal"
+import { ProvidersModal, type MiaoAccountStatus, type ProviderBridge } from "./providers-modal"
 import { SettingsModal, type DesktopAppInfo, type DesktopUpdateCheck, type SettingsTab } from "./settings-modal"
+import { pickAutoSyncedWalletModel, summarizeMiaoWallet } from "./wallet"
 
 const isMac = navigator.userAgent.includes("Macintosh")
 const isWindows = navigator.userAgent.includes("Windows")
@@ -493,6 +495,8 @@ export function SessionSurface(props: {
   const [dialog, setDialog] = createSignal<{ kind: "rename" | "delete"; session: EngineSessionSummary; title: string }>()
   const [catalog, setCatalog] = createSignal<EngineModelRow[]>([])
   const [providerCatalog, setProviderCatalog] = createSignal<EngineProviderCatalogRow[]>([])
+  const [miaoWallet, setMiaoWallet] = createSignal<MiaoAccountStatus>()
+  const [miaoWalletBusy, setMiaoWalletBusy] = createSignal(false)
   const [preferredModel, setPreferredModel] = createSignal<StoredModelBinding | undefined>(loadLastModel())
   const [modelHistory, setModelHistory] = createSignal<StoredModelBinding[]>(loadModelHistory())
   const [mode, setMode] = createSignal<"build" | "plan">("build")
@@ -1191,6 +1195,67 @@ export function SessionSurface(props: {
     }
   }
 
+  const refreshMiaoWallet = async (forcePick = false) => {
+    if (miaoWalletBusy()) return
+    setMiaoWalletBusy(true)
+    try {
+      const res = await props.providerBridge.syncMiaoAccountWallet()
+      setMiaoWallet(res)
+      if (res.connected) {
+        if (res.newly_synced) {
+          await effectiveProviderBridge().reloadEngine()
+        }
+        await refreshProviderAndModelCatalog()
+        const picked = pickAutoSyncedWalletModel(res, catalog(), modelValue(), rowValue, forcePick)
+        if (picked) {
+          await pickModelValue(picked)
+        }
+      }
+    } catch {
+      // Wallet sync is best-effort and should never block the workspace.
+    } finally {
+      setMiaoWalletBusy(false)
+    }
+  }
+
+  const loginMiaoWalletGithub = async () => {
+    if (miaoWalletBusy()) return
+    setMiaoWalletBusy(true)
+    try {
+      const res = await props.providerBridge.loginMiaoAccountGithub()
+      setMiaoWallet(res)
+      if (res.connected) {
+        await effectiveProviderBridge().reloadEngine()
+        await refreshProviderAndModelCatalog()
+        const picked = pickAutoSyncedWalletModel(res, catalog(), modelValue(), rowValue, true)
+        if (picked) {
+          await pickModelValue(picked)
+        }
+      }
+    } catch {
+      setProvidersOpen(true)
+    } finally {
+      setMiaoWalletBusy(false)
+    }
+  }
+
+  let miaoWalletInitialSyncDone = false
+  createEffect(() => {
+    if (miaoWalletInitialSyncDone) return
+    miaoWalletInitialSyncDone = true
+    void refreshMiaoWallet(false)
+  })
+
+  createEffect(() => {
+    const wallet = miaoWallet()
+    const models = catalog()
+    if (!wallet?.connected || models.length === 0) return
+    const picked = pickAutoSyncedWalletModel(wallet, models, modelValue(), rowValue, false)
+    if (picked) {
+      void pickModelValue(picked)
+    }
+  })
+
   const refreshUsageMetrics = async (sessionID = selected(), options?: { includeGlobal?: boolean }) => {
     const includeGlobal = options?.includeGlobal ?? true
     await Promise.all([
@@ -1202,6 +1267,12 @@ export function SessionSurface(props: {
             .then((q) => {
               if (!q?.pending) setPlanQuota(q)
             })
+            .catch(() => {})
+        : Promise.resolve(),
+      includeGlobal
+        ? props.providerBridge
+            .syncMiaoAccountWallet()
+            .then((w) => setMiaoWallet(w))
             .catch(() => {})
         : Promise.resolve(),
     ])
@@ -2690,6 +2761,29 @@ export function SessionSurface(props: {
               </div>
             </Show>
           </div>
+
+          <button
+            type="button"
+            class="miao-press relative inline-flex h-8 items-center justify-center gap-1.5 rounded-lg px-2 text-11-medium text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+            title={desktop.t("wallet.cardTitle")}
+            onClick={() => {
+              setInspectorTab("usage")
+              setInspectorOpen(true)
+              void refreshMiaoWallet(false)
+            }}
+          >
+            <WalletIcon class="size-3.5 shrink-0 miao-accent-text" />
+            <Show
+              when={miaoWallet()?.connected ? miaoWallet() : undefined}
+              fallback={<span class="hidden md:inline">{desktop.t("wallet.headerLogin")}</span>}
+            >
+              {(wallet) => (
+                <span class="hidden font-mono text-[11px] text-v2-text-text-base md:inline">
+                  {summarizeMiaoWallet(wallet(), desktop.isZh()).pillText}
+                </span>
+              )}
+            </Show>
+          </button>
 
           <button
             type="button"
@@ -4323,6 +4417,12 @@ export function SessionSurface(props: {
           onSendPrompt={(prompt) => void submit(prompt)}
           latestTurnPaths={latestTurnEditedPaths()}
           workspace={props.workspace}
+          miaoWallet={miaoWallet()}
+          miaoWalletBusy={miaoWalletBusy()}
+          onSyncMiaoWallet={() => void refreshMiaoWallet(false)}
+          onLoginMiaoGithub={() => void loginMiaoWalletGithub()}
+          onOpenProviders={() => setProvidersOpen(true)}
+          onOpenExternal={props.onOpenExternal}
         />
       </div>
 
@@ -4463,6 +4563,7 @@ export function SessionSurface(props: {
         providerCatalog={providerCatalog()}
         providerBridge={effectiveProviderBridge()}
         onRefreshProviderCatalog={refreshProviderAndModelCatalog}
+        onWalletChange={setMiaoWallet}
         modelHistory={modelHistory()}
         rememberedModel={preferredModel()}
         currentModelValue={modelValue()}
@@ -4491,6 +4592,7 @@ export function SessionSurface(props: {
         onSelectModel={(value) => void pickModelValue(value)}
         onRefreshCatalog={refreshProviderAndModelCatalog}
         onOpenConfigDir={props.onOpenConfigDir}
+        onWalletChange={setMiaoWallet}
       />
       <ModelPickerDialog
         open={modelPickerOpen()}

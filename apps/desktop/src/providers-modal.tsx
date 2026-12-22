@@ -25,6 +25,7 @@ import {
   filterProviderDirectory,
   parseCustomModelIds,
 } from "./model-search"
+import { pickAutoSyncedWalletModel, summarizeMiaoWallet } from "./wallet"
 
 export type StoredCredentialSummary = {
   id: string
@@ -131,6 +132,7 @@ export function ProvidersPanel(props: {
   onSelectModel?: (value: string) => void
   onRefreshCatalog?: () => Promise<void>
   onOpenConfigDir?: () => void
+  onWalletChange?: (wallet: MiaoAccountStatus | undefined) => void
 }) {
   const desktop = useDesktopText()
   const [credentials, setCredentials] = createSignal<StoredCredentialSummary[]>([])
@@ -176,7 +178,10 @@ export function ProvidersPanel(props: {
       ])
       setCredentials(creds)
       setCustomProviders(customs)
-      if (wallet) setMiaoWallet(wallet)
+      if (wallet) {
+        setMiaoWallet(wallet)
+        props.onWalletChange?.(wallet)
+      }
       if (wallet?.newly_synced) {
         await props.bridge.reloadEngine().catch(() => {})
       }
@@ -192,7 +197,10 @@ export function ProvidersPanel(props: {
     try {
       const res = await props.bridge.loginMiaoAccountGithub()
       setMiaoWallet(res)
+      props.onWalletChange?.(res)
       await triggerReload(desktop.t("providers.miaoWalletSynced"))
+      const picked = pickAutoSyncedWalletModel(res, props.models, props.currentModelValue, props.rowValue, true)
+      if (picked) props.onSelectModel?.(picked)
     } catch (err) {
       setNotice({ tone: "error", text: err instanceof Error ? err.message : String(err) })
     } finally {
@@ -207,10 +215,13 @@ export function ProvidersPanel(props: {
     try {
       const res = await props.bridge.loginMiaoAccountPhone(phoneInput(), pwdInput())
       setMiaoWallet(res)
+      props.onWalletChange?.(res)
       setPhoneInput("")
       setPwdInput("")
       setShowPhoneForm(false)
       await triggerReload(desktop.t("providers.miaoWalletSynced"))
+      const picked = pickAutoSyncedWalletModel(res, props.models, props.currentModelValue, props.rowValue, true)
+      if (picked) props.onSelectModel?.(picked)
     } catch (err) {
       setNotice({ tone: "error", text: err instanceof Error ? err.message : String(err) })
     } finally {
@@ -224,6 +235,7 @@ export function ProvidersPanel(props: {
     try {
       const res = await props.bridge.syncMiaoAccountWallet()
       setMiaoWallet(res)
+      props.onWalletChange?.(res)
       if (res.connected) {
         await triggerReload(desktop.t("providers.miaoWalletSynced"))
       }
@@ -240,6 +252,7 @@ export function ProvidersPanel(props: {
     try {
       await props.bridge.logoutMiaoAccountWallet()
       setMiaoWallet(undefined)
+      props.onWalletChange?.(undefined)
       await triggerReload(desktop.t("providers.miaoWalletLoggedOut"))
     } catch (err) {
       setNotice({ tone: "error", text: err instanceof Error ? err.message : String(err) })
@@ -584,12 +597,17 @@ export function ProvidersPanel(props: {
                 </div>
                 <div class="mt-0.5 truncate text-[10.5px] text-v2-text-text-faint">
                   <Show
-                    when={miaoWallet()?.connected}
+                    when={miaoWallet()?.connected ? miaoWallet() : undefined}
                     fallback={desktop.t("providers.miaoWalletHint")}
                   >
-                    <span class="miao-accent-text">
-                      {`${desktop.t("providers.connected")} · ${miaoWallet()?.user_name || "miao"} · ¥${(miaoWallet()?.used ?? 0).toFixed(2)}${miaoWallet()?.limit ? ` / ¥${miaoWallet()!.limit!.toFixed(2)}` : ""}`}
-                    </span>
+                    {(wallet) => {
+                      const summary = () => summarizeMiaoWallet(wallet(), desktop.isZh())
+                      return (
+                        <span class="miao-accent-text">
+                          {`${desktop.t("providers.connected")} · ${wallet().user_name || "miao"} · ${summary().headlineLabel} ${summary().headlineAmount}`}
+                        </span>
+                      )
+                    }}
                   </Show>
                 </div>
               </div>
@@ -1307,6 +1325,7 @@ export function ProvidersModal(props: {
   onSelectModel?: (value: string) => void
   onRefreshCatalog?: () => Promise<void>
   onOpenConfigDir?: () => void
+  onWalletChange?: (wallet: MiaoAccountStatus | undefined) => void
 }) {
   const desktop = useDesktopText()
 
@@ -1366,6 +1385,7 @@ export function ProvidersModal(props: {
               }}
               onRefreshCatalog={props.onRefreshCatalog}
               onOpenConfigDir={props.onOpenConfigDir}
+              onWalletChange={props.onWalletChange}
             />
           </div>
         </div>

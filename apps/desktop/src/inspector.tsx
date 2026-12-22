@@ -29,6 +29,8 @@ import {
   normalizeProviderId,
   resolveProviderMeters,
 } from "./inspector-usage"
+import type { MiaoAccountStatus } from "./providers-modal"
+import { summarizeMiaoWallet } from "./wallet"
 import {
   AlertCircleIcon,
   ArrowDownLeftIcon,
@@ -96,6 +98,12 @@ export type InspectorProps = {
   onSendPrompt?: (prompt: string) => Promise<void> | void
   latestTurnPaths?: ReadonlySet<string>
   workspace?: string
+  miaoWallet?: MiaoAccountStatus
+  miaoWalletBusy?: boolean
+  onSyncMiaoWallet?: () => Promise<void> | void
+  onLoginMiaoGithub?: () => Promise<void> | void
+  onOpenProviders?: () => void
+  onOpenExternal?: (url: string) => void
 }
 
 const QUICK_SCRIPTS = ["git status", "git diff --stat", "bun test", "bun typecheck", "bun run build"] as const
@@ -684,6 +692,118 @@ export function InspectorPanel(props: InspectorProps) {
           {/* Usage, Billing & Context Dashboard */}
           <Show when={props.tab === "usage"}>
             <div class="miao-tab-enter flex flex-col gap-3.5">
+              {/* 0. miao.biz Account Wallet Card (Zero API Key Access) */}
+              <div class="rounded-2xl border border-v2-border-border-strong/75 bg-v2-background-bg-base p-3.5">
+                <div class="flex items-center justify-between gap-2">
+                  <div class="flex min-w-0 items-center gap-1.5">
+                    <WalletIcon class="size-3.5 shrink-0 miao-accent-text opacity-90" />
+                    <span class="miao-kicker text-v2-text-text-faint">{desktop.t("wallet.cardTitle")}</span>
+                    <Show when={props.miaoWallet?.connected && props.miaoWallet.user_name}>
+                      {(userName) => (
+                        <span class="truncate rounded-md bg-v2-background-bg-layer-01 px-1.5 py-0.5 font-mono text-[10.5px] text-v2-text-text-muted">
+                          {userName()}
+                        </span>
+                      )}
+                    </Show>
+                  </div>
+                  <Show when={props.miaoWallet?.connected && props.onSyncMiaoWallet}>
+                    <button
+                      type="button"
+                      disabled={props.miaoWalletBusy}
+                      class="miao-press inline-flex size-6 items-center justify-center rounded-md text-v2-text-text-faint hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base disabled:opacity-40"
+                      title={desktop.t("providers.miaoWalletSync")}
+                      onClick={() => void props.onSyncMiaoWallet?.()}
+                    >
+                      <RefreshIcon class={`size-3 ${props.miaoWalletBusy ? "animate-spin" : ""}`} />
+                    </button>
+                  </Show>
+                </div>
+
+                <Show
+                  when={props.miaoWallet?.connected ? props.miaoWallet : undefined}
+                  fallback={
+                    <div class="mt-2.5 flex flex-col gap-2.5">
+                      <p class="text-11-regular leading-relaxed text-v2-text-text-muted">
+                        {desktop.t("wallet.disconnectedHint")}
+                      </p>
+                      <div class="flex flex-wrap items-center gap-1.5">
+                        <Show when={props.onLoginMiaoGithub}>
+                          <button
+                            type="button"
+                            disabled={props.miaoWalletBusy}
+                            class="miao-press rounded-lg miao-accent-bg px-2.5 py-1.5 text-11-medium text-white hover:opacity-90 disabled:opacity-40"
+                            onClick={() => void props.onLoginMiaoGithub?.()}
+                          >
+                            {props.miaoWalletBusy
+                              ? desktop.t("providers.miaoWalletSigningIn")
+                              : desktop.t("providers.miaoWalletGithub")}
+                          </button>
+                        </Show>
+                        <Show when={props.onOpenProviders}>
+                          <button
+                            type="button"
+                            class="miao-press rounded-lg border border-v2-border-border-muted bg-v2-background-bg-deep px-2.5 py-1.5 text-11-medium text-v2-text-text-base hover:bg-v2-background-bg-layer-01"
+                            onClick={() => props.onOpenProviders?.()}
+                          >
+                            {desktop.t("wallet.moreOptions")}
+                          </button>
+                        </Show>
+                      </div>
+                    </div>
+                  }
+                >
+                  {(wallet) => {
+                    const summary = () => summarizeMiaoWallet(wallet(), desktop.isZh())
+                    return (
+                      <div class="mt-2.5 flex flex-col gap-2">
+                        <div class="flex items-baseline justify-between gap-2 font-mono">
+                          <span class="text-[11px] text-v2-text-text-muted">{summary().headlineLabel}</span>
+                          <span class="text-[17px] font-semibold tracking-tight text-v2-text-text-base">
+                            {summary().headlineAmount}
+                          </span>
+                        </div>
+                        <Show when={summary().usedPct !== undefined}>
+                          <div class="h-1.5 w-full overflow-hidden rounded-full bg-v2-background-bg-layer-02">
+                            <div
+                              class="miao-bar-grow miao-accent-bg h-full rounded-full"
+                              style={{ width: `${Math.max(2, summary().usedPct!)}%` }}
+                            />
+                          </div>
+                        </Show>
+                        <div class="flex flex-wrap items-center justify-between gap-1.5 text-[11px] text-v2-text-text-faint">
+                          <span class="font-mono">{summary().detailText}</span>
+                          <Show when={wallet().models.length > 0}>
+                            <span class="miao-accent-pill rounded-md px-1.5 py-0.5 text-[10.5px] font-medium">
+                              {desktop.t("wallet.modelsReady", { count: wallet().models.length })}
+                            </span>
+                          </Show>
+                        </div>
+                        <div class="mt-0.5 flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            class="miao-press rounded-lg miao-accent-bg px-2.5 py-1.5 text-11-medium text-white hover:opacity-90"
+                            onClick={() =>
+                              props.onOpenExternal?.(wallet().topup_url || "https://miao.biz/zh/account/topup/")
+                            }
+                          >
+                            {desktop.t("providers.miaoWalletTopup")}
+                          </button>
+                          <Show when={props.onOpenProviders}>
+                            <button
+                              type="button"
+                              class="miao-press rounded-lg border border-v2-border-border-muted bg-v2-background-bg-deep px-2.5 py-1.5 text-11-medium text-v2-text-text-base hover:bg-v2-background-bg-layer-01"
+                              onClick={() => props.onOpenProviders?.()}
+                            >
+                              {desktop.t("wallet.manageModels")}
+                            </button>
+                          </Show>
+                        </div>
+                      </div>
+                    )
+                  }}
+                </Show>
+              </div>
+
               {/* 1. Context Window Card */}
               <div class="rounded-2xl border border-v2-border-border-muted/75 bg-v2-background-bg-base p-3.5">
                 <div class="flex items-center justify-between gap-2">
