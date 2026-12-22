@@ -2013,6 +2013,37 @@ final class RemoteSession {
         }
     }
 
+    /// TUI slash commands (such as `/resume`, `/model`, `/clear`) are handled
+    /// directly by the terminal UI and do not append a `USER_INPUT` turn to
+    /// the transcript. Clear accepted slash outbox items once `session.pending`
+    /// surfaces an interactive picker/question or settles back to idle so they
+    /// never get stuck showing permanent typing dots.
+    private func reconcileSlashOutbox(with pendingValue: JSONValue) {
+        guard outbox.contains(where: { $0.status == .accepted && $0.text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/") }) else {
+            return
+        }
+        let hasQuestion = !(pendingValue["questions"]?.array ?? []).isEmpty
+        let isRunning = pendingValue["execution"]?["type"]?.string == "running"
+        guard hasQuestion || !isRunning else { return }
+        outbox.removeAll { item in
+            item.status == .accepted && item.text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/")
+        }
+    }
+
+    private func probePendingAfterSlashCommand() {
+        let generation = epoch
+        let sessionID = summary.id
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard let self, self.epoch == generation, let client = self.client, client.ready else { return }
+            if let value = try? await client.request(.sessionPending, sessionID: sessionID),
+               self.epoch == generation {
+                self.pending = self.filteringAnsweredQuestions(from: value)
+                self.reconcileSlashOutbox(with: self.pending)
+            }
+        }
+    }
+
     /// A queued prompt leaves the list when the engine promotes it: the
     /// transcript then carries a user message with the same text. Matching by
     /// text keeps the list honest without a queue RPC; identical texts clear
@@ -2138,6 +2169,7 @@ final class RemoteSession {
                             let value = try await client.request(.sessionPending, sessionID: summary.id)
                             guard epoch == generation else { return }
                             pending = filteringAnsweredQuestions(from: value)
+                            reconcileSlashOutbox(with: pending)
                         }
                     } catch is CancellationError {
                         throw CancellationError()
@@ -2867,6 +2899,9 @@ final class RemoteSession {
                 outbox[index].retryOnReconnect = false
                 outbox[index].detail = nil
                 reconcileAcceptedOutbox(in: timeline.messages)
+                if item.text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/") {
+                    probePendingAfterSlashCommand()
+                }
             }
             error = nil
         } catch {

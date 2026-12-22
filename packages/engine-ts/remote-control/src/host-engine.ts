@@ -135,21 +135,26 @@ export function methods(engine: Engine, options: Options = {}) {
           }
           const prev = mttyState.get(paneID)
           const now = Date.now()
-          const hasSubmission = Boolean(promptText) || admission.delivery === "immediate"
+          const openedQuestions =
+            promptText.startsWith("/") && options.mtty.listQuestions
+              ? await options.mtty.listQuestions(paneID).catch(() => [])
+              : []
+          const hasSubmission =
+            openedQuestions.length === 0 && (Boolean(promptText) || admission.delivery === "immediate")
           mttyState.set(paneID, {
             revision: (prev?.revision ?? 0) + 1,
             text: prev?.text ?? "",
-            activity: hasSubmission ? (prev?.activity || "已收到，正在处理…") : (prev?.activity ?? ""),
+            activity: hasSubmission ? (prev?.activity || "已收到，正在处理…") : "",
             activityStep: prev?.activityStep,
             liveStep: prev?.liveStep,
             turnSeqByKey: prev?.turnSeqByKey ?? new Map(),
             liveRecords: prev?.liveRecords ?? [],
             nextSeqBase: prev?.nextSeqBase ?? 10,
-            pendingQuestionID: prev?.pendingQuestionID,
+            pendingQuestionID: openedQuestions[0]?.id ?? prev?.pendingQuestionID,
             interruptedStep: undefined,
             interruptedAt: undefined,
             lastAssistantStep: prev?.lastAssistantStep,
-            submittedAt: hasSubmission ? now : prev?.submittedAt,
+            submittedAt: hasSubmission ? now : undefined,
             submittedAssistantStep: hasSubmission ? (prev?.lastAssistantStep ?? -1) : prev?.submittedAssistantStep,
             submittedScreenText: hasSubmission ? prev?.text : prev?.submittedScreenText,
             updatedAt: now,
@@ -1418,10 +1423,10 @@ export function methods(engine: Engine, options: Options = {}) {
       guard(false, async () => {
         if (options.mtty && MttyBridge.isSessionID(request.sessionID)) {
           const paneID = MttyBridge.paneIDFromSession(request.sessionID)
-          const active = Boolean(mttyState.get(paneID)?.activity)
           const questions = options.mtty.listQuestions
             ? await options.mtty.listQuestions(paneID).catch(() => [])
             : []
+          const active = questions.length === 0 && Boolean(mttyState.get(paneID)?.activity)
           return {
             execution: active ? { type: "running", executionID: request.sessionID } : { type: "idle" },
             permissions: [],

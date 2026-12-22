@@ -896,4 +896,117 @@ PY
     await bridge.sendPrompt("pane1", "还有shell3也卡住了")
     expect(sentDataPayloads(await readCalls())).toEqual(["还有shell3也卡住了", "\r"])
   })
+
+  test("detects permission prompt even when wrapped bash command mentions /.gemini path", () => {
+    const screen = [
+      "Requesting permission for:",
+      "   ls -la /home/dingzg/.gemini /home/dingzg/data",
+      "Run this command?",
+      "> 1. Yes, run command",
+      "  2. Yes, and always allow in this conversation for commands that start",
+      "with 'ls -la /home/dingzg/.gemini /home/dingzg/data /home/dingzg/Desktop",
+      "/home/dingzg/...'",
+      "  3. Yes, and always allow for commands that start with 'ls -la",
+      "/home/dingzg/.gemini /home/dingzg/data /home/dingzg/Desktop",
+      "/home/dingzg/...' (Persist to settings.json)",
+      "  4. No, cancel",
+      "  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command",
+      "esc to cancel                                         Gemini 4 Neon · high",
+    ].join("\n")
+    const detected = MttyBridge.detectTerminalScreenQuestion(screen, "pane6")
+    expect(detected).toBeDefined()
+    expect(detected?.request.id.startsWith("term_perm_")).toBe(true)
+    expect(detected?.request.questions[0]?.options.length).toBe(4)
+    expect(detected?.request.questions[0]?.options[3]?.label).toBe("No, cancel")
+  })
+
+  test("sending /resume while picker is already open keeps it open with a fresh question ID", async () => {
+    const resumeScreen = [
+      "  Conversations",
+      "  Type to search conversations...",
+      "> Greeting And Hello                              5204 steps      just now",
+      "  [CURRENT] Resume Memory Check                     17 steps        Dec 12",
+      "Keyboard: enter Select  f2 Rename  f4 Delete  tab Switch Tab",
+      "  esc Go back / Clear search",
+    ].join("\n")
+    const { dir, cliPath, readCalls } = await createFakeCli({ screenText: resumeScreen })
+    const bridge = MttyBridge.make({ cli: cliPath, scrollbackDir: path.join(dir, "scrollback") })
+
+    const first = await bridge.listQuestions?.("pane1")
+    expect(first?.length).toBe(1)
+    await bridge.replyQuestion?.("pane1", { requestID: first![0]!.id, reject: true })
+    // Suppressed immediately after reply while screen hasn't updated yet
+    expect(await bridge.listQuestions?.("pane1")).toEqual([])
+
+    // Re-running /resume while picker is visible must NOT send Escape and must re-expose a fresh ID
+    const callsBefore = (await readCalls()).length
+    await bridge.sendPrompt("pane1", "/resume")
+    const callsAfter = (await readCalls()).slice(callsBefore)
+    expect(sentDataPayloads(callsAfter)).toEqual([])
+
+    const reopened = await bridge.listQuestions?.("pane1")
+    expect(reopened?.length).toBe(1)
+    expect(reopened![0]!.id).not.toBe(first![0]!.id)
+  })
+
+  test("readTranscript matches wrapped upload ID instead of hijacking another pane's attachment boilerplate", async () => {
+    const screen = [
+      "> 能收到文件吗",
+      "  [附件已保存到电脑:",
+      "  /home/dingzg/.local/share/miao/uploads/up_a690325f61d64fcb964cc8bb0cd28",
+      "  979/高等数学(上).pdf]",
+      "esc to cancel            Gemini Neon · high",
+    ].join("\n")
+    const { dir, cliPath } = await createFakeCli({ screenText: screen })
+    const agyRoot = path.join(dir, "agy")
+    const writeTranscript = async (id: string, entries: Record<string, unknown>[]) => {
+      const logDir = path.join(agyRoot, "brain", id, ".system_generated", "logs")
+      await mkdir(logDir, { recursive: true })
+      await writeFile(path.join(logDir, "transcript.jsonl"), entries.map((e) => JSON.stringify(e)).join("\n"))
+    }
+    // Older/busier pane1 transcript with multiple `[附件已保存到电脑: /home/dingzg/...` messages
+    await writeTranscript("pane1-other-conv", [
+      {
+        step_index: 1,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        content: "<USER_REQUEST>\n图1\n[附件已保存到电脑: /home/dingzg/.local/share/miao/uploads/up_1111111111111111/a.jpg]\n</USER_REQUEST>",
+      },
+      {
+        step_index: 2,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        content: "<USER_REQUEST>\n图2\n[附件已保存到电脑: /home/dingzg/.local/share/miao/uploads/up_2222222222222222/b.jpg]\n</USER_REQUEST>",
+      },
+      {
+        step_index: 3,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        content: "<USER_REQUEST>\n图3\n[附件已保存到电脑: /home/dingzg/.local/share/miao/uploads/up_3333333333333333/c.jpg]\n</USER_REQUEST>",
+      },
+    ])
+    // Brand-new pane7 transcript with only 1 turn carrying the wrapped upload ID
+    await writeTranscript("pane7-target-conv", [
+      {
+        step_index: 0,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        content:
+          "<USER_REQUEST>\n能收到文件吗\n[附件已保存到电脑: /home/dingzg/.local/share/miao/uploads/up_a690325f61d64fcb964cc8bb0cd28979/高等数学(上).pdf]\n</USER_REQUEST>",
+      },
+    ])
+
+    const bridge = MttyBridge.make({ cli: cliPath, scrollbackDir: path.join(dir, "scrollback"), agyRoot })
+    const snapshot = await bridge.readTranscript?.({
+      sessionID: "mtty:pane7",
+      paneID: "pane7",
+      title: "[终端] shell 4",
+      rawTitle: "shell 4",
+    })
+    expect(snapshot?.id).toBe("pane7-target-conv")
+  })
 })

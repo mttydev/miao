@@ -1095,6 +1095,14 @@ export function make(
   >()
   const paneSkipPermissions = new Map<string, boolean>()
   const answeredScreenQuestions = new Map<string, Set<string>>()
+  const screenQuestionGen = new Map<string, number>()
+  const screenQuestionPresent = new Map<string, boolean>()
+  const bumpScreenQuestionGen = (paneID: string) => {
+    screenQuestionGen.set(paneID, (screenQuestionGen.get(paneID) ?? 0) + 1)
+    answeredScreenQuestions.delete(paneID)
+  }
+  const stripQuestionGen = (requestID: string | undefined): string | undefined =>
+    requestID?.replace(/_g\d+$/, "")
   const markScreenQuestionAnswered = (paneID: string, requestID: string | undefined) => {
     if (!requestID) return
     let set = answeredScreenQuestions.get(paneID)
@@ -1103,21 +1111,41 @@ export function make(
       answeredScreenQuestions.set(paneID, set)
     }
     set.add(requestID)
+    const baseID = stripQuestionGen(requestID)
+    if (baseID) set.add(baseID)
     if (set.size > 32) {
       const oldest = set.values().next().value
       if (oldest) set.delete(oldest)
     }
   }
   const activeScreenQuestion = (rawScreen: string, paneID: string): TerminalScreenQuestion | undefined => {
-    if (!rawScreen) return undefined
+    if (!rawScreen) {
+      screenQuestionPresent.set(paneID, false)
+      return undefined
+    }
     const detected = detectTerminalScreenQuestion(rawScreen, paneID)
     const answered = answeredScreenQuestions.get(paneID)
     if (!detected) {
+      screenQuestionPresent.set(paneID, false)
       if (answered && answered.size > 0) answered.clear()
       return undefined
     }
-    if (answered?.has(detected.request.id)) return undefined
-    return detected
+    const wasPresent = screenQuestionPresent.get(paneID) === true
+    if (!wasPresent) {
+      screenQuestionPresent.set(paneID, true)
+      screenQuestionGen.set(paneID, (screenQuestionGen.get(paneID) ?? 0) + 1)
+    }
+    const gen = screenQuestionGen.get(paneID) ?? 1
+    const baseID = detected.request.id
+    const versionedID = gen > 1 ? `${baseID}_g${gen}` : baseID
+    if (answered?.has(versionedID) || answered?.has(baseID)) return undefined
+    return {
+      ...detected,
+      request: {
+        ...detected.request,
+        id: versionedID,
+      },
+    }
   }
   const checkPaneSkipPermissions = async (pane: Pane | undefined): Promise<boolean> => {
     if (!pane) return false
@@ -1197,6 +1225,10 @@ export function make(
     const plainScreen = stripAnsi(rawScreen)
     if (!plainScreen.trim() && !isAgyTitle) return undefined
 
+    const titles = await readAgyTitles(agyRoot)
+    const currentPickerMatch = plainScreen.match(/\[CURRENT\]\s+([^\n]+?)(?:\s{2,}\d+\s+steps?.*)?$/m)
+    const currentPickerTitle = currentPickerMatch?.[1]?.replace(/…$/, "").trim()
+
     let best: { id: string; score: number; parsed: ReturnType<typeof parseAgyTranscript> } | undefined
     let fallback: { id: string; parsed: ReturnType<typeof parseAgyTranscript> } | undefined
 
@@ -1204,6 +1236,15 @@ export function make(
       const parsed = await readCachedTranscript(candidate)
       if (!parsed || parsed.turns.length === 0) continue
       if (!fallback && isAgyTitle) fallback = { id: candidate.id, parsed }
+      const candidateTitle = titles.get(candidate.id)?.trim()
+      if (
+        currentPickerTitle &&
+        candidateTitle &&
+        (candidateTitle === currentPickerTitle || candidateTitle.startsWith(currentPickerTitle))
+      ) {
+        best = { id: candidate.id, score: 10_000, parsed }
+        break
+      }
       const score = screenMatchScore(plainScreen, parsed.turns)
       if (score > 0 && (!best || score > best.score)) {
         best = { id: candidate.id, score, parsed }
@@ -1212,7 +1253,6 @@ export function make(
     const chosen = best ?? fallback
     if (!chosen) return undefined
 
-    const titles = await readAgyTitles(agyRoot)
     const title = titles.get(chosen.id)
     const screenIdle = isTerminalIdle(plainScreen)
     const screenQuestion = activeScreenQuestion(rawScreen, pane.paneID)
@@ -1309,14 +1349,25 @@ export function make(
       if (!cli) throw new Error("mtty-cli unavailable")
       const rawScreen = await readRawScreen(paneID)
       const plainScreen = stripAnsi(rawScreen)
+      const trimmed = text.trim()
+      // If the user runs `/resume` while the Conversations picker is already open,
+      // keep the picker open and bump its generation so mobile surfaces it cleanly
+      // instead of sending Escape (which would close the picker).
+      if (trimmed.toLowerCase() === "/resume") {
+        const existing = detectTerminalScreenQuestion(rawScreen, paneID)
+        if (existing?.request.id.startsWith("term_picker_")) {
+          bumpScreenQuestionGen(paneID)
+          return
+        }
+      }
       // Dismiss any leftover modal overlay (e.g. agy Models & Quota) so typed
       // prompts reach the input box instead of being swallowed by the overlay.
       if (hasModalDismissHint(plainScreen)) {
         await runCli(cli, ["pane", "send", "--pane", paneID, "--data", "\x1b"], 2000).catch(() => {})
-        await new Promise((resolve) => setTimeout(resolve, 120))
+        await new Promise((resolve) => setTimeout(resolve, 200))
       }
+      bumpScreenQuestionGen(paneID)
       let outbound = text
-      const trimmed = text.trim()
       if (trimmed && !trimmed.startsWith("/")) {
         const snippets = await loadMttySnippets()
         const exact = snippets.find((entry) => entry.name.toLowerCase() === trimmed.toLowerCase())
@@ -1329,9 +1380,26 @@ export function make(
       }
       const sent = await runCli(cli, ["pane", "send", "--pane", paneID, "--data", outbound], 3000)
       if (sent === undefined) throw new Error("mtty-cli pane send failed")
-      await new Promise((resolve) => setTimeout(resolve, 60))
+      await new Promise((resolve) => setTimeout(resolve, trimmed.startsWith("/") ? 100 : 60))
       const submitted = await runCli(cli, ["pane", "send", "--pane", paneID, "--data", "\r"], 3000)
       if (submitted === undefined) throw new Error("mtty-cli pane submit failed")
+      // Slash commands in AI TUIs (e.g. `/resume` in agy) often open an autocomplete
+      // popup where the first Enter only confirms the completion; retry Enter once
+      // if the command is still sitting unexecuted in the input box.
+      if (trimmed.startsWith("/")) {
+        await new Promise((resolve) => setTimeout(resolve, 320))
+        const afterRaw = await readRawScreen(paneID).catch(() => "")
+        const afterPlain = stripAnsi(afterRaw)
+        const afterBottom = afterPlain
+          .split("\n")
+          .map((line) => line.trim())
+          .filter(Boolean)
+          .slice(-8)
+        const stillInInput = afterBottom.some((line) => line.toLowerCase().endsWith(trimmed.toLowerCase()))
+        if (stillInInput && !hasModalDismissHint(afterPlain) && !detectTerminalScreenQuestion(afterRaw, paneID)) {
+          await runCli(cli, ["pane", "send", "--pane", paneID, "--data", "\r"], 3000).catch(() => {})
+        }
+      }
     },
     sendImmediate: async (paneID: string, text: string) => {
       if (!cli) throw new Error("mtty-cli unavailable")
@@ -2022,23 +2090,51 @@ export function make(
   }
 }
 
+const UPLOAD_ID_RE = /\bup_[a-f0-9]{12,}\b/gi
+const ATTACHMENT_NOTE_LINE_RE = /^\[附件已保存到电脑:/i
+
 function screenMatchScore(plainScreen: string, turns: readonly TranscriptTurn[]): number {
   const tail = plainScreen.slice(-4000).trim()
   if (!tail) return 0
   const compactScreen = tail.replace(/\s+/g, " ")
+  const noSpaceScreen = tail.replace(/\s+/g, "")
   let score = 0
   for (const turn of turns.slice(-10).reverse()) {
+    // Match unique upload IDs (e.g. `up_a690325f61d64fcb...`) across terminal wraps
+    // so attachment-only turns pin accurately to their exact conversation instead of
+    // matching generic `[附件已保存到电脑: /home/...` prefixes from other panes.
+    const uploadIDs = turn.text.match(UPLOAD_ID_RE)
+    if (uploadIDs) {
+      let matchedUpload = false
+      for (const id of uploadIDs) {
+        if (noSpaceScreen.includes(id)) {
+          score += 50
+          matchedUpload = true
+          break
+        }
+      }
+      if (matchedUpload) continue
+    }
     const lines = turn.text
       .split("\n")
       .map((line) => line.replace(/^[#>*`\-\s•●]+/, "").trim())
-      .filter((line) => line.length >= 12 && !/^(?:[A-Za-z]:\\|~\/|\/)/.test(line))
+      .filter((line) => !ATTACHMENT_NOTE_LINE_RE.test(line) && !/^(?:[A-Za-z]:\\|~\/|\/)/.test(line))
+    let matchedLine = false
     for (const line of lines.slice(0, 3)) {
-      const probe = line.slice(0, 28).replace(/\s+/g, " ").trim()
-      if (probe.length >= 12 && compactScreen.includes(probe)) {
-        score += 1
+      if (line.length >= 12) {
+        const probe = line.slice(0, 28).replace(/\s+/g, " ").trim()
+        if (probe.length >= 12 && compactScreen.includes(probe)) {
+          score += 1
+          matchedLine = true
+          break
+        }
+      } else if (turn.role === "user" && line.length >= 4 && compactScreen.includes(`> ${line}`)) {
+        score += 2
+        matchedLine = true
         break
       }
     }
+    if (matchedLine) continue
   }
   return score
 }

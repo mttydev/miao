@@ -317,11 +317,14 @@ export function parseTerminalStatusLine(plainScreen: string): {
     }
 
     const modelText = modelParts.join(" · ").trim()
+    const hasShellNoise =
+      modelText.length > 60 || /['"`;|&<>]|(?:^|\s)\/\S+|\s-[a-zA-Z]/.test(modelText)
     const looksLikeModel =
-      AGY_MODEL_NAME_RE.test(modelText) ||
-      /\b(?:claude|gemini|gpt-|o[134](?:-mini)?|codex|sonnet|opus|haiku|deepseek|qwen|glm-|minimax|kimi)\b/i.test(
-        modelText,
-      )
+      !hasShellNoise &&
+      (AGY_MODEL_NAME_RE.test(modelText) ||
+        /(?<![./\\-])\b(?:claude|gemini|gpt-|o[134](?:-mini)?|codex|sonnet|opus|haiku|deepseek|qwen|glm-|minimax|kimi)\b/i.test(
+          modelText,
+        ))
 
     if (looksLikeModel) {
       return {
