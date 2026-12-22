@@ -7,6 +7,17 @@ import type {
   EngineVcsStatus,
 } from "@miao/app"
 import { For, Show, createMemo, createSignal } from "solid-js"
+import {
+  buildDiscardFileCommand,
+  buildEditInMttyCommand,
+  buildOpenInMttyCommand,
+  filterFilesByScope,
+  formatDiffReviewPrompt,
+  parseUnifiedDiffLines,
+  type DiffReviewComment,
+  type DiffScope,
+  type ParsedDiffLine,
+} from "./diff-review"
 import type { SessionArtifact, SessionContextUsage } from "./events"
 import { buildGitCommitCommand, extractPrUrl } from "./git-workflow"
 import { useDesktopText } from "./i18n"
@@ -82,6 +93,8 @@ export type InspectorProps = {
   onCancelJob?: (jobID: string) => Promise<void> | void
   onStopAllJobs?: () => Promise<void> | void
   onOpenPath: (path: string) => void
+  onSendPrompt?: (prompt: string) => Promise<void> | void
+  latestTurnPaths?: ReadonlySet<string>
   workspace?: string
 }
 
@@ -151,33 +164,138 @@ function resolveFilePath(workspace: string | undefined, relative: string): strin
   return `${workspace.replace(/[\\/]+$/, "")}${sep}${relative}`
 }
 
-function UnifiedDiffView(props: { diff: string }) {
-  const lines = createMemo(() => props.diff.split("\n"))
+function UnifiedDiffView(props: {
+  path: string
+  diff: string
+  comments: DiffReviewComment[]
+  onAddComment: (comment: Omit<DiffReviewComment, "id">) => void
+  onRemoveComment: (id: string) => void
+}) {
+  const desktop = useDesktopText()
+  const lines = createMemo(() => parseUnifiedDiffLines(props.diff))
+  const [draftTarget, setDraftTarget] = createSignal<{ index: number; line: number; side: "new" | "old"; snippet: string } | undefined>()
+  const [draftText, setDraftText] = createSignal("")
+
+  const commentsForLine = (lineNum: number | undefined, side: "new" | "old") => {
+    if (lineNum === undefined) return []
+    return props.comments.filter((c) => c.path === props.path && c.line === lineNum && c.side === side)
+  }
+
+  const openDraft = (entry: ParsedDiffLine) => {
+    if (!entry.commentable) return
+    const side: "new" | "old" = entry.kind === "removed" ? "old" : "new"
+    const lineNum = side === "old" ? entry.oldLine : (entry.newLine ?? entry.oldLine)
+    if (lineNum === undefined) return
+    setDraftTarget({ index: entry.index, line: lineNum, side, snippet: entry.raw })
+    setDraftText("")
+  }
+
+  const commitDraft = () => {
+    const target = draftTarget()
+    const body = draftText().trim()
+    if (!target || !body) return
+    props.onAddComment({
+      path: props.path,
+      line: target.line,
+      side: target.side,
+      snippet: target.snippet,
+      comment: body,
+    })
+    setDraftTarget(undefined)
+    setDraftText("")
+  }
+
   return (
-    <pre class="overflow-x-auto rounded-xl border border-v2-border-border-muted bg-v2-background-bg-deep p-2.5 font-mono text-[11px] leading-[1.55]">
+    <div class="overflow-x-auto rounded-xl border border-v2-border-border-muted bg-v2-background-bg-deep p-2 font-mono text-[11px] leading-[1.55]">
       <For each={lines()}>
-        {(line) => {
-          const added = line.startsWith("+") && !line.startsWith("+++")
-          const removed = line.startsWith("-") && !line.startsWith("---")
-          const hunk = line.startsWith("@@")
-          const header = line.startsWith("diff ") || line.startsWith("index ") || line.startsWith("---") || line.startsWith("+++")
+        {(entry) => {
+          const lineNum = () => (entry.kind === "removed" ? entry.oldLine : (entry.newLine ?? entry.oldLine))
+          const side = (): "new" | "old" => (entry.kind === "removed" ? "old" : "new")
+          const inlineComments = () => commentsForLine(lineNum(), side())
+          const isDrafting = () => draftTarget()?.index === entry.index
           return (
-            <div
-              class="whitespace-pre px-1.5"
-              classList={{
-                "miao-accent-pill": added,
-                "bg-v2-background-bg-layer-02 text-v2-text-text-muted": removed,
-                "bg-v2-background-bg-layer-01 text-v2-text-text-faint font-medium my-0.5": hunk,
-                "text-v2-text-text-faint": header,
-                "text-v2-text-text-base": !added && !removed && !hunk && !header,
-              }}
-            >
-              {line || " "}
+            <div>
+              <div
+                class="group/diff flex items-start gap-1.5 px-1"
+                classList={{
+                  "miao-accent-pill": entry.kind === "added",
+                  "bg-v2-background-bg-layer-02 text-v2-text-text-muted": entry.kind === "removed",
+                  "bg-v2-background-bg-layer-01 text-v2-text-text-faint font-medium my-0.5": entry.kind === "hunk",
+                  "text-v2-text-text-faint": entry.kind === "header",
+                  "text-v2-text-text-base": entry.kind === "context",
+                }}
+              >
+                <Show
+                  when={entry.commentable}
+                  fallback={<span class="w-9 shrink-0 select-none text-right text-[10px] opacity-40" />}
+                >
+                  <button
+                    type="button"
+                    class="inline-flex w-9 shrink-0 select-none items-center justify-end gap-0.5 text-right text-[10px] text-v2-text-text-faint hover:text-v2-text-text-base"
+                    title={desktop.t("diff.addComment")}
+                    onClick={() => openDraft(entry)}
+                  >
+                    <span class="miao-accent-text opacity-0 font-bold transition-opacity group-hover/diff:opacity-100">+</span>
+                    <span>{lineNum()}</span>
+                  </button>
+                </Show>
+                <span class="min-w-0 flex-1 whitespace-pre">{entry.raw || " "}</span>
+              </div>
+              <For each={inlineComments()}>
+                {(item) => (
+                  <div class="my-1 ml-10 flex items-start justify-between gap-2 rounded-lg border miao-accent-border bg-v2-background-bg-base px-2.5 py-1.5 font-sans text-[11.5px] text-v2-text-text-base">
+                    <span class="min-w-0 flex-1 whitespace-pre-wrap break-words">{item.comment}</span>
+                    <button
+                      type="button"
+                      class="shrink-0 text-v2-text-text-faint hover:text-v2-text-text-base"
+                      onClick={() => props.onRemoveComment(item.id)}
+                    >
+                      ×
+                    </button>
+                  </div>
+                )}
+              </For>
+              <Show when={isDrafting()}>
+                <div class="my-1 ml-10 flex items-center gap-1.5 rounded-lg border border-v2-border-border-strong bg-v2-background-bg-base p-1.5 font-sans">
+                  <input
+                    type="text"
+                    autofocus
+                    class="min-w-0 flex-1 bg-transparent px-1.5 py-0.5 text-[11.5px] outline-none placeholder:text-v2-text-text-faint"
+                    placeholder={desktop.t("diff.commentPlaceholder")}
+                    value={draftText()}
+                    onInput={(event) => setDraftText(event.currentTarget.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") {
+                        event.preventDefault()
+                        commitDraft()
+                      } else if (event.key === "Escape") {
+                        event.preventDefault()
+                        setDraftTarget(undefined)
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    disabled={!draftText().trim()}
+                    class="miao-press shrink-0 rounded-md miao-accent-bg px-2 py-0.5 text-[11px] font-medium text-white disabled:opacity-35"
+                    onClick={commitDraft}
+                  >
+                    {desktop.t("diff.commentAdd")}
+                  </button>
+                  <button
+                    type="button"
+                    class="shrink-0 px-1 text-[11px] text-v2-text-text-faint hover:text-v2-text-text-base"
+                    onClick={() => setDraftTarget(undefined)}
+                  >
+                    ×
+                  </button>
+                </div>
+              </Show>
             </div>
           )
         }}
       </For>
-    </pre>
+    </div>
   )
 }
 
@@ -188,8 +306,51 @@ export function InspectorPanel(props: InspectorProps) {
   const [shellLog, setShellLog] = createSignal<Array<{ cmd: string; out: string; exitCode?: number; durationMs?: number }>>([])
   const [copiedDiff, setCopiedDiff] = createSignal(false)
   const [commitMessage, setCommitMessage] = createSignal("")
-  const [gitBusy, setGitBusy] = createSignal<"commit" | "push" | "pr" | undefined>()
+  const [gitBusy, setGitBusy] = createSignal<"commit" | "push" | "pr" | "discard" | undefined>()
   const [gitNotice, setGitNotice] = createSignal<{ ok: boolean; text: string; url?: string } | undefined>()
+  const [diffScope, setDiffScope] = createSignal<DiffScope>("all")
+  const [reviewComments, setReviewComments] = createSignal<DiffReviewComment[]>([])
+  const [confirmDiscardPath, setConfirmDiscardPath] = createSignal<string | undefined>()
+
+  const addReviewComment = (input: Omit<DiffReviewComment, "id">) => {
+    const id = `rc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
+    setReviewComments((prev) => [...prev, { ...input, id }])
+  }
+
+  const removeReviewComment = (id: string) => {
+    setReviewComments((prev) => prev.filter((item) => item.id !== id))
+  }
+
+  const sendQueuedReview = async () => {
+    const items = reviewComments()
+    if (items.length === 0 || !props.onSendPrompt) return
+    const prompt = formatDiffReviewPrompt(items)
+    if (!prompt) return
+    setReviewComments([])
+    await props.onSendPrompt(prompt)
+  }
+
+  const discardSelectedFile = async (path: string, untracked: boolean) => {
+    if (gitBusy()) return
+    const command = buildDiscardFileCommand(path, untracked)
+    if (!command) return
+    setGitBusy("discard")
+    setConfirmDiscardPath(undefined)
+    setGitNotice(undefined)
+    try {
+      const res = await props.onRunShell(command)
+      const ok = res.exitCode === 0
+      setGitNotice({ ok, text: ok ? `Discarded ${path}` : res.output || "Discard failed" })
+      if (ok) {
+        setReviewComments((prev) => prev.filter((c) => c.path !== path))
+        props.onRefreshVcs()
+      }
+    } catch (cause) {
+      setGitNotice({ ok: false, text: cause instanceof Error ? cause.message : String(cause) })
+    } finally {
+      setGitBusy(undefined)
+    }
+  }
 
   const runGitAction = async (kind: "commit" | "push" | "pr") => {
     if (gitBusy()) return
@@ -225,6 +386,15 @@ export function InspectorPanel(props: InspectorProps) {
   const openTodosCount = createMemo(() => countOpenTodos(todos()))
   const completedTodos = createMemo(() => todos().filter((item) => item.status === "completed").length)
   const files = createMemo(() => props.vcsStatus?.files ?? [])
+  const latestScopedFiles = createMemo(() =>
+    filterFilesByScope(files(), "latest", props.latestTurnPaths ?? new Set<string>()),
+  )
+  const visibleFiles = createMemo(() => {
+    if (diffScope() === "latest" && (props.latestTurnPaths?.size ?? 0) > 0) {
+      return latestScopedFiles()
+    }
+    return files()
+  })
 
   // Context window: prefer live event telemetry, fall back to `usage.context` from usage_report
   const effectiveContext = createMemo<SessionContextUsage | undefined>(() => {
@@ -1104,6 +1274,15 @@ export function InspectorPanel(props: InspectorProps) {
                     <button
                       type="button"
                       class="miao-press inline-flex h-6 items-center gap-1 rounded-md border border-v2-border-border-muted/75 px-1.5 text-[11px] text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                      title={desktop.t("git.openMtty")}
+                      onClick={() => void props.onRunShell(buildOpenInMttyCommand(props.workspace))}
+                    >
+                      <TerminalIcon class="size-3" />
+                      <span>{desktop.t("git.openMtty")}</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="miao-press inline-flex h-6 items-center gap-1 rounded-md border border-v2-border-border-muted/75 px-1.5 text-[11px] text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
                       title={desktop.t("git.openEditor")}
                       onClick={() => void props.onRunShell("code .")}
                     >
@@ -1229,11 +1408,65 @@ export function InspectorPanel(props: InspectorProps) {
                     </div>
                   }
                 >
+                  {/* Queued Inline Diff Review Comments Bar */}
+                  <Show when={reviewComments().length > 0}>
+                    <div class="miao-accent-surface flex items-center justify-between gap-2 rounded-2xl border px-3 py-2 text-[11.5px]">
+                      <span class="min-w-0 truncate font-medium text-v2-text-text-base">
+                        {desktop.t("diff.reviewQueue", { count: reviewComments().length })}
+                      </span>
+                      <div class="flex shrink-0 items-center gap-1.5">
+                        <button
+                          type="button"
+                          class="miao-press rounded-lg px-2 py-0.5 text-[11px] text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                          onClick={() => setReviewComments([])}
+                        >
+                          {desktop.t("diff.clearReview")}
+                        </button>
+                        <button
+                          type="button"
+                          class="miao-press rounded-lg miao-accent-bg px-2.5 py-0.5 text-[11px] font-medium text-white hover:opacity-90"
+                          onClick={() => void sendQueuedReview()}
+                        >
+                          {desktop.t("diff.sendReview")}
+                        </button>
+                      </div>
+                    </div>
+                  </Show>
+
+                  {/* Diff Scope Toggle (All Working Tree vs Latest Turn) */}
+                  <Show when={(props.latestTurnPaths?.size ?? 0) > 0}>
+                    <div class="inline-flex items-center self-start rounded-xl border border-v2-border-border-muted/75 bg-v2-background-bg-base p-0.5 text-[11px]">
+                      <button
+                        type="button"
+                        class="miao-press rounded-lg px-2.5 py-1 font-medium"
+                        classList={{
+                          "bg-v2-background-bg-layer-02 text-v2-text-text-base": diffScope() === "all",
+                          "text-v2-text-text-faint hover:text-v2-text-text-base": diffScope() !== "all",
+                        }}
+                        onClick={() => setDiffScope("all")}
+                      >
+                        {desktop.t("diff.scopeAll")} ({files().length})
+                      </button>
+                      <button
+                        type="button"
+                        class="miao-press rounded-lg px-2.5 py-1 font-medium"
+                        classList={{
+                          "miao-accent-pill": diffScope() === "latest",
+                          "text-v2-text-text-faint hover:text-v2-text-text-base": diffScope() !== "latest",
+                        }}
+                        onClick={() => setDiffScope("latest")}
+                      >
+                        {desktop.t("diff.scopeLatest")} ({latestScopedFiles().length})
+                      </button>
+                    </div>
+                  </Show>
+
                   <div class="flex max-h-52 flex-col gap-1 overflow-y-auto rounded-2xl border border-v2-border-border-muted/75 bg-v2-background-bg-base p-1.5">
-                    <For each={files()}>
+                    <For each={visibleFiles()}>
                       {(file) => {
                         const badge = statusBadge(file)
                         const active = () => props.selectedDiffPath === file.path
+                        const commentCount = () => reviewComments().filter((c) => c.path === file.path).length
                         return (
                           <button
                             type="button"
@@ -1242,12 +1475,20 @@ export function InspectorPanel(props: InspectorProps) {
                               "bg-v2-background-bg-layer-02 text-v2-text-text-base": active(),
                               "text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base": !active(),
                             }}
-                            onClick={() => props.onSelectDiffPath(file.path)}
+                            onClick={() => {
+                              setConfirmDiscardPath(undefined)
+                              props.onSelectDiffPath(file.path)
+                            }}
                           >
                             <span class={`inline-flex size-4 shrink-0 items-center justify-center rounded font-mono text-[11px] font-semibold ${badge.tone}`}>
                               {badge.label}
                             </span>
                             <span class="min-w-0 flex-1 truncate font-mono text-[11px]">{file.path}</span>
+                            <Show when={commentCount() > 0}>
+                              <span class="miao-accent-pill shrink-0 rounded-full px-1.5 font-mono text-[10px] font-semibold">
+                                {commentCount()}
+                              </span>
+                            </Show>
                           </button>
                         )
                       }}
@@ -1260,53 +1501,98 @@ export function InspectorPanel(props: InspectorProps) {
                       <p class="py-4 text-center text-11-regular text-v2-text-text-faint">{desktop.t("inspector.selectFile")}</p>
                     }
                   >
-                    {(path) => (
-                      <div class="flex flex-col gap-2">
-                        <div class="flex items-center justify-between gap-2">
-                          <span class="min-w-0 truncate font-mono text-[11px] text-v2-text-text-base">{path()}</span>
-                          <div class="flex shrink-0 items-center gap-1">
-                            <Show when={props.selectedDiff?.diff}>
-                              {(diffText) => (
-                                <button
-                                  type="button"
-                                  class="miao-press rounded-lg border border-v2-border-border-muted px-2 py-0.5 text-[11px] text-v2-text-text-muted hover:bg-v2-background-bg-layer-01"
-                                  onClick={() => {
-                                    void navigator.clipboard.writeText(diffText()).then(() => {
-                                      setCopiedDiff(true)
-                                      setTimeout(() => setCopiedDiff(false), 1400)
-                                    })
-                                  }}
-                                >
-                                  {copiedDiff() ? "OK" : desktop.t("inspector.copyDiff")}
-                                </button>
-                              )}
-                            </Show>
-                            <button
-                              type="button"
-                              class="miao-press inline-flex items-center gap-1 rounded-lg border border-v2-border-border-muted px-2 py-0.5 text-[11px] text-v2-text-text-muted hover:bg-v2-background-bg-layer-01"
-                              onClick={() => props.onOpenPath(resolveFilePath(props.workspace, path()))}
-                            >
-                              <ExternalLinkIcon class="size-3" />
-                              {desktop.t("inspector.openFile")}
-                            </button>
+                    {(path) => {
+                      const isUntracked = () =>
+                        Boolean(props.selectedDiff?.untracked) ||
+                        files().some((f) => f.path === path() && f.kind === "untracked")
+                      return (
+                        <div class="flex flex-col gap-2">
+                          <div class="flex flex-wrap items-center justify-between gap-1.5">
+                            <span class="min-w-0 flex-1 truncate font-mono text-[11px] text-v2-text-text-base" title={path()}>
+                              {path()}
+                            </span>
+                            <div class="flex shrink-0 items-center gap-1">
+                              <Show when={props.selectedDiff?.diff}>
+                                {(diffText) => (
+                                  <button
+                                    type="button"
+                                    class="miao-press rounded-lg border border-v2-border-border-muted px-2 py-0.5 text-[11px] text-v2-text-text-muted hover:bg-v2-background-bg-layer-01"
+                                    onClick={() => {
+                                      void navigator.clipboard.writeText(diffText()).then(() => {
+                                        setCopiedDiff(true)
+                                        setTimeout(() => setCopiedDiff(false), 1400)
+                                      })
+                                    }}
+                                  >
+                                    {copiedDiff() ? "OK" : desktop.t("inspector.copyDiff")}
+                                  </button>
+                                )}
+                              </Show>
+                              <button
+                                type="button"
+                                class="miao-press inline-flex items-center gap-1 rounded-lg border border-v2-border-border-muted px-2 py-0.5 text-[11px] text-v2-text-text-muted hover:bg-v2-background-bg-layer-01"
+                                title={desktop.t("git.editInMtty")}
+                                onClick={() => {
+                                  const cmd = buildEditInMttyCommand(resolveFilePath(props.workspace, path()))
+                                  if (cmd) void props.onRunShell(cmd)
+                                }}
+                              >
+                                <TerminalIcon class="size-3" />
+                                <span>mtty</span>
+                              </button>
+                              <button
+                                type="button"
+                                class="miao-press inline-flex items-center gap-1 rounded-lg border border-v2-border-border-muted px-2 py-0.5 text-[11px] text-v2-text-text-muted hover:bg-v2-background-bg-layer-01"
+                                onClick={() => props.onOpenPath(resolveFilePath(props.workspace, path()))}
+                              >
+                                <ExternalLinkIcon class="size-3" />
+                                {desktop.t("inspector.openFile")}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={Boolean(gitBusy())}
+                                class="miao-press rounded-lg border px-2 py-0.5 text-[11px] transition-colors disabled:opacity-40"
+                                classList={{
+                                  "miao-rust-surface font-medium": confirmDiscardPath() === path(),
+                                  "border-v2-border-border-muted text-v2-text-text-faint hover:text-v2-text-text-base": confirmDiscardPath() !== path(),
+                                }}
+                                onClick={() => {
+                                  if (confirmDiscardPath() === path()) {
+                                    void discardSelectedFile(path(), isUntracked())
+                                    return
+                                  }
+                                  setConfirmDiscardPath(path())
+                                }}
+                              >
+                                {confirmDiscardPath() === path() ? desktop.t("diff.discardConfirm") : desktop.t("diff.discard")}
+                              </button>
+                            </div>
                           </div>
+                          <Show when={props.diffLoading}>
+                            <div class="py-4 text-center text-11-regular text-v2-text-text-faint">Loading diff…</div>
+                          </Show>
+                          <Show when={!props.diffLoading && props.selectedDiff?.untracked}>
+                            <div class="rounded-xl border border-v2-border-border-muted bg-v2-background-bg-base p-3 text-11-regular text-v2-text-text-muted">
+                              {desktop.t("inspector.untracked")}
+                            </div>
+                          </Show>
+                          <Show when={!props.diffLoading && props.selectedDiff?.diff}>
+                            {(diff) => (
+                              <UnifiedDiffView
+                                path={path()}
+                                diff={diff()}
+                                comments={reviewComments()}
+                                onAddComment={addReviewComment}
+                                onRemoveComment={removeReviewComment}
+                              />
+                            )}
+                          </Show>
+                          <Show when={props.selectedDiff?.truncated}>
+                            <div class="text-[11px] miao-accent-text">{desktop.t("inspector.truncated")}</div>
+                          </Show>
                         </div>
-                        <Show when={props.diffLoading}>
-                          <div class="py-4 text-center text-11-regular text-v2-text-text-faint">Loading diff…</div>
-                        </Show>
-                        <Show when={!props.diffLoading && props.selectedDiff?.untracked}>
-                          <div class="rounded-xl border border-v2-border-border-muted bg-v2-background-bg-base p-3 text-11-regular text-v2-text-text-muted">
-                            {desktop.t("inspector.untracked")}
-                          </div>
-                        </Show>
-                        <Show when={!props.diffLoading && props.selectedDiff?.diff}>
-                          {(diff) => <UnifiedDiffView diff={diff()} />}
-                        </Show>
-                        <Show when={props.selectedDiff?.truncated}>
-                          <div class="text-[11px] miao-accent-text">{desktop.t("inspector.truncated")}</div>
-                        </Show>
-                      </div>
-                    )}
+                      )
+                    }}
                   </Show>
                 </Show>
               </Show>
