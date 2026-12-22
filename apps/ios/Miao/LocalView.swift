@@ -26,6 +26,8 @@ struct LocalView: View {
     /// False while the reader is looking further up; then streaming must not
     /// yank the transcript back down.
     @State private var followsLatest = true
+    @State private var isNearBottom = true
+    @State private var bottomAnchorVisible = true
     @State private var userDragging = false
     @State private var hasOverflowBelow = false
     @State private var suppressUnpinUntil: Date = .distantPast
@@ -831,15 +833,17 @@ struct LocalView: View {
                     .listRowBackground(Color.clear)
                     .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 10, trailing: 0))
                     .onAppear {
+                        bottomAnchorVisible = true
                         if #unavailable(iOS 18.0) {
                             if !followsLatest { followsLatest = true }
+                        } else if isNearBottom && !followsLatest {
+                            followsLatest = true
                         }
                     }
                     .onDisappear {
-                        if #unavailable(iOS 18.0) {
-                            if userDragging || Date() >= suppressUnpinUntil {
-                                if followsLatest { followsLatest = false }
-                            }
+                        bottomAnchorVisible = false
+                        if userDragging || Date() >= suppressUnpinUntil {
+                            if followsLatest { followsLatest = false }
                         }
                     }
             }
@@ -869,8 +873,9 @@ struct LocalView: View {
                         streamingPinTask = nil
                     },
                     onNearBottomChanged: { nearBottom in
+                        isNearBottom = nearBottom
                         if nearBottom {
-                            if !followsLatest { followsLatest = true }
+                            if bottomAnchorVisible && !followsLatest { followsLatest = true }
                         } else if userDragging || Date() >= suppressUnpinUntil {
                             if followsLatest { followsLatest = false }
                         }
@@ -879,6 +884,13 @@ struct LocalView: View {
                         hasOverflowBelow = overflow
                         if overflow && followsLatest && !userDragging && agent.busy {
                             scheduleStreamingPin(proxy)
+                        }
+                    },
+                    onScrollIdle: {
+                        if !bottomAnchorVisible || (!isNearBottom && Date() >= suppressUnpinUntil) {
+                            if followsLatest { followsLatest = false }
+                        } else if isNearBottom && bottomAnchorVisible && !followsLatest {
+                            followsLatest = true
                         }
                     }
                 )
@@ -889,6 +901,8 @@ struct LocalView: View {
                 liveAssistantIDs.removeAll()
                 liveUserIDs.removeAll()
                 userDragging = false
+                isNearBottom = true
+                bottomAnchorVisible = true
                 followsLatest = true
                 schedulePin(proxy, followUp: true)
             }
@@ -907,11 +921,11 @@ struct LocalView: View {
             }
             .onAppear { schedulePin(proxy, followUp: true) }
             .overlay(alignment: .bottomTrailing) {
-                if !followsLatest {
+                if !followsLatest || (!bottomAnchorVisible && !agent.busy && Date() >= suppressUnpinUntil) {
                     Button {
                         userDragging = false
                         followsLatest = true
-                        pin(proxy)
+                        schedulePin(proxy, followUp: true)
                     } label: {
                         Label("跳到最新", systemImage: "arrow.down")
                             .font(.footnote).padding(.horizontal, 10).padding(.vertical, 6)

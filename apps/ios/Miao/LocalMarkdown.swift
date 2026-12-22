@@ -786,12 +786,16 @@ struct TranscriptScrollTrackingModifier: ViewModifier {
     let onUserScrolledUp: () -> Void
     let onNearBottomChanged: (Bool) -> Void
     var onOverflowBelowChanged: ((Bool) -> Void)? = nil
+    var onScrollIdle: (() -> Void)? = nil
 
     func body(content: Content) -> some View {
         if #available(iOS 18.0, *) {
             content
                 .onScrollPhaseChange { _, newPhase in
                     onDraggingChanged(newPhase == .interacting || newPhase == .decelerating)
+                    if newPhase == .idle {
+                        onScrollIdle?()
+                    }
                 }
                 .onScrollGeometryChange(for: TranscriptScrollBottomState.self) { geo in
                     guard geo.contentSize.height > 0 else {
