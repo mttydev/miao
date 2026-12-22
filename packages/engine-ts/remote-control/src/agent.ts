@@ -216,6 +216,7 @@ export function connect(options: Options) {
     stopped: false,
     socket: undefined as WebSocket | undefined,
     reconnect: undefined as ReturnType<typeof setTimeout> | undefined,
+    heartbeat: undefined as ReturnType<typeof setInterval> | undefined,
     attempts: 0,
     connected: false,
   }
@@ -529,12 +530,42 @@ export function connect(options: Options) {
       ...(proxy ? { proxy } : {}),
     })
     state.socket = socket
+    let lastActivityAt = Date.now()
     socket.onopen = () => {
       if (state.socket !== socket || state.stopped) return socket.close()
       state.connected = true
       state.attempts = 0
+      lastActivityAt = Date.now()
+      clearInterval(state.heartbeat)
+      const wsWithPing = socket as WebSocket & {
+        ping?: () => void
+        addEventListener?: (type: string, listener: () => void) => void
+      }
+      wsWithPing.addEventListener?.("pong", () => {
+        lastActivityAt = Date.now()
+      })
+      if (typeof wsWithPing.ping === "function") {
+        state.heartbeat = setInterval(() => {
+          if (state.socket !== socket || state.stopped || socket.readyState !== WebSocket.OPEN) {
+            clearInterval(state.heartbeat)
+            return
+          }
+          if (Date.now() - lastActivityAt > 75_000) {
+            clearInterval(state.heartbeat)
+            socket.close(1001, "Heartbeat timeout")
+            return
+          }
+          try {
+            wsWithPing.ping?.()
+          } catch {
+            clearInterval(state.heartbeat)
+            socket.close(1001, "Heartbeat failed")
+          }
+        }, 25_000)
+      }
     }
     socket.onmessage = (event) => {
+      lastActivityAt = Date.now()
       if (state.socket !== socket || typeof event.data !== "string" || event.data.length > 256 * 1024) return
       const decoded = decodeEnvelope(event.data)
       if (Option.isNone(decoded)) return socket.close(1008, "Invalid Hub envelope")
@@ -560,7 +591,7 @@ export function connect(options: Options) {
       // A provisional channel accepts no business requests, including queued
       // writes sent before local approval completes.
       if (peer.pairing) return closePeer(envelope.connectionID)
-      if (peer.queue.count >= 8 || peer.queue.bytes + envelope.payload.length > 1024 * 1024)
+      if (peer.queue.count >= 32 || peer.queue.bytes + envelope.payload.length > 4 * 1024 * 1024)
         return closePeer(envelope.connectionID)
       peer.queue.count++
       peer.queue.bytes += envelope.payload.length
@@ -575,6 +606,7 @@ export function connect(options: Options) {
     socket.onerror = () => socket.close()
     socket.onclose = () => {
       if (state.socket !== socket) return
+      clearInterval(state.heartbeat)
       state.connected = false
       peers.forEach((_, id) => closePeer(id, false))
       if (state.stopped) return
@@ -606,6 +638,7 @@ export function connect(options: Options) {
     stop: () => {
       state.stopped = true
       clearInterval(expiry)
+      clearInterval(state.heartbeat)
       clearTimeout(state.reconnect)
       peers.forEach((_, id) => closePeer(id, false))
       state.socket?.close(1000, "Agent stopped")

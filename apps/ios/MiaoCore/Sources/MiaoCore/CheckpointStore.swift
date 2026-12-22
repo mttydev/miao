@@ -98,7 +98,12 @@ public actor CheckpointStore {
     public func save(_ draft: Draft) throws {
         guard draft.address.hostID == scope.hostID else { throw ClientStateError.scopeMismatch }
         var next = try load()
-        next.drafts.removeAll { $0.address == draft.address }
+        // Replace any draft for the same (hostID, sessionID) across prior runtimeIDs
+        // so clearing a draft after send can never resurrect an older runtime's draft.
+        next.drafts.removeAll {
+            $0.address == draft.address
+                || ($0.address.hostID == draft.address.hostID && $0.address.sessionID == draft.address.sessionID)
+        }
         if !draft.text.isEmpty { next.drafts.append(draft) }
         try persist(next)
     }

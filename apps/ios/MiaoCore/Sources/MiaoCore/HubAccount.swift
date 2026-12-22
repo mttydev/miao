@@ -174,7 +174,7 @@ public actor HubAccount {
         relayConfiguration.httpShouldSetCookies = false
         relayConfiguration.httpCookieStorage = nil
         relayConfiguration.urlCache = nil
-        relayConfiguration.timeoutIntervalForRequest = 30
+        relayConfiguration.timeoutIntervalForRequest = 120
         // The HTTP account resource deadline must not terminate a foreground relay after twenty seconds.
         relayConfiguration.timeoutIntervalForResource = 30 * 24 * 60 * 60
         self.relaySession = URLSession(configuration: relayConfiguration, delegate: HubAccountRedirects(), delegateQueue: nil)

@@ -566,7 +566,7 @@ describe("outbound authorized encrypted Agent", () => {
     const disconnected = closed(peer.ws)
     await peer.send(peer.request())
     await entered.promise
-    for (const _ of Array.from({ length: 9 })) await peer.send(peer.request())
+    for (const _ of Array.from({ length: 33 })) await peer.send(peer.request())
     expect((await disconnected).code).toBe(1008)
     release.resolve()
     await Bun.sleep(10)

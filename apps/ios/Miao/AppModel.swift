@@ -1733,7 +1733,9 @@ final class HostClient {
                 ranges.append((cursor, len))
                 cursor += Int64(len)
             }
-            let maxConcurrent = 6
+            // Keep relay download concurrency at 3 (~380 KiB peak in-flight) so concurrent
+            // chunks + session.events stay safely below mhub's 1 MiB MAX_BUFFERED_BYTES cap.
+            let maxConcurrent = 3
             var completedBytes: Int64 = 0
             try await withThrowingTaskGroup(of: (Int64, Data).self) { group in
                 var nextIndex = 0
@@ -2198,7 +2200,7 @@ final class RemoteSession {
                     }
                     displayed = value.messages
                 }
-                if draftRevision == revision {
+                if draftRevision == revision && draftRevision == 0 {
                     draft = checkpoint.drafts.first(where: { $0.address == address })?.text
                         ?? checkpoint.drafts.last(where: { $0.address.hostID == address.hostID && $0.address.sessionID == address.sessionID })?.text
                         ?? draft
@@ -2428,10 +2430,12 @@ final class RemoteSession {
         draftTail?.cancel()
         let captured = Draft(address: address, text: text)
         draftTail = Task {
-            // One debounced save per typing pause; disappear/drain flush the
-            // tail so leaving the view never loses the draft.
-            try? await Task.sleep(for: .milliseconds(400))
-            guard !Task.isCancelled else { return }
+            // Persist empty-draft clears immediately (e.g. right after Send) so
+            // switching sessions within 400ms never leaves the sent text on disk.
+            if !text.isEmpty {
+                try? await Task.sleep(for: .milliseconds(400))
+                guard !Task.isCancelled else { return }
+            }
             do { try await client.store.save(captured) }
             catch { self.error = userMessage(error) }
         }
