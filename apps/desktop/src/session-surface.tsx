@@ -29,7 +29,15 @@ import {
   type PendingQuestion,
   type ToolCallEntry,
 } from "./events"
+import { buildOpenInMttyCommand } from "./diff-review"
 import { normalizeWorktreeName } from "./git-workflow"
+import {
+  buildResumeInCliCommand,
+  formatWindowTitle,
+  guardrailToEngineSettings,
+  resolveGuardrailTier,
+  type GuardrailTier,
+} from "./guardrail"
 import { useDesktopText, type DesktopTextKey } from "./i18n"
 import {
   AlertCircleIcon,
@@ -155,6 +163,7 @@ function rememberEffort(variant: string | undefined) {
 const RECENT_WORKSPACES_KEY = "miao.desktop.recentWorkspaces"
 const SIDEBAR_OPEN_KEY = "miao.desktop.sidebarOpen"
 const INSPECTOR_OPEN_KEY = "miao.desktop.inspectorOpen"
+const NOTIFY_ENABLED_KEY = "miao.desktop.notifications.v1"
 
 function readStoredBool(key: string, fallback: boolean): boolean {
   try {
@@ -488,6 +497,16 @@ export function SessionSurface(props: {
   const [modelHistory, setModelHistory] = createSignal<StoredModelBinding[]>(loadModelHistory())
   const [mode, setMode] = createSignal<"build" | "plan">("build")
   const [autoApprove, setAutoApprove] = createSignal(false)
+  const [guardrailMenuOpen, setGuardrailMenuOpen] = createSignal(false)
+  const [ecosystemMenuOpen, setEcosystemMenuOpen] = createSignal(false)
+  const [copiedCliCmd, setCopiedCliCmd] = createSignal(false)
+  const [notifyEnabled, setNotifyEnabledRaw] = createSignal(readStoredBool(NOTIFY_ENABLED_KEY, true))
+  const setNotifyEnabled = (next: boolean) => {
+    setNotifyEnabledRaw(next)
+    writeStoredBool(NOTIFY_ENABLED_KEY, next)
+  }
+  const activeGuardrail = createMemo<GuardrailTier>(() => resolveGuardrailTier(mode(), autoApprove()))
+  let ecosystemMenuRef: HTMLDivElement | undefined
   const [sidebarOpen, setSidebarOpenRaw] = createSignal(readStoredBool(SIDEBAR_OPEN_KEY, true))
   const [inspectorOpen, setInspectorOpenRaw] = createSignal(readStoredBool(INSPECTOR_OPEN_KEY, true))
   const setSidebarOpen = (next: boolean | ((prev: boolean) => boolean)) => {
@@ -515,6 +534,24 @@ export function SessionSurface(props: {
   const [dragOver, setDragOver] = createSignal(false)
   const [recentWorkspaces, setRecentWorkspaces] = createSignal<string[]>(rememberWorkspace(props.workspace))
   let workspaceMenuRef: HTMLDivElement | undefined
+
+  createEffect(() => {
+    if (!ecosystemMenuOpen()) return
+    const handlePointerDown = (event: MouseEvent) => {
+      if (ecosystemMenuRef && !ecosystemMenuRef.contains(event.target as Node)) {
+        setEcosystemMenuOpen(false)
+      }
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setEcosystemMenuOpen(false)
+    }
+    window.addEventListener("mousedown", handlePointerDown)
+    window.addEventListener("keydown", handleKeyDown)
+    onCleanup(() => {
+      window.removeEventListener("mousedown", handlePointerDown)
+      window.removeEventListener("keydown", handleKeyDown)
+    })
+  })
 
   createEffect(() => {
     if (!workspaceMenuOpen()) return
@@ -1097,11 +1134,12 @@ export function SessionSurface(props: {
     }
   })
 
-  // Notify user when window is unfocused and an approval, question, or run completion arrives
+  // Notify user when window is unfocused/hidden and an approval, question, or run completion arrives
   let lastStatus: string | undefined
   createEffect(() => {
     const currentStatus = view().status
-    if (lastStatus && lastStatus !== currentStatus && document.hidden) {
+    const windowAway = document.hidden || !document.hasFocus()
+    if (notifyEnabled() && lastStatus && lastStatus !== currentStatus && windowAway) {
       if (currentStatus === "approval") props.onNotify?.("miao", desktop.t("approval.title"))
       else if (currentStatus === "question") props.onNotify?.("miao", desktop.t("question.title"))
       else if (lastStatus === "running" && currentStatus === "idle") {
@@ -1109,6 +1147,13 @@ export function SessionSurface(props: {
       }
     }
     lastStatus = currentStatus
+  })
+
+  // Keep desktop window title synchronized with unread finished & attention counts
+  createEffect(() => {
+    const needsAttention = view().status === "approval" || view().status === "question" ? 1 : 0
+    const unreadFinished = finishedSessions().size
+    document.title = formatWindowTitle(unreadFinished + needsAttention, "miao")
   })
 
   const refreshVcs = async (sessionID = selected()) => {
@@ -1416,6 +1461,13 @@ export function SessionSurface(props: {
       if (wasRunning && !running && item.id !== activeNow) newlyFinished.push(item.id)
       if (running) nowRunning.push(item.id)
       prevActiveRuns.set(item.id, running)
+    }
+    if (newlyFinished.length > 0 && notifyEnabled()) {
+      for (const id of newlyFinished) {
+        const finishedItem = list.find((entry) => entry.id === id)
+        const title = displayTitle(finishedItem?.title, finishedItem?.preview)
+        props.onNotify?.("miao", desktop.t("notify.bgFinished", { title }))
+      }
     }
     if (newlyFinished.length > 0 || nowRunning.length > 0) {
       setFinishedSessions((prev) => {
@@ -1840,6 +1892,30 @@ export function SessionSurface(props: {
     }
   }
 
+  const selectGuardrailTier = async (tier: GuardrailTier) => {
+    setGuardrailMenuOpen(false)
+    const target = guardrailToEngineSettings(tier)
+    try {
+      if (target.mode !== mode()) {
+        setMode(target.mode)
+        const sessionID = selected()
+        if (sessionID) await reader.setMode(sessionID, target.mode)
+      }
+      if (target.autoApprove !== autoApprove()) {
+        await reader.setAutoApprove(target.autoApprove)
+        setAutoApprove(target.autoApprove)
+      }
+    } catch (cause) {
+      fail(cause)
+    }
+  }
+
+  const guardrailLabel = (tier: GuardrailTier) => {
+    if (tier === "plan") return desktop.t("guardrail.plan")
+    if (tier === "auto") return desktop.t("guardrail.auto")
+    return desktop.t("guardrail.ask")
+  }
+
   const decideApproval = async (approval: PendingApproval, decision: "allow" | "allow_always" | "deny") => {
     const sessionID = selected()
     if (!sessionID || actionBusy()) return
@@ -2071,9 +2147,24 @@ export function SessionSurface(props: {
     },
     {
       id: "perm-toggle",
-      label: `${desktop.t("perm.auto")} / ${desktop.t("perm.ask")}`,
-      hint: autoApprove() ? desktop.t("perm.auto") : desktop.t("perm.ask"),
-      run: () => void toggleAutoApprove(),
+      label: `${desktop.t("guardrail.title")}: ${guardrailLabel(activeGuardrail())}`,
+      hint: `${desktop.t("guardrail.plan")} / ${desktop.t("guardrail.ask")} / ${desktop.t("guardrail.auto")}`,
+      run: () => {
+        const order: GuardrailTier[] = ["ask", "auto", "plan"]
+        const next = order[(order.indexOf(activeGuardrail()) + 1) % order.length]
+        void selectGuardrailTier(next)
+      },
+    },
+    {
+      id: "notify-toggle",
+      label: notifyEnabled() ? desktop.t("notify.enabled") : desktop.t("notify.disabled"),
+      run: () => setNotifyEnabled(!notifyEnabled()),
+    },
+    {
+      id: "open-mtty",
+      label: desktop.t("ecosystem.mttyTitle"),
+      hint: props.workspace,
+      run: () => void runShell(buildOpenInMttyCommand(props.workspace)),
     },
     { id: "sidebar", label: desktop.isZh() ? "展开 / 收起左侧栏" : "Toggle Left Sidebar", shortcut: "Ctrl+B", run: () => setSidebarOpen((v) => !v) },
     { id: "inspector", label: desktop.t("inspector.toggle"), shortcut: "Ctrl+J", run: () => setInspectorOpen((v) => !v) },
@@ -2494,6 +2585,111 @@ export function SessionSurface(props: {
             <GlobeIcon class="size-3.5 shrink-0 opacity-80" />
             <span>{desktop.isZh() ? "EN" : "中"}</span>
           </button>
+
+          <div ref={ecosystemMenuRef} class="relative">
+            <button
+              type="button"
+              class="miao-press inline-flex h-8 items-center justify-center gap-1.5 rounded-lg px-2 text-11-medium text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+              title={desktop.t("ecosystem.title")}
+              onClick={() => setEcosystemMenuOpen((v) => !v)}
+            >
+              <LayersIcon class="size-3.5 shrink-0 opacity-85" />
+              <span class="hidden lg:inline">{desktop.t("ecosystem.button")}</span>
+            </button>
+            <Show when={ecosystemMenuOpen()}>
+              <div
+                role="menu"
+                class="miao-menu-enter miao-modal-card absolute right-0 top-full z-50 mt-1.5 w-72 overflow-hidden rounded-2xl border border-v2-border-border-muted bg-v2-background-bg-base p-1.5"
+              >
+                <div class="px-2.5 py-1 text-[10px] font-medium uppercase tracking-wide text-v2-text-text-faint">
+                  {desktop.t("ecosystem.title")}
+                </div>
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="flex w-full items-start gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-v2-background-bg-layer-01"
+                  onClick={() => {
+                    setEcosystemMenuOpen(false)
+                    void runShell(buildOpenInMttyCommand(props.workspace))
+                  }}
+                >
+                  <TerminalIcon class="mt-0.5 size-3.5 shrink-0 miao-accent-text" />
+                  <span class="min-w-0 flex-1">
+                    <span class="block text-12-medium text-v2-text-text-base">{desktop.t("ecosystem.mttyTitle")}</span>
+                    <span class="block text-[10.5px] text-v2-text-text-faint">{desktop.t("ecosystem.mttyDesc")}</span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="flex w-full items-start gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-v2-background-bg-layer-01"
+                  onClick={() => {
+                    const cmd = buildResumeInCliCommand(selected())
+                    void navigator.clipboard.writeText(cmd).then(() => {
+                      setCopiedCliCmd(true)
+                      setTimeout(() => setCopiedCliCmd(false), 1600)
+                    })
+                  }}
+                >
+                  <CommandIcon class="mt-0.5 size-3.5 shrink-0 text-v2-text-text-muted" />
+                  <span class="min-w-0 flex-1">
+                    <span class="block text-12-medium text-v2-text-text-base">
+                      {copiedCliCmd() ? desktop.t("ecosystem.cliCopied") : desktop.t("ecosystem.cliCopyTitle")}
+                    </span>
+                    <span class="block truncate font-mono text-[10.5px] text-v2-text-text-faint">
+                      {buildResumeInCliCommand(selected())}
+                    </span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="flex w-full items-start gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-v2-background-bg-layer-01"
+                  onClick={() => {
+                    setEcosystemMenuOpen(false)
+                    props.onOpenExternal("https://miao.biz/zh/remote/")
+                  }}
+                >
+                  <GlobeIcon class="mt-0.5 size-3.5 shrink-0 text-v2-text-text-muted" />
+                  <span class="min-w-0 flex-1">
+                    <span class="block text-12-medium text-v2-text-text-base">{desktop.t("ecosystem.remoteTitle")}</span>
+                    <span class="block text-[10.5px] text-v2-text-text-faint">{desktop.t("ecosystem.remoteDesc")}</span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="flex w-full items-start gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-v2-background-bg-layer-01"
+                  onClick={() => {
+                    setEcosystemMenuOpen(false)
+                    props.onOpenExternal("https://miao.biz/zh/account/topup/")
+                  }}
+                >
+                  <ArrowUpRightIcon class="mt-0.5 size-3.5 shrink-0 text-v2-text-text-muted" />
+                  <span class="min-w-0 flex-1">
+                    <span class="block text-12-medium text-v2-text-text-base">{desktop.t("ecosystem.walletTitle")}</span>
+                    <span class="block text-[10.5px] text-v2-text-text-faint">{desktop.t("ecosystem.walletDesc")}</span>
+                  </span>
+                </button>
+                <div class="my-1 border-t border-v2-border-border-muted" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-11-medium text-v2-text-text-muted transition-colors hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                  onClick={() => setNotifyEnabled(!notifyEnabled())}
+                >
+                  <span>{notifyEnabled() ? desktop.t("notify.enabled") : desktop.t("notify.disabled")}</span>
+                  <span
+                    class="size-2 rounded-full"
+                    classList={{
+                      "miao-accent-bg": notifyEnabled(),
+                      "bg-v2-border-border-strong": !notifyEnabled(),
+                    }}
+                  />
+                </button>
+              </div>
+            </Show>
+          </div>
 
           <button
             type="button"
@@ -3259,32 +3455,72 @@ export function SessionSurface(props: {
                             </Show>
                           </div>
                         </Show>
-                        <button
-                          type="button"
-                          class="miao-press inline-flex h-7 items-center gap-1 rounded-lg px-2 text-11-medium text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
-                          title={mode() === "build" ? desktop.t("mode.buildDesc") : desktop.t("mode.planDesc")}
-                          onClick={() => void switchMode(mode() === "build" ? "plan" : "build")}
-                        >
-                          <Show
-                            when={mode() === "build"}
-                            fallback={<CompassIcon class="size-3 shrink-0 opacity-80" />}
+                        <div class="relative">
+                          <button
+                            type="button"
+                            class="miao-press inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-11-medium transition-colors"
+                            classList={{
+                              "miao-accent-border miao-accent-pill": activeGuardrail() === "auto",
+                              "border-v2-border-border-muted/70 bg-v2-background-bg-deep/60 text-v2-text-text-muted hover:border-v2-border-border-strong hover:text-v2-text-text-base": activeGuardrail() !== "auto",
+                            }}
+                            title={desktop.t("guardrail.title")}
+                            onClick={() => setGuardrailMenuOpen((v) => !v)}
                           >
-                            <WrenchIcon class="size-3 shrink-0 opacity-80" />
+                            <Show when={activeGuardrail() === "plan"}>
+                              <CompassIcon class="size-3 shrink-0 opacity-85" />
+                            </Show>
+                            <Show when={activeGuardrail() === "ask"}>
+                              <ShieldIcon class="size-3 shrink-0 opacity-85" />
+                            </Show>
+                            <Show when={activeGuardrail() === "auto"}>
+                              <WrenchIcon class="size-3 shrink-0 opacity-90" />
+                            </Show>
+                            <span>{guardrailLabel(activeGuardrail())}</span>
+                            <ChevronDownIcon class="size-2.5 shrink-0 opacity-65" />
+                          </button>
+                          <Show when={guardrailMenuOpen()}>
+                            <div class="fixed inset-0 z-30" onClick={() => setGuardrailMenuOpen(false)} />
+                            <div class="miao-popover-enter absolute bottom-full left-0 z-40 mb-1.5 w-56 rounded-xl border border-v2-border-border-muted bg-v2-background-bg-base p-1 shadow-xl">
+                              <div class="px-2 py-1 text-[10px] font-medium text-v2-text-text-faint">
+                                {desktop.t("guardrail.title")}
+                              </div>
+                              {(["plan", "ask", "auto"] as const).map((tier) => (
+                                <button
+                                  type="button"
+                                  class="flex w-full items-start justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-v2-background-bg-layer-01"
+                                  classList={{
+                                    "bg-v2-background-bg-layer-01/70": activeGuardrail() === tier,
+                                  }}
+                                  onClick={() => void selectGuardrailTier(tier)}
+                                >
+                                  <span class="min-w-0 flex-1">
+                                    <span
+                                      class="block text-11-medium"
+                                      classList={{
+                                        "miao-accent-text": activeGuardrail() === tier,
+                                        "text-v2-text-text-base": activeGuardrail() !== tier,
+                                      }}
+                                    >
+                                      {guardrailLabel(tier)}
+                                    </span>
+                                    <span class="block text-[10px] text-v2-text-text-faint">
+                                      {desktop.t(
+                                        tier === "plan"
+                                          ? "guardrail.planDesc"
+                                          : tier === "auto"
+                                            ? "guardrail.autoDesc"
+                                            : "guardrail.askDesc",
+                                      )}
+                                    </span>
+                                  </span>
+                                  <Show when={activeGuardrail() === tier}>
+                                    <CheckCircleIcon class="mt-0.5 size-3 shrink-0 miao-accent-text" />
+                                  </Show>
+                                </button>
+                              ))}
+                            </div>
                           </Show>
-                          <span>{mode() === "build" ? desktop.t("mode.build") : desktop.t("mode.plan")}</span>
-                        </button>
-                        <button
-                          type="button"
-                          class="miao-press inline-flex h-7 items-center gap-1 rounded-lg px-2 text-11-medium hover:bg-v2-background-bg-layer-01"
-                          classList={{
-                            "miao-accent-text": autoApprove(),
-                            "text-v2-text-text-faint hover:text-v2-text-text-base": !autoApprove(),
-                          }}
-                          onClick={() => void toggleAutoApprove()}
-                        >
-                          <ShieldIcon class="size-3" />
-                          <span>{autoApprove() ? desktop.t("perm.auto") : desktop.t("perm.ask")}</span>
-                        </button>
+                        </div>
                       </div>
                       <button
                         type="button"
@@ -3917,33 +4153,72 @@ export function SessionSurface(props: {
                       </div>
                     </Show>
 
-                    <button
-                      type="button"
-                      class="inline-flex h-7 items-center gap-1 rounded-md px-2 text-11-medium text-v2-text-text-muted transition-colors hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
-                      title={mode() === "build" ? desktop.t("mode.buildDesc") : desktop.t("mode.planDesc")}
-                      onClick={() => void switchMode(mode() === "build" ? "plan" : "build")}
-                    >
-                      <Show
-                        when={mode() === "build"}
-                        fallback={<CompassIcon class="size-3 shrink-0 opacity-80" />}
+                    <div class="relative">
+                      <button
+                        type="button"
+                        class="miao-press inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-11-medium transition-colors"
+                        classList={{
+                          "miao-accent-border miao-accent-pill": activeGuardrail() === "auto",
+                          "border-v2-border-border-muted/70 bg-v2-background-bg-deep/60 text-v2-text-text-muted hover:border-v2-border-border-strong hover:text-v2-text-text-base": activeGuardrail() !== "auto",
+                        }}
+                        title={desktop.t("guardrail.title")}
+                        onClick={() => setGuardrailMenuOpen((v) => !v)}
                       >
-                        <WrenchIcon class="size-3 shrink-0 opacity-80" />
+                        <Show when={activeGuardrail() === "plan"}>
+                          <CompassIcon class="size-3 shrink-0 opacity-85" />
+                        </Show>
+                        <Show when={activeGuardrail() === "ask"}>
+                          <ShieldIcon class="size-3 shrink-0 opacity-85" />
+                        </Show>
+                        <Show when={activeGuardrail() === "auto"}>
+                          <WrenchIcon class="size-3 shrink-0 opacity-90" />
+                        </Show>
+                        <span>{guardrailLabel(activeGuardrail())}</span>
+                        <ChevronDownIcon class="size-2.5 shrink-0 opacity-65" />
+                      </button>
+                      <Show when={guardrailMenuOpen()}>
+                        <div class="fixed inset-0 z-30" onClick={() => setGuardrailMenuOpen(false)} />
+                        <div class="miao-popover-enter absolute bottom-full left-0 z-40 mb-1.5 w-56 rounded-xl border border-v2-border-border-muted bg-v2-background-bg-base p-1 shadow-xl">
+                          <div class="px-2 py-1 text-[10px] font-medium text-v2-text-text-faint">
+                            {desktop.t("guardrail.title")}
+                          </div>
+                          {(["plan", "ask", "auto"] as const).map((tier) => (
+                            <button
+                              type="button"
+                              class="flex w-full items-start justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-v2-background-bg-layer-01"
+                              classList={{
+                                "bg-v2-background-bg-layer-01/70": activeGuardrail() === tier,
+                              }}
+                              onClick={() => void selectGuardrailTier(tier)}
+                            >
+                              <span class="min-w-0 flex-1">
+                                <span
+                                  class="block text-11-medium"
+                                  classList={{
+                                    "miao-accent-text": activeGuardrail() === tier,
+                                    "text-v2-text-text-base": activeGuardrail() !== tier,
+                                  }}
+                                >
+                                  {guardrailLabel(tier)}
+                                </span>
+                                <span class="block text-[10px] text-v2-text-text-faint">
+                                  {desktop.t(
+                                    tier === "plan"
+                                      ? "guardrail.planDesc"
+                                      : tier === "auto"
+                                        ? "guardrail.autoDesc"
+                                        : "guardrail.askDesc",
+                                  )}
+                                </span>
+                              </span>
+                              <Show when={activeGuardrail() === tier}>
+                                <CheckCircleIcon class="mt-0.5 size-3 shrink-0 miao-accent-text" />
+                              </Show>
+                            </button>
+                          ))}
+                        </div>
                       </Show>
-                      <span>{mode() === "build" ? desktop.t("mode.build") : desktop.t("mode.plan")}</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      class="inline-flex h-7 items-center gap-1 rounded-md px-2 text-11-medium transition-colors hover:bg-v2-background-bg-layer-01"
-                      classList={{
-                        "miao-accent-text": autoApprove(),
-                        "text-v2-text-text-faint hover:text-v2-text-text-base": !autoApprove(),
-                      }}
-                      onClick={() => void toggleAutoApprove()}
-                    >
-                      <ShieldIcon class="size-3" />
-                      <span>{autoApprove() ? desktop.t("perm.auto") : desktop.t("perm.ask")}</span>
-                    </button>
+                    </div>
 
                     <button
                       type="button"
