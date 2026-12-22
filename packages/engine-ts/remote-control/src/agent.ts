@@ -143,6 +143,7 @@ type Peer = {
   readonly accountID?: string
   readonly abort: AbortController
   readonly queue: { count: number; bytes: number; tail: Promise<void> }
+  replyQueue: Promise<void>
   readonly timer: ReturnType<typeof setTimeout>
   key?: string
   channel?: SecureChannel.Channel
@@ -237,32 +238,38 @@ export function connect(options: Options) {
     }
     socket.send(JSON.stringify({ type: "frame", connectionID: id, payload }))
   }
-  async function reply(id: string, peer: Peer, result: unknown, check?: () => void) {
-    if (!peer.channel || peer.abort.signal.aborted) return
-    const bytes = Buffer.from(JSON.stringify(result))
-    if (bytes.length > 8 * 1024 * 1024) throw new RequestError("invalid_request")
-    if (bytes.length <= 96 * 1024) {
-      const sealed = await peer.channel.seal(new Uint8Array(bytes))
-      check?.()
-      send(id, sealed)
-      return
-    }
-    const transferID = crypto.randomUUID()
-    const total = Math.ceil(bytes.length / (64 * 1024))
-    for (const index of Array.from({ length: total }, (_, index) => index)) {
-      if (peer.abort.signal.aborted) return
-      const chunk = {
-        version: 1,
-        type: "chunk",
-        transferID,
-        index,
-        total,
-        payload: bytes.subarray(index * 64 * 1024, (index + 1) * 64 * 1024).toString("base64url"),
+  function reply(id: string, peer: Peer, result: unknown, check?: () => void) {
+    // Serialize seal + send per peer so concurrent handlers (session.events / fs.download)
+    // never interleave chunks of a multi-part transfer or emit SecureChannel frames out of sequence.
+    const task = peer.replyQueue.then(async () => {
+      if (!peer.channel || peer.abort.signal.aborted) return
+      const bytes = Buffer.from(JSON.stringify(result))
+      if (bytes.length > 8 * 1024 * 1024) throw new RequestError("invalid_request")
+      if (bytes.length <= 96 * 1024) {
+        const sealed = await peer.channel.seal(new Uint8Array(bytes))
+        check?.()
+        send(id, sealed)
+        return
       }
-      const sealed = await peer.channel.seal(new TextEncoder().encode(JSON.stringify(chunk)))
-      check?.()
-      send(id, sealed)
-    }
+      const transferID = crypto.randomUUID()
+      const total = Math.ceil(bytes.length / (64 * 1024))
+      for (const index of Array.from({ length: total }, (_, index) => index)) {
+        if (peer.abort.signal.aborted) return
+        const chunk = {
+          version: 1,
+          type: "chunk",
+          transferID,
+          index,
+          total,
+          payload: bytes.subarray(index * 64 * 1024, (index + 1) * 64 * 1024).toString("base64url"),
+        }
+        const sealed = await peer.channel.seal(new TextEncoder().encode(JSON.stringify(chunk)))
+        check?.()
+        send(id, sealed)
+      }
+    })
+    peer.replyQueue = task.catch(() => {})
+    return task
   }
   async function frame(id: string, peer: Peer, encoded: string) {
     if (peer.abort.signal.aborted) return
@@ -542,6 +549,7 @@ export function connect(options: Options) {
           accountID: envelope.accountID,
           abort: new AbortController(),
           queue: { count: 0, bytes: 0, tail: Promise.resolve() },
+          replyQueue: Promise.resolve(),
           timer: setTimeout(() => closePeer(envelope.connectionID), 10_000),
         })
         return

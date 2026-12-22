@@ -1038,4 +1038,59 @@ test("long-polling session.events does not block concurrent session.upload or se
   releasePoll.resolve()
   const pollReply = (await peer.receive()) as { type: string; requestID: string }
   expect(pollReply.type).toBe("result")
-  expect(pollReply.requestID).toBe(pollID)})
+  expect(pollReply.requestID).toBe(pollID)
+})
+
+test("serializes multi-chunk replies per peer so concurrent session.events and session.get never interleave chunks", async () => {
+  const bigBody = "x".repeat(280 * 1024)
+  const f = await fixture({
+    "session.events": async () => ({ data: [{ id: "big", body: bigBody }], cursor: 1, hasMore: false }),
+    "session.get": async () => ({ title: "concurrent-small" }),
+  })
+  const peer = await client(f)
+  const eventsID = crypto.randomUUID()
+  const smallIDs = [crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID()]
+  await peer.send(peer.request({ requestID: eventsID, method: "session.events", payload: { after: 0 } }))
+  for (const id of smallIDs) {
+    await peer.send(peer.request({ requestID: id, method: "session.get" }))
+  }
+  const received = new Map<string, unknown>()
+  let activeTransfer: { id: string; total: number; next: number; chunks: Buffer[] } | undefined
+  while (received.size < 1 + smallIDs.length) {
+    const frame = (await peer.receive()) as Record<string, unknown>
+    if (frame.type === "chunk") {
+      if (!activeTransfer) {
+        expect(frame.index).toBe(0)
+        activeTransfer = {
+          id: String(frame.transferID),
+          total: Number(frame.total),
+          next: 0,
+          chunks: [],
+        }
+      }
+      expect(frame.transferID).toBe(activeTransfer.id)
+      expect(frame.index).toBe(activeTransfer.next)
+      activeTransfer.chunks.push(Buffer.from(String(frame.payload), "base64url"))
+      activeTransfer.next += 1
+      if (activeTransfer.next === activeTransfer.total) {
+        const assembled = JSON.parse(Buffer.concat(activeTransfer.chunks).toString()) as {
+          type: string
+          requestID: string
+          data?: unknown
+        }
+        expect(assembled.type).toBe("result")
+        received.set(assembled.requestID, assembled.data)
+        activeTransfer = undefined
+      }
+      continue
+    }
+    // Any non-chunk frame arriving mid-transfer would trip iOS/Android ResponseAssembler into protocolBlocked.
+    expect(activeTransfer).toBeUndefined()
+    expect(frame.type).toBe("result")
+    received.set(String(frame.requestID), frame.data)
+  }
+  expect(received.has(eventsID)).toBe(true)
+  for (const id of smallIDs) {
+    expect(received.get(id)).toEqual({ title: "concurrent-small" })
+  }
+})
