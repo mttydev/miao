@@ -282,4 +282,28 @@ describe("usage-parser", () => {
     expect(inspection.windows[1]?.resetText).toBe("4 小时 24 分钟后重置")
     expect(inspection.windows[3]?.resetText).toBe("额度充足")
   })
+
+  test("does not treat live running 'esc to cancel' footer as a dismissible modal overlay", () => {
+    const runningScreen = [
+      "● Ran (tmux list-panes ...)",
+      "⣻  Thinking... 4s",
+      "──────────────────────────────────────────────────────────────────────────",
+      ">",
+      "──────────────────────────────────────────────────────────────────────────",
+      "esc to cancel                    Gemini 4 Neon · high · 1 task(s) · /tasks",
+    ].join("\n")
+
+    expect(hasModalDismissHint(runningScreen)).toBe(false)
+
+    const resumeModal = [
+      "  Conversations",
+      "  Type to search conversations...  (type title:<query> to filter by title)",
+      "> Greeting And Hello                              5204 steps      just now",
+      "Keyboard: enter Select  f2 Rename  f4 Delete  tab Switch Tab",
+      "  esc Go back / Clear search",
+      "                                                      Gemini 4 Neon · high",
+    ].join("\n")
+
+    expect(hasModalDismissHint(resumeModal)).toBe(true)
+  })
 })

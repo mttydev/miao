@@ -82,13 +82,17 @@ export function detectAgentFromPane(title: string, screen: string): { id: string
 const DISMISS_HINT_RE =
   /\besc\b[^\n]{0,24}(?:close|cancel|dismiss|exit|back|return)|\bpress\s+esc\b|\benter to close\b|\bq to (?:quit|close)\b|按\s*esc\s*(?:关闭|返回|取消)/i
 
+// Live AI TUI running status footers (e.g. `esc to cancel   Gemini 4 Neon · high`)
+// look like dismiss hints but pressing Esc would abort the active agent turn.
+const RUNNING_CANCEL_FOOTER_RE = /^esc\s+to\s+(?:cancel|interrupt)\b/i
+
 export function hasModalDismissHint(plainScreen: string): boolean {
   const lines = plainScreen
     .split("\n")
     .map((line) => line.trim())
     .filter(Boolean)
     .slice(-16)
-  return lines.some((line) => DISMISS_HINT_RE.test(line))
+  return lines.some((line) => !RUNNING_CANCEL_FOOTER_RE.test(line) && DISMISS_HINT_RE.test(line))
 }
 
 const UNKNOWN_COMMAND_RE =
