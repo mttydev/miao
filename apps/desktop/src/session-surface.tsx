@@ -2166,6 +2166,14 @@ export function SessionSurface(props: {
       hint: props.workspace,
       run: () => void runShell(buildOpenInMttyCommand(props.workspace)),
     },
+    {
+      id: "external-sync",
+      label: desktop.t("ecosystem.syncTitle"),
+      run: () => {
+        setSettingsTab("sync")
+        setSettingsOpen(true)
+      },
+    },
     { id: "sidebar", label: desktop.isZh() ? "展开 / 收起左侧栏" : "Toggle Left Sidebar", shortcut: "Ctrl+B", run: () => setSidebarOpen((v) => !v) },
     { id: "inspector", label: desktop.t("inspector.toggle"), shortcut: "Ctrl+J", run: () => setInspectorOpen((v) => !v) },
     {
@@ -2204,6 +2212,15 @@ export function SessionSurface(props: {
     })
     void refreshProviderAndModelCatalog()
     void refreshUsageMetrics(undefined)
+    // Quietly run incremental sync for opted-in external tools on startup (never runs if none enabled)
+    void reader
+      .externalSyncStatus(props.workspace)
+      .then(async (status) => {
+        if (!status.config.auto_sync_on_startup || status.config.enabled.length === 0) return
+        const report = await reader.externalSyncRun({ workspace: props.workspace })
+        if (report.synced_sessions > 0) void refreshSessions().catch(() => {})
+      })
+      .catch(() => {})
     const initial = props.initialSessionId
       ? list.find((item) => item.id === props.initialSessionId)
       : undefined
@@ -2669,6 +2686,22 @@ export function SessionSurface(props: {
                   <span class="min-w-0 flex-1">
                     <span class="block text-12-medium text-v2-text-text-base">{desktop.t("ecosystem.walletTitle")}</span>
                     <span class="block text-[10.5px] text-v2-text-text-faint">{desktop.t("ecosystem.walletDesc")}</span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="flex w-full items-start gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-v2-background-bg-layer-01"
+                  onClick={() => {
+                    setEcosystemMenuOpen(false)
+                    setSettingsTab("sync")
+                    setSettingsOpen(true)
+                  }}
+                >
+                  <HistoryIcon class="mt-0.5 size-3.5 shrink-0 miao-accent-text" />
+                  <span class="min-w-0 flex-1">
+                    <span class="block text-12-medium text-v2-text-text-base">{desktop.t("ecosystem.syncTitle")}</span>
+                    <span class="block text-[10.5px] text-v2-text-text-faint">{desktop.t("ecosystem.syncDesc")}</span>
                   </span>
                 </button>
                 <div class="my-1 border-t border-v2-border-border-muted" />
@@ -4479,6 +4512,15 @@ export function SessionSurface(props: {
         onCheckUpdate={props.onCheckUpdate}
         onInstallUpdate={props.onInstallUpdate}
         onOpenExternal={props.onOpenExternal}
+        onExternalSyncStatus={() => reader.externalSyncStatus(props.workspace)}
+        onExternalSyncConfigure={(input) =>
+          reader.externalSyncConfigure({ ...input, workspace: props.workspace })
+        }
+        onExternalSyncRun={async (sources) => {
+          const report = await reader.externalSyncRun({ sources, workspace: props.workspace })
+          if (report.synced_sessions > 0) void refreshSessions().catch(() => {})
+          return report
+        }}
       />
       <ProvidersModal
         open={providersOpen()}
