@@ -2149,6 +2149,19 @@ export function SessionSurface(props: {
   const hasComposerPayload = () => draft().trim().length > 0 || attached().length > 0 || mentions().length > 0
   const sendDisabled = () => !hasComposerPayload() || busy()
   const dirtyCount = () => vcsStatus()?.files?.length ?? 0
+  const latestTurnEditedPaths = createMemo(() => {
+    const items = view().timeline
+    const edited = new Set<string>()
+    for (let i = items.length - 1; i >= 0; i -= 1) {
+      const item = items[i]
+      if (item.kind === "user") break
+      if (item.kind !== "toolGroup") continue
+      for (const call of item.calls) {
+        if (call.kind === "edit" && call.resource) edited.add(call.resource)
+      }
+    }
+    return edited
+  })
   const todoCount = () => countOpenTodos(extractSessionTodos(sessionStateDoc()))
   const workspaceTitle = () => basenameOf(props.workspace) || desktop.t("workspace.default")
 
@@ -4032,6 +4045,8 @@ export function SessionSurface(props: {
           onCancelJob={handleCancelJob}
           onStopAllJobs={handleStopAllJobs}
           onOpenPath={props.onOpenPath}
+          onSendPrompt={(prompt) => void submit(prompt)}
+          latestTurnPaths={latestTurnEditedPaths()}
           workspace={props.workspace}
         />
       </div>
