@@ -175,7 +175,9 @@ export function detectTerminalScreenQuestion(rawScreen: string, paneID: string):
       break
     }
   }
-  if (headingIdx < 0) return detectTerminalPermissionQuestion(viewport, paneID)
+  if (headingIdx < 0) {
+    return detectTerminalPermissionQuestion(viewport, paneID) ?? detectTerminalConversationPicker(viewport, paneID)
+  }
   const heading = viewport[headingIdx]!
 
   // Extract a nearby workspace directory path if displayed above or below the heading.
@@ -395,6 +397,90 @@ function detectTerminalPermissionQuestion(
         {
           header,
           question,
+          multiSelect: false,
+          custom: false,
+          options,
+        },
+      ],
+    },
+  }
+}
+
+const CONVERSATION_PICKER_FOOTER_RE = /^Keyboard:\s*enter\s+Select\b/i
+const CONVERSATION_PICKER_META_RE = /\s{2,}(\d+\s+steps?)(?:\s{2,}(.+))?$/i
+
+function detectTerminalConversationPicker(
+  viewport: readonly string[],
+  paneID: string,
+): TerminalScreenQuestion | undefined {
+  let footerIdx = -1
+  for (let i = viewport.length - 1; i >= Math.max(0, viewport.length - 10); i -= 1) {
+    if (CONVERSATION_PICKER_FOOTER_RE.test(viewport[i]!)) {
+      footerIdx = i
+      break
+    }
+  }
+  if (footerIdx < 2) return undefined
+
+  let headingIdx = -1
+  for (let i = footerIdx - 1; i >= Math.max(0, footerIdx - 20); i -= 1) {
+    const line = viewport[i]!
+    if (/^Conversations$/i.test(line) || /^Type to search conversations\b/i.test(line)) {
+      headingIdx = i
+      break
+    }
+  }
+  if (headingIdx < 0) return undefined
+
+  let startIdx = headingIdx + 1
+  if (startIdx < footerIdx && /^Type to search conversations\b/i.test(viewport[startIdx]!)) {
+    startIdx += 1
+  }
+
+  const options: PendingQuestionOption[] = []
+  let selectedIndex = 0
+  let sawSelected = false
+
+  for (let i = startIdx; i < footerIdx && options.length < 12; i += 1) {
+    let line = viewport[i]!
+    if (!line || /^CLI\s+Other\b/i.test(line) || /^esc\s+Go\s+back\b/i.test(line)) continue
+    const selectedMatch = line.match(/^[>❯▸›]\s*(.+)$/)
+    if (selectedMatch?.[1]) {
+      if (!sawSelected) {
+        selectedIndex = options.length
+        sawSelected = true
+      }
+      line = selectedMatch[1].trim()
+    }
+    let label = line
+    let description: string | undefined
+    const metaMatch = line.match(CONVERSATION_PICKER_META_RE)
+    if (metaMatch && typeof metaMatch.index === "number" && metaMatch.index > 0) {
+      label = line.slice(0, metaMatch.index).trim()
+      const steps = metaMatch[1]?.trim()
+      const recency = metaMatch[2]?.trim()
+      description = [steps, recency].filter(Boolean).join(" · ")
+    }
+    if (!label) continue
+    options.push(description ? { label, description } : { label })
+  }
+
+  if (options.length === 0) return undefined
+
+  const digest = createHash("sha256")
+    .update(JSON.stringify([paneID, "conversations", options.map((opt) => opt.label)]))
+    .digest("hex")
+    .slice(0, 10)
+
+  return {
+    selectedIndex,
+    request: {
+      id: `term_picker_${digest}`,
+      step: 0,
+      questions: [
+        {
+          header: "切换历史会话 (/resume)",
+          question: "选择要恢复的历史对话（或取消以关闭面板）",
           multiSelect: false,
           custom: false,
           options,
@@ -741,6 +827,7 @@ export function parseAgyTranscript(jsonl: string): {
       !trimmed.includes('"USER_INPUT"') &&
       !trimmed.includes('"PLANNER_RESPONSE"') &&
       !trimmed.includes('"SYSTEM_MESSAGE"') &&
+      !trimmed.includes('"CHECKPOINT"') &&
       !trimmed.includes('"RUNNING"') &&
       !trimmed.includes('"CANCELED"') &&
       !trimmed.includes('"CANCELLED"') &&
@@ -782,6 +869,20 @@ export function parseAgyTranscript(jsonl: string): {
       activityStep = step
       pendingQuestion = undefined
       settled = false
+      continue
+    }
+
+    if (type === "CHECKPOINT") {
+      if (status === "RUNNING") {
+        activity = "正在压缩上下文…"
+        activityStep = step
+        settled = false
+      } else {
+        activity = undefined
+        activityStep = undefined
+        pendingQuestion = undefined
+        settled = true
+      }
       continue
     }
 
@@ -1401,7 +1502,8 @@ export function make(
         screenQuestion &&
         (input.requestID === screenQuestion.request.id ||
           input.requestID.startsWith("term_trust_") ||
-          input.requestID.startsWith("term_perm_"))
+          input.requestID.startsWith("term_perm_") ||
+          input.requestID.startsWith("term_picker_"))
       ) {
         markScreenQuestionAnswered(paneID, input.requestID)
         markScreenQuestionAnswered(paneID, screenQuestion.request.id)

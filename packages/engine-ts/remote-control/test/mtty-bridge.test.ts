@@ -821,4 +821,79 @@ PY
     const after = await bridge.listQuestions?.("pane1")
     expect(after).toEqual([])
   })
+
+  test("detects agy /resume Conversations picker and clears /compact activity on CHECKPOINT", async () => {
+    const resumeScreen = [
+      "   CLI    Other   (tab to cycle)",
+      "",
+      "  Conversations",
+      "  Type to search conversations...  (type title:<query> to filter by title)",
+      "> Greeting And Hello                              5204 steps      just now",
+      "  测试                                              10 steps        Dec 15",
+      "  [CURRENT] Resume Memory Check                     17 steps        Dec 12",
+      "",
+      "Keyboard: enter Select  f2 Rename  f4 Delete  tab Switch Tab",
+      "  esc Go back / Clear search",
+      "",
+      "                                                      Gemini 4 Neon · high",
+    ].join("\n")
+
+    const detected = MttyBridge.detectTerminalScreenQuestion(resumeScreen, "pane5")
+    expect(detected).toBeDefined()
+    expect(detected?.selectedIndex).toBe(0)
+    expect(detected?.request.id.startsWith("term_picker_")).toBe(true)
+    expect(detected?.request.questions[0]?.options).toEqual([
+      { label: "Greeting And Hello", description: "5204 steps · just now" },
+      { label: "测试", description: "10 steps · Dec 15" },
+      { label: "[CURRENT] Resume Memory Check", description: "17 steps · Dec 12" },
+    ])
+
+    const { dir, cliPath, readCalls } = await createFakeCli({ screenText: resumeScreen })
+    const bridge = MttyBridge.make({ cli: cliPath, scrollbackDir: path.join(dir, "scrollback") })
+    await bridge.replyQuestion?.("pane5", {
+      requestID: detected!.request.id,
+      answers: [["[CURRENT] Resume Memory Check"]],
+    })
+    expect(sentDataPayloads(await readCalls())).toEqual(["\x1b[B", "\x1b[B", "\r"])
+
+    // Completed CHECKPOINT from /compact must settle transcript activity
+    const compacted = MttyBridge.parseAgyTranscript(
+      [
+        JSON.stringify({
+          step_index: 15,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: "2026-12-22T02:36:19Z",
+          content: "<USER_REQUEST>\n/compact\n</USER_REQUEST>",
+        }),
+        JSON.stringify({
+          step_index: 16,
+          source: "SYSTEM",
+          type: "CHECKPOINT",
+          status: "DONE",
+          created_at: "2026-12-22T02:36:35Z",
+          content: "# Resuming from a compaction",
+        }),
+      ].join("\n"),
+    )
+    expect(compacted.settled).toBe(true)
+    expect(compacted.activity).toBeUndefined()
+  })
+
+  test("sendPrompt does not send Escape when agy is running with 'esc to cancel' footer", async () => {
+    const runningScreen = [
+      "● Ran (tmux list-panes ...)",
+      "⣻  Thinking... 4s",
+      "──────────────────────────────────────────────────────────────────────────",
+      ">",
+      "──────────────────────────────────────────────────────────────────────────",
+      "esc to cancel                    Gemini 4 Neon · high · 1 task(s) · /tasks",
+    ].join("\n")
+    const { dir, cliPath, readCalls } = await createFakeCli({ screenText: runningScreen })
+    const bridge = MttyBridge.make({ cli: cliPath, scrollbackDir: path.join(dir, "scrollback") })
+
+    await bridge.sendPrompt("pane1", "还有shell3也卡住了")
+    expect(sentDataPayloads(await readCalls())).toEqual(["还有shell3也卡住了", "\r"])
+  })
 })
