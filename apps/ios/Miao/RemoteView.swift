@@ -1445,6 +1445,8 @@ struct SessionView: View {
     @State private var title = ""
     @State private var queue = false
     @State private var followsLatest = true
+    @State private var isNearBottom = true
+    @State private var bottomAnchorVisible = true
     @State private var userDragging = false
     @State private var hasOverflowBelow = false
     @State private var suppressUnpinUntil: Date = .distantPast
@@ -1839,15 +1841,17 @@ struct SessionView: View {
                     .listRowBackground(Color.clear)
                     .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 10, trailing: 0))
                     .onAppear {
+                        bottomAnchorVisible = true
                         if #unavailable(iOS 18.0) {
                             if !followsLatest { followsLatest = true }
+                        } else if isNearBottom && !followsLatest {
+                            followsLatest = true
                         }
                     }
                     .onDisappear {
-                        if #unavailable(iOS 18.0) {
-                            if userDragging || (!session.loading && !session.loadingEarlier && Date() >= suppressUnpinUntil) {
-                                if followsLatest { followsLatest = false }
-                            }
+                        bottomAnchorVisible = false
+                        if userDragging || (!session.loading && !session.loadingEarlier && Date() >= suppressUnpinUntil) {
+                            if followsLatest { followsLatest = false }
                         }
                     }
             }
@@ -1877,16 +1881,22 @@ struct SessionView: View {
                         streamingPinTask = nil
                     },
                     onNearBottomChanged: { nearBottom in
+                        isNearBottom = nearBottom
                         if nearBottom {
-                            if !followsLatest { followsLatest = true }
+                            if bottomAnchorVisible && !followsLatest { followsLatest = true }
                         } else if userDragging || (!session.loading && !session.loadingEarlier && Date() >= suppressUnpinUntil) {
                             if followsLatest { followsLatest = false }
                         }
                     },
                     onOverflowBelowChanged: { overflow in
                         hasOverflowBelow = overflow
-                        if overflow && followsLatest && !userDragging && (running || !session.streamingIDs.isEmpty) {
-                            scheduleStreamingPin(proxy)
+                    },
+                    onScrollIdle: {
+                        if (!bottomAnchorVisible && !session.loading && !session.loadingEarlier)
+                            || (!isNearBottom && !session.loading && !session.loadingEarlier && Date() >= suppressUnpinUntil) {
+                            if followsLatest { followsLatest = false }
+                        } else if isNearBottom && bottomAnchorVisible && !followsLatest {
+                            followsLatest = true
                         }
                     }
                 )
@@ -1894,7 +1904,12 @@ struct SessionView: View {
             .refreshable { await session.refresh() }
             .onChange(of: session.summary.id) { _, _ in
                 didInitialPin = false
+                streamingPinTask?.cancel()
+                streamingPinTask = nil
+                hasOverflowBelow = false
                 followsLatest = true
+                isNearBottom = true
+                bottomAnchorVisible = true
                 userDragging = false
                 session.isUserDragging = false
                 inlineSelectingRowID = nil
@@ -1942,11 +1957,11 @@ struct SessionView: View {
                 }
             }
             .overlay(alignment: .bottomTrailing) {
-                if !followsLatest {
+                if !followsLatest || (!bottomAnchorVisible && !running && session.streamingIDs.isEmpty && !session.loading && Date() >= suppressUnpinUntil) {
                     Button {
                         userDragging = false
                         followsLatest = true
-                        pin(proxy)
+                        schedulePin(proxy, followUp: true)
                     } label: {
                         Label("跳到最新", systemImage: "arrow.down")
                             .font(.footnote).padding(.horizontal, 10).padding(.vertical, 6)
@@ -2747,9 +2762,11 @@ struct SessionView: View {
             guard !Task.isCancelled else { return }
             pin(proxy)
             if followUp {
-                try? await Task.sleep(for: .milliseconds(100))
+                try? await Task.sleep(for: .milliseconds(120))
                 guard !Task.isCancelled else { return }
-                pin(proxy)
+                if !isNearBottom || !bottomAnchorVisible {
+                    pin(proxy)
+                }
             }
         }
     }
