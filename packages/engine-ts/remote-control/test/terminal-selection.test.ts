@@ -77,6 +77,7 @@ describe("terminal-selection", () => {
     expect(selection.runtime.modeLabel).toBe("执行模式")
     expect(selection.agents.map((a) => a.id)).toEqual(["skip-permissions", "auto", "accept-edits", "plan", "default"])
     expect(selection.current).toEqual({
+      agent: "default",
       modelID: "gemini-4-neon",
       modelName: "Gemini 4 Neon",
       providerID: "Gemini",
@@ -192,5 +193,20 @@ describe("terminal-selection", () => {
       id: "agy",
       name: "Antigravity (agy)",
     })
+  })
+
+  test("strips Antigravity 1.6+ status badges and defaults agy mode to 'default' instead of undefined", () => {
+    const status = parseTerminalStatusLine(
+      "esc to cancel            Gemini Neon · high · ⚑ 1 needs you · alt+[ agents",
+    )
+    expect(status).toEqual({ modelName: "Gemini Neon", variant: "high" })
+
+    const selection = buildTerminalSelection({
+      runtime: { id: "agy", name: "Antigravity (agy)" },
+      status,
+    })
+    expect(selection.current?.agent).toBe("default")
+    expect(selection.current?.modelName).toBe("Gemini Neon")
+    expect(selection.current?.variant).toBe("high")
   })
 })

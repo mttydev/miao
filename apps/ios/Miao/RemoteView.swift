@@ -5311,11 +5311,19 @@ private struct SessionSelectionView: View {
             guard decoded.agents.count <= 256, decoded.models.count <= 4096,
                   decoded.models.allSatisfy({ $0.variants.count <= 256 }) else { throw RemoteRPCError.malformed }
             choices = decoded
+            let resolvedServerAgent: String
             if let currentAgent = decoded.current?.agent,
                decoded.agents.contains(where: { $0.id == currentAgent }) {
                 agent = currentAgent
+                resolvedServerAgent = currentAgent
+            } else if let defaultAgent = decoded.agents.first(where: { $0.id == "default" })?.id {
+                agent = defaultAgent
+                resolvedServerAgent = ""
             } else if let firstAgent = decoded.agents.first?.id {
                 agent = firstAgent
+                resolvedServerAgent = ""
+            } else {
+                resolvedServerAgent = ""
             }
             var matchedModel: Choices.Model?
             if let currentModelID = decoded.current?.modelID {
@@ -5338,7 +5346,7 @@ private struct SessionSelectionView: View {
             initialProvider = selectedProvider
             initialModelID = selectedModelID
             initialVariant = variant
-            initialAgent = agent
+            initialAgent = resolvedServerAgent
         } catch is CancellationError {} catch { failure = userMessage(error) }
     }
 }

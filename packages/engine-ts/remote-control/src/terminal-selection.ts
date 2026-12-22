@@ -313,6 +313,10 @@ export function parseTerminalStatusLine(plainScreen: string): {
         mode = lower
         continue
       }
+      // Strip Antigravity 1.6+ trailing status badges (e.g. `⚑ 1 needs you`, `alt+[ agents`, `1 task(s)`, `/tasks`).
+      if (/^(?:⚑|\d+\s+needs?\s+you\b|alt\+|ctrl\+|\d+\s+tasks?\b|\/tasks$)/i.test(seg)) {
+        continue
+      }
       modelParts.push(seg)
     }
 
@@ -516,7 +520,7 @@ export function buildTerminalSelection(input: {
       const m = detectedName.match(/\((low|medium|high|xhigh|max)\)|-(low|medium|high|xhigh|max)$/i)
       variant = (m?.[1] ?? m?.[2])?.toLowerCase()
     }
-    const mode = status.mode ?? input.settingsMode
+    const mode = status.mode ?? input.settingsMode ?? "default"
     const current: SelectionCurrentInfo | undefined =
       matched || detectedName || mode
         ? {
