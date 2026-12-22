@@ -72,6 +72,14 @@ import { createImeGuard } from "./ime"
 import { InspectorPanel, type InspectorTab, type ShellExecutionResult } from "./inspector"
 import { countOpenTodos, extractSessionTodos } from "./inspector-usage"
 import {
+  composePromptWithMentions,
+  extractActiveMentionQuery,
+  parseWorkspaceFileList,
+  rankMentionCandidates,
+  removeMentionTrigger,
+  type ContextMention,
+} from "./mentions"
+import {
   bindingFromCatalogRow,
   bindingFromValue,
   loadLastModel,
@@ -463,6 +471,12 @@ export function SessionSurface(props: {
   const [live, setLive] = createSignal(false)
   const [error, setError] = createSignal<string>()
   const [draft, setDraft] = createSignal("")
+  const [cursorPos, setCursorPos] = createSignal(0)
+  const [mentions, setMentions] = createSignal<ContextMention[]>([])
+  const [mentionIndex, setMentionIndex] = createSignal(0)
+  const [mentionDismissed, setMentionDismissed] = createSignal<string | undefined>()
+  const [workspaceFiles, setWorkspaceFiles] = createSignal<string[]>([])
+  const [workspaceFilesLoaded, setWorkspaceFilesLoaded] = createSignal(false)
   const [attached, setAttached] = createSignal<Array<{ name: string; data: string; mime: string }>>([])
   const [busy, setBusy] = createSignal(false)
   const [actionBusy, setActionBusy] = createSignal(false)
@@ -938,6 +952,138 @@ export function SessionSurface(props: {
     return SLASH_COMMANDS.filter((cmd) => cmd.name.startsWith(lower))
   })
 
+  const changedFilePaths = createMemo(() => (vcsStatus()?.files ?? []).map((file) => file.path))
+  const artifactFilePaths = createMemo(() => view().artifacts.map((item) => item.path))
+
+  const activeMentionTrigger = createMemo(() => {
+    const trigger = extractActiveMentionQuery(draft(), cursorPos())
+    if (!trigger) return undefined
+    const key = `${trigger.start}:${trigger.query}`
+    if (mentionDismissed() === key) return undefined
+    return trigger
+  })
+
+  const mentionSuggestions = createMemo(() => {
+    const trigger = activeMentionTrigger()
+    if (!trigger) return []
+    const selectedIds = new Set(mentions().map((item) => item.id))
+    return rankMentionCandidates(
+      trigger.query,
+      {
+        changedFiles: changedFilePaths(),
+        artifactFiles: artifactFilePaths(),
+        workspaceFiles: workspaceFiles(),
+        selectedIds,
+      },
+      10,
+    )
+  })
+
+  createEffect(() => {
+    const list = mentionSuggestions()
+    if (mentionIndex() >= list.length) setMentionIndex(0)
+  })
+
+  const loadWorkspaceFilesOnce = async (sessionID = selected()) => {
+    if (!sessionID || workspaceFilesLoaded()) return
+    setWorkspaceFilesLoaded(true)
+    try {
+      const res = (await reader.shell(sessionID, "git ls-files --cached --others --exclude-standard", 6_000)) as {
+        call_id?: string
+        state?: string
+        stdout?: string
+        result?: { output?: string }
+      }
+      let output = res?.result?.output ?? res?.stdout ?? ""
+      if (!output && res?.call_id && (res.state === "pending" || res.state === "running")) {
+        for (let attempt = 0; attempt < 25; attempt += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 120))
+          const status = await reader.shellStatus(sessionID, res.call_id)
+          if (status?.state !== "pending" && status?.state !== "running") {
+            output = status?.result?.output ?? ""
+            break
+          }
+        }
+      }
+      if (output) setWorkspaceFiles(parseWorkspaceFileList(output))
+    } catch {
+      setWorkspaceFilesLoaded(false)
+    }
+  }
+
+  createEffect(() => {
+    if (activeMentionTrigger() && !workspaceFilesLoaded()) {
+      void loadWorkspaceFilesOnce()
+    }
+  })
+
+  const pickMention = (item: ContextMention, el?: HTMLTextAreaElement) => {
+    setMentions((prev) => (prev.some((existing) => existing.id === item.id) ? prev : [...prev, item]))
+    const trigger = activeMentionTrigger()
+    if (trigger) {
+      const updated = removeMentionTrigger(draft(), trigger)
+      setDraft(updated.text)
+      setCursorPos(updated.cursor)
+      queueMicrotask(() => {
+        const target = el ?? composer
+        if (!target) return
+        target.focus()
+        target.selectionStart = updated.cursor
+        target.selectionEnd = updated.cursor
+      })
+    }
+    setMentionIndex(0)
+    setMentionDismissed(undefined)
+  }
+
+  const triggerMentionInsert = () => {
+    const target = composer
+    const current = draft()
+    const pos = target?.selectionStart ?? current.length
+    const needsSpace = pos > 0 && !/\s/.test(current[pos - 1])
+    const insertion = needsSpace ? " @" : "@"
+    const next = `${current.slice(0, pos)}${insertion}${current.slice(pos)}`
+    const nextCursor = pos + insertion.length
+    setMentionDismissed(undefined)
+    setDraft(next)
+    setCursorPos(nextCursor)
+    if (!workspaceFilesLoaded()) void loadWorkspaceFilesOnce()
+    queueMicrotask(() => {
+      if (!target) return
+      target.focus()
+      target.selectionStart = nextCursor
+      target.selectionEnd = nextCursor
+    })
+  }
+
+  const handleMentionKeyDown = (event: KeyboardEvent, el: HTMLTextAreaElement): boolean => {
+    const list = mentionSuggestions()
+    if (list.length === 0) return false
+    if (event.key === "ArrowDown") {
+      event.preventDefault()
+      setMentionIndex((idx) => (idx + 1) % list.length)
+      return true
+    }
+    if (event.key === "ArrowUp") {
+      event.preventDefault()
+      setMentionIndex((idx) => (idx - 1 + list.length) % list.length)
+      return true
+    }
+    if ((event.key === "Enter" && !event.shiftKey && !event.altKey) || event.key === "Tab") {
+      event.preventDefault()
+      const chosen = list[mentionIndex()] ?? list[0]
+      if (chosen) pickMention(chosen, el)
+      return true
+    }
+    if (event.key === "Escape") {
+      event.preventDefault()
+      const trigger = activeMentionTrigger()
+      if (trigger) setMentionDismissed(`${trigger.start}:${trigger.query}`)
+      return true
+    }
+    return false
+  }
+
   // Auto-scroll when near bottom
   createEffect(() => {
     events()
@@ -1089,6 +1235,8 @@ export function SessionSurface(props: {
     })
     setPendingQueue([])
     setEditingInput(undefined)
+    setMentions([])
+    setMentionDismissed(undefined)
     detach?.()
     detach = undefined
     detachProgress?.()
@@ -1248,6 +1396,8 @@ export function SessionSurface(props: {
     setEvents([])
     setPendingQueue([])
     setEditingInput(undefined)
+    setMentions([])
+    setMentionDismissed(undefined)
     setLive(false)
     setError(undefined)
     setSessionStateDoc(undefined)
@@ -1746,9 +1896,11 @@ export function SessionSurface(props: {
 
   const submit = async (text: string) => {
     const trimmed = text.trim()
-    if ((!trimmed && attached().length === 0) || busy()) return
+    const currentMentions = mentions()
+    if ((!trimmed && attached().length === 0 && currentMentions.length === 0) || busy()) return
     if (trimmed === "/new") {
       setDraft("")
+      setMentions([])
       startNewDraft()
       return
     }
@@ -1789,7 +1941,11 @@ export function SessionSurface(props: {
       return
     }
 
-    const sessionID = await ensureSession(trimmed)
+    const composedPrompt = composePromptWithMentions(trimmed, currentMentions, {
+      changedFiles: changedFilePaths(),
+      artifactFiles: artifactFilePaths(),
+    })
+    const sessionID = await ensureSession(trimmed || composedPrompt)
     if (!sessionID) return
     await applyRememberedModelIfNeeded(sessionID, state())
     setBusy(true)
@@ -1797,12 +1953,15 @@ export function SessionSurface(props: {
     try {
       await reader.admit(
         sessionID,
-        trimmed,
+        composedPrompt,
         attached().map(({ data, mime }) => ({ data, mime })),
         wasRunning ? { delivery: deliveryMode() } : undefined,
       )
       touchSessionTimestamp(sessionID)
       setDraft("")
+      setCursorPos(0)
+      setMentions([])
+      setMentionDismissed(undefined)
       setAttached([])
       if (wasRunning) void refreshPendingInputs(sessionID)
       void refreshSessions().catch(() => {})
@@ -1987,7 +2146,8 @@ export function SessionSurface(props: {
       view().pendingApprovals.length === 0 &&
       view().pendingQuestions.length === 0)
 
-  const sendDisabled = () => (!draft().trim() && attached().length === 0) || busy()
+  const hasComposerPayload = () => draft().trim().length > 0 || attached().length > 0 || mentions().length > 0
+  const sendDisabled = () => !hasComposerPayload() || busy()
   const dirtyCount = () => vcsStatus()?.files?.length ?? 0
   const todoCount = () => countOpenTodos(extractSessionTodos(sessionStateDoc()))
   const workspaceTitle = () => basenameOf(props.workspace) || desktop.t("workspace.default")
@@ -2851,9 +3011,78 @@ export function SessionSurface(props: {
 
                   {/* Welcome Composer */}
                   <div class="miao-hero-delay-1 mt-8 w-full">
-                    <div class="miao-composer-shell flex w-full flex-col rounded-2xl border border-v2-border-border-muted/90 bg-v2-background-bg-base focus-within:border-v2-border-border-strong">
-                    <Show when={attached().length > 0}>
-                      <div class="flex flex-wrap gap-2 px-4 pt-3">
+                    <div class="miao-composer-shell relative flex w-full flex-col rounded-2xl border border-v2-border-border-muted/90 bg-v2-background-bg-base focus-within:border-v2-border-border-strong">
+                    <Show when={mentionSuggestions().length > 0}>
+                      <div class="miao-menu-enter miao-modal-card absolute bottom-full left-0 right-0 z-20 mb-2 max-h-60 overflow-y-auto rounded-2xl border border-v2-border-border-muted bg-v2-background-bg-base p-1.5">
+                        <div class="px-2.5 py-1 text-[10px] font-medium uppercase tracking-wide text-v2-text-text-faint">
+                          {desktop.t("composer.mentionTitle")}
+                        </div>
+                        <For each={mentionSuggestions()}>
+                          {(item, idx) => (
+                            <button
+                              type="button"
+                              class="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-12-regular transition-colors"
+                              classList={{
+                                "bg-v2-background-bg-layer-02 text-v2-text-text-base": idx() === mentionIndex(),
+                                "hover:bg-v2-background-bg-layer-01 text-v2-text-text-muted": idx() !== mentionIndex(),
+                              }}
+                              onMouseEnter={() => setMentionIndex(idx())}
+                              onMouseDown={(event) => {
+                                event.preventDefault()
+                                pickMention(item)
+                              }}
+                            >
+                              <span class="flex min-w-0 items-center gap-2">
+                                <Show
+                                  when={item.kind === "file"}
+                                  fallback={
+                                    item.kind === "changes" ? (
+                                      <GitBranchIcon class="size-3.5 shrink-0 miao-accent-text" />
+                                    ) : (
+                                      <LayersIcon class="size-3.5 shrink-0 miao-accent-text" />
+                                    )
+                                  }
+                                >
+                                  <FileCodeIcon class="size-3.5 shrink-0 text-v2-text-text-muted" />
+                                </Show>
+                                <span class="truncate font-mono text-12-medium text-v2-text-text-base">{item.label}</span>
+                              </span>
+                              <span class="max-w-[55%] shrink-0 truncate font-mono text-[10.5px] text-v2-text-text-faint">
+                                {item.kind === "changes"
+                                  ? desktop.t("composer.mentionChanges", { count: item.detail ?? "0" })
+                                  : item.kind === "artifacts"
+                                    ? desktop.t("composer.mentionArtifacts", { count: item.detail ?? "0" })
+                                    : (item.detail ?? "")}
+                              </span>
+                            </button>
+                          )}
+                        </For>
+                      </div>
+                    </Show>
+                    <Show when={mentions().length > 0 || attached().length > 0}>
+                      <div class="flex flex-wrap gap-1.5 px-4 pt-3">
+                        <For each={mentions()}>
+                          {(item) => (
+                            <span class="miao-accent-pill inline-flex max-w-[240px] items-center gap-1 rounded-lg px-2 py-0.5 font-mono text-[11px]">
+                              <Show
+                                when={item.kind === "file"}
+                                fallback={<GitBranchIcon class="size-3 shrink-0" />}
+                              >
+                                <FileCodeIcon class="size-3 shrink-0" />
+                              </Show>
+                              <span class="truncate" title={item.path ?? item.label}>
+                                {item.kind === "file" ? `@${item.label}` : item.label}
+                              </span>
+                              <button
+                                type="button"
+                                class="ml-0.5 opacity-70 hover:opacity-100"
+                                onClick={() => setMentions((prev) => prev.filter((m) => m.id !== item.id))}
+                              >
+                                ×
+                              </button>
+                            </span>
+                          )}
+                        </For>
                         <For each={attached()}>
                           {(item, idx) => (
                             <div class="flex items-center gap-1.5 rounded-lg border border-v2-border-border-muted bg-v2-background-bg-layer-01 px-2 py-1 text-11-regular">
@@ -2883,7 +3112,13 @@ export function SessionSurface(props: {
                       placeholder={desktop.t("composer.placeholder")}
                       value={draft()}
                       rows={3}
-                      onInput={(event) => setDraft(event.currentTarget.value)}
+                      onInput={(event) => {
+                        setMentionDismissed(undefined)
+                        setDraft(event.currentTarget.value)
+                        setCursorPos(event.currentTarget.selectionStart ?? event.currentTarget.value.length)
+                      }}
+                      onClick={(event) => setCursorPos(event.currentTarget.selectionStart ?? event.currentTarget.value.length)}
+                      onKeyUp={(event) => setCursorPos(event.currentTarget.selectionStart ?? event.currentTarget.value.length)}
                       onCompositionStart={welcomeIme.onCompositionStart}
                       onCompositionUpdate={welcomeIme.onCompositionUpdate}
                       onCompositionEnd={welcomeIme.onCompositionEnd}
@@ -2896,6 +3131,7 @@ export function SessionSurface(props: {
                       }}
                       onKeyDown={(event) => {
                         if (welcomeIme.isImeComposing(event)) return
+                        if (handleMentionKeyDown(event, event.currentTarget)) return
                         if (event.key === "Escape") event.currentTarget.blur()
                         if (event.key === "Enter") {
                           if (event.shiftKey) return
@@ -2920,6 +3156,14 @@ export function SessionSurface(props: {
                           onClick={() => fileInput?.click()}
                         >
                           <PaperclipIcon class="size-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          class="miao-press inline-flex size-7 items-center justify-center rounded-lg font-mono text-[13px] font-semibold text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                          title={desktop.t("composer.mention")}
+                          onClick={triggerMentionInsert}
+                        >
+                          @
                         </button>
                         <Show
                           when={catalog().length > 0 || modelHistory().length > 0}
@@ -3389,9 +3633,77 @@ export function SessionSurface(props: {
                   </div>
                 </Show>
 
-                {/* Pending Attachments Strip */}
-                <Show when={attached().length > 0}>
-                  <div class="flex flex-wrap gap-2 px-3.5 pt-2.5">
+                {/* @ Context Mention Autocomplete */}
+                <Show when={mentionSuggestions().length > 0}>
+                  <div class="miao-menu-enter miao-modal-card absolute bottom-full left-0 right-0 z-20 mb-2 max-h-60 overflow-y-auto rounded-2xl border border-v2-border-border-muted bg-v2-background-bg-base p-1.5">
+                    <div class="px-2.5 py-1 text-[10px] font-medium uppercase tracking-wide text-v2-text-text-faint">
+                      {desktop.t("composer.mentionTitle")}
+                    </div>
+                    <For each={mentionSuggestions()}>
+                      {(item, idx) => (
+                        <button
+                          type="button"
+                          class="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-12-regular transition-colors"
+                          classList={{
+                            "bg-v2-background-bg-layer-02 text-v2-text-text-base": idx() === mentionIndex(),
+                            "hover:bg-v2-background-bg-layer-01 text-v2-text-text-muted": idx() !== mentionIndex(),
+                          }}
+                          onMouseEnter={() => setMentionIndex(idx())}
+                          onMouseDown={(event) => {
+                            event.preventDefault()
+                            pickMention(item)
+                          }}
+                        >
+                          <span class="flex min-w-0 items-center gap-2">
+                            <Show
+                              when={item.kind === "file"}
+                              fallback={
+                                item.kind === "changes" ? (
+                                  <GitBranchIcon class="size-3.5 shrink-0 miao-accent-text" />
+                                ) : (
+                                  <LayersIcon class="size-3.5 shrink-0 miao-accent-text" />
+                                )
+                              }
+                            >
+                              <FileCodeIcon class="size-3.5 shrink-0 text-v2-text-text-muted" />
+                            </Show>
+                            <span class="truncate font-mono text-12-medium text-v2-text-text-base">{item.label}</span>
+                          </span>
+                          <span class="max-w-[55%] shrink-0 truncate font-mono text-[10.5px] text-v2-text-text-faint">
+                            {item.kind === "changes"
+                              ? desktop.t("composer.mentionChanges", { count: item.detail ?? "0" })
+                              : item.kind === "artifacts"
+                                ? desktop.t("composer.mentionArtifacts", { count: item.detail ?? "0" })
+                                : (item.detail ?? "")}
+                          </span>
+                        </button>
+                      )}
+                    </For>
+                  </div>
+                </Show>
+
+                {/* Pending Context Mentions & Attachments Strip */}
+                <Show when={mentions().length > 0 || attached().length > 0}>
+                  <div class="flex flex-wrap gap-1.5 px-3.5 pt-2.5">
+                    <For each={mentions()}>
+                      {(item) => (
+                        <span class="miao-accent-pill inline-flex max-w-[240px] items-center gap-1 rounded-lg px-2 py-0.5 font-mono text-[11px]">
+                          <Show when={item.kind === "file"} fallback={<GitBranchIcon class="size-3 shrink-0" />}>
+                            <FileCodeIcon class="size-3 shrink-0" />
+                          </Show>
+                          <span class="truncate" title={item.path ?? item.label}>
+                            {item.kind === "file" ? `@${item.label}` : item.label}
+                          </span>
+                          <button
+                            type="button"
+                            class="ml-0.5 opacity-70 hover:opacity-100"
+                            onClick={() => setMentions((prev) => prev.filter((m) => m.id !== item.id))}
+                          >
+                            ×
+                          </button>
+                        </span>
+                      )}
+                    </For>
                     <For each={attached()}>
                       {(item, idx) => (
                         <div class="flex items-center gap-1.5 rounded-lg border border-v2-border-border-muted bg-v2-background-bg-base px-2 py-1 text-11-regular">
@@ -3422,7 +3734,13 @@ export function SessionSurface(props: {
                   placeholder={desktop.t("composer.placeholder")}
                   value={draft()}
                   rows={1}
-                  onInput={(event) => setDraft(event.currentTarget.value)}
+                  onInput={(event) => {
+                    setMentionDismissed(undefined)
+                    setDraft(event.currentTarget.value)
+                    setCursorPos(event.currentTarget.selectionStart ?? event.currentTarget.value.length)
+                  }}
+                  onClick={(event) => setCursorPos(event.currentTarget.selectionStart ?? event.currentTarget.value.length)}
+                  onKeyUp={(event) => setCursorPos(event.currentTarget.selectionStart ?? event.currentTarget.value.length)}
                   onCompositionStart={composerIme.onCompositionStart}
                   onCompositionUpdate={composerIme.onCompositionUpdate}
                   onCompositionEnd={composerIme.onCompositionEnd}
@@ -3435,6 +3753,7 @@ export function SessionSurface(props: {
                   }}
                   onKeyDown={(event) => {
                     if (composerIme.isImeComposing(event)) return
+                    if (handleMentionKeyDown(event, event.currentTarget)) return
                     if (event.key === "Escape") {
                       event.preventDefault()
                       const sessionID = selected()
@@ -3465,6 +3784,14 @@ export function SessionSurface(props: {
                       onClick={() => fileInput?.click()}
                     >
                       <PaperclipIcon class="size-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      class="inline-flex size-7 items-center justify-center rounded-md font-mono text-[13px] font-semibold text-v2-text-text-muted transition-colors hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                      title={desktop.t("composer.mention")}
+                      onClick={triggerMentionInsert}
+                    >
+                      @
                     </button>
 
                     <Show
@@ -3618,7 +3945,7 @@ export function SessionSurface(props: {
                   </div>
 
                   <div class="flex shrink-0 items-center gap-1.5">
-                    <Show when={view().running && (draft().trim().length > 0 || attached().length > 0)}>
+                    <Show when={view().running && hasComposerPayload()}>
                       <button
                         type="button"
                         class="miao-press flex size-8 shrink-0 items-center justify-center rounded-full border border-v2-border-border-muted text-v2-text-text-muted hover:border-v2-border-border-strong hover:text-v2-text-text-base"
@@ -3636,27 +3963,27 @@ export function SessionSurface(props: {
                       class="miao-press flex size-8 shrink-0 items-center justify-center rounded-full transition-opacity hover:opacity-85 disabled:opacity-25"
                       classList={{
                         "bg-v2-text-text-base text-v2-background-bg-base": !view().running,
-                        "miao-accent-bg text-white": view().running && (draft().trim().length > 0 || attached().length > 0),
-                        "border miao-accent-border miao-accent-text": view().running && !draft().trim() && attached().length === 0,
+                        "miao-accent-bg text-white": view().running && hasComposerPayload(),
+                        "border miao-accent-border miao-accent-text": view().running && !hasComposerPayload(),
                       }}
                       title={
-                        view().running && !draft().trim() && attached().length === 0
+                        view().running && !hasComposerPayload()
                           ? language.t("desktop.surface.action.stop")
                           : view().running
                             ? desktop.t(deliveryMode() === "queue" ? "composer.queue" : "composer.steer")
                             : language.t("desktop.surface.action.send")
                       }
-                      disabled={busy() || (!draft().trim() && attached().length === 0 && !view().running)}
+                      disabled={busy() || (!hasComposerPayload() && !view().running)}
                       onClick={() => {
                         const sessionID = selected()
-                        if (view().running && !draft().trim() && attached().length === 0) {
+                        if (view().running && !hasComposerPayload()) {
                           if (sessionID) void reader.cancel(sessionID).catch(fail)
                           return
                         }
                         void submit(draft())
                       }}
                     >
-                      <Show when={!view().running || draft().trim().length > 0 || attached().length > 0} fallback={<StopIcon class="size-3.5" />}>
+                      <Show when={!view().running || hasComposerPayload()} fallback={<StopIcon class="size-3.5" />}>
                         <SendIcon class="size-3.5" />
                       </Show>
                     </button>
