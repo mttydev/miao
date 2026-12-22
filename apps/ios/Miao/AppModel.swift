@@ -1733,7 +1733,9 @@ final class HostClient {
                 ranges.append((cursor, len))
                 cursor += Int64(len)
             }
-            let maxConcurrent = 6
+            // Keep relay download concurrency at 3 (~380 KiB peak in-flight) so concurrent
+            // chunks + session.events stay safely below mhub's 1 MiB MAX_BUFFERED_BYTES cap.
+            let maxConcurrent = 3
             var completedBytes: Int64 = 0
             try await withThrowingTaskGroup(of: (Int64, Data).self) { group in
                 var nextIndex = 0

@@ -15,6 +15,7 @@ public actor HubConnection: ClientConnection {
     private var pending: [String: Pending] = [:]
     public private(set) var capabilities = HostCapabilities.legacy
     private var reader: Task<Void, Never>?
+    private var heartbeat: Task<Void, Never>?
     private var sender: Task<Void, Never>?
     private var assembler = ResponseAssembler()
     private var stopped = false
@@ -94,7 +95,7 @@ public actor HubConnection: ClientConnection {
     public func request(_ method: RemoteMethod, sessionID: String? = nil, projectID: String? = nil,
                         operationID: UUID? = nil, payload: JSONValue = .object([:])) async throws -> JSONValue {
         guard !stopped else { throw RemoteRPCError.disconnected }
-        guard pending.count < 8 else { throw RemoteRPCError.overloaded }
+        guard pending.count < 16 else { throw RemoteRPCError.overloaded }
         let id = UUID().uuidString.lowercased()
         let request = RemoteRequest(requestID: id, hostID: host.target.hostID, runtimeID: host.target.runtimeID,
                                     grantID: host.grantID, grantVersion: host.grantVersion, method: method,
@@ -104,7 +105,12 @@ public actor HubConnection: ClientConnection {
         guard bytes.count <= 128 * 1024 else { throw RemoteRPCError.overloaded }
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                let seconds = method == .sessionUpload ? 60 : 15
+                let seconds: Int
+                switch method {
+                case .sessionUpload: seconds = 60
+                case .sessionEvents, .fsDownload: seconds = 30
+                default: seconds = 20
+                }
                 let timeout = Task {
                     do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
                     cancel(id, error: RemoteRPCError.timeout)
@@ -131,6 +137,7 @@ public actor HubConnection: ClientConnection {
         guard !stopped else { return }
         stopped = true
         reader?.cancel()
+        heartbeat?.cancel()
         sender?.cancel()
         socket.cancel(with: .goingAway, reason: nil)
         disconnectWaiters.forEach { $0.resume(throwing: disconnectError) }
@@ -148,7 +155,44 @@ public actor HubConnection: ClientConnection {
         try await withCheckedThrowingContinuation { disconnectWaiters.append($0) }
     }
 
+    private nonisolated static func sendPing(on socket: URLSessionWebSocketTask, timeoutSeconds: Int) async -> Bool {
+        await withTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                await withCheckedContinuation { continuation in
+                    socket.sendPing { error in
+                        continuation.resume(returning: error == nil)
+                    }
+                }
+            }
+            group.addTask {
+                do {
+                    try await Task.sleep(for: .seconds(timeoutSeconds))
+                    socket.cancel(with: .goingAway, reason: nil)
+                    return false
+                } catch {
+                    return true
+                }
+            }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+    }
+
     private func startReader() {
+        let ws = socket
+        heartbeat?.cancel()
+        heartbeat = Task {
+            while !stopped, !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(20)) } catch { return }
+                guard !stopped, !Task.isCancelled else { return }
+                let alive = await Self.sendPing(on: ws, timeoutSeconds: 10)
+                if !alive, !stopped {
+                    await close()
+                    return
+                }
+            }
+        }
         reader = Task {
             do {
                 while !stopped {
