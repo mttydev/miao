@@ -77,7 +77,7 @@ export function pickAutoSyncedWalletModel(
 
   const miaoRows = models.filter((row) => {
     const val = rowValue(row).toLowerCase()
-    const provider = (row.provider ?? "").toLowerCase()
+    const provider = String(row.provider ?? "").toLowerCase()
     return provider === "miao-cn" || val.startsWith("miao-cn/")
   })
   if (miaoRows.length === 0) return undefined
@@ -86,7 +86,7 @@ export function pickAutoSyncedWalletModel(
     const needle = preferred.trim().toLowerCase()
     if (!needle) continue
     const match = miaoRows.find((row) => {
-      const id = (row.id ?? "").toLowerCase()
+      const id = String(row.id ?? "").toLowerCase()
       const val = rowValue(row).toLowerCase()
       return id === needle || val === `miao-cn/${needle}` || val.endsWith(`/${needle}`)
     })
