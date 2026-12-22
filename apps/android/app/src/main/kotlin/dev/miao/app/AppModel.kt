@@ -19,6 +19,7 @@ import dev.miao.core.HubAccount
 import dev.miao.core.HubAccountException
 import dev.miao.core.HubConnection
 import dev.miao.core.HubDirectoryHost
+import dev.miao.core.MiaoWalletSnapshot
 import dev.miao.core.PairingInvitation
 import dev.miao.core.RemoteConnectionState
 import dev.miao.core.RemoteRPCException
@@ -54,7 +55,15 @@ class AppModel(private val context: Context) {
     var accountBusy by mutableStateOf(false)
         private set
     var accountError by mutableStateOf<String?>(null)
+    var walletSnapshot by mutableStateOf<MiaoWalletSnapshot?>(null)
+        private set
+    var walletBusy by mutableStateOf(false)
+        private set
+    var walletError by mutableStateOf<String?>(null)
     var discoveredHosts by mutableStateOf<List<HubDirectoryHost>>(emptyList())
+
+    val isMiaoBizAccount: Boolean
+        get() = HubAccount.walletOriginForHub(account?.origin ?: accountURL) != null
     var enrollmentRequest by mutableStateOf("")
     var enrollmentIncoming by mutableStateOf("")
     var enrollmentResponse by mutableStateOf("")
@@ -231,7 +240,10 @@ class AppModel(private val context: Context) {
             val restored = HubAccount(saved, KeystoreCredentialStorage(context, saved))
             account = restored
             accountSignedIn = restored.restore()
-            if (accountSignedIn) scheduleSessionSlide(delayMs = 35_000L)
+            if (accountSignedIn) {
+                scheduleSessionSlide(delayMs = 35_000L)
+                syncMiaoWallet()
+            }
         }.onFailure { accountError = "中继登录未恢复，请重新使用 GitHub 登录" }
     }
 
@@ -268,6 +280,7 @@ class AppModel(private val context: Context) {
                 preferences.edit().putString("hub-origin", next.origin).apply()
                 reload()
                 refreshDirectory()
+                syncMiaoWallet()
             } catch (failure: Throwable) {
                 if (generation == accountEpoch) {
                     accountError = accountMessage(failure)
@@ -279,12 +292,92 @@ class AppModel(private val context: Context) {
         }
     }
 
+    fun signInWithPhone(origin: String, phone: String, password: String) {
+        if (accountBusy) return
+        accountBusy = true
+        accountError = null
+        accountEpoch += 1
+        val generation = accountEpoch
+        scope.launch {
+            try {
+                val trimmed = origin.trim()
+                val resolved = if (trimmed.isEmpty()) "https://hub.miao.biz" else trimmed
+                val next = HubAccount(resolved, KeystoreCredentialStorage(context, resolved))
+                accountIdentityID = null
+                accountSignedIn = false
+                walletSnapshot = null
+                walletError = null
+                discoveredHosts = emptyList()
+                clearEnrollment()
+                pairTask?.cancel()
+                clientsSnapshot().forEach { it.close() }
+                clients.clear()
+                runCatching { account?.close() }
+                next.signInWithPhone(phone.trim(), password)
+                if (generation != accountEpoch) {
+                    runCatching { next.close() }
+                    return@launch
+                }
+                account = next
+                accountURL = next.origin
+                accountSignedIn = true
+                preferences.edit().putString("hub-origin", next.origin).apply()
+                reload()
+                syncAccountHosts(next, generation)
+                syncMiaoWallet()
+            } catch (failure: Throwable) {
+                if (generation == accountEpoch) {
+                    accountError = accountMessage(failure)
+                    runCatching { reload() }
+                }
+            } finally {
+                if (generation == accountEpoch) accountBusy = false
+            }
+        }
+    }
+
+    fun syncMiaoWallet() {
+        if (walletBusy) return
+        val current = account
+        if (!accountSignedIn || current == null) {
+            walletSnapshot = null
+            walletError = null
+            return
+        }
+        if (HubAccount.walletOriginForHub(current.origin) == null) {
+            walletSnapshot = null
+            walletError = null
+            return
+        }
+        walletBusy = true
+        walletError = null
+        val generation = accountEpoch
+        scope.launch {
+            try {
+                val device = android.os.Build.MODEL?.takeIf { it.isNotBlank() } ?: "android"
+                val snap = current.fetchMiaoWallet(device)
+                if (generation == accountEpoch && accountSignedIn) {
+                    walletSnapshot = snap
+                    walletError = null
+                }
+            } catch (_: Throwable) {
+                if (generation == accountEpoch) {
+                    walletError = "钱包余额同步失败，请稍后重试"
+                }
+            } finally {
+                if (generation == accountEpoch) walletBusy = false
+            }
+        }
+    }
+
     fun signOut() {
         if (accountBusy) return
         accountBusy = true
         accountEpoch += 1
         accountIdentityID = null
         accountSignedIn = false
+        walletSnapshot = null
+        walletError = null
         discoveredHosts = emptyList()
         scope.launch {
             try {
@@ -737,6 +830,7 @@ class AppModel(private val context: Context) {
                 preferences.edit().putString("hub-origin", next.origin).apply()
                 reload()
                 syncAccountHosts(next, generation)
+                syncMiaoWallet()
             } catch (failure: Throwable) {
                 if (generation == accountEpoch) {
                     accountError = accountMessage(failure)

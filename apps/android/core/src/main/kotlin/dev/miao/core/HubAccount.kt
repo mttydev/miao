@@ -60,6 +60,82 @@ data class HubDirectoryHost(
     }
 }
 
+data class MiaoWalletSnapshot(
+    val providerId: String,
+    val displayName: String,
+    val baseUrl: String,
+    val apiType: String,
+    val apiKey: String,
+    val models: List<String>,
+    val userName: String,
+    val currency: String,
+    val used: Double,
+    val limit: Double?,
+    val topupUrl: String,
+) {
+    val remaining: Double?
+        get() = limit?.takeIf { it.isFinite() && it >= 0.0 }?.let { maxOf(0.0, it - maxOf(0.0, used)) }
+
+    val usedFraction: Float?
+        get() = limit?.takeIf { it.isFinite() && it > 0.0 }?.let { (maxOf(0.0, used) / it).toFloat().coerceIn(0f, 1f) }
+
+    val currencySymbol: String
+        get() = when (currency.trim().uppercase()) {
+            "CNY", "RMB", "" -> "¥"
+            "EUR" -> "€"
+            "USD" -> "$"
+            else -> "${currency.trim().uppercase()} "
+        }
+
+    val headlineLabel: String
+        get() = if (remaining != null) "可用余额" else "累计已用"
+
+    val formattedHeadlineAmount: String
+        get() = formatAmount(remaining ?: maxOf(0.0, used), currencySymbol)
+
+    val detailSummary: String
+        get() {
+            val lim = limit?.takeIf { it.isFinite() && it >= 0.0 }
+            return if (lim != null) {
+                "已用 ${formatAmount(maxOf(0.0, used), currencySymbol)} / 总额度 ${formatAmount(lim, currencySymbol)}"
+            } else {
+                "按量计费 · 免配 API Key"
+            }
+        }
+
+    companion object {
+        private fun formatAmount(value: Double, symbol: String): String {
+            val safe = if (value.isFinite()) maxOf(0.0, value) else 0.0
+            return if (safe > 0.0 && safe < 0.01) {
+                String.format(java.util.Locale.US, "%s%.4f", symbol, safe)
+            } else {
+                String.format(java.util.Locale.US, "%s%.2f", symbol, safe)
+            }
+        }
+
+        fun fromJson(value: JsonValue): MiaoWalletSnapshot {
+            val apiKey = value["apiKey"]?.string?.trim().orEmpty()
+            if (apiKey.isEmpty()) throw HubAccountException(HubAccountException.Kind.MALFORMED)
+            val wallet = value["wallet"]
+            val models = (value["models"]?.array ?: emptyList())
+                .mapNotNull { it.string?.trim()?.takeIf(String::isNotEmpty) }
+            return MiaoWalletSnapshot(
+                providerId = value["providerId"]?.string?.trim().orEmpty().ifEmpty { "miao-cn" },
+                displayName = value["displayName"]?.string?.trim().orEmpty().ifEmpty { "miao.biz 钱包" },
+                baseUrl = value["baseUrl"]?.string?.trim().orEmpty().ifEmpty { "https://miao.biz/v1" },
+                apiType = value["apiType"]?.string?.trim().orEmpty().ifEmpty { "openai" },
+                apiKey = apiKey,
+                models = models,
+                userName = wallet?.get("userName")?.string?.trim().orEmpty().ifEmpty { "miao-user" },
+                currency = wallet?.get("currency")?.string?.trim().orEmpty().ifEmpty { "CNY" },
+                used = wallet?.get("used")?.number ?: 0.0,
+                limit = wallet?.get("limit")?.takeUnless { it == JsonValue.Null }?.number,
+                topupUrl = value["topupUrl"]?.string?.trim().orEmpty().ifEmpty { "https://miao.biz/zh/account/topup/" },
+            )
+        }
+    }
+}
+
 class HubAccountException(val kind: Kind, val status: Int = 0) : Exception(kind.name) {
     enum class Kind { INVALID_ENDPOINT, INVALID_CREDENTIALS, AUTHENTICATION_REQUIRED, REJECTED, MALFORMED, SUPERSEDED, STORAGE }
 }
@@ -140,6 +216,60 @@ class HubAccount(
         mutex.withLock {
             login = token
             access = token to accessDeadline(token)
+        }
+    }
+
+    suspend fun signInWithPhone(phone: String, password: String) {
+        val cleanPhone = phone.trim()
+        if (cleanPhone.isEmpty() || cleanPhone.length > 32 || password.isEmpty() || password.length > 1024) {
+            throw HubAccountException(HubAccountException.Kind.INVALID_CREDENTIALS)
+        }
+        if (pendingLogout != null) signOut()
+        val expected = mutex.withLock { generation += 1; generation }
+        val body = CanonicalJson.encodeBytes(
+            JsonValue.obj(
+                "phone" to JsonValue.of(cleanPhone),
+                "password" to JsonValue.of(password),
+                "client" to JsonValue.of("android"),
+            ),
+        )
+        val response = send("/api/auth/phone/login-password", body = body)
+        val token = response.json()["token"]?.string ?: throw HubAccountException(HubAccountException.Kind.MALFORMED)
+        if (mutex.withLock { generation } != expected) throw HubAccountException(HubAccountException.Kind.SUPERSEDED)
+        if (!validCredential(token)) throw HubAccountException(HubAccountException.Kind.MALFORMED)
+        credentialStorage.save(token)
+        mutex.withLock {
+            login = token
+            access = token to accessDeadline(token)
+        }
+    }
+
+    suspend fun fetchMiaoWallet(deviceName: String = "android"): MiaoWalletSnapshot? {
+        val walletOrigin = walletOriginForHub(origin) ?: return null
+        val expected = mutex.withLock { generation }
+        val token = bearer()
+        if (mutex.withLock { generation } != expected) throw HubAccountException(HubAccountException.Kind.SUPERSEDED)
+        val cleanDevice = deviceName.trim().ifEmpty { "android" }
+        val body = CanonicalJson.encodeBytes(JsonValue.obj("deviceName" to JsonValue.of(cleanDevice)))
+        val request = Request.Builder()
+            .url("$walletOrigin/portal/api/client-key")
+            .header("Authorization", "Bearer $token")
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json")
+            .post(body.toRequestBody("application/json".toMediaType()))
+            .build()
+        val response = withContext(Dispatchers.IO) { client.newCall(request).execute() }
+        return response.use { value ->
+            val bytes = value.body?.bytes() ?: ByteArray(0)
+            if (mutex.withLock { generation } != expected) throw HubAccountException(HubAccountException.Kind.SUPERSEDED)
+            if (value.code !in 200..299) {
+                if (value.code == 401) throw HubAccountException(HubAccountException.Kind.AUTHENTICATION_REQUIRED, value.code)
+                throw HubAccountException(HubAccountException.Kind.REJECTED, value.code)
+            }
+            if (bytes.size > 128 * 1024) throw HubAccountException(HubAccountException.Kind.MALFORMED)
+            val parsed = runCatching { CanonicalJson.parse(bytes) }
+                .getOrElse { throw HubAccountException(HubAccountException.Kind.MALFORMED) }
+            MiaoWalletSnapshot.fromJson(parsed)
         }
     }
 
@@ -484,6 +614,11 @@ class HubAccount(
                 .readTimeout(30, TimeUnit.SECONDS)
                 .writeTimeout(30, TimeUnit.SECONDS)
                 .build()
+        }
+
+        fun walletOriginForHub(hubOrigin: String): String? {
+            val lower = hubOrigin.trim().lowercase()
+            return if (lower.contains("miao.biz")) "https://miao.biz" else null
         }
 
         private fun normalizeOrigin(origin: String, allowLoopbackHTTP: Boolean): String {

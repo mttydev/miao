@@ -5401,6 +5401,7 @@ struct MiaoSettingsView: View {
     var onOpenRemoteSession: ((UUID, String) -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
     @AppStorage("miao.language") private var language = ""
     @AppStorage("miao.appearance") private var appearance = ""
     @AppStorage("localAccent") private var accent = 0
@@ -5518,6 +5519,24 @@ struct MiaoSettingsView: View {
             }
 
             if remote.accountSignedIn {
+                if let wallet = remote.walletSnapshot {
+                    LabeledContent {
+                        Text("\(wallet.headlineLabel) \(wallet.formattedHeadlineAmount)")
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(.primary)
+                    } label: {
+                        settingsRowLabel("miao.biz 钱包", icon: "creditcard.fill", color: .orange)
+                    }
+
+                    if let topupURL = URL(string: wallet.topupURL) {
+                        Button {
+                            openURL(topupURL)
+                        } label: {
+                            settingsRowLabel("钱包充值（\(wallet.models.count) 个模型免配）", icon: "arrow.up.right.square", color: .orange)
+                        }
+                    }
+                }
+
                 LabeledContent {
                     Text("\(onlineCount) / \(remote.hosts.count) 台在线")
                         .foregroundStyle(onlineCount > 0 ? Color.green : Color.secondary)

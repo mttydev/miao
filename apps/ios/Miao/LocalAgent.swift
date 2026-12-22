@@ -2,6 +2,7 @@ import AVFoundation
 import Compression
 import Foundation
 import MCP
+import MiaoCore
 import PDFKit
 import UIKit
 import UniformTypeIdentifiers
@@ -521,6 +522,43 @@ final class LocalAgent {
             case .apiKey:
                 break
             }
+        }
+    }
+
+    static let managedMiaoWalletProviderID = UUID(uuidString: "00000000-0000-4000-8000-6D69616F636E")!
+
+    func applyManagedMiaoWallet(_ wallet: MiaoWalletSnapshot) {
+        let existing = providers.first { $0.id == Self.managedMiaoWalletProviderID }
+        let models = wallet.models.isEmpty ? ["deepseek-v4-1-flash-261214"] : wallet.models
+        let chosenModel: String
+        if let currentModel = existing?.model, !currentModel.isEmpty, models.contains(currentModel) {
+            chosenModel = currentModel
+        } else {
+            chosenModel = models.first ?? "deepseek-v4-1-flash-261214"
+        }
+        let updated = LocalProvider(
+            id: Self.managedMiaoWalletProviderID,
+            name: wallet.displayName.isEmpty ? "miao.biz 钱包" : wallet.displayName,
+            baseURL: wallet.baseURL,
+            apiKey: wallet.apiKey,
+            model: chosenModel,
+            authKind: .apiKey,
+            availableModels: models,
+            modelNames: existing?.modelNames ?? [:],
+            reasoningEffort: existing?.reasoningEffort ?? "",
+            serviceTier: existing?.serviceTier ?? "",
+            modelReasoningEfforts: existing?.modelReasoningEfforts ?? [:]
+        )
+        let hadReadyProvider = selectedID != nil && !provider.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !provider.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        save(updated)
+        if !hadReadyProvider {
+            select(updated.id)
+        }
+    }
+
+    func removeManagedMiaoWallet() {
+        if providers.contains(where: { $0.id == Self.managedMiaoWalletProviderID }) {
+            remove(Self.managedMiaoWalletProviderID)
         }
     }
 

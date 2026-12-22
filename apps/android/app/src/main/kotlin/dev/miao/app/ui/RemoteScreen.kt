@@ -129,6 +129,15 @@ fun MiaoRoot(model: AppModel) {
     LaunchedEffect(model.accountSignedIn) {
         if (model.accountSignedIn) {
             ThemePrefs.setRemoteEnabled(context, true)
+        } else {
+            agent.removeManagedMiaoWallet()
+        }
+    }
+
+    LaunchedEffect(model.walletSnapshot) {
+        val snap = model.walletSnapshot
+        if (snap != null) {
+            agent.applyManagedMiaoWallet(snap)
         }
     }
 

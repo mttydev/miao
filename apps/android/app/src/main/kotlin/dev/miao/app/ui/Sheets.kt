@@ -26,12 +26,14 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AccountBalanceWallet
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Login
+import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -42,6 +44,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -86,11 +89,16 @@ fun AccountDialog(model: AppModel, onDismiss: () -> Unit) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     var showAdvanced by rememberSaveable { mutableStateOf(false) }
+    var showPhoneLogin by rememberSaveable { mutableStateOf(false) }
     var showEnrollment by rememberSaveable { mutableStateOf(false) }
     var manualCallback by rememberSaveable { mutableStateOf("") }
+    var selectedRegion by rememberSaveable { mutableStateOf("cn") }
     var origin by rememberSaveable { mutableStateOf(if (model.accountURL == model.defaultAccountURL) "" else model.accountURL) }
     var email by rememberSaveable { mutableStateOf("") }
     var password by rememberSaveable { mutableStateOf("") }
+    var phone by rememberSaveable { mutableStateOf("") }
+    var phonePassword by rememberSaveable { mutableStateOf("") }
+    val resolvedPresetOrigin = if (selectedRegion == "cn") "https://hub.miao.biz" else "https://hub.mtty.dev"
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -135,19 +143,46 @@ fun AccountDialog(model: AppModel, onDismiss: () -> Unit) {
                             Icon(Icons.Rounded.DesktopWindows, contentDescription = null, tint = palette.accent, modifier = Modifier.size(28.dp))
                         }
                         Text(
-                            "使用 GitHub 一键连接电脑",
+                            "登录 miao 账号",
                             fontSize = 17.sp,
                             fontWeight = FontWeight.Bold,
                             color = palette.primaryText,
                             textAlign = TextAlign.Center,
                         )
                         Text(
-                            "手机和电脑登录同一个 GitHub 账号即可自动发现并端到端加密连接，默认通过 mhub (${model.defaultAccountURL.removePrefix("https://")}) 通信，无需扫码或手动配置。",
+                            if (selectedRegion == "cn") {
+                                "登录国内版 miao.biz 即可直接查看人民币钱包余额并免配 API 使用内置模型，同时自动连接同账号电脑远程控制。"
+                            } else {
+                                "使用国际版 hub.mtty.dev 登录同一个 GitHub 账号即可自动发现并端到端加密连接在线电脑。"
+                            },
                             fontSize = 13.5.sp,
                             lineHeight = 20.sp,
                             color = palette.secondaryText,
                             textAlign = TextAlign.Center,
                         )
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            listOf("cn" to "国内版 · miao.biz 钱包", "global" to "国际版 · mtty.dev").forEach { (key, label) ->
+                                val active = selectedRegion == key
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = if (active) palette.accent.copy(alpha = 0.14f) else palette.groupedBackground,
+                                    border = BorderStroke(1.dp, if (active) palette.accent else palette.hairline),
+                                    modifier = Modifier.weight(1f).clickable { selectedRegion = key },
+                                ) {
+                                    Text(
+                                        text = label,
+                                        fontSize = 12.5.sp,
+                                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = if (active) palette.accent else palette.secondaryText,
+                                        textAlign = TextAlign.Center,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 9.dp),
+                                    )
+                                }
+                            }
+                        }
 
                         model.accountError?.let { err ->
                             Surface(
@@ -161,7 +196,8 @@ fun AccountDialog(model: AppModel, onDismiss: () -> Unit) {
 
                         Button(
                             onClick = {
-                                model.startOAuthSignIn(origin, "github") { url ->
+                                val target = origin.trim().ifEmpty { resolvedPresetOrigin }
+                                model.startOAuthSignIn(target, "github") { url ->
                                     if (!launchOAuthTab(context, url)) {
                                         model.accountError = "无法打开浏览器完成 GitHub 登录"
                                     }
@@ -180,6 +216,43 @@ fun AccountDialog(model: AppModel, onDismiss: () -> Unit) {
                                 Icon(Icons.Rounded.Login, contentDescription = null, modifier = Modifier.size(19.dp))
                                 Spacer(Modifier.size(8.dp))
                                 Text("使用 GitHub 登录", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                            }
+                        }
+
+                        if (selectedRegion == "cn") {
+                            TextButton(onClick = { showPhoneLogin = !showPhoneLogin }) {
+                                Text(if (showPhoneLogin) "收起手机号登录" else "使用手机号 + 密码登录", fontSize = 13.sp)
+                            }
+                            AnimatedVisibility(visible = showPhoneLogin) {
+                                Column(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    OutlinedTextField(
+                                        value = phone,
+                                        onValueChange = { phone = it },
+                                        label = { Text("手机号") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                    OutlinedTextField(
+                                        value = phonePassword,
+                                        onValueChange = { phonePassword = it },
+                                        label = { Text("密码") },
+                                        singleLine = true,
+                                        visualTransformation = PasswordVisualTransformation(),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                    OutlinedButton(
+                                        onClick = {
+                                            model.signInWithPhone("https://hub.miao.biz", phone, phonePassword)
+                                            phonePassword = ""
+                                        },
+                                        enabled = !model.accountBusy && phone.isNotBlank() && phonePassword.isNotBlank(),
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) { Text("登录并自动关联 miao.biz 钱包") }
+                                }
                             }
                         }
                     }
@@ -317,13 +390,118 @@ fun AccountDialog(model: AppModel, onDismiss: () -> Unit) {
                                 model.connectAccountDevices()
                             }
                             OutlinedButton(
-                                onClick = { model.refreshDirectory() },
+                                onClick = {
+                                    model.refreshDirectory()
+                                    model.syncMiaoWallet()
+                                },
                                 enabled = !model.accountBusy,
                                 shape = RoundedCornerShape(14.dp),
                                 modifier = Modifier.height(44.dp),
                             ) {
                                 Icon(Icons.Rounded.Refresh, contentDescription = "刷新", modifier = Modifier.size(18.dp))
                             }
+                        }
+                    }
+                }
+
+                // miao.biz Wallet & Zero-API-Key Model Access card
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = palette.cardBackground,
+                    border = BorderStroke(0.75.dp, palette.hairline),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    val wallet = model.walletSnapshot
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.size(36.dp).background(MiaoOrange.copy(alpha = 0.14f), CircleShape),
+                            ) {
+                                Icon(Icons.Rounded.AccountBalanceWallet, contentDescription = null, tint = MiaoOrange, modifier = Modifier.size(20.dp))
+                            }
+                            Column(Modifier.weight(1f)) {
+                                Text("miao.biz 钱包与内置模型", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = palette.primaryText)
+                                Text(
+                                    if (wallet != null) "${wallet.models.size} 个模型已自动就绪 · 免配 API Key" else "登录后自动关联人民币余额与模型",
+                                    fontSize = 12.sp,
+                                    color = if (wallet != null) MiaoGreen else palette.secondaryText,
+                                )
+                            }
+                        }
+
+                        if (wallet != null) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.Bottom,
+                            ) {
+                                Text(wallet.headlineLabel, fontSize = 13.sp, color = palette.secondaryText)
+                                Text(
+                                    wallet.formattedHeadlineAmount,
+                                    fontSize = 22.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = palette.primaryText,
+                                )
+                            }
+                            wallet.usedFraction?.let { fraction ->
+                                LinearProgressIndicator(
+                                    progress = { fraction },
+                                    color = MiaoOrange,
+                                    trackColor = palette.groupedBackground,
+                                    modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)),
+                                )
+                            }
+                            Text(
+                                wallet.detailSummary,
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = palette.secondaryText,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                Button(
+                                    onClick = { launchOAuthTab(context, wallet.topupUrl) },
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = MiaoOrange, contentColor = Color.White),
+                                    modifier = Modifier.weight(1f).height(42.dp),
+                                ) {
+                                    Text("去充值", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                                    Spacer(Modifier.size(4.dp))
+                                    Icon(Icons.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                                }
+                                OutlinedButton(
+                                    onClick = { model.syncMiaoWallet() },
+                                    enabled = !model.walletBusy,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.height(42.dp),
+                                ) {
+                                    if (model.walletBusy) {
+                                        CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                                    } else {
+                                        Icon(Icons.Rounded.Refresh, contentDescription = "刷新余额", modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                            }
+                        } else if (model.isMiaoBizAccount) {
+                            model.walletError?.let { err ->
+                                Text(err, color = MiaoRed, fontSize = 12.5.sp)
+                            }
+                            OutlinedButton(
+                                onClick = { model.syncMiaoWallet() },
+                                enabled = !model.walletBusy,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(if (model.walletBusy) "正在同步钱包与模型…" else "同步 miao.biz 钱包与模型")
+                            }
+                        } else {
+                            Text(
+                                "当前登录的是国际版中继。如需查看人民币钱包并免配 API 直接使用内置模型，可退出后切换到「国内版 · miao.biz」登录。",
+                                fontSize = 12.5.sp,
+                                lineHeight = 18.sp,
+                                color = palette.secondaryText,
+                            )
                         }
                     }
                 }

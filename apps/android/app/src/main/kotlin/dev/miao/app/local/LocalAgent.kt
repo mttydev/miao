@@ -13,6 +13,7 @@ import dev.miao.core.JsonParseException
 import dev.miao.core.JsonValue
 import dev.miao.core.McpClient
 import dev.miao.core.McpException
+import dev.miao.core.MiaoWalletSnapshot
 import java.io.EOFException
 import java.io.File
 import java.io.IOException
@@ -294,6 +295,37 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                     ),
                 )
             }
+        }
+    }
+
+    fun applyManagedMiaoWallet(snapshot: MiaoWalletSnapshot) {
+        val existing = providers.firstOrNull { it.id == MANAGED_MIAO_WALLET_PROVIDER_ID }
+        val models = snapshot.models.ifEmpty { listOf("deepseek-v4-1-flash-261214") }
+        val chosenModel = existing?.model?.takeIf { it.isNotBlank() && it in models }
+            ?: models.firstOrNull().orEmpty()
+        val updated = LocalProvider(
+            id = MANAGED_MIAO_WALLET_PROVIDER_ID,
+            name = snapshot.displayName.ifBlank { "miao.biz 钱包" },
+            baseURL = snapshot.baseUrl,
+            apiKey = snapshot.apiKey,
+            model = chosenModel,
+            authKind = LocalProvider.AuthKind.ApiKey,
+            availableModels = models,
+            modelNames = existing?.modelNames ?: emptyMap(),
+            reasoningEffort = existing?.reasoningEffort ?: "",
+            serviceTier = existing?.serviceTier ?: "",
+            modelReasoningEfforts = existing?.modelReasoningEfforts ?: emptyMap(),
+        )
+        val hadReady = ready
+        save(updated)
+        if (!hadReady) {
+            select(updated.id)
+        }
+    }
+
+    fun removeManagedMiaoWallet() {
+        if (providers.any { it.id == MANAGED_MIAO_WALLET_PROVIDER_ID }) {
+            remove(MANAGED_MIAO_WALLET_PROVIDER_ID)
         }
     }
 
@@ -1913,6 +1945,8 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                 .writeTimeout(15, TimeUnit.SECONDS)
                 .build()
         }
+
+        const val MANAGED_MIAO_WALLET_PROVIDER_ID = "miao-cn-wallet"
 
         fun reasoningEffortLabel(raw: String): String = when (raw.trim().lowercase(Locale.ROOT)) {
             "" -> "默认"

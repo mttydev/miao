@@ -284,9 +284,15 @@ struct LocalView: View {
                     .onChange(of: remote.accountSignedIn) { _, signedIn in
                         if !signedIn {
                             activeRemote = nil
+                            agent.removeManagedMiaoWallet()
                             if !remote.accountBusy { remoteEnabled = false }
                         } else if remoteEnabled {
                             Task { await syncRemoteConnections() }
+                        }
+                    }
+                    .onChange(of: remote.walletSnapshot) { _, snap in
+                        if let snap {
+                            agent.applyManagedMiaoWallet(snap)
                         }
                     }
                     .onChange(of: remote.notificationDestination?.id) { _, _ in
@@ -298,6 +304,9 @@ struct LocalView: View {
                     }
                     .task {
                         await remote.load()
+                        if let snap = remote.walletSnapshot {
+                            agent.applyManagedMiaoWallet(snap)
+                        }
                         if remoteEnabled && remote.accountSignedIn {
                             await syncRemoteConnections()
                         }
@@ -4733,11 +4742,20 @@ private struct AccountSheetView: View {
     var onRefresh: () -> Void
     var onOpenGuide: () -> Void
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
     @State private var confirmSignOut = false
     @State private var advancedHubPresented = false
     @State private var revokingHost: HubDirectoryHost?
     @State private var revokingBusy = false
     @State private var revokeError: String?
+    @State private var selectedHubRegion = "cn"
+    @State private var phoneNumber = ""
+    @State private var phonePassword = ""
+    @State private var showPhoneLogin = false
+
+    private var selectedHubOrigin: String {
+        selectedHubRegion == "cn" ? "https://hub.miao.biz" : "https://hub.mtty.dev"
+    }
 
     private var activeDiscoveredHosts: [HubDirectoryHost] {
         remote.discoveredHosts.filter { $0.revokedAt == nil }
@@ -4789,18 +4807,24 @@ private struct AccountSheetView: View {
                         .disabled(remote.accountBusy)
                     } else {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("尚未登录中继账号")
+                            Text("登录账号")
                                 .font(.headline)
-                            Text("手机端和电脑端 mtty 登录同一个 GitHub 账号后，即可直接远程控制电脑上的终端与会话。")
+                            Text("登录 miao.biz 国内版可自动同步人民币钱包与内置模型（免配 API Key），同时连接同账号下的电脑远程控制。")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }
                         .padding(.vertical, 4)
 
+                        Picker("服务区域", selection: $selectedHubRegion) {
+                            Text("国内版 · miao.biz 钱包").tag("cn")
+                            Text("国际版 · mtty.dev").tag("global")
+                        }
+                        .pickerStyle(.segmented)
+
                         Button {
                             remoteEnabled = true
                             Task {
-                                remote.accountURL = ""
+                                remote.accountURL = selectedHubOrigin
                                 await remote.signInWithOAuth(provider: "github")
                                 if remote.accountSignedIn {
                                     onRefresh()
@@ -4818,6 +4842,38 @@ private struct AccountSheetView: View {
                             }
                         }
                         .disabled(remote.accountBusy)
+
+                        if selectedHubRegion == "cn" {
+                            DisclosureGroup("手机号 + 密码登录", isExpanded: $showPhoneLogin) {
+                                TextField("手机号", text: $phoneNumber)
+                                    .keyboardType(.phonePad)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                SecureField("密码", text: $phonePassword)
+                                Button {
+                                    let secret = phonePassword
+                                    phonePassword = ""
+                                    remoteEnabled = true
+                                    Task {
+                                        await remote.signInWithPhone(origin: "https://hub.miao.biz", phone: phoneNumber, password: secret)
+                                        if remote.accountSignedIn {
+                                            onRefresh()
+                                        } else {
+                                            remoteEnabled = false
+                                        }
+                                    }
+                                } label: {
+                                    HStack {
+                                        Label("登录并自动关联钱包", systemImage: "iphone.and.arrow.forward")
+                                        if remote.accountBusy {
+                                            Spacer()
+                                            ProgressView().controlSize(.small)
+                                        }
+                                    }
+                                }
+                                .disabled(remote.accountBusy || phoneNumber.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || phonePassword.isEmpty)
+                            }
+                        }
                     }
 
                     if let error = remote.accountError {
@@ -4828,6 +4884,85 @@ private struct AccountSheetView: View {
                 }
 
                 if remote.accountSignedIn {
+                    Section("miao.biz 钱包与内置模型") {
+                        if let wallet = remote.walletSnapshot {
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(alignment: .firstTextBaseline) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(wallet.headlineLabel)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                        Text(wallet.formattedHeadlineAmount)
+                                            .font(.title2.bold().monospacedDigit())
+                                    }
+                                    Spacer()
+                                    Text("\(wallet.models.count) 个模型已就绪")
+                                        .font(.caption.weight(.medium))
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(Color.green.opacity(0.14), in: Capsule())
+                                        .foregroundStyle(.green)
+                                }
+                                if let fraction = wallet.usedFraction {
+                                    ProgressView(value: fraction)
+                                        .tint(.orange)
+                                }
+                                Text(wallet.detailSummary)
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                Text("已自动同步至本机模型列表，无需手动配置 API Key 即可直接对话。")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.vertical, 4)
+
+                            if let topupURL = URL(string: wallet.topupURL) {
+                                Button {
+                                    openURL(topupURL)
+                                } label: {
+                                    Label("去充值 ↗", systemImage: "creditcard")
+                                }
+                            }
+
+                            Button {
+                                Task { await remote.syncMiaoWallet() }
+                            } label: {
+                                HStack {
+                                    Label("刷新钱包余额", systemImage: "arrow.triangle.2.circlepath")
+                                    if remote.walletBusy {
+                                        Spacer()
+                                        ProgressView().controlSize(.small)
+                                    }
+                                }
+                            }
+                            .disabled(remote.walletBusy)
+                        } else if remote.isMiaoBizAccount {
+                            if remote.walletBusy {
+                                HStack(spacing: 8) {
+                                    ProgressView().controlSize(.small)
+                                    Text("正在同步 miao.biz 钱包与内置模型…")
+                                        .font(.footnote)
+                                        .foregroundStyle(.secondary)
+                                }
+                            } else {
+                                if let walletError = remote.walletError {
+                                    Text(walletError)
+                                        .font(.footnote)
+                                        .foregroundStyle(.red)
+                                }
+                                Button {
+                                    Task { await remote.syncMiaoWallet() }
+                                } label: {
+                                    Label("同步 miao.biz 钱包与模型", systemImage: "creditcard")
+                                }
+                            }
+                        } else {
+                            Text("当前登录的是国际版中继（\(remote.accountURL.isEmpty ? remote.defaultAccountURL : remote.accountURL)）。如需查看人民币钱包并免配 API 使用内置模型，可退出后切换到「国内版 · miao.biz」登录。")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
                     Section("远程控制") {
                         Toggle(isOn: Binding(
                             get: { remoteEnabled },

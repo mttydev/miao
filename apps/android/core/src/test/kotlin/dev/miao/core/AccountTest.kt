@@ -195,4 +195,39 @@ class EnrollmentTest {
             assertFailsWith<AccountRosterException> { store.accept(old) }
         }
     }
+
+    @Test
+    fun miaoWalletSnapshotParsesBalanceAndHubMapping() {
+        assertEquals("https://miao.biz", HubAccount.walletOriginForHub("https://hub.miao.biz"))
+        assertEquals(null, HubAccount.walletOriginForHub("https://hub.mtty.dev"))
+
+        val payload = CanonicalJson.parse(
+            """
+            {
+              "ok": true,
+              "providerId": "miao-cn",
+              "displayName": "miao.biz 余额",
+              "baseUrl": "https://miao.biz/v1",
+              "apiType": "openai",
+              "apiKey": "sk-test-wallet",
+              "models": ["deepseek-v4-1-flash-261214", "glm-5.4"],
+              "topupUrl": "https://miao.biz/zh/account/topup/",
+              "wallet": {
+                "userName": "dingzg",
+                "currency": "CNY",
+                "used": 12.5,
+                "limit": 100.0
+              }
+            }
+            """.trimIndent().toByteArray(),
+        )
+        val snap = MiaoWalletSnapshot.fromJson(payload)
+        assertEquals("miao-cn", snap.providerId)
+        assertEquals("¥", snap.currencySymbol)
+        assertEquals(87.5, snap.remaining)
+        assertEquals("可用余额", snap.headlineLabel)
+        assertEquals("¥87.50", snap.formattedHeadlineAmount)
+        assertEquals("已用 ¥12.50 / 总额度 ¥100.00", snap.detailSummary)
+        assertEquals(listOf("deepseek-v4-1-flash-261214", "glm-5.4"), snap.models)
+    }
 }
