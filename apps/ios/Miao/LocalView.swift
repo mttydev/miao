@@ -622,9 +622,11 @@ struct LocalView: View {
             guard !Task.isCancelled else { return }
             pin(proxy)
             if followUp {
-                try? await Task.sleep(for: .milliseconds(100))
+                try? await Task.sleep(for: .milliseconds(120))
                 guard !Task.isCancelled else { return }
-                pin(proxy)
+                if !isNearBottom || !bottomAnchorVisible {
+                    pin(proxy)
+                }
             }
         }
     }
@@ -882,9 +884,6 @@ struct LocalView: View {
                     },
                     onOverflowBelowChanged: { overflow in
                         hasOverflowBelow = overflow
-                        if overflow && followsLatest && !userDragging && agent.busy {
-                            scheduleStreamingPin(proxy)
-                        }
                     },
                     onScrollIdle: {
                         if !bottomAnchorVisible || (!isNearBottom && Date() >= suppressUnpinUntil) {
@@ -900,7 +899,10 @@ struct LocalView: View {
                 inlineSelectingRowID = nil
                 liveAssistantIDs.removeAll()
                 liveUserIDs.removeAll()
+                streamingPinTask?.cancel()
+                streamingPinTask = nil
                 userDragging = false
+                hasOverflowBelow = false
                 isNearBottom = true
                 bottomAnchorVisible = true
                 followsLatest = true

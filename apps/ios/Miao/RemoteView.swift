@@ -1890,9 +1890,6 @@ struct SessionView: View {
                     },
                     onOverflowBelowChanged: { overflow in
                         hasOverflowBelow = overflow
-                        if overflow && followsLatest && !userDragging && (running || !session.streamingIDs.isEmpty) {
-                            scheduleStreamingPin(proxy)
-                        }
                     },
                     onScrollIdle: {
                         if (!bottomAnchorVisible && !session.loading && !session.loadingEarlier)
@@ -1907,6 +1904,9 @@ struct SessionView: View {
             .refreshable { await session.refresh() }
             .onChange(of: session.summary.id) { _, _ in
                 didInitialPin = false
+                streamingPinTask?.cancel()
+                streamingPinTask = nil
+                hasOverflowBelow = false
                 followsLatest = true
                 isNearBottom = true
                 bottomAnchorVisible = true
@@ -2762,9 +2762,11 @@ struct SessionView: View {
             guard !Task.isCancelled else { return }
             pin(proxy)
             if followUp {
-                try? await Task.sleep(for: .milliseconds(100))
+                try? await Task.sleep(for: .milliseconds(120))
                 guard !Task.isCancelled else { return }
-                pin(proxy)
+                if !isNearBottom || !bottomAnchorVisible {
+                    pin(proxy)
+                }
             }
         }
     }
