@@ -17,7 +17,10 @@ permissions:
 jobs:
   native:
     name: native
-    runs-on: macos-15
+    # GitHub's hosted `macos-15` (ARM64) pool regularly hits 15-minute queue
+    # cancellations; `macos-15-intel` picks up within seconds while still
+    # exercising macOS Seatbelt and native addon tests on a clean hosted runner.
+    runs-on: macos-15-intel
     timeout-minutes: 60
     defaults:
       run:
