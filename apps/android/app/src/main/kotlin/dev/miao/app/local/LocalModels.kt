@@ -293,6 +293,17 @@ object LocalPresets {
             catalogProviderID = null,
         ),
         LocalPreset(
+            id = "miao-cn",
+            name = "miao.biz（官方人民币钱包）",
+            baseURL = "https://miao.biz/v1",
+            models = listOf(
+                "deepseek-v4-1-flash-261214",
+                "deepseek-v4.1-flash",
+                "deepseek-v4-1-flash-261017",
+            ),
+            catalogProviderID = null,
+        ),
+        LocalPreset(
             id = "volcengine",
             name = "火山引擎",
             baseURL = "https://ark.cn-beijing.volces.com/api/v3",
@@ -411,6 +422,9 @@ object LocalPresets {
         "mai-code-2-flash" to "MAI Code 2 Flash",
         "deepseek-v4-pro" to "DeepSeek V4 Pro",
         "deepseek-v4-flash" to "DeepSeek V4 Flash",
+        "deepseek-v4-1-flash-261214" to "DeepSeek V4.1 Flash 1214",
+        "deepseek-v4.1-flash" to "DeepSeek V4.1 Flash",
+        "deepseek-v4-1-flash-261017" to "DeepSeek V4.1 Flash 1017",
         "deepseek-v4-flash-vision-exp" to "DeepSeek V4 Flash Vision Exp",
         "deepseek-chat" to "DeepSeek Chat",
         "deepseek-reasoner" to "DeepSeek Reasoner",
