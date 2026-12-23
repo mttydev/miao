@@ -17,13 +17,11 @@ permissions:
 jobs:
   native:
     name: native
-    # Same-repo PRs and main pushes run on the repo's idle self-hosted Apple Silicon
-    # Macs to avoid GitHub's hosted `macos-15` 15-minute queue cancellations.
-    # External fork PRs stay on hosted `macos-15`.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS","ARM64"]') || fromJSON('["macos-15"]') }}
+    # GitHub's hosted `macos-15` (ARM64) pool regularly hits 15-minute queue
+    # cancellations; `macos-15-intel` picks up within seconds while still
+    # exercising macOS Seatbelt and native addon tests on a clean hosted runner.
+    runs-on: macos-15-intel
     timeout-minutes: 60
-    env:
-      CARGO_BUILD_JOBS: "4"
     defaults:
       run:
         shell: bash
@@ -37,15 +35,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Ensure cargo is on PATH (self-hosted runner)
-        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-        run: |
-          cargo_bin="$(dirname "$(rustup which --toolchain stable cargo)")"
-          echo "$cargo_bin" >> "$GITHUB_PATH"
-          "$cargo_bin/cargo" --version
-
       - name: Cache Rust
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
