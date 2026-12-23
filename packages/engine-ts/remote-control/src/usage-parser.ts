@@ -86,12 +86,21 @@ const DISMISS_HINT_RE =
 // look like dismiss hints but pressing Esc would abort the active agent turn.
 const RUNNING_CANCEL_FOOTER_RE = /^esc\s+to\s+(?:cancel|interrupt)\b/i
 
+// Antigravity CLI 1.6+ `◆ Agent View` full-screen overlay pins `? all keys · alt+[ list`
+// at the very bottom row and swallows typed prompts until dismissed with Esc.
+// Restrict matching to the bottom 3 non-empty lines so a previously closed Agent View
+// header lingering in scrollback above the normal `> ` prompt is never misdetected.
+const AGENT_VIEW_FOOTER_RE = /^\?\s*all\s+keys\s*·\s*alt\+\[\s*list\b/i
+
 export function hasModalDismissHint(plainScreen: string): boolean {
   const lines = plainScreen
     .split("\n")
     .map((line) => line.trim())
     .filter(Boolean)
     .slice(-16)
+  if (lines.slice(-3).some((line) => AGENT_VIEW_FOOTER_RE.test(line))) {
+    return true
+  }
   return lines.some((line) => !RUNNING_CANCEL_FOOTER_RE.test(line) && DISMISS_HINT_RE.test(line))
 }
 

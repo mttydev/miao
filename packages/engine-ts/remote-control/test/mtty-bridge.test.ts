@@ -1009,4 +1009,91 @@ PY
     })
     expect(snapshot?.id).toBe("pane7-target-conv")
   })
+
+  test("readTranscript matches long wrapped CJK reply whose top lines scrolled off-screen", async () => {
+    const viewportScreen = [
+      " ? all keys · alt+[ list",
+      "──────────────────────────────────────────────────────────────────────────",
+      " ◆ 测试",
+      "  已同步放到两个 测试 目录，方便你直接下载到手机：",
+      "",
+      "  1. gemini任务文件/测试/纽约暗影_第二十四卷_诸神拦婚录.md",
+      "  2.",
+      "  .gemini/antigravity-cli/brain/1f18f958-33b3-47b0-9d24-a0abe0010971/测",
+      "  试/纽约暗影_第二十四卷_诸神拦婚录.md",
+      "",
+      "  手机下好后随时告诉我第二十五卷的方向（或想删文件），写新卷前我会继续",
+      "  先自动删掉第二十四卷文件。",
+      "",
+      "──────────────────────────────────────────────────────────────────────────",
+      ">",
+      "──────────────────────────────────────────────────────────────────────────",
+      "? for shortcuts                                         Gemini Neon · high",
+    ].join("\n")
+
+    const { dir, cliPath } = await createFakeCli({ screenText: viewportScreen })
+    const agyRoot = path.join(dir, "agy")
+    const convID = "1f18f958-33b3-47b0-9d24-a0abe0010971"
+    const logDir = path.join(agyRoot, "brain", convID, ".system_generated", "logs")
+    await mkdir(logDir, { recursive: true })
+    await writeFile(
+      path.join(logDir, "transcript.jsonl"),
+      [
+        JSON.stringify({
+          step_index: 254,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: "2026-12-23T02:27:00Z",
+          content: "<USER_REQUEST>\n继续写第二十四卷\n</USER_REQUEST>",
+        }),
+        JSON.stringify({
+          step_index: 255,
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          created_at: "2026-12-23T02:49:37Z",
+          content: [
+            "**第二十四卷《诸神拦婚录》已写完！**",
+            "- 第一百一十六章：开篇段落一",
+            "- 第一百一十七章：开篇段落二",
+            "- 第一百一十八章：开篇段落三",
+            "- 第一百一十九章：开篇段落四",
+            "",
+            "已同步放到两个 `测试` 目录，方便你直接下载到手机：",
+            "",
+            "1. `gemini任务文件/测试/纽约暗影_第二十四卷_诸神拦婚录.md`",
+            "2. `.gemini/antigravity-cli/brain/1f18f958-33b3-47b0-9d24-a0abe0010971/测试/纽约暗影_第二十四卷_诸神拦婚录.md`",
+            "",
+            "手机下好后随时告诉我第二十五卷的方向（或想删文件），写新卷前我会继续先自动删掉第二十四卷文件。",
+          ].join("\n"),
+        }),
+      ].join("\n"),
+    )
+
+    const bridge = MttyBridge.make({ cli: cliPath, scrollbackDir: path.join(dir, "scrollback"), agyRoot })
+    const snapshot = await bridge.readTranscript?.({
+      sessionID: "mtty:pane6",
+      paneID: "pane6",
+      title: "[终端] shell 3",
+      rawTitle: "shell 3",
+    })
+    expect(snapshot?.id).toBe(convID)
+    expect(snapshot?.turns.length).toBe(2)
+    expect(snapshot?.activity).toBeUndefined()
+  })
+
+  test("sendPrompt auto-dismisses active agy Agent View overlay with Escape before typing", async () => {
+    const agentViewScreen = [
+      "◆ Agent View",
+      "──────────────────────────────────────────────────────────────────────────",
+      "  ◆ 测试  ·  idle",
+      "──────────────────────────────────────────────────────────────────────────",
+      "? all keys · alt+[ list",
+    ].join("\n")
+    const { dir, cliPath, readCalls } = await createFakeCli({ screenText: agentViewScreen })
+    const bridge = MttyBridge.make({ cli: cliPath, scrollbackDir: path.join(dir, "scrollback") })
+
+    await bridge.sendPrompt("pane6", "开始写第二十五卷")
+    expect(sentDataPayloads(await readCalls())).toEqual(["\x1b", "开始写第二十五卷", "\r"])
+  })
 })

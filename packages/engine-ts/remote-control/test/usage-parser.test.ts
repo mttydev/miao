@@ -305,5 +305,26 @@ describe("usage-parser", () => {
     ].join("\n")
 
     expect(hasModalDismissHint(resumeModal)).toBe(true)
+
+    const activeAgentView = [
+      "◆ Agent View",
+      "──────────────────────────────────────────────────────────────────────────",
+      "  ◆ 测试   idle",
+      "──────────────────────────────────────────────────────────────────────────",
+      "? all keys · alt+[ list",
+    ].join("\n")
+    expect(hasModalDismissHint(activeAgentView)).toBe(true)
+
+    const scrolledPastAgentView = [
+      "? all keys · alt+[ list",
+      "──────────────────────────────────────────────────────────────────────────",
+      "◆ 测试",
+      "手机下好后随时告诉我第二十五卷的方向。",
+      "──────────────────────────────────────────────────────────────────────────",
+      ">",
+      "──────────────────────────────────────────────────────────────────────────",
+      "? for shortcuts                                         Gemini Neon · high",
+    ].join("\n")
+    expect(hasModalDismissHint(scrolledPastAgentView)).toBe(false)
   })
 })

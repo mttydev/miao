@@ -1048,13 +1048,12 @@ function extractCwdFromPaneTitle(rawTitle: string | undefined): string | undefin
   return undefined
 }
 
-async function detectLinuxAgySkipPermissions(pane: Pane, scrollbackDir?: string): Promise<boolean> {
-  if (process.platform !== "linux") return false
+async function findLinuxPaneAgyArgs(pane: Pane, scrollbackDir?: string): Promise<string[] | undefined> {
+  if (process.platform !== "linux") return undefined
 
   // 1. Prefer exact per-pane process tree lookup via `<paneID>.host.json`'s
   // mtty-ptyhost socket so multiple panes sharing the same cwd (e.g. `~`) or
-  // custom titles (e.g. `shell 4`) never leak `--dangerously-skip-permissions`
-  // across panes.
+  // custom titles (e.g. `shell 4`) never leak flags or conversation IDs across panes.
   let paneSocket: string | undefined
   if (scrollbackDir) {
     const rawHost = await readFile(path.join(scrollbackDir, `${pane.paneID}.host.json`), "utf8").catch(() => "")
@@ -1098,7 +1097,6 @@ async function detectLinuxAgySkipPermissions(pane: Pane, scrollbackDir?: string)
     if (ptyHostPid !== undefined) {
       const queue = [...(childrenByParent.get(ptyHostPid) ?? [])]
       const visited = new Set<number>([ptyHostPid])
-      let foundAgy = false
       while (queue.length > 0) {
         const current = queue.shift()!
         if (visited.has(current)) continue
@@ -1107,20 +1105,19 @@ async function detectLinuxAgySkipPermissions(pane: Pane, scrollbackDir?: string)
         if (proc) {
           const bin = path.basename(proc.args[0] ?? "")
           if (bin === "agy") {
-            foundAgy = true
-            if (proc.args.includes("--dangerously-skip-permissions")) return true
+            return proc.args
           }
         }
         const kids = childrenByParent.get(current)
         if (kids) queue.push(...kids)
       }
-      if (foundAgy) return false
+      return undefined
     }
   }
 
   // 2. Fallback for environments without mtty host snapshots: match by pane cwd.
   const paneCwd = extractCwdFromPaneTitle(pane.rawTitle ?? pane.title)
-  if (!paneCwd) return false
+  if (!paneCwd) return undefined
   const normalizedTarget = path.resolve(paneCwd)
   for (const entry of entries) {
     if (!/^\d+$/.test(entry)) continue
@@ -1131,9 +1128,29 @@ async function detectLinuxAgySkipPermissions(pane: Pane, scrollbackDir?: string)
     if (bin !== "agy") continue
     const cwd = await readlink(`/proc/${entry}/cwd`).catch(() => "")
     if (!cwd || path.resolve(cwd) !== normalizedTarget) continue
-    if (args.includes("--dangerously-skip-permissions")) return true
+    return args
   }
-  return false
+  return undefined
+}
+
+function extractAgyResumeConversationID(args: readonly string[] | undefined): string | undefined {
+  if (!args || args.length === 0) return undefined
+  for (let i = 1; i < args.length; i += 1) {
+    const arg = args[i] ?? ""
+    if (arg === "--resume" || arg === "-r") {
+      const next = (args[i + 1] ?? "").trim()
+      if (/^[A-Za-z0-9_-]{8,128}$/.test(next)) return next
+    } else if (arg.startsWith("--resume=")) {
+      const value = arg.slice("--resume=".length).trim()
+      if (/^[A-Za-z0-9_-]{8,128}$/.test(value)) return value
+    }
+  }
+  return undefined
+}
+
+async function detectLinuxAgySkipPermissions(pane: Pane, scrollbackDir?: string): Promise<boolean> {
+  const args = await findLinuxPaneAgyArgs(pane, scrollbackDir)
+  return Boolean(args?.includes("--dangerously-skip-permissions"))
 }
 
 export function make(
@@ -1320,7 +1337,21 @@ export function make(
         best = { id: candidate.id, score, parsed }
       }
     }
-    const chosen = best ?? fallback
+    let chosen: { id: string; parsed: ReturnType<typeof parseAgyTranscript> } | undefined = best
+    if (!chosen) {
+      const paneAgyArgs = await findLinuxPaneAgyArgs(pane, scrollback).catch(() => undefined)
+      const resumeID = extractAgyResumeConversationID(paneAgyArgs)
+      if (resumeID) {
+        const resumeCandidate = candidates.find((entry) => entry.id === resumeID)
+        if (resumeCandidate) {
+          const parsed = await readCachedTranscript(resumeCandidate)
+          if (parsed && parsed.turns.length > 0) {
+            chosen = { id: resumeCandidate.id, parsed }
+          }
+        }
+      }
+    }
+    if (!chosen) chosen = fallback
     if (!chosen) return undefined
 
     const title = titles.get(chosen.id)
@@ -2162,9 +2193,20 @@ export function make(
 
 const UPLOAD_ID_RE = /\bup_[a-f0-9]{12,}\b/gi
 const ATTACHMENT_NOTE_LINE_RE = /^\[附件已保存到电脑:/i
+const MARKDOWN_SEPARATOR_LINE_RE = /^[\s─━═\-|:+]+$/
+const CJK_CHAR_RE = /[\u3400-\u9fff]/
+
+function normalizeTranscriptProbeLine(line: string): string {
+  return line
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/[*_`~]+/g, "")
+    .replace(/^[#>*\-\s•●|]+/, "")
+    .replace(/\s*\|\s*/g, " ")
+    .trim()
+}
 
 function screenMatchScore(plainScreen: string, turns: readonly TranscriptTurn[]): number {
-  const tail = plainScreen.slice(-4000).trim()
+  const tail = plainScreen.slice(-6000).trim()
   if (!tail) return 0
   const compactScreen = tail.replace(/\s+/g, " ")
   const noSpaceScreen = tail.replace(/\s+/g, "")
@@ -2187,10 +2229,25 @@ function screenMatchScore(plainScreen: string, turns: readonly TranscriptTurn[])
     }
     const lines = turn.text
       .split("\n")
-      .map((line) => line.replace(/^[#>*`\-\s•●]+/, "").trim())
-      .filter((line) => !ATTACHMENT_NOTE_LINE_RE.test(line) && !/^(?:[A-Za-z]:\\|~\/|\/)/.test(line))
+      .map(normalizeTranscriptProbeLine)
+      .filter(
+        (line) =>
+          line.length > 0 &&
+          !MARKDOWN_SEPARATOR_LINE_RE.test(line) &&
+          !ATTACHMENT_NOTE_LINE_RE.test(line) &&
+          !/^(?:[A-Za-z]:\\|~\/|\/)/.test(line),
+      )
+    // Probe both the head and tail of each turn so long replies whose opening
+    // lines scrolled above the terminal viewport still match via their bottom lines.
+    const probeLines: string[] = []
+    const seen = new Set<string>()
+    for (const line of [...lines.slice(0, 3), ...lines.slice(-5)]) {
+      if (seen.has(line)) continue
+      seen.add(line)
+      probeLines.push(line)
+    }
     let matchedLine = false
-    for (const line of lines.slice(0, 3)) {
+    for (const line of probeLines) {
       if (line.length >= 12) {
         const probe = line.slice(0, 28).replace(/\s+/g, " ").trim()
         if (probe.length >= 12 && compactScreen.includes(probe)) {
@@ -2202,6 +2259,19 @@ function screenMatchScore(plainScreen: string, turns: readonly TranscriptTurn[])
         score += 2
         matchedLine = true
         break
+      }
+      // Wrapped CJK / rendered markdown lines often break mid-sentence across terminal
+      // columns (inserting newlines/spaces) and lose inline backticks/emphasis.
+      const noSpaceLine = line.replace(/\s+/g, "")
+      const minNoSpaceLen = CJK_CHAR_RE.test(noSpaceLine) ? 10 : 12
+      if (noSpaceLine.length >= minNoSpaceLen) {
+        const headProbe = noSpaceLine.slice(0, 24)
+        const tailProbe = noSpaceLine.length > 24 ? noSpaceLine.slice(-24) : ""
+        if (noSpaceScreen.includes(headProbe) || (tailProbe.length >= minNoSpaceLen && noSpaceScreen.includes(tailProbe))) {
+          score += 1
+          matchedLine = true
+          break
+        }
       }
     }
     if (matchedLine) continue
