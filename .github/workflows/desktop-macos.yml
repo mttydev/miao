@@ -34,7 +34,7 @@ permissions:
 jobs:
   build-macos:
     name: Build macOS Desktop Installer (${{ matrix.arch }})
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -96,7 +96,7 @@ jobs:
           fi
           chmod +x "$RUNNER_TEMP/sidecar/miao"
           file "$RUNNER_TEMP/sidecar/miao"
-          if [ "${{ matrix.arch }}" = "arm64" ]; then
+          if ([ "${{ matrix.arch }}" = "arm64" ] && [ "$(uname -m)" = "arm64" ]) || ([ "${{ matrix.arch }}" = "x64" ] && [ "$(uname -m)" = "x86_64" ]); then
             "$RUNNER_TEMP/sidecar/miao" --version
           fi
           TAURI_ENV_TARGET_TRIPLE="${{ matrix.target }}" \

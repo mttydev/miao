@@ -64,10 +64,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # One macOS job builds darwin-arm64 and darwin-x64: the Intel pool
-          # takes ten times as long as this sibling and never finished inside a
-          # release budget.
-          - host: macos-15 # darwin-arm64, darwin-x64
+          # One macOS job builds darwin-arm64 and darwin-x64. Use macos-15-intel
+          # because hosted macos-15 (ARM64) regularly cancels queued jobs at 15m.
+          - host: macos-15-intel # darwin-arm64, darwin-x64
           - host: ubuntu-latest # linux-x64
           - host: ubuntu-24.04-arm # linux-arm64
           - host: windows-2025 # windows-x64
@@ -90,7 +89,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ runner.os == 'macOS' && 'x86_64-apple-darwin' || 'x86_64-unknown-linux-musl' }}
+          targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || 'x86_64-unknown-linux-musl' }}
 
       - name: Cache Rust
         uses: Swatinem/rust-cache@v2
