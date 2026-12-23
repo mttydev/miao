@@ -95,6 +95,27 @@ final class RemoteRPCTests: XCTestCase {
         XCTAssertFalse(text.contains("\\/"))
     }
 
+    func testOneShotContinuationIgnoresDuplicateResumesAndPreInstallResume() async {
+        // Case 1: duplicate resumes after install must not crash and must return the first value.
+        let gate1 = HubConnection.OneShotContinuation<Bool>()
+        let firstResult = await withCheckedContinuation { continuation in
+            gate1.install(continuation)
+            gate1.resume(returning: true)
+            gate1.resume(returning: false)
+            gate1.resume(returning: false)
+        }
+        XCTAssertTrue(firstResult)
+
+        // Case 2: resume arriving before install (e.g. cancellation race) still delivers once.
+        let gate2 = HubConnection.OneShotContinuation<Bool>()
+        gate2.resume(returning: false)
+        gate2.resume(returning: true)
+        let secondResult = await withCheckedContinuation { continuation in
+            gate2.install(continuation)
+        }
+        XCTAssertFalse(secondResult)
+    }
+
     private func chunk(_ transferID: String, _ index: Int, _ total: Int, _ value: Data) throws -> Data {
         try JSONSerialization.data(withJSONObject: ["version": 1, "type": "chunk", "transferID": transferID,
                                                     "index": index, "total": total, "payload": value.base64URL])

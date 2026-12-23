@@ -155,27 +155,69 @@ public actor HubConnection: ClientConnection {
         try await withCheckedThrowingContinuation { disconnectWaiters.append($0) }
     }
 
+    /// Thread-safe one-shot gate around `CheckedContinuation` so CFNetwork
+    /// callbacks (such as `URLSessionWebSocketTask.sendPing`, which can invoke
+    /// its completion handler twice when cancelled mid-flight) can never
+    /// double-resume and crash with `SIGTRAP`.
+    final class OneShotContinuation<T: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<T, Never>?
+        private var pendingValue: T?
+        private var finished = false
+
+        init() {}
+
+        func install(_ continuation: CheckedContinuation<T, Never>) {
+            lock.lock()
+            if finished, let value = pendingValue {
+                pendingValue = nil
+                lock.unlock()
+                continuation.resume(returning: value)
+                return
+            }
+            self.continuation = continuation
+            lock.unlock()
+        }
+
+        func resume(returning value: T) {
+            lock.lock()
+            guard !finished else {
+                lock.unlock()
+                return
+            }
+            finished = true
+            let current = continuation
+            continuation = nil
+            if current == nil {
+                pendingValue = value
+            }
+            lock.unlock()
+            current?.resume(returning: value)
+        }
+    }
+
     private nonisolated static func sendPing(on socket: URLSessionWebSocketTask, timeoutSeconds: Int) async -> Bool {
-        await withTaskGroup(of: Bool.self) { group in
-            group.addTask {
-                await withCheckedContinuation { continuation in
-                    socket.sendPing { error in
-                        continuation.resume(returning: error == nil)
-                    }
+        guard socket.state == .running else { return false }
+        let gate = OneShotContinuation<Bool>()
+        let timeout = Task {
+            do {
+                try await Task.sleep(for: .seconds(timeoutSeconds))
+                gate.resume(returning: false)
+                socket.cancel(with: .goingAway, reason: nil)
+            } catch {}
+        }
+        defer { timeout.cancel() }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                gate.install(continuation)
+                socket.sendPing { error in
+                    timeout.cancel()
+                    gate.resume(returning: error == nil)
                 }
             }
-            group.addTask {
-                do {
-                    try await Task.sleep(for: .seconds(timeoutSeconds))
-                    socket.cancel(with: .goingAway, reason: nil)
-                    return false
-                } catch {
-                    return true
-                }
-            }
-            let first = await group.next() ?? false
-            group.cancelAll()
-            return first
+        } onCancel: {
+            timeout.cancel()
+            gate.resume(returning: false)
         }
     }
 
