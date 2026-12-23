@@ -16,6 +16,39 @@ at `docs/releases/vX.Y.Z.md` and `docs/releases/vX.Y.Z.zh.md`; both are required
 
 ## [Unreleased]
 
+## [0.5.40] - 2026-12-23
+
+### Added
+- **ios,android**: add miao.biz API-key provider preset in MiaoRemote (#3721) (`05171804cb`)
+- **ios**: display available model list inside miao.biz wallet card and settings (#3716) (`beb8ce8ef4`)
+- **engine,cli,desktop**: add opt-in external AI agent history and memory sync (#3711) (`1db82397b2`)
+- **desktop**: surface miao.biz wallet balance and auto-select synced models (#3712) (`1ece36c282`)
+- **ios,android**: add miao.biz wallet balance card and zero-API-key model auto-sync (#3713) (`6f590dbf7f`)
+- **desktop**: add 3-tier execution guardrail, background OS notifications, and 4-app ecosystem handoff (#3710) (`567820675f`)
+- **desktop**: add interactive diff review comments, scope toggle, discard, and mtty links (#3709) (`d522731c0d`)
+- **desktop**: add @ file and changes context mentions in composer (#3708) (`4a30fcbfbb`)
+- **ios**: add session archiving with Settings viewer and harden large-file uploads (#3701) (`2a2f74b98f`)
+- **desktop,cli**: auto-sync miao.biz recharge wallet without manual API key setup (#3699) (`b3f6a47443`)
+- **desktop,engine**: enable reasoning effort picker and provider-specific icons (#3697) (`9d949e1540`)
+- **ios**: allow deleting offline account computers from sidebar and account page (#3695) (`8eca0c7ea5`)
+
+### Fixed
+- **remote**: avoid --continue when toggling skip-permissions on fresh agy pane (#3720) (`c0ac6ca857`)
+- **remote**: match scrolled long replies and auto-dismiss agy Agent View (#3719) (`1f5e93ae24`)
+- **ios**: guard WebSocket sendPing continuation against CFNetwork double-resume SIGTRAP (#3718) (`3d602b404d`)
+- **remote-control,ios**: add WebSocket keepalive heartbeats, raise host queue headroom, and cap relay download fan-out (#3717) (`8adaabd1b4`)
+- **remote-control**: serialize per-peer reply sealing and chunked sends (#3715) (`e815b681c7`)
+- **remote-control,ios**: accurately detect per-pane agy skip-permissions and stop falsely pre-selecting skip mode (#3714) (`182d721d56`)
+- **ios**: make full runtime status banner tappable and stop tint overlay from intercepting hits (#3707) (`0f9933bc4b`)
+- **remote-control,ios**: stabilize /resume slash picker, clear slash outbox, and fix /.gemini permission prompt (#3706) (`3386c4abca`)
+- **remote-control**: support agy /resume picker, settle /compact checkpoint, and stop Esc-cancelling running turns (#3705) (`a6c8798330`)
+- **ios**: keep jump-to-latest button reliably visible when scrolled above bottom (#3704) (`9ac6b6d9a0`)
+- **ios**: sync volcengine live model catalog and update DeepSeek V4.1 Flash 1214 preset (#3703) (`660d674805`)
+- **remote**: detect Antigravity CLI 1.6+ Gemini Neon/Helium screens as agy (#3702) (`d15de0cff5`)
+- **ios**: disable JSON slash escaping for chunked uploads to avoid 128 KiB cap (#3700) (`1db290ecd5`)
+- **desktop,engine**: use activeProvider() in SessionSurface and rustfmt cli.rs (#3698) (`c2ba071f12`)
+- **desktop**: declare activeModelLabel before paletteCommands to fix startup TDZ crash (#3696) (`1035803843`)
+
 ## [0.5.39] - 2026-12-19
 
 ### Added
