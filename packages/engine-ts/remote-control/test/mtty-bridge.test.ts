@@ -1096,4 +1096,104 @@ PY
     await bridge.sendPrompt("pane6", "开始写第二十五卷")
     expect(sentDataPayloads(await readCalls())).toEqual(["\x1b", "开始写第二十五卷", "\r"])
   })
+
+  test("switchAgent on a brand-new empty agy session relaunches without --continue so old conversations are not hijacked", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "mtty-fresh-skip-"))
+    const agyRoot = path.join(dir, "agy")
+    const oldConvID = "1f18f958-33b3-47b0-9d24-a0abe0010971"
+    const oldLogDir = path.join(agyRoot, "brain", oldConvID, ".system_generated", "logs")
+    await mkdir(oldLogDir, { recursive: true })
+    await writeFile(
+      path.join(oldLogDir, "transcript.jsonl"),
+      [
+        JSON.stringify({
+          step_index: 1,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          status: "DONE",
+          content: "<USER_REQUEST>\nRename conversation title\n</USER_REQUEST>",
+        }),
+        JSON.stringify({
+          step_index: 2,
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          content: "Renamed conversation.",
+        }),
+      ].join("\n"),
+    )
+
+    const freshScreen = [
+      "(base) dingzg@host:~$ agy",
+      "",
+      "      ▄▀▀▄        Antigravity CLI 1.6.3",
+      "     ▀▀▀▀▀▀       user@example.com (Google AI Ultra)",
+      "    ▀▀▀▀▀▀▀▀      Gemini Neon (High)",
+      "   ▄▀▀    ▀▀▄     ~",
+      "  ▄▀▀      ▀▀▄",
+      "",
+      "──────────────────────────────────────────────────────────────────────────",
+      ">",
+      "──────────────────────────────────────────────────────────────────────────",
+      "? for shortcuts                                         Gemini Neon · high",
+    ].join("\n")
+
+    const statePath = path.join(dir, "screen.txt")
+    const logPath = path.join(dir, "calls.jsonl")
+    await writeFile(statePath, freshScreen)
+    const cliPath = path.join(dir, "fake-mtty-cli")
+    await writeFile(
+      cliPath,
+      `#!/usr/bin/env bash
+set -euo pipefail
+python3 - "$@" <<'PY'
+import json, sys
+args = sys.argv[1:]
+state_path = ${JSON.stringify(statePath)}
+log_path = ${JSON.stringify(logPath)}
+if args[:2] == ["pane", "list"]:
+    print(json.dumps({"panes": [{"id": "pane8", "kind": "terminal", "title": "shell 5"}]}))
+elif args[:2] == ["agent", "sessions"]:
+    print(json.dumps({"sessions": []}))
+elif args[:2] == ["state", "list"]:
+    print(json.dumps({"states": []}))
+elif args[:2] == ["pane", "screen"]:
+    print(json.dumps({"text": open(state_path, encoding="utf-8").read()}))
+elif args[:2] == ["pane", "send"]:
+    data = args[args.index("--data") + 1] if "--data" in args else ""
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(data) + "\\n")
+    if data == "/exit":
+        open(state_path, "w", encoding="utf-8").write("(base) dingzg@host:~$ ")
+    elif data.startswith("agy "):
+        open(state_path, "w", encoding="utf-8").write("Antigravity CLI 1.6.3\\n>\\n? for shortcuts")
+    print(json.dumps({"ok": True}))
+PY
+`,
+    )
+    await chmod(cliPath, 0o755)
+
+    const bridge = MttyBridge.make({
+      cli: cliPath,
+      agyRoot,
+      detectPaneSkipPermissions: async () => false,
+    })
+
+    // Brand-new agy session must not hijack an unrelated recent transcript even if title mentions agy
+    expect(
+      await bridge.readTranscript?.({
+        sessionID: "mtty:pane8",
+        paneID: "pane8",
+        title: "[终端] agy",
+        rawTitle: "agy",
+      }),
+    ).toBeUndefined()
+
+    await bridge.switchAgent?.("pane8", "skip-permissions")
+    const sent = (await readFile(logPath, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line))
+    expect(sent).toContain("agy --dangerously-skip-permissions")
+    expect(sent.some((cmd: string) => cmd.includes("--continue") || cmd.includes("--resume"))).toBe(false)
+  })
 })

@@ -1351,7 +1351,7 @@ export function make(
         }
       }
     }
-    if (!chosen) chosen = fallback
+    if (!chosen && !isFreshEmptyAgyScreen(plainScreen)) chosen = fallback
     if (!chosen) return undefined
 
     const title = titles.get(chosen.id)
@@ -2133,7 +2133,11 @@ export function make(
               : `--mode ${targetMode}`
         const conversationID =
           transcript?.id && /^[A-Za-z0-9_-]{8,128}$/.test(transcript.id) ? transcript.id : undefined
-        const resumeFlag = conversationID ? `--resume ${conversationID}` : "--continue"
+        const resumeFlag = conversationID
+          ? `--resume ${conversationID}`
+          : hasActiveAgyConversationOnScreen(plainScreen)
+            ? "--continue"
+            : ""
         const relaunchCmd = ["agy", modeFlag, resumeFlag].filter(Boolean).join(" ")
         await sendPaneData(relaunchCmd, 80)
         await sendPaneData("\r", 250)
@@ -2195,6 +2199,32 @@ const UPLOAD_ID_RE = /\bup_[a-f0-9]{12,}\b/gi
 const ATTACHMENT_NOTE_LINE_RE = /^\[附件已保存到电脑:/i
 const MARKDOWN_SEPARATOR_LINE_RE = /^[\s─━═\-|:+]+$/
 const CJK_CHAR_RE = /[\u3400-\u9fff]/
+
+function hasActiveAgyConversationOnScreen(plainScreen: string): boolean {
+  const lines = plainScreen
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+  let promptIdx = lines.length
+  for (let i = lines.length - 1; i >= Math.max(0, lines.length - 8); i -= 1) {
+    if (/^[>❯](?:\s.*)?$/.test(lines[i] ?? "")) {
+      promptIdx = i
+      break
+    }
+  }
+  const body = lines.slice(0, promptIdx)
+  return body.some(
+    (line) =>
+      /^[>❯]\s+\S/.test(line) ||
+      /^[●•]\s+\S/.test(line) ||
+      /^Requesting permission for:/i.test(line) ||
+      /^Run this command\?/i.test(line),
+  )
+}
+
+function isFreshEmptyAgyScreen(plainScreen: string): boolean {
+  return /\bAntigravity\s+CLI\b/i.test(plainScreen) && !hasActiveAgyConversationOnScreen(plainScreen)
+}
 
 function normalizeTranscriptProbeLine(line: string): string {
   return line
