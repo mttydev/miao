@@ -63,6 +63,17 @@ enum LocalPresets {
             catalogProviderID: nil
         ),
         LocalPreset(
+            id: "miao-cn",
+            name: "miao.biz（官方人民币钱包）",
+            baseURL: "https://miao.biz/v1",
+            models: [
+                "deepseek-v4-1-flash-261214",
+                "deepseek-v4.1-flash",
+                "deepseek-v4-1-flash-261017",
+            ],
+            catalogProviderID: nil
+        ),
+        LocalPreset(
             id: "volcengine",
             name: "火山引擎",
             baseURL: "https://ark.cn-beijing.volces.com/api/v3",
@@ -196,6 +207,7 @@ enum LocalPresets {
         "deepseek-v4-pro": "DeepSeek V4 Pro",
         "deepseek-v4-flash": "DeepSeek V4 Flash",
         "deepseek-v4-1-flash-261214": "DeepSeek V4.1 Flash 1214",
+        "deepseek-v4.1-flash": "DeepSeek V4.1 Flash",
         "deepseek-v4-1-flash-economy-261214": "DeepSeek V4.1 Flash 1214 Economy",
         "deepseek-v4-1-flash-261017": "DeepSeek V4.1 Flash 1017",
         "doubao-seed-2-2-turbo-261215": "Seed 2.2 Turbo",
