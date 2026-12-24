@@ -77,8 +77,9 @@ export function pickAutoSyncedWalletModel(
 
   const miaoRows = models.filter((row) => {
     const val = rowValue(row).toLowerCase()
-    const provider = String(row.provider ?? "").toLowerCase()
-    return provider === "miao-cn" || val.startsWith("miao-cn/")
+    const provider = String(row.route_id ?? row.provider ?? row.protocol ?? "").toLowerCase()
+    const modelKey = String(row.model_key ?? "").toLowerCase()
+    return provider === "miao-cn" || val.startsWith("miao-cn/") || modelKey.startsWith("miao-cn/")
   })
   if (miaoRows.length === 0) return undefined
 
@@ -86,9 +87,16 @@ export function pickAutoSyncedWalletModel(
     const needle = preferred.trim().toLowerCase()
     if (!needle) continue
     const match = miaoRows.find((row) => {
-      const id = String(row.id ?? "").toLowerCase()
+      const id = String(row.model ?? row.id ?? "").toLowerCase()
+      const modelKey = String(row.model_key ?? "").toLowerCase()
       const val = rowValue(row).toLowerCase()
-      return id === needle || val === `miao-cn/${needle}` || val.endsWith(`/${needle}`)
+      return (
+        id === needle ||
+        val === `miao-cn/${needle}` ||
+        val.endsWith(`/${needle}`) ||
+        modelKey === `miao-cn/${needle}` ||
+        modelKey.endsWith(`/${needle}`)
+      )
     })
     if (match) return rowValue(match)
   }
@@ -135,11 +143,11 @@ export function getMiaoPricingWindow(now: Date = new Date(), isZh = true): MiaoP
   const badgeLabel = isPeak ? (isZh ? "峰时" : "Peak") : isZh ? "谷时·半价" : "Off-Peak · 50%"
   const tooltip = isPeak
     ? isZh
-      ? `当前峰时 · DeepSeek-V4.1-Flash 输入 ¥1.00 / 输出 ¥4.00 · ${nextChangeText}（工作日 09:00–12:00、14:00–18:00 为峰时）`
-      : `Peak window · DeepSeek-V4.1-Flash ¥1.00 in / ¥4.00 out · ${nextChangeText} (Mon–Fri 09:00–12:00 & 14:00–18:00 UTC+8)`
+      ? `当前峰时 · DeepSeek-V4.1-Flash 输入 ¥1.50 / 输出 ¥6.00（7.5折起）· ${nextChangeText}（工作日 09:00–12:00、14:00–18:00 为峰时）`
+      : `Peak window · DeepSeek-V4.1-Flash ¥1.50 in / ¥6.00 out (from 25% off) · ${nextChangeText} (Mon–Fri 09:00–12:00 & 14:00–18:00 UTC+8)`
     : isZh
-      ? `当前谷时（半价）· DeepSeek-V4.1-Flash 输入 ¥0.50 / 输出 ¥2.00 · ${nextChangeText}（工作日 09:00–12:00、14:00–18:00 为峰时）`
-      : `Off-peak window (50% off peak) · DeepSeek-V4.1-Flash ¥0.50 in / ¥2.00 out · ${nextChangeText}`
+      ? `当前谷时（半价）· DeepSeek-V4.1-Flash 输入 ¥0.75 / 输出 ¥3.00（7.5折起）· ${nextChangeText}（工作日 09:00–12:00、14:00–18:00 为峰时）`
+      : `Off-peak window (50% off peak) · DeepSeek-V4.1-Flash ¥0.75 in / ¥3.00 out (from 25% off) · ${nextChangeText}`
 
   return { isPeak, shortLabel, badgeLabel, nextChangeText, tooltip }
 }

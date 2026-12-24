@@ -70,8 +70,10 @@ export function resolveProviderMeters(
     ? providers.filter((p) => normalizeProviderId(p.provider) === activeId && Array.isArray(p.balances) && p.balances.length > 0)
     : []
   const isMiaoCn = activeId === "miao-cn" || activeId === "miao-biz"
+  const hasFiniteWalletLimit =
+    typeof miaoWallet?.limit === "number" && Number.isFinite(miaoWallet.limit) && miaoWallet.limit >= 0
   const syntheticWalletRows: NonNullable<EnginePlanQuota["providers"]> =
-    engineBalanceRows.length === 0 && isMiaoCn && miaoWallet?.connected
+    engineBalanceRows.length === 0 && isMiaoCn && miaoWallet?.connected && hasFiniteWalletLimit
       ? [
           {
             provider: activeId,
@@ -81,15 +83,9 @@ export function resolveProviderMeters(
             balances: [
               {
                 currency: (miaoWallet.currency || "CNY").trim().toUpperCase(),
-                amount:
-                  typeof miaoWallet.limit === "number" && Number.isFinite(miaoWallet.limit)
-                    ? Math.max(0, miaoWallet.limit - (miaoWallet.used ?? 0))
-                    : Math.max(0, miaoWallet.used ?? 0),
+                amount: Math.max(0, miaoWallet.limit! - (miaoWallet.used ?? 0)),
                 used: typeof miaoWallet.used === "number" && Number.isFinite(miaoWallet.used) ? Math.max(0, miaoWallet.used) : 0,
-                total:
-                  typeof miaoWallet.limit === "number" && Number.isFinite(miaoWallet.limit)
-                    ? Math.max(0, miaoWallet.limit)
-                    : undefined,
+                total: Math.max(0, miaoWallet.limit!),
               },
             ],
           },

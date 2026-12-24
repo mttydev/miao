@@ -407,7 +407,13 @@ export function ProvidersPanel(props: {
     setSaving(true)
     setNotice(undefined)
     try {
-      await props.bridge.removeProviderCredential(integration, credentialId)
+      if (integration === "miao-cn") {
+        await props.bridge.logoutMiaoAccountWallet()
+        setMiaoWallet(undefined)
+        props.onWalletChange?.(undefined)
+      } else {
+        await props.bridge.removeProviderCredential(integration, credentialId)
+      }
       await triggerReload(desktop.t("providers.removedReloaded", { provider: integration }))
     } catch (cause) {
       setNotice({

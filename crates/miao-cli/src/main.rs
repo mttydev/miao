@@ -1,3 +1,4 @@
+#![allow(clippy::items_after_test_module)]
 mod cli;
 mod locate;
 

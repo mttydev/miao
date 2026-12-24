@@ -583,6 +583,14 @@ pub fn overlay_patches() -> serde_json::Value {
             "deepseek-v4-1-flash-261017": {
                 "modalities": { "input": ["text", "image"], "output": ["text"] },
             },
+            "deepseek-v4-1-flash-261214": {
+                "modalities": { "input": ["text", "image"], "output": ["text"] },
+                "limit": { "context": 1000000, "output": 384000 },
+            },
+            "deepseek-v4-pro": {
+                "modalities": { "input": ["text", "image"], "output": ["text"] },
+                "limit": { "context": 1000000, "output": 128000 },
+            },
         },
     })
 }
@@ -643,13 +651,56 @@ fn family_id(model: &str) -> Option<&str> {
     (!tail.is_empty() && tail.bytes().all(|byte| byte.is_ascii_digit())).then_some(base)
 }
 
+/// Normalize dot/dash version separators (e.g. `deepseek-v4-1-flash` <-> `deepseek-v4.1-flash`)
+/// so dated or hyphenated provider route ids still resolve their context window.
+fn dot_normalized_id(model: &str) -> Option<String> {
+    let bytes = model.as_bytes();
+    let mut out = String::with_capacity(model.len());
+    let mut changed = false;
+    for i in 0..bytes.len() {
+        if bytes[i] == b'-'
+            && i > 0
+            && i + 1 < bytes.len()
+            && bytes[i - 1].is_ascii_digit()
+            && bytes[i + 1].is_ascii_digit()
+        {
+            out.push('.');
+            changed = true;
+        } else {
+            out.push(bytes[i] as char);
+        }
+    }
+    changed.then_some(out)
+}
+
 /// The window one id resolves to in an already-built index: the exact id first,
-/// then its undated family id.
+/// then its undated family id, then dot-normalized variants (e.g. v4-1 -> v4.1).
 fn window_in_index(index: &BTreeMap<String, u64>, model: &str) -> Option<u64> {
-    index
-        .get(model)
-        .copied()
-        .or_else(|| family_id(model).and_then(|base| index.get(base).copied()))
+    if let Some(w) = index.get(model).copied() {
+        return Some(w);
+    }
+    if let Some(base) = family_id(model) {
+        if let Some(w) = index.get(base).copied() {
+            return Some(w);
+        }
+        if let Some(norm) = dot_normalized_id(base) {
+            if let Some(w) = index.get(&norm).copied() {
+                return Some(w);
+            }
+        }
+    }
+    if let Some(norm) = dot_normalized_id(model) {
+        if let Some(w) = index.get(&norm).copied() {
+            return Some(w);
+        }
+    }
+    // Explicit fallbacks for flagship miao.biz models when not in static snapshot
+    match model {
+        "deepseek-v4-1-flash-261214" | "deepseek-v4-1-flash-261017" | "deepseek-v4-pro" => {
+            Some(1_000_000)
+        }
+        _ => None,
+    }
 }
 
 /// The context window the shipped snapshot declares for one model id, falling
