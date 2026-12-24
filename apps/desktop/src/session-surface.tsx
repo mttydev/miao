@@ -138,7 +138,7 @@ import {
 } from "./session-list"
 import { ProvidersModal, type MiaoAccountStatus, type ProviderBridge } from "./providers-modal"
 import { SettingsModal, type DesktopAppInfo, type DesktopUpdateCheck, type SettingsTab } from "./settings-modal"
-import { pickAutoSyncedWalletModel, summarizeMiaoWallet } from "./wallet"
+import { getMiaoPricingWindow, pickAutoSyncedWalletModel, summarizeMiaoWallet } from "./wallet"
 
 const isMac = navigator.userAgent.includes("Macintosh")
 const isWindows = navigator.userAgent.includes("Windows")
@@ -498,6 +498,10 @@ export function SessionSurface(props: {
   const [providerCatalog, setProviderCatalog] = createSignal<EngineProviderCatalogRow[]>([])
   const [miaoWallet, setMiaoWallet] = createSignal<MiaoAccountStatus>()
   const [miaoWalletBusy, setMiaoWalletBusy] = createSignal(false)
+  const [pricingNow, setPricingNow] = createSignal(new Date())
+  const pricingWindow = createMemo(() => getMiaoPricingWindow(pricingNow(), desktop.isZh()))
+  const pricingTimer = window.setInterval(() => setPricingNow(new Date()), 30_000)
+  onCleanup(() => window.clearInterval(pricingTimer))
   const [preferredModel, setPreferredModel] = createSignal<StoredModelBinding | undefined>(loadLastModel())
   const [modelHistory, setModelHistory] = createSignal<StoredModelBinding[]>(loadModelHistory())
   const [mode, setMode] = createSignal<"build" | "plan">("build")
@@ -2820,7 +2824,7 @@ export function SessionSurface(props: {
           <button
             type="button"
             class="miao-press relative inline-flex h-8 items-center justify-center gap-1.5 rounded-lg px-2 text-11-medium text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
-            title={desktop.t("wallet.cardTitle")}
+            title={`${desktop.t("wallet.cardTitle")} · ${pricingWindow().tooltip}`}
             onClick={() => {
               setInspectorTab("usage")
               setInspectorOpen(true)
@@ -2838,6 +2842,24 @@ export function SessionSurface(props: {
                 </span>
               )}
             </Show>
+            <span
+              class="inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-semibold leading-none"
+              style={{
+                background: pricingWindow().isPeak ? "rgba(217, 119, 6, 0.14)" : "rgba(16, 185, 129, 0.14)",
+                color: pricingWindow().isPeak ? "#d97706" : "#059669",
+              }}
+              title={pricingWindow().tooltip}
+            >
+              <span
+                class="inline-block rounded-full"
+                style={{
+                  width: "5px",
+                  height: "5px",
+                  background: pricingWindow().isPeak ? "#f59e0b" : "#10b981",
+                }}
+              />
+              {pricingWindow().shortLabel}
+            </span>
           </button>
 
           <button

@@ -230,4 +230,26 @@ class EnrollmentTest {
         assertEquals("已用 ¥12.50 / 总额度 ¥100.00", snap.detailSummary)
         assertEquals(listOf("deepseek-v4-1-flash-261214", "glm-5.4"), snap.models)
     }
+
+    @Test
+    fun miaoPricingWindowFollowsVolcenginePeakAndOffPeakSchedule() {
+        val morningPeak = MiaoPricingWindow.current(java.time.Instant.parse("2026-12-24T02:30:00Z").toEpochMilli())
+        assertTrue(morningPeak.isPeak)
+        assertEquals("峰", morningPeak.shortLabel)
+        assertEquals("12:00 切谷时", morningPeak.nextChangeText)
+
+        val lunchOffPeak = MiaoPricingWindow.current(java.time.Instant.parse("2026-12-24T04:15:00Z").toEpochMilli())
+        assertTrue(!lunchOffPeak.isPeak)
+        assertEquals("谷", lunchOffPeak.shortLabel)
+        assertEquals("谷时·半价", lunchOffPeak.badgeLabel)
+        assertEquals("14:00 切峰时", lunchOffPeak.nextChangeText)
+
+        val afternoonPeak = MiaoPricingWindow.current(java.time.Instant.parse("2026-12-24T09:30:00Z").toEpochMilli())
+        assertTrue(afternoonPeak.isPeak)
+        assertEquals("18:00 切谷时", afternoonPeak.nextChangeText)
+
+        val weekend = MiaoPricingWindow.current(java.time.Instant.parse("2026-12-26T02:00:00Z").toEpochMilli())
+        assertTrue(!weekend.isPeak)
+        assertEquals("周一 09:00 切峰时", weekend.nextChangeText)
+    }
 }

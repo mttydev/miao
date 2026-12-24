@@ -1,7 +1,7 @@
 import type { EngineModelRow } from "@miao/app"
 import { describe, expect, test } from "bun:test"
 import type { MiaoAccountStatus } from "./providers-modal"
-import { pickAutoSyncedWalletModel, summarizeMiaoWallet } from "./wallet"
+import { getMiaoPricingWindow, pickAutoSyncedWalletModel, summarizeMiaoWallet } from "./wallet"
 
 const baseWallet: MiaoAccountStatus = {
   connected: true,
@@ -61,5 +61,37 @@ describe("pickAutoSyncedWalletModel", () => {
     expect(pickAutoSyncedWalletModel(baseWallet, catalog, "anthropic/deleted-model", rowValue)).toBe(
       "miao-cn/deepseek-v4-1-flash-261214",
     )
+  })
+})
+
+describe("getMiaoPricingWindow", () => {
+  test("classifies weekday peak and lunch/evening/weekend off-peak in UTC+8", () => {
+    // Thu 2026-12-24 10:30 UTC+8 -> 02:30 UTC (morning peak)
+    const morningPeak = getMiaoPricingWindow(new Date("2026-12-24T02:30:00Z"), true)
+    expect(morningPeak.isPeak).toBe(true)
+    expect(morningPeak.shortLabel).toBe("峰")
+    expect(morningPeak.nextChangeText).toBe("12:00 切谷时")
+
+    // Thu 2026-12-24 12:15 UTC+8 -> 04:15 UTC (lunch off-peak)
+    const lunchOff = getMiaoPricingWindow(new Date("2026-12-24T04:15:00Z"), true)
+    expect(lunchOff.isPeak).toBe(false)
+    expect(lunchOff.shortLabel).toBe("谷")
+    expect(lunchOff.badgeLabel).toBe("谷时·半价")
+    expect(lunchOff.nextChangeText).toBe("14:00 切峰时")
+
+    // Thu 2026-12-24 17:30 UTC+8 -> 09:30 UTC (afternoon peak)
+    const afternoonPeak = getMiaoPricingWindow(new Date("2026-12-24T09:30:00Z"), true)
+    expect(afternoonPeak.isPeak).toBe(true)
+    expect(afternoonPeak.nextChangeText).toBe("18:00 切谷时")
+
+    // Fri 2026-12-25 19:00 UTC+8 -> 11:00 UTC (Friday evening off-peak -> Mon 09:00)
+    const friEvening = getMiaoPricingWindow(new Date("2026-12-25T11:00:00Z"), true)
+    expect(friEvening.isPeak).toBe(false)
+    expect(friEvening.nextChangeText).toBe("周一 09:00 切峰时")
+
+    // Sat 2026-12-26 10:00 UTC+8 -> 02:00 UTC (weekend off-peak all day)
+    const saturday = getMiaoPricingWindow(new Date("2026-12-26T02:00:00Z"), true)
+    expect(saturday.isPeak).toBe(false)
+    expect(saturday.nextChangeText).toBe("周一 09:00 切峰时")
   })
 })

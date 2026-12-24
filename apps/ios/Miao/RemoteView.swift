@@ -1993,6 +1993,9 @@ struct SessionView: View {
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {
+                MiaoPricingBadge(compact: true)
+            }
+            ToolbarItem(placement: .topBarTrailing) {
                 Button { searchPresented = true } label: { Image(systemName: "magnifyingglass") }
                     .accessibilityLabel("搜索消息")
                     .keyboardShortcut("k", modifiers: .command)
@@ -5529,9 +5532,12 @@ struct MiaoSettingsView: View {
             if remote.accountSignedIn {
                 if let wallet = remote.walletSnapshot {
                     LabeledContent {
-                        Text("\(wallet.headlineLabel) \(wallet.formattedHeadlineAmount)")
-                            .font(.subheadline.monospacedDigit())
-                            .foregroundStyle(.primary)
+                        HStack(spacing: 6) {
+                            MiaoPricingBadge(compact: true)
+                            Text("\(wallet.headlineLabel) \(wallet.formattedHeadlineAmount)")
+                                .font(.subheadline.monospacedDigit())
+                                .foregroundStyle(.primary)
+                        }
                     } label: {
                         settingsRowLabel("miao.biz 钱包", icon: "creditcard.fill", color: .orange)
                     }

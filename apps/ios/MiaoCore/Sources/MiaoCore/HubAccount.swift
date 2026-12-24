@@ -121,6 +121,53 @@ public struct MiaoWalletSnapshot: Codable, Sendable, Equatable {
     }
 }
 
+/// Volcengine Ark / miao.biz peak & off-peak window in Beijing Time (UTC+8).
+/// Peak: Mon–Fri 09:00–12:00 and 14:00–18:00 UTC+8 (no public-holiday exemption).
+/// Off-peak: all other hours and weekends (50% of peak rate on DeepSeek-V4.1-Flash).
+public struct MiaoPricingWindow: Equatable, Sendable {
+    public let isPeak: Bool
+    public let shortLabel: String
+    public let badgeLabel: String
+    public let nextChangeText: String
+    public let rateSummary: String
+    public let scheduleNote: String
+
+    public static func current(at date: Date = Date()) -> MiaoPricingWindow {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
+        let weekday = calendar.component(.weekday, from: date) // 1 = Sun, 2..6 = Mon..Fri, 7 = Sat
+        let hour = calendar.component(.hour, from: date)
+        let isWeekday = (2...6).contains(weekday)
+        let isPeak = isWeekday && ((9..<12).contains(hour) || (14..<18).contains(hour))
+
+        let nextChangeText: String
+        if isWeekday && (9..<12).contains(hour) {
+            nextChangeText = "12:00 切谷时"
+        } else if isWeekday && (14..<18).contains(hour) {
+            nextChangeText = "18:00 切谷时"
+        } else if isWeekday && hour < 9 {
+            nextChangeText = "09:00 切峰时"
+        } else if isWeekday && (12..<14).contains(hour) {
+            nextChangeText = "14:00 切峰时"
+        } else if weekday == 6 || weekday == 7 || weekday == 1 {
+            nextChangeText = "周一 09:00 切峰时"
+        } else {
+            nextChangeText = "明日 09:00 切峰时"
+        }
+
+        return MiaoPricingWindow(
+            isPeak: isPeak,
+            shortLabel: isPeak ? "峰" : "谷",
+            badgeLabel: isPeak ? "峰时" : "谷时·半价",
+            nextChangeText: nextChangeText,
+            rateSummary: isPeak
+                ? "DeepSeek-V4.1-Flash 输入 ¥1.00 / 输出 ¥4.00（每百万 Token）"
+                : "DeepSeek-V4.1-Flash 输入 ¥0.50 / 输出 ¥2.00（谷时半价）",
+            scheduleNote: "工作日 09:00–12:00、14:00–18:00（北京时间）为峰时，其余时段及周末为谷时。"
+        )
+    }
+}
+
 private final class HubAccountRedirects: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
