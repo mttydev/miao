@@ -1,4 +1,5 @@
 import type {
+  EngineChildSession,
   EngineHourlyUsage,
   EnginePlanQuota,
   EngineSessionStateDocument,
@@ -21,6 +22,7 @@ import {
 import type { SessionArtifact, SessionContextUsage } from "./events"
 import { buildGitCommitCommand, extractPrUrl } from "./git-workflow"
 import { buildGoalResumePrompt, deriveSessionGoalState } from "./goal-resume"
+import { buildSubagentCards, type SubagentCardItem } from "./subagent-panel"
 import { useDesktopText } from "./i18n"
 import {
   countOpenTodos,
@@ -52,6 +54,7 @@ import {
   ProviderIcon,
   RefreshIcon,
   RepeatIcon,
+  SendIcon,
   SparklesIcon,
   StopIcon,
   TargetIcon,
@@ -85,6 +88,10 @@ export type InspectorProps = {
   onRefreshVcs: () => void
   artifacts: SessionArtifact[]
   jobs: { jobs?: Array<Record<string, unknown>>; subagents?: Array<Record<string, unknown>> } | undefined
+  childSessions?: EngineChildSession[]
+  onOpenChildSession?: (sessionId: string) => void
+  onFollowUpChild?: (sessionId: string, prompt: string) => Promise<void> | void
+  onCancelChild?: (sessionId: string) => Promise<void> | void
   usage: Record<string, unknown> | undefined
   hourlyUsage: EngineHourlyUsage | undefined
   quota: EnginePlanQuota | undefined
@@ -320,6 +327,22 @@ export function InspectorPanel(props: InspectorProps) {
   const [diffScope, setDiffScope] = createSignal<DiffScope>("all")
   const [reviewComments, setReviewComments] = createSignal<DiffReviewComment[]>([])
   const [confirmDiscardPath, setConfirmDiscardPath] = createSignal<string | undefined>()
+  const [subagentDrafts, setSubagentDrafts] = createSignal<Record<string, string>>({})
+  const [subagentBusyId, setSubagentBusyId] = createSignal<string>()
+
+  const subagentCards = createMemo(() => buildSubagentCards(props.childSessions, props.jobs?.subagents))
+
+  const sendSubagentFollowUp = async (card: SubagentCardItem) => {
+    const prompt = (subagentDrafts()[card.sessionId] ?? "").trim()
+    if (!prompt || !props.onFollowUpChild || subagentBusyId()) return
+    setSubagentBusyId(card.sessionId)
+    try {
+      await props.onFollowUpChild(card.sessionId, prompt)
+      setSubagentDrafts((prev) => ({ ...prev, [card.sessionId]: "" }))
+    } finally {
+      setSubagentBusyId(undefined)
+    }
+  }
 
   const addReviewComment = (input: Omit<DiffReviewComment, "id">) => {
     const id = `rc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
@@ -1418,6 +1441,124 @@ export function InspectorPanel(props: InspectorProps) {
                   </For>
                 </div>
               </Show>
+
+              <Show when={subagentCards().length > 0}>
+                <div class="rounded-2xl border border-v2-border-border-muted/75 bg-v2-background-bg-base p-3.5">
+                  <div class="flex items-center justify-between gap-2">
+                    <div class="flex items-center gap-1.5">
+                      <CpuIcon class="size-3.5 shrink-0 miao-accent-text opacity-85" />
+                      <span class="miao-kicker text-v2-text-text-faint">
+                        {desktop.t("subagent.sectionTitle", { count: subagentCards().length })}
+                      </span>
+                    </div>
+                  </div>
+                  <div class="mt-2 flex flex-col gap-2">
+                    <For each={subagentCards()}>
+                      {(card) => (
+                        <div class="rounded-xl border border-v2-border-border-muted/70 bg-v2-background-bg-deep/75 p-2.5">
+                          <div class="flex items-start justify-between gap-2">
+                            <div class="min-w-0 flex-1">
+                              <div class="flex flex-wrap items-center gap-1.5">
+                                <span class="truncate text-12-medium text-v2-text-text-base">{card.title}</span>
+                                <Show when={card.agent}>
+                                  <span class="rounded bg-v2-background-bg-layer-02 px-1.5 py-0.5 font-mono text-[10px] text-v2-text-text-muted">
+                                    {card.agent}
+                                  </span>
+                                </Show>
+                                <span
+                                  class="rounded-full px-1.5 py-0.5 text-[10px]"
+                                  classList={{
+                                    "miao-accent-pill": card.status === "busy",
+                                    "miao-rust-pill": card.status === "stalled",
+                                    "bg-v2-background-bg-layer-01 text-v2-text-text-faint": card.status === "idle",
+                                  }}
+                                >
+                                  {card.status === "busy"
+                                    ? desktop.t("subagent.running")
+                                    : card.status === "stalled"
+                                      ? desktop.t("subagent.stalled")
+                                      : desktop.t("subagent.idle")}
+                                </span>
+                              </div>
+                              <div class="mt-1 flex flex-wrap items-center gap-2 font-mono text-[10px] text-v2-text-text-faint">
+                                <Show when={card.totalTokens > 0}>
+                                  <span>{compactTokens(card.totalTokens)} tok</span>
+                                </Show>
+                                <Show when={card.messageCount > 0}>
+                                  <span>{card.messageCount} msg</span>
+                                </Show>
+                                <For each={card.recentTools}>
+                                  {(tool) => (
+                                    <span class="rounded bg-v2-background-bg-layer-01 px-1 py-0.5 text-[9.5px]">
+                                      {tool.name}
+                                    </span>
+                                  )}
+                                </For>
+                              </div>
+                            </div>
+                            <div class="flex shrink-0 items-center gap-1">
+                              <Show when={props.onOpenChildSession}>
+                                <button
+                                  type="button"
+                                  class="miao-press rounded-lg border border-v2-border-border-muted px-2 py-1 text-[10.5px] text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                                  onClick={() => props.onOpenChildSession?.(card.sessionId)}
+                                >
+                                  {desktop.t("subagent.inspect")}
+                                </button>
+                              </Show>
+                              <Show when={card.status !== "idle" && props.onCancelChild}>
+                                <button
+                                  type="button"
+                                  class="miao-press inline-flex items-center gap-1 rounded-lg border border-v2-border-border-muted px-2 py-1 text-[10.5px] miao-rust-text hover:bg-v2-background-bg-layer-01"
+                                  onClick={() => void props.onCancelChild?.(card.sessionId)}
+                                >
+                                  <StopIcon class="size-2.5" />
+                                  <span>{desktop.t("subagent.interrupt")}</span>
+                                </button>
+                              </Show>
+                            </div>
+                          </div>
+                          <Show when={props.onFollowUpChild}>
+                            <div class="mt-2 flex items-center gap-1.5">
+                              <input
+                                type="text"
+                                class="min-w-0 flex-1 rounded-lg border border-v2-border-border-muted bg-v2-background-bg-base px-2 py-1 text-[11px] outline-none placeholder:text-v2-text-text-faint focus:border-v2-border-border-strong"
+                                placeholder={desktop.t("subagent.followUpPlaceholder")}
+                                value={subagentDrafts()[card.sessionId] ?? ""}
+                                disabled={subagentBusyId() === card.sessionId}
+                                onInput={(event) =>
+                                  setSubagentDrafts((prev) => ({
+                                    ...prev,
+                                    [card.sessionId]: event.currentTarget.value,
+                                  }))
+                                }
+                                onKeyDown={(event) => {
+                                  if (event.key === "Enter") {
+                                    event.preventDefault()
+                                    void sendSubagentFollowUp(card)
+                                  }
+                                }}
+                              />
+                              <button
+                                type="button"
+                                disabled={
+                                  subagentBusyId() === card.sessionId ||
+                                  !(subagentDrafts()[card.sessionId] ?? "").trim()
+                                }
+                                class="miao-press inline-flex items-center gap-1 rounded-lg miao-accent-bg px-2 py-1 text-[10.5px] font-medium text-white hover:opacity-90 disabled:opacity-40"
+                                onClick={() => void sendSubagentFollowUp(card)}
+                              >
+                                <SendIcon class="size-2.5" />
+                                <span>{desktop.t("subagent.send")}</span>
+                              </button>
+                            </div>
+                          </Show>
+                        </div>
+                      )}
+                    </For>
+                  </div>
+                </div>
+              </Show>
             </div>
           </Show>
 
@@ -1893,7 +2034,7 @@ export function InspectorPanel(props: InspectorProps) {
                   </Show>
                 </div>
                 <Show
-                  when={(props.jobs?.jobs?.length ?? 0) + (props.jobs?.subagents?.length ?? 0) > 0}
+                  when={(props.jobs?.jobs?.length ?? 0) + subagentCards().length > 0}
                   fallback={
                     <p class="mt-2 text-11-regular text-v2-text-text-faint">{desktop.t("inspector.noJobs")}</p>
                   }
@@ -1939,21 +2080,100 @@ export function InspectorPanel(props: InspectorProps) {
                         )
                       }}
                     </For>
-                    <For each={props.jobs?.subagents ?? []}>
-                      {(sub) => (
-                        <div class="flex items-center justify-between gap-2 rounded-xl border border-v2-border-border-muted/70 bg-v2-background-bg-deep/75 px-2.5 py-2 font-mono text-[11px] text-v2-text-text-muted">
-                          <span class="min-w-0 flex-1 truncate">
-                            {String(sub.title ?? sub.session_id ?? sub.id ?? "subagent")}
-                          </span>
-                          <span
-                            class="shrink-0 rounded px-1.5 py-0.5 text-[10px]"
-                            classList={{
-                              "miao-accent-pill": isJobActive(sub),
-                              "bg-v2-background-bg-layer-01 text-v2-text-text-faint": !isJobActive(sub),
-                            }}
-                          >
-                            {String(sub.state ?? sub.status ?? "active")}
-                          </span>
+                    <For each={subagentCards()}>
+                      {(card) => (
+                        <div class="rounded-xl border border-v2-border-border-muted/70 bg-v2-background-bg-deep/75 p-2.5">
+                          <div class="flex items-center justify-between gap-2 font-mono text-[11px]">
+                            <div class="min-w-0 flex-1">
+                              <div class="flex items-center gap-1.5">
+                                <span class="truncate text-v2-text-text-base">{card.title}</span>
+                                <Show when={card.agent}>
+                                  <span class="rounded bg-v2-background-bg-layer-02 px-1 py-0.5 text-[9.5px] text-v2-text-text-muted">
+                                    {card.agent}
+                                  </span>
+                                </Show>
+                              </div>
+                              <Show when={card.totalTokens > 0 || card.recentTools.length > 0}>
+                                <div class="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px] text-v2-text-text-faint">
+                                  <Show when={card.totalTokens > 0}>
+                                    <span>{compactTokens(card.totalTokens)} tok</span>
+                                  </Show>
+                                  <For each={card.recentTools}>
+                                    {(tool) => <span>· {tool.name}</span>}
+                                  </For>
+                                </div>
+                              </Show>
+                            </div>
+                            <div class="flex shrink-0 items-center gap-1">
+                              <span
+                                class="rounded px-1.5 py-0.5 text-[10px]"
+                                classList={{
+                                  "miao-accent-pill": card.status === "busy",
+                                  "miao-rust-pill": card.status === "stalled",
+                                  "bg-v2-background-bg-layer-01 text-v2-text-text-faint": card.status === "idle",
+                                }}
+                              >
+                                {card.status === "busy"
+                                  ? desktop.t("subagent.running")
+                                  : card.status === "stalled"
+                                    ? desktop.t("subagent.stalled")
+                                    : desktop.t("subagent.idle")}
+                              </span>
+                              <Show when={props.onOpenChildSession}>
+                                <button
+                                  type="button"
+                                  class="miao-press rounded-md border border-v2-border-border-muted px-1.5 py-0.5 text-[10px] text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                                  onClick={() => props.onOpenChildSession?.(card.sessionId)}
+                                >
+                                  {desktop.t("subagent.inspect")}
+                                </button>
+                              </Show>
+                              <Show when={card.status !== "idle" && props.onCancelChild}>
+                                <button
+                                  type="button"
+                                  class="miao-press inline-flex items-center gap-1 rounded-md border border-v2-border-border-muted px-1.5 py-0.5 text-[10px] miao-rust-text hover:bg-v2-background-bg-layer-01"
+                                  onClick={() => void props.onCancelChild?.(card.sessionId)}
+                                >
+                                  <StopIcon class="size-2.5" />
+                                </button>
+                              </Show>
+                            </div>
+                          </div>
+                          <Show when={props.onFollowUpChild}>
+                            <div class="mt-2 flex items-center gap-1.5">
+                              <input
+                                type="text"
+                                class="min-w-0 flex-1 rounded-lg border border-v2-border-border-muted bg-v2-background-bg-base px-2 py-1 text-[11px] outline-none placeholder:text-v2-text-text-faint focus:border-v2-border-border-strong"
+                                placeholder={desktop.t("subagent.followUpPlaceholder")}
+                                value={subagentDrafts()[card.sessionId] ?? ""}
+                                disabled={subagentBusyId() === card.sessionId}
+                                onInput={(event) =>
+                                  setSubagentDrafts((prev) => ({
+                                    ...prev,
+                                    [card.sessionId]: event.currentTarget.value,
+                                  }))
+                                }
+                                onKeyDown={(event) => {
+                                  if (event.key === "Enter") {
+                                    event.preventDefault()
+                                    void sendSubagentFollowUp(card)
+                                  }
+                                }}
+                              />
+                              <button
+                                type="button"
+                                disabled={
+                                  subagentBusyId() === card.sessionId ||
+                                  !(subagentDrafts()[card.sessionId] ?? "").trim()
+                                }
+                                class="miao-press inline-flex items-center gap-1 rounded-lg miao-accent-bg px-2 py-1 text-[10.5px] font-medium text-white hover:opacity-90 disabled:opacity-40"
+                                onClick={() => void sendSubagentFollowUp(card)}
+                              >
+                                <SendIcon class="size-2.5" />
+                                <span>{desktop.t("subagent.send")}</span>
+                              </button>
+                            </div>
+                          </Show>
                         </div>
                       )}
                     </For>

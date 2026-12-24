@@ -1,5 +1,6 @@
 import {
   createEngineReader,
+  type EngineChildSession,
   type EngineEvent,
   type EngineHourlyUsage,
   type EngineModelRow,
@@ -604,6 +605,8 @@ export function SessionSurface(props: {
   const [selectedDiff, setSelectedDiff] = createSignal<EngineVcsDiff>()
   const [diffLoading, setDiffLoading] = createSignal(false)
   const [jobsData, setJobsData] = createSignal<{ jobs?: Array<Record<string, unknown>>; subagents?: Array<Record<string, unknown>> }>()
+  const [childSessions, setChildSessions] = createSignal<EngineChildSession[]>([])
+  const [parentReturnSession, setParentReturnSession] = createSignal<EngineSessionSummary | undefined>()
   const [usageData, setUsageData] = createSignal<Record<string, unknown>>()
   const [hourlyUsage, setHourlyUsage] = createSignal<EngineHourlyUsage>()
   const [planQuota, setPlanQuota] = createSignal<EnginePlanQuota>()
@@ -698,6 +701,61 @@ export function SessionSurface(props: {
     try {
       await reader.stopAllJobs(sessionID)
       await reader.jobs(sessionID).then(setJobsData).catch(() => {})
+    } catch (cause) {
+      fail(cause)
+    }
+  }
+
+  const handleOpenChildSession = async (childSessionId: string) => {
+    const currentId = selected()
+    const currentSession = sessions().find((s) => s.id === currentId)
+    if (currentSession) setParentReturnSession(currentSession)
+    const existing = sessions().find((s) => s.id === childSessionId)
+    if (existing) {
+      await open(existing, { skipWorkspaceSync: true })
+      return
+    }
+    const child = childSessions().find((c) => c.session_id === childSessionId)
+    await open(
+      {
+        id: childSessionId,
+        title: child?.title || child?.agent || childSessionId,
+        location: props.workspace,
+        updatedAt: child?.updated_at_ms ?? Date.now(),
+        pinned: false,
+        archived: false,
+      },
+      { skipWorkspaceSync: true },
+    )
+  }
+
+  const handleFollowUpChild = async (childSessionId: string, prompt: string) => {
+    const parentId = selected()
+    const trimmed = prompt.trim()
+    if (!trimmed) return
+    try {
+      await reader.admit(childSessionId, trimmed)
+      if (parentId) {
+        await Promise.all([
+          reader.children(parentId).then(setChildSessions).catch(() => {}),
+          reader.jobs(parentId).then(setJobsData).catch(() => {}),
+        ])
+      }
+    } catch (cause) {
+      fail(cause)
+    }
+  }
+
+  const handleCancelChild = async (childSessionId: string) => {
+    const parentId = selected()
+    try {
+      await reader.cancel(childSessionId)
+      if (parentId) {
+        await Promise.all([
+          reader.children(parentId).then(setChildSessions).catch(() => {}),
+          reader.jobs(parentId).then(setJobsData).catch(() => {}),
+        ])
+      }
     } catch (cause) {
       fail(cause)
     }
@@ -1394,6 +1452,7 @@ export function SessionSurface(props: {
     await Promise.all([
       sessionID ? reader.state(sessionID).then(setSessionStateDoc).catch(() => {}) : Promise.resolve(),
       sessionID ? reader.jobs(sessionID).then(setJobsData).catch(() => {}) : Promise.resolve(),
+      sessionID ? reader.children(sessionID).then(setChildSessions).catch(() => setChildSessions([])) : Promise.resolve(),
       refreshUsageMetrics(sessionID, options),
     ])
   }
@@ -1480,6 +1539,7 @@ export function SessionSurface(props: {
     setLive(false)
     setError(undefined)
     setSessionStateDoc(undefined)
+    setChildSessions([])
     setSelectedDiffPath(undefined)
     setSelectedDiff(undefined)
     hydratedStateRev = 0
@@ -1630,6 +1690,7 @@ export function SessionSurface(props: {
     setLive(false)
     setError(undefined)
     setSessionStateDoc(undefined)
+    setChildSessions([])
     setSelectedDiffPath(undefined)
     setSelectedDiff(undefined)
   }
@@ -4136,6 +4197,24 @@ export function SessionSurface(props: {
                   </For>
                 </div>
               </Show>
+              <Show when={parentReturnSession() && parentReturnSession()?.id !== selected() ? parentReturnSession() : undefined}>
+                {(parent) => (
+                  <div class="mx-auto mb-2 flex w-full max-w-[720px] items-center justify-between gap-2 rounded-2xl border border-v2-border-border-muted bg-v2-background-bg-base px-3.5 py-2 text-11-regular">
+                    <span class="truncate text-v2-text-text-muted">{desktop.t("subagent.viewingBanner")}</span>
+                    <button
+                      type="button"
+                      class="miao-press shrink-0 rounded-lg border border-v2-border-border-muted px-2.5 py-1 text-[11px] font-medium text-v2-text-text-base hover:bg-v2-background-bg-layer-01"
+                      onClick={() => {
+                        const target = parent()
+                        setParentReturnSession(undefined)
+                        void open(target, { skipWorkspaceSync: true })
+                      }}
+                    >
+                      ← {desktop.t("subagent.backToParent", { title: parent().title || parent().id })}
+                    </button>
+                  </div>
+                )}
+              </Show>
               <Show when={activeRecoveryKey() && activeRecoveryKey() !== dismissedRecoveryKey()}>
                 <div class="mx-auto mb-2 flex w-full max-w-[720px] flex-wrap items-center justify-between gap-2 rounded-2xl border border-v2-border-border-strong/70 bg-v2-background-bg-base px-3.5 py-2 text-11-regular">
                   <div class="min-w-0 flex-1">
@@ -4628,6 +4707,10 @@ export function SessionSurface(props: {
           onRefreshVcs={() => void refreshVcs()}
           artifacts={view().artifacts}
           jobs={jobsData()}
+          childSessions={childSessions()}
+          onOpenChildSession={(sid) => void handleOpenChildSession(sid)}
+          onFollowUpChild={handleFollowUpChild}
+          onCancelChild={handleCancelChild}
           usage={usageData()}
           hourlyUsage={hourlyUsage()}
           quota={planQuota()}
