@@ -280,15 +280,17 @@ fun ChatMessageBubble(
                     if (isRawTerminalSnapshot) Modifier.fillMaxWidth(0.97f)
                     else Modifier.widthIn(max = if (isUser) 300.dp else 340.dp),
                 )
-                .pointerInput(text, isUser) {
-                    detectTapGestures(
-                        onDoubleTap = {
-                            if (!isUser && text.isNotBlank()) {
-                                inlineSelectable = !inlineSelectable
-                            }
-                        },
-                    )
-                },
+                .then(
+                    if (!isUser && text.isNotBlank()) {
+                        Modifier.pointerInput(text) {
+                            detectTapGestures(
+                                onDoubleTap = { inlineSelectable = !inlineSelectable },
+                            )
+                        }
+                    } else {
+                        Modifier
+                    },
+                ),
         ) {
             Column(
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),

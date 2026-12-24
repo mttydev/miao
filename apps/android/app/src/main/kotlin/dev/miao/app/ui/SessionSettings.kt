@@ -98,12 +98,18 @@ internal fun SessionSettingsDialog(
                 ?: currentModelObj?.variants?.firstOrNull().orEmpty(),
         )
     }
+    val initialServerAgent = remember(sel) {
+        sel?.currentAgent?.takeIf { id -> sel.agents.any { it.id == id } }.orEmpty()
+    }
     var selectedAgent by remember(sel) {
         mutableStateOf(
-            sel?.currentAgent?.takeIf { id -> sel.agents.any { it.id == id } }
-                ?: sel?.agents?.firstOrNull()?.id.orEmpty(),
+            initialServerAgent.ifBlank {
+                sel?.agents?.firstOrNull { it.id == "default" }?.id
+                    ?: sel?.agents?.firstOrNull()?.id.orEmpty()
+            },
         )
     }
+    var agentTouched by remember(sel) { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         loading = true
@@ -214,7 +220,10 @@ internal fun SessionSettingsDialog(
                                 currentText = sel.agents.firstOrNull { it.id == selectedAgent }?.displayLabel ?: "请选择",
                                 options = sel.agents.map { it.id to it.displayLabel },
                                 selectedKey = selectedAgent,
-                                onSelect = { selectedAgent = it },
+                                onSelect = {
+                                    selectedAgent = it
+                                    agentTouched = true
+                                },
                             )
                             hasRow = true
                         }
@@ -258,7 +267,11 @@ internal fun SessionSettingsDialog(
                                 selectedProvider = sel.currentProviderID ?: providers.firstOrNull().orEmpty()
                                 selectedModelID = sel.currentModelID ?: sel.models.firstOrNull()?.modelID.orEmpty()
                                 selectedVariant = sel.currentVariant.orEmpty()
-                                selectedAgent = sel.currentAgent ?: sel.agents.firstOrNull()?.id.orEmpty()
+                                selectedAgent = initialServerAgent.ifBlank {
+                                    sel.agents.firstOrNull { it.id == "default" }?.id
+                                        ?: sel.agents.firstOrNull()?.id.orEmpty()
+                                }
+                                agentTouched = false
                             },
                     ) {
                         Text(
@@ -280,8 +293,12 @@ internal fun SessionSettingsDialog(
                     modifier = Modifier.fillMaxWidth().height(50.dp),
                 ) {
                     val modelChanged = selectedModelID.isNotBlank() &&
-                        (selectedModelID != sel.currentModelID || selectedVariant != sel.currentVariant.orEmpty())
-                    val agentChanged = selectedAgent.isNotBlank() && selectedAgent != sel.currentAgent
+                        (selectedProvider != sel.currentProviderID.orEmpty() ||
+                            selectedModelID != sel.currentModelID ||
+                            selectedVariant != sel.currentVariant.orEmpty())
+                    val agentChanged = selectedAgent.isNotBlank() &&
+                        (selectedAgent != initialServerAgent) &&
+                        (initialServerAgent.isNotBlank() || agentTouched)
                     if (!modelChanged && !agentChanged) {
                         onDismiss()
                         return@BlueDoneButton

@@ -214,8 +214,12 @@ class RemoteSession(
                         }
                     }
                 }
-                if (draftRevision == revision) {
-                    draft = snapshot.drafts.firstOrNull { it.address == captured }?.text ?: ""
+                if (draftRevision == revision && draftRevision == 0) {
+                    draft = snapshot.drafts.firstOrNull { it.address == captured }?.text
+                        ?: snapshot.drafts.lastOrNull {
+                            it.address.hostID == captured.hostID && it.address.sessionID == captured.sessionID
+                        }?.text
+                        ?: ""
                 }
                 if (hasEarlierHistory && (earliestSeq ?: 0L) > 1L && backfill == null) {
                     startBackfillEarlier(generation, captured)
@@ -288,6 +292,7 @@ class RemoteSession(
                             val value = client.request(RemoteMethod.SessionPending, sessionID = summary.id)
                             if (generation != epoch) return@launch
                             pending = filteringAnsweredQuestions(value)
+                            reconcileSlashOutbox(pending)
                         }
                     } catch (cancel: CancellationException) {
                         throw cancel
@@ -443,12 +448,12 @@ class RemoteSession(
     }
 
     suspend fun send(queue: Boolean, immediate: Boolean = false, attachments: List<ComposerAttachment> = emptyList()) {
+        val text = draft
+        if (text.trim().isEmpty() && attachments.isEmpty()) return
         if (!queue) {
             awaitingBaselineCount = visibleMessages.size
             awaitingReply = true
         }
-        val text = draft
-        if (text.trim().isEmpty() && attachments.isEmpty()) return
         val item = OutboxPrompt(
             id = UUID.randomUUID(),
             text = text,
@@ -656,6 +661,9 @@ class RemoteSession(
             } else {
                 updateOutbox(item.id) { it.copy(status = OutboxStatus.ACCEPTED, retryOnReconnect = false, detail = null, uploadPercent = null) }
                 reconcileAcceptedOutbox()
+                if (item.text.trim().startsWith("/")) {
+                    probePendingAfterSlashCommand()
+                }
             }
             error = null
         } catch (failure: Throwable) {
@@ -694,6 +702,31 @@ class RemoteSession(
         }.toSet()
         outbox = outbox.filterNot { item ->
             item.status == OutboxStatus.ACCEPTED && (promoted.contains(item.text) || item.uploadedPaths.any { p -> promoted.any { it.contains(p) } })
+        }
+    }
+
+    private fun reconcileSlashOutbox(pendingValue: JsonValue) {
+        if (outbox.none { it.status == OutboxStatus.ACCEPTED && it.text.trim().startsWith("/") }) return
+        val hasQuestion = (pendingValue["questions"]?.array ?: emptyList()).isNotEmpty()
+        val isRunning = pendingValue["execution"]?.get("type")?.string == "running"
+        if (!hasQuestion && isRunning) return
+        outbox = outbox.filterNot { item ->
+            item.status == OutboxStatus.ACCEPTED && item.text.trim().startsWith("/")
+        }
+    }
+
+    private fun probePendingAfterSlashCommand() {
+        val generation = epoch
+        val sessionID = summary.id
+        client.scope.launch {
+            delay(350L)
+            if (generation != epoch || !client.ready) return@launch
+            val value = runCatching {
+                client.request(RemoteMethod.SessionPending, sessionID = sessionID)
+            }.getOrNull() ?: return@launch
+            if (generation != epoch) return@launch
+            pending = filteringAnsweredQuestions(value)
+            reconcileSlashOutbox(pending)
         }
     }
 

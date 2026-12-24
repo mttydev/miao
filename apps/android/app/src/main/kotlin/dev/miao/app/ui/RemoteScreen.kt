@@ -35,6 +35,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CreateNewFolder
+import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Folder
@@ -118,6 +119,8 @@ fun MiaoRoot(model: AppModel) {
     var folderPickerHost by remember { mutableStateOf<HostClient?>(null) }
     var openSession by remember { mutableStateOf<Pair<HostClient, SessionSummary>?>(null) }
     var closeTarget by remember { mutableStateOf<Pair<HostClient, SessionSummary>?>(null) }
+    var deleteHostTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var deleteHostError by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(model.incomingPairLink) {
         val link = model.incomingPairLink ?: return@LaunchedEffect
@@ -192,6 +195,9 @@ fun MiaoRoot(model: AppModel) {
                                 onRequestCloseRemote = { client, summary ->
                                     closeTarget = client to summary
                                 },
+                                onRequestDeleteHost = { hostID, hostName ->
+                                    deleteHostTarget = hostID to hostName
+                                },
                                 onOpenProviders = {
                                     openSession = null
                                     scope.launch { drawerState.close() }
@@ -255,7 +261,10 @@ fun MiaoRoot(model: AppModel) {
                     Box(Modifier.weight(1f)) {
                         val active = openSession
                         if (active != null) {
-                            val remote = remember(active.first, active.second.id) { active.first.session(active.second) }
+                            val liveSummary = active.first.lists.values.flatten()
+                                .firstOrNull { it.id == active.second.id }
+                                ?: active.second
+                            val remote = remember(active.first, liveSummary.id) { active.first.session(liveSummary) }
                             SessionScreen(
                                 remote = remote,
                                 onBack = { scope.launch { drawerState.open() } },
@@ -331,6 +340,39 @@ fun MiaoRoot(model: AppModel) {
             dismissButton = { TextButton(onClick = { closeTarget = null }) { Text("取消") } },
         )
     }
+
+    deleteHostTarget?.let { (hostID, hostName) ->
+        AlertDialog(
+            onDismissRequest = { deleteHostTarget = null },
+            title = { Text("删除离线电脑「$hostName」？") },
+            text = { Text("将从当前账号的远程控制列表中永久移除这台离线电脑。如后续仍需使用，在电脑端重新登录即可。") },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = MiaoRed),
+                    onClick = {
+                        deleteHostTarget = null
+                        if (openSession?.first?.record?.host?.target?.hostID == hostID) {
+                            openSession = null
+                        }
+                        scope.launch {
+                            val err = model.revokeAccountHost(hostID)
+                            if (err != null) deleteHostError = err
+                        }
+                    },
+                ) { Text("删除") }
+            },
+            dismissButton = { TextButton(onClick = { deleteHostTarget = null }) { Text("取消") } },
+        )
+    }
+
+    deleteHostError?.let { err ->
+        AlertDialog(
+            onDismissRequest = { deleteHostError = null },
+            title = { Text("删除失败") },
+            text = { Text(err) },
+            confirmButton = { TextButton(onClick = { deleteHostError = null }) { Text("知道了") } },
+        )
+    }
 }
 
 @Composable
@@ -342,6 +384,7 @@ private fun IosAlignedSessionDrawer(
     onSelectRemote: (HostClient, SessionSummary) -> Unit,
     onNewRemoteTerminal: (HostClient) -> Unit,
     onRequestCloseRemote: (HostClient, SessionSummary) -> Unit,
+    onRequestDeleteHost: (hostID: String, hostName: String) -> Unit,
     onOpenProviders: () -> Unit,
     onOpenAppearance: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -568,7 +611,7 @@ private fun IosAlignedSessionDrawer(
                         .filter { !it.archived && (trimmedQuery.isEmpty() || it.title.contains(trimmedQuery, ignoreCase = true)) }
                         .sortedWith(compareByDescending<SessionSummary> { it.pinned }.thenByDescending { it.updatedMs ?: it.createdMs ?: 0L })
                     val openTerminals = allSessions.filter { it.isTerminal || it.active }
-                    val historySessions = allSessions.filter { !it.isTerminal && !it.active }
+                    val isOfflineAccountHost = record.accountID != null && !client.ready
 
                     item(hostKey) {
                         Row(
@@ -600,15 +643,27 @@ private fun IosAlignedSessionDrawer(
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f),
                             )
-                            Text("${allSessions.size}", fontSize = 11.5.sp, color = palette.tertiaryText)
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier
-                                    .size(26.dp)
-                                    .clip(CircleShape)
-                                    .clickable { onNewRemoteTerminal(client) },
-                            ) {
-                                Icon(Icons.Rounded.Add, contentDescription = "新建终端", tint = palette.accent, modifier = Modifier.size(18.dp))
+                            Text("${openTerminals.size}", fontSize = 11.5.sp, color = palette.tertiaryText)
+                            if (isOfflineAccountHost) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .size(26.dp)
+                                        .clip(CircleShape)
+                                        .clickable { onRequestDeleteHost(record.host.target.hostID, record.host.label) },
+                                ) {
+                                    Icon(Icons.Rounded.Delete, contentDescription = "删除离线电脑", tint = MiaoRed, modifier = Modifier.size(16.dp))
+                                }
+                            } else {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .size(26.dp)
+                                        .clip(CircleShape)
+                                        .clickable { onNewRemoteTerminal(client) },
+                                ) {
+                                    Icon(Icons.Rounded.Add, contentDescription = "新建终端", tint = palette.accent, modifier = Modifier.size(18.dp))
+                                }
                             }
                         }
                     }
@@ -634,40 +689,13 @@ private fun IosAlignedSessionDrawer(
                                 )
                             }
                         }
-
-                        if (historySessions.isNotEmpty()) {
-                            val histKey = "$hostKey:history"
-                            val histExpanded = !collapsedKeys.contains(histKey) || trimmedQuery.isNotEmpty()
-                            item("$hostKey:hist-hdr") {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .clickable { toggleCollapse(histKey) }
-                                        .padding(start = 24.dp, top = 6.dp, bottom = 2.dp, end = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                ) {
-                                    Icon(
-                                        if (histExpanded) Icons.Rounded.ExpandMore else Icons.Rounded.ChevronRight,
-                                        contentDescription = null,
-                                        tint = palette.tertiaryText,
-                                        modifier = Modifier.size(14.dp),
-                                    )
-                                    Text("历史会话 (${historySessions.size})", fontSize = 11.5.sp, color = palette.tertiaryText)
-                                }
-                            }
-                            if (histExpanded) {
-                                items(historySessions.take(40), key = { "${record.id}:hist:${it.id}" }) { s ->
-                                    RemoteDrawerRow(
-                                        summary = s,
-                                        selected = activeSessionID == s.id,
-                                        isOpen = false,
-                                        onClick = { onSelectRemote(client, s) },
-                                        onClose = { onRequestCloseRemote(client, s) },
-                                    )
-                                }
-                            }
+                        item("$hostKey:resume-hint") {
+                            Text(
+                                "在终端输入 /resume 可恢复历史会话",
+                                fontSize = 11.5.sp,
+                                color = palette.tertiaryText,
+                                modifier = Modifier.padding(start = 26.dp, top = 4.dp, bottom = 6.dp, end = 12.dp),
+                            )
                         }
                     }
                 }

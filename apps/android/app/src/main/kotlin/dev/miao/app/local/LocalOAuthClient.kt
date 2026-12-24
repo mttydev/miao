@@ -3,12 +3,14 @@ package dev.miao.app.local
 import dev.miao.core.BinaryEncoding
 import dev.miao.core.CanonicalJson
 import dev.miao.core.JsonValue
+import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
 import okhttp3.FormBody
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -40,7 +42,7 @@ data class CodexModelsResult(
     val efforts: Map<String, List<String>>,
 )
 
-class LocalOAuthException(val text: String) : Exception(text)
+class LocalOAuthException(val text: String, val retryable: Boolean = false) : Exception(text)
 
 object LocalOAuthClient {
     private const val GITHUB_CLIENT_ID = "Ov23li8tweQw6odWQebz"
@@ -57,6 +59,18 @@ object LocalOAuthClient {
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(25, TimeUnit.SECONDS)
             .writeTimeout(20, TimeUnit.SECONDS)
+            .build()
+    }
+
+    // Dedicated client with zero idle connection reuse and generous read budget so
+    // OAuth token refresh never collides with a stale pooled socket across proxies/NATs.
+    private val refreshHttp: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(25, TimeUnit.SECONDS)
+            .readTimeout(45, TimeUnit.SECONDS)
+            .writeTimeout(25, TimeUnit.SECONDS)
+            .connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS))
+            .retryOnConnectionFailure(true)
             .build()
     }
 
@@ -217,10 +231,14 @@ object LocalOAuthClient {
                         .header("Accept", "application/json")
                         .header("User-Agent", "miao/android")
                         .build()
-                    val (code, bytes) = http.newCall(req).execute().use { resp ->
-                        resp.code to (resp.body?.bytes() ?: ByteArray(0))
-                    }
+                    val responsePair = runCatching {
+                        http.newCall(req).execute().use { resp ->
+                            resp.code to (resp.body?.bytes() ?: ByteArray(0))
+                        }
+                    }.getOrNull() ?: continue
+                    val (code, bytes) = responsePair
                     if (code == 403 || code == 404) continue
+                    if (code in 500..599 || code == 429) continue
                     if (code !in 200..299) throw LocalOAuthException("授权未通过：HTTP $code")
                     val obj = CanonicalJson.parse(bytes)
                     val authCode = obj["authorization_code"]?.string ?: throw LocalOAuthException("缺少 OpenAI authorization_code")
@@ -278,9 +296,28 @@ object LocalOAuthClient {
                 .post(form)
                 .header("User-Agent", "miao/android")
                 .build()
-            val obj = executeJson(req, "OpenAI 授权已失效，请在「本机配置」重新 OAuth 登录")
+            val (code, bytes) = try {
+                refreshHttp.newCall(req).execute().use { resp ->
+                    resp.code to (resp.body?.bytes() ?: ByteArray(0))
+                }
+            } catch (io: IOException) {
+                throw LocalOAuthException(
+                    "网络波动，刷新 OpenAI 授权超时（${io.message ?: "连接中断"}），请稍后重试",
+                    retryable = true,
+                )
+            }
+            if (code !in 200..299) {
+                if (code == 400 || code == 401) {
+                    throw LocalOAuthException("OpenAI 授权已失效，请在「本机配置」重新 OAuth 登录", retryable = false)
+                }
+                val preview = String(bytes.take(200).toByteArray(), Charsets.UTF_8).trim()
+                val detail = if (preview.isEmpty()) "OpenAI 刷新授权暂时失败（HTTP $code），请稍后重试" else "OpenAI 刷新授权暂时失败（HTTP $code）：$preview"
+                throw LocalOAuthException(detail, retryable = true)
+            }
+            val obj = runCatching { CanonicalJson.parse(bytes) }.getOrNull()
+                ?: throw LocalOAuthException("OpenAI 授权响应异常，请稍后重试", retryable = true)
             val access = obj["access_token"]?.string?.takeIf { it.isNotEmpty() }
-                ?: throw LocalOAuthException("OpenAI 授权已失效，请在「本机配置」重新 OAuth 登录")
+                ?: throw LocalOAuthException("OpenAI 授权响应异常，请稍后重试", retryable = true)
             val nextRefresh = obj["refresh_token"]?.string?.takeIf { it.isNotEmpty() } ?: refreshToken
             val expiresIn = obj["expires_in"]?.long ?: 3600L
             val idToken = obj["id_token"]?.string.orEmpty()

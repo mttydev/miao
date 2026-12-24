@@ -92,6 +92,11 @@ class CheckpointStoreTest {
             assertEquals("draft", store.snapshot().drafts.single().text)
             store.save(Draft(address, ""))
             assertTrue(store.snapshot().drafts.isEmpty())
+
+            // Clearing or saving a draft on a newer runtime replaces prior runtimes' drafts for the same session.
+            store.save(Draft(address.copy(runtimeID = "runtime-old"), "stale-draft"))
+            store.save(Draft(address.copy(runtimeID = "runtime-new"), ""))
+            assertTrue(store.snapshot().drafts.isEmpty())
         }
     }
 

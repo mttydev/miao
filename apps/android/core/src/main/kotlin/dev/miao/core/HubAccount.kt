@@ -494,6 +494,18 @@ class HubAccount(
         return notice
     }
 
+    suspend fun revokeHost(hostID: String) {
+        if (!Regex("^[A-Za-z0-9_-]{16,128}$").matches(hostID)) {
+            throw HubAccountException(HubAccountException.Kind.MALFORMED)
+        }
+        val expected = mutex.withLock { generation }
+        val token = bearer()
+        val response = send("/api/hub/hosts/$hostID/revoke", credential = token, body = "{}".toByteArray())
+        if (mutex.withLock { generation } != expected) throw HubAccountException(HubAccountException.Kind.SUPERSEDED)
+        if (response.json()["revoked"]?.bool != true) throw HubAccountException(HubAccountException.Kind.MALFORMED)
+        mutex.withLock { cachedHosts = null }
+    }
+
     suspend fun revokePush(deviceID: String) {
         val key = BinaryEncoding.decodeOrNull(deviceID, 65) ?: throw HubAccountException(HubAccountException.Kind.MALFORMED)
         runCatching { Crypto.pointOf(key) }.getOrElse { throw HubAccountException(HubAccountException.Kind.MALFORMED) }
