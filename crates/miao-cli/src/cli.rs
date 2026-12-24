@@ -791,7 +791,10 @@ fn remote_logout() -> Result<(), String> {
     if let Ok(db) = credential_db_path() {
         if db.is_file() {
             if let Ok(conn) = rusqlite::Connection::open(&db) {
-                let _ = conn.execute("DELETE FROM credential WHERE integration_id = 'miao-cn'", []);
+                let _ = conn.execute(
+                    "DELETE FROM credential WHERE integration_id = 'miao-cn'",
+                    [],
+                );
             }
         }
     }

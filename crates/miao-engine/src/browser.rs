@@ -506,7 +506,11 @@ pub async fn execute_tool(input: Value, workspace: &Path) -> Result<Value, Strin
         },
         "screenshot" => {
             let target_url = url.ok_or_else(|| "screenshot requires url".to_string())?;
-            let path = match input["path"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            let path = match input["path"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 Some(raw) => resolve_workspace_output_path(workspace, raw)?,
                 None => workspace.join(".miao/browser-screenshot.png"),
             };

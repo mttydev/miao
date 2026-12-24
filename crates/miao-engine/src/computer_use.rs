@@ -257,9 +257,12 @@ pub async fn execute_tool(input: Value, workspace: &Path) -> Result<Value, Strin
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let out_dir = workspace.join(".miao/computer-use");
-    std::fs::create_dir_all(&out_dir)
-        .map_err(|error| format!("{}: {error}", out_dir.display()))?;
-    let raw_path = match input["path"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+    std::fs::create_dir_all(&out_dir).map_err(|error| format!("{}: {error}", out_dir.display()))?;
+    let raw_path = match input["path"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(p) => resolve_workspace_capture_path(workspace, p)?,
         None => out_dir.join(format!("step-{ts}.png")),
     };
