@@ -530,16 +530,17 @@ fun FilePreviewDialog(
     var copiedText by remember { mutableStateOf(false) }
 
     val isInlineTextCandidate = file.size <= 1024L * 1024L && (file.isMarkdown || file.isPlainTextOrCode)
-    var inlineTextContent by remember(file.localFile.absolutePath, file.size) { mutableStateOf<String?>(null) }
+    var inlineTextState by remember(file.localFile.absolutePath, file.size) { mutableStateOf<String?>(null) }
     var inlineTextLoaded by remember(file.localFile.absolutePath, file.size) { mutableStateOf(!isInlineTextCandidate) }
     LaunchedEffect(file.localFile.absolutePath, file.size) {
         if (isInlineTextCandidate) {
-            inlineTextContent = withContext(Dispatchers.IO) {
+            inlineTextState = withContext(Dispatchers.IO) {
                 runCatching { file.localFile.readText(Charsets.UTF_8) }.getOrNull()
             }
             inlineTextLoaded = true
         }
     }
+    val inlineTextContent = inlineTextState
 
     var fullImage by remember(file.localFile.absolutePath) { mutableStateOf<ImageBitmap?>(null) }
     LaunchedEffect(file.localFile.absolutePath) {
