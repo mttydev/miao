@@ -1,5 +1,6 @@
 package dev.miao.app.ui
 
+import android.content.ClipData
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -998,6 +999,7 @@ fun shareFileWithSystem(context: Context, file: RemoteDownloadedFile) {
             type = file.mimeType.ifBlank { "*/*" }
             putExtra(Intent.EXTRA_STREAM, uri)
             putExtra(Intent.EXTRA_SUBJECT, file.name)
+            clipData = ClipData.newRawUri(file.name, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         context.startActivity(Intent.createChooser(intent, "分享 ${file.name}"))

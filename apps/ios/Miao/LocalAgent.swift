@@ -4925,35 +4925,37 @@ enum LocalDocumentBuilder {
             }
 
             for image in images {
-                let imgW = max(1, image.size.width * image.scale)
-                let imgH = max(1, image.size.height * image.scale)
-                let targetBounds: CGRect
-                let drawRect: CGRect
-                if pageSize == "fit" {
-                    let longest = max(imgW, imgH)
-                    let scale = 842.0 / longest
-                    let w = max(72, (imgW * scale).rounded())
-                    let h = max(72, (imgH * scale).rounded())
-                    targetBounds = CGRect(x: 0, y: 0, width: w, height: h)
-                    drawRect = targetBounds
-                } else {
-                    targetBounds = imgW > imgH * 1.15 ? landscapeRect : pageRect
-                    let inset = targetBounds.insetBy(dx: 24, dy: 24)
-                    let scale = min(inset.width / imgW, inset.height / imgH)
-                    let drawW = imgW * scale
-                    let drawH = imgH * scale
-                    drawRect = CGRect(
-                        x: inset.minX + (inset.width - drawW) / 2,
-                        y: inset.minY + (inset.height - drawH) / 2,
-                        width: drawW,
-                        height: drawH
-                    )
+                autoreleasepool {
+                    let imgW = max(1, image.size.width * image.scale)
+                    let imgH = max(1, image.size.height * image.scale)
+                    let targetBounds: CGRect
+                    let drawRect: CGRect
+                    if pageSize == "fit" {
+                        let longest = max(imgW, imgH)
+                        let scale = 842.0 / longest
+                        let w = max(72, (imgW * scale).rounded())
+                        let h = max(72, (imgH * scale).rounded())
+                        targetBounds = CGRect(x: 0, y: 0, width: w, height: h)
+                        drawRect = targetBounds
+                    } else {
+                        targetBounds = imgW > imgH * 1.15 ? landscapeRect : pageRect
+                        let inset = targetBounds.insetBy(dx: 24, dy: 24)
+                        let scale = min(inset.width / imgW, inset.height / imgH)
+                        let drawW = imgW * scale
+                        let drawH = imgH * scale
+                        drawRect = CGRect(
+                            x: inset.minX + (inset.width - drawW) / 2,
+                            y: inset.minY + (inset.height - drawH) / 2,
+                            width: drawW,
+                            height: drawH
+                        )
+                    }
+                    ctx.beginPage(withBounds: targetBounds, pageInfo: [:])
+                    pageNum += 1
+                    ctx.cgContext.setFillColor(UIColor.white.cgColor)
+                    ctx.cgContext.fill(targetBounds)
+                    image.draw(in: drawRect)
                 }
-                ctx.beginPage(withBounds: targetBounds, pageInfo: [:])
-                pageNum += 1
-                ctx.cgContext.setFillColor(UIColor.white.cgColor)
-                ctx.cgContext.fill(targetBounds)
-                image.draw(in: drawRect)
             }
         }
     }

@@ -35,6 +35,8 @@ struct LocalView: View {
     @State private var lastStreamingPinAt: CFAbsoluteTime = 0
     @State private var appearance = false
     @State private var accountPresented = false
+    @State private var pairingPresented = false
+    @State private var pairingURI = ""
     @State private var settingsPresented = false
     @State private var guidePresented = false
     @State private var renamingCurrent = false
@@ -163,7 +165,11 @@ struct LocalView: View {
             .sheet(isPresented: $guidePresented) {
                 UserGuideView()
             }
-            .sheet(isPresented: $accountPresented) {
+            .sheet(isPresented: $accountPresented, onDismiss: {
+                if !pairingURI.isEmpty, remote.accountSignedIn {
+                    pairingPresented = true
+                }
+            }) {
                 AccountSheetView(
                     remote: remote,
                     remoteEnabled: $remoteEnabled,
@@ -176,6 +182,22 @@ struct LocalView: View {
                         guidePresented = true
                     }
                 )
+            }
+            .sheet(isPresented: $pairingPresented, onDismiss: {
+                pairingURI = ""
+            }) {
+                PairingView(model: remote, initialURI: $pairingURI)
+            }
+            .onOpenURL { url in
+                if url.host?.lowercased() == "auth" { return }
+                let raw = url.absoluteString
+                guard raw.hasPrefix("miao://pair") || url.host?.lowercased() == "pair" else { return }
+                pairingURI = raw
+                if remote.accountSignedIn || AppTestConfiguration.allowLegacyTransport {
+                    pairingPresented = true
+                } else {
+                    accountPresented = true
+                }
             }
             .sheet(isPresented: Binding(get: { creatingRemoteForHost != nil }, set: { if !$0 { creatingRemoteForHost = nil } })) {
                 if let hostID = creatingRemoteForHost, let client = remote.clients[hostID] {
@@ -321,7 +343,7 @@ struct LocalView: View {
                             if phase == .active && remote.accountSignedIn {
                                 await syncRemoteConnections()
                             }
-                            do { try await Task.sleep(for: .seconds(10)) } catch { return }
+                            do { try await Task.sleep(for: .seconds(60)) } catch { return }
                         }
                     }
                 }
@@ -5086,6 +5108,19 @@ private struct AccountSheetView: View {
                             advancedHubPresented = true
                         } label: {
                             Label("高级中继与扫码配对", systemImage: "qrcode.viewfinder")
+                        }
+                        Button {
+                            onOpenGuide()
+                        } label: {
+                            Label("查看连接排查手册", systemImage: "book.closed")
+                        }
+                    }
+                } else {
+                    Section {
+                        Button {
+                            advancedHubPresented = true
+                        } label: {
+                            Label("自建中继 / 扫码配对", systemImage: "qrcode.viewfinder")
                         }
                         Button {
                             onOpenGuide()

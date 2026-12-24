@@ -129,10 +129,13 @@ fun MiaoRoot(model: AppModel) {
         model.incomingPairLink = null
     }
 
+    var hadAccountSignedIn by remember { mutableStateOf(false) }
     LaunchedEffect(model.accountSignedIn) {
         if (model.accountSignedIn) {
+            hadAccountSignedIn = true
             ThemePrefs.setRemoteEnabled(context, true)
-        } else {
+        } else if (hadAccountSignedIn) {
+            hadAccountSignedIn = false
             agent.removeManagedMiaoWallet()
         }
     }

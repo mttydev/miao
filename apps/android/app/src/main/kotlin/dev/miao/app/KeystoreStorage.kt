@@ -17,7 +17,7 @@ import javax.crypto.spec.GCMParameterSpec
  * wrapped bytes live in the app-private directory. The wrapper key never leaves
  * the Keystore, and nothing here is backed up.
  */
-private class KeystoreBox(context: Context, private val file: File) {
+internal class KeystoreBox(context: Context, private val file: File) {
     private val alias = "miao.storage.v1"
 
     private fun key(): SecretKey {
