@@ -1,3 +1,4 @@
+#![allow(clippy::items_after_test_module)]
 // Lets code that moves from the binary into this crate keep the
 // `miao_engine::` paths it was written with.
 extern crate self as miao_engine;

@@ -715,6 +715,7 @@ impl OAuthRefreshLock {
                 .create(true)
                 .read(true)
                 .write(true)
+                .truncate(false)
                 .open(&lock_path)
                 .map_err(|_| Error::Io)?;
             let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
