@@ -117,4 +117,25 @@ describe("inspector-usage", () => {
       ]),
     ).toBe(2)
   })
+
+  test("projects connected miao.biz wallet balance into miao-cn provider meters", () => {
+    const res = resolveProviderMeters(sampleQuota, "miao-cn", {
+      connected: true,
+      user_name: "dingtangyiyi",
+      currency: "CNY",
+      used: 0.002138,
+      limit: 0.01,
+    })
+    expect(res.isPlanProvider).toBe(false)
+    expect(res.matchingBalanceRows).toHaveLength(1)
+    expect(res.matchingBalanceRows[0].provider).toBe("miao-cn")
+    expect(res.matchingBalanceRows[0].label).toBe("dingtangyiyi")
+    expect(res.matchingBalanceRows[0].balances?.[0].currency).toBe("CNY")
+    expect(res.matchingBalanceRows[0].balances?.[0].amount).toBeCloseTo(0.007862, 6)
+    expect(res.matchingBalanceRows[0].balances?.[0].used).toBeCloseTo(0.002138, 6)
+    expect(res.matchingBalanceRows[0].balances?.[0].total).toBe(0.01)
+
+    const disconnected = resolveProviderMeters(sampleQuota, "miao-cn", { connected: false })
+    expect(disconnected.matchingBalanceRows).toHaveLength(0)
+  })
 })

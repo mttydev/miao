@@ -118,7 +118,25 @@ impl Table {
     /// six decimals so a stored figure is stable. `None` means unpriced: the
     /// caller must not substitute zero.
     pub fn charge(&self, route: &str, tokens: Tokens) -> Option<Charge> {
-        let price = self.price(route)?;
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        self.charge_at(route, tokens, now_secs)
+    }
+
+    /// Compute the charge at a specific Unix timestamp (seconds), falling back
+    /// to built-in official `miao-cn` (miao.biz) CNY peak/off-peak rates when
+    /// `miao.json` has not declared an explicit override.
+    pub fn charge_at(&self, route: &str, tokens: Tokens, unix_secs: i64) -> Option<Charge> {
+        let owned_builtin;
+        let price = match self.price(route) {
+            Some(configured) => configured,
+            None => {
+                owned_builtin = builtin_miao_cn_price(route, unix_secs)?;
+                &owned_builtin
+            }
+        };
         let rates = price.rates;
         let amount = (tokens.input as f64 * rates.input
             + tokens.output as f64 * rates.output
@@ -131,6 +149,64 @@ impl Table {
             rates,
         })
     }
+}
+
+/// Volcengine Ark / miao.biz peak schedule: Beijing time (UTC+8) Mon-Fri
+/// 09:00-12:00 and 14:00-18:00 (no public-holiday exemption).
+fn is_volcengine_peak_bj(unix_secs: i64) -> bool {
+    let bj_secs = unix_secs.saturating_add(8 * 3600);
+    let days_since_epoch = bj_secs.div_euclid(86_400);
+    // 1970-01-01 was Thursday (4 in Mon=1..Sun=7).
+    let weekday = (days_since_epoch + 3).rem_euclid(7) + 1;
+    let hour = bj_secs.rem_euclid(86_400) / 3600;
+    (1..=5).contains(&weekday) && ((9..12).contains(&hour) || (14..18).contains(&hour))
+}
+
+fn builtin_miao_cn_price(route: &str, unix_secs: i64) -> Option<Price> {
+    let (provider, model) = route.split_once('/')?;
+    if !provider.eq_ignore_ascii_case("miao-cn") && !provider.eq_ignore_ascii_case("miao-biz") {
+        return None;
+    }
+    let m = model.trim().to_ascii_lowercase();
+    if matches!(
+        m.as_str(),
+        "deepseek-v4-1-flash-261214"
+            | "deepseek-v4.1-flash"
+            | "deepseek-v4-1-flash"
+            | "deepseek-v4-1-flash-261017"
+    ) {
+        let rates = if is_volcengine_peak_bj(unix_secs) {
+            Rates {
+                input: 1.0,
+                output: 4.0,
+                cache_read: 0.04,
+                cache_write: 0.0,
+            }
+        } else {
+            Rates {
+                input: 0.5,
+                output: 2.0,
+                cache_read: 0.02,
+                cache_write: 0.0,
+            }
+        };
+        return Some(Price {
+            currency: "CNY".to_owned(),
+            rates,
+        });
+    }
+    if m == "deepseek-v4-pro" {
+        return Some(Price {
+            currency: "CNY".to_owned(),
+            rates: Rates {
+                input: 4.5,
+                output: 13.5,
+                cache_read: 0.30,
+                cache_write: 0.0,
+            },
+        });
+    }
+    None
 }
 
 #[cfg(test)]
@@ -253,5 +329,60 @@ mod tests {
         // 0.4M × 1.0 + 0.2M × 10.0 + 0.5M × 0.1 + 0.1M × 1.25 = 2.575.
         assert_eq!(charge.amount, 2.575);
         assert_eq!(charge.rates.cache_write, 1.25);
+    }
+
+    #[test]
+    fn builtin_miao_cn_prices_follow_volcengine_peak_and_offpeak_cny() {
+        let table = Table::default();
+        // 2026-12-23 17:27:46 UTC+8 (Wednesday peak) -> 1798018066
+        let peak_ts = 1_798_018_066;
+        let peak_charge = table
+            .charge_at(
+                "miao-cn/deepseek-v4-1-flash-261214",
+                Tokens {
+                    input: 2_006,
+                    output: 33,
+                    cache_read: 0,
+                    cache_write: 0,
+                },
+                peak_ts,
+            )
+            .expect("miao-cn peak should be priced");
+        assert_eq!(peak_charge.currency, "CNY");
+        assert_eq!(peak_charge.amount, 0.002138);
+
+        // 2026-12-23 12:30:00 UTC+8 (Wednesday lunch off-peak)
+        let lunch_ts = peak_ts - (4 * 3600 + 57 * 60 + 46);
+        let lunch_charge = table
+            .charge_at(
+                "miao-cn/deepseek-v4-1-flash-261214",
+                Tokens {
+                    input: 1_000_000,
+                    output: 1_000_000,
+                    cache_read: 1_000_000,
+                    cache_write: 0,
+                },
+                lunch_ts,
+            )
+            .expect("miao-cn lunch off-peak should be priced");
+        assert_eq!(lunch_charge.currency, "CNY");
+        assert_eq!(lunch_charge.amount, 2.52);
+
+        // 2026-12-26 10:00:00 UTC+8 (Saturday morning off-peak)
+        let sat_ts = peak_ts + 3 * 86_400 - (7 * 3600 + 27 * 60 + 46);
+        let sat_charge = table
+            .charge_at(
+                "miao-cn/deepseek-v4.1-flash",
+                Tokens {
+                    input: 1_000_000,
+                    output: 0,
+                    cache_read: 0,
+                    cache_write: 0,
+                },
+                sat_ts,
+            )
+            .expect("miao-cn weekend should be off-peak");
+        assert_eq!(sat_charge.currency, "CNY");
+        assert_eq!(sat_charge.amount, 0.5);
     }
 }
