@@ -32,6 +32,9 @@ import {
   type ToolCallEntry,
 } from "./events"
 import { buildOpenInMttyCommand } from "./diff-review"
+import { buildCreatorModePrompt } from "./creator-widgets"
+import { parseDocumentPreviewFromBase64, type DocumentPreview } from "./doc-preview"
+import { DocumentPreviewModal } from "./doc-preview-modal"
 import { normalizeWorktreeName } from "./git-workflow"
 import {
   buildResumeInCliCommand,
@@ -206,6 +209,7 @@ const SLASH_COMMANDS = [
   { name: "/fork", descZh: "派生一个新会话分支", descEn: "Fork this session into a new branch" },
   { name: "/plan", descZh: "切换到只读规划模式", descEn: "Switch to read-only Plan mode" },
   { name: "/build", descZh: "切换到构建执行模式", descEn: "Switch to Build mode" },
+  { name: "/create", descZh: "用自然语言生成沙箱工作区小工具", descEn: "Generate a sandboxed workspace widget" },
 ] as const
 
 const basenameOf = (path?: string) => {
@@ -465,6 +469,8 @@ export function SessionSurface(props: {
   onActivateSessionWorkspace: (path: string, sessionId: string) => void
   onReloadEngine?: (sessionId?: string, keepProviders?: boolean) => Promise<void>
   onOpenPath: (path: string) => void
+  onReadFileBase64?: (path: string) => Promise<string>
+  onLoadWorkspaceWidgets?: (workspace: string) => Promise<string[]>
   onOpenConfigDir: () => void
   onCheckUpdate: () => Promise<DesktopUpdateCheck>
   onInstallUpdate: (downloadUrl: string) => Promise<void>
@@ -629,6 +635,31 @@ export function SessionSurface(props: {
   const [revertBusy, setRevertBusy] = createSignal(false)
   const [revertError, setRevertError] = createSignal<string>()
   const [unreverting, setUnreverting] = createSignal(false)
+  const [previewPath, setPreviewPath] = createSignal<string | undefined>()
+  const [previewDoc, setPreviewDoc] = createSignal<DocumentPreview | undefined>()
+  const [previewLoading, setPreviewLoading] = createSignal(false)
+  const [previewError, setPreviewError] = createSignal<string | undefined>()
+
+  const handlePreviewPath = async (fullPath: string) => {
+    setPreviewPath(fullPath)
+    setPreviewDoc(undefined)
+    setPreviewError(undefined)
+    if (!props.onReadFileBase64) {
+      props.onOpenPath(fullPath)
+      setPreviewPath(undefined)
+      return
+    }
+    setPreviewLoading(true)
+    try {
+      const base64 = await props.onReadFileBase64(fullPath)
+      const doc = await parseDocumentPreviewFromBase64(fullPath, base64)
+      setPreviewDoc(doc)
+    } catch (cause) {
+      setPreviewError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setPreviewLoading(false)
+    }
+  }
   const [selectedVariant, setSelectedVariant] = createSignal<string | undefined>(loadRememberedEffort())
   const [effortMenuOpen, setEffortMenuOpen] = createSignal(false)
   const [deliveryMode, setDeliveryMode] = createSignal<"steer" | "queue">("steer")
@@ -2233,6 +2264,15 @@ export function SessionSurface(props: {
     if (trimmed === "/build") {
       setDraft("")
       await switchMode("build")
+      return
+    }
+    if (trimmed === "/create" || trimmed.startsWith("/create ")) {
+      const request = trimmed.slice("/create".length).trim()
+      setDraft("")
+      setInspectorOpen(true)
+      setInspectorTab("activity")
+      if (!request) return
+      await submit(buildCreatorModePrompt(request, desktop.isZh()))
       return
     }
     if (trimmed === "/fork") {
@@ -4722,6 +4762,8 @@ export function SessionSurface(props: {
           onCancelJob={handleCancelJob}
           onStopAllJobs={handleStopAllJobs}
           onOpenPath={props.onOpenPath}
+          onPreviewPath={(path) => void handlePreviewPath(path)}
+          onLoadWorkspaceWidgets={props.onLoadWorkspaceWidgets}
           onSendPrompt={(prompt) => void submit(prompt)}
           latestTurnPaths={latestTurnEditedPaths()}
           workspace={props.workspace}
@@ -4927,6 +4969,19 @@ export function SessionSurface(props: {
         onClose={() => setModelPickerOpen(false)}
       />
       <ImageLightbox image={lightbox()} onClose={() => setLightbox(undefined)} />
+      <DocumentPreviewModal
+        open={Boolean(previewPath())}
+        path={previewPath()}
+        loading={previewLoading()}
+        error={previewError()}
+        preview={previewDoc()}
+        onOpenExternal={props.onOpenPath}
+        onClose={() => {
+          setPreviewPath(undefined)
+          setPreviewDoc(undefined)
+          setPreviewError(undefined)
+        }}
+      />
       <CheckpointRevertDialog
         open={Boolean(revertTarget())}
         promptPreview={revertTarget()?.prompt ?? ""}

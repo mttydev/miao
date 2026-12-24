@@ -167,6 +167,16 @@ function Desktop() {
     void openUrl(url)
   }
 
+  const readFileBase64 = async (path: string): Promise<string> => {
+    if (!isTauri) throw new Error("Document preview requires MiaoDesktop native shell")
+    return invoke<string>("read_workspace_file_base64", { path })
+  }
+
+  const loadWorkspaceWidgets = async (workspace: string): Promise<string[]> => {
+    if (!isTauri) return []
+    return invoke<string[]>("list_workspace_widgets", { workspace })
+  }
+
   const makeProviderBridge = (workspace?: string | null): ProviderBridge => ({
     listStoredCredentials: async () => {
       if (!isTauri) return []
@@ -293,6 +303,8 @@ function Desktop() {
                   switchWorkspace(current.workspace ?? undefined, sessionId, false, keepProviders)
                 }
                 onOpenPath={openPath}
+                onReadFileBase64={readFileBase64}
+                onLoadWorkspaceWidgets={loadWorkspaceWidgets}
                 onOpenConfigDir={openConfigDir}
                 onCheckUpdate={checkUpdate}
                 onInstallUpdate={installUpdate}
