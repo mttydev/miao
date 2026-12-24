@@ -81,6 +81,17 @@ export async function create(options: Options) {
       "CREATE TABLE IF NOT EXISTS hub_bootstrap (id INTEGER PRIMARY KEY CHECK (id = 1), reservation TEXT NOT NULL)",
     )
   options.database.query("SELECT reservation FROM hub_bootstrap WHERE id = 1").get()
+  let cachedJwks: { set: ReturnType<typeof createLocalJWKSet>; fetchedAt: number } | undefined
+  const getJwkSet = async (forceRefresh = false) => {
+    const now = Date.now()
+    if (!forceRefresh && cachedJwks && now - cachedJwks.fetchedAt < 60_000) {
+      return cachedJwks.set
+    }
+    const keys = await auth.api.getJwks()
+    const set = createLocalJWKSet(keys)
+    cachedJwks = { set, fetchedAt: now }
+    return set
+  }
   return {
     auth,
     /** Invoke only before exposing a listener, with a private one-time administrator configuration. */
@@ -106,12 +117,20 @@ export async function create(options: Options) {
     },
     verify: async (token: string): Promise<Principal> => {
       if (token.length > 8192) throw new Error("Invalid Hub access token")
-      const keys = await auth.api.getJwks()
-      const verified = await jwtVerify(token, createLocalJWKSet(keys), {
-        issuer: baseURL,
-        audience: baseURL,
-        algorithms: ["ES256"],
-      })
+      let verified
+      try {
+        verified = await jwtVerify(token, await getJwkSet(false), {
+          issuer: baseURL,
+          audience: baseURL,
+          algorithms: ["ES256"],
+        })
+      } catch {
+        verified = await jwtVerify(token, await getJwkSet(true), {
+          issuer: baseURL,
+          audience: baseURL,
+          algorithms: ["ES256"],
+        })
+      }
       const claims = Schema.decodeUnknownSync(Claims)(verified.payload)
       const principal = { accountID: claims.sub, sessionID: claims.sid, expiresAt: claims.exp * 1000 }
       if (!active(options.database, principal)) throw new Error("Hub login revoked or expired")

@@ -55,7 +55,9 @@ export function open(database: Database) {
       if (publicKey.length !== 65 || publicKey[0] !== 4 || publicKey.toString("base64url") !== input.deviceID)
         throw new Error("Invalid push device identity")
       await crypto.subtle.importKey("raw", publicKey, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"])
-      if (!/^(?:[a-fA-F0-9]{2}){16,256}$/.test(input.token)) throw new Error("Invalid push device token")
+      const isApnsHex = /^(?:[a-fA-F0-9]{2}){16,256}$/.test(input.token)
+      const isFcmToken = /^[A-Za-z0-9_:-]{64,512}$/.test(input.token)
+      if (!isApnsHex && !isFcmToken) throw new Error("Invalid push device token")
       if (input.environment !== "sandbox" && input.environment !== "production")
         throw new Error("Invalid push environment")
       return database.transaction(() => {
@@ -86,7 +88,7 @@ export function open(database: Database) {
             principal.accountID,
             input.deviceID,
             principal.sessionID,
-            input.token.toLowerCase(),
+            isApnsHex ? input.token.toLowerCase() : input.token,
             input.environment,
             registeredAt,
             registrationID,

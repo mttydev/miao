@@ -92,7 +92,7 @@ describe("ControlHost.methods", () => {
     expect(await methods.capabilities!(request({}), {} as ControlAgent.Context)).toMatchObject({
       protocol: 1,
       features: ["attachments", "commands"],
-      maxAttachmentBytes: 256 * 1024,
+      maxAttachmentBytes: ControlHost.MAX_ATTACHMENT_BYTES,
     })
   })
 

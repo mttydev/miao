@@ -1,7 +1,7 @@
 export * as ControlHostEngine from "./host-engine"
 
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto"
-import { type FileHandle, mkdir, open, readdir, readFile, stat, writeFile } from "node:fs/promises"
+import { type FileHandle, mkdir, open, readdir, readFile, realpath, stat, unlink, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { ControlAgent } from "./agent"
@@ -93,6 +93,12 @@ type MttyPaneState = {
   submittedAssistantStep?: number
   submittedScreenText?: string
   updatedAt: number
+}
+
+const stopHandles = new WeakMap<object, () => Promise<void>>()
+
+export async function stop(methods: object): Promise<void> {
+  await stopHandles.get(methods)?.()
 }
 
 export function methods(engine: Engine, options: Options = {}) {
@@ -280,10 +286,13 @@ export function methods(engine: Engine, options: Options = {}) {
             if (!req.body) return new Response("Empty body", { status: 400 })
             ticket.inFlight = true
             let completed = false
-            await mkdir(ticket.dir, { recursive: true })
-            const handle = await open(ticket.destination, "w")
+            let handle: FileHandle | undefined
             let written = 0
+            const maxAllowed =
+              ticket.totalBytes > 0 ? Math.min(ticket.totalBytes, MAX_UPLOAD_BYTES) : MAX_UPLOAD_BYTES
             try {
+              await mkdir(ticket.dir, { recursive: true })
+              handle = await open(ticket.destination, "w")
               const reader = req.body.getReader()
               while (true) {
                 const next = await reader.read()
@@ -291,7 +300,7 @@ export function methods(engine: Engine, options: Options = {}) {
                 const chunk = next.value
                 if (!chunk || chunk.byteLength === 0) continue
                 written += chunk.byteLength
-                if (written > MAX_UPLOAD_BYTES) {
+                if (written > maxAllowed) {
                   await reader.cancel()
                   directTickets.delete(id)
                   return new Response("Payload too large", { status: 413 })
@@ -300,11 +309,11 @@ export function methods(engine: Engine, options: Options = {}) {
               }
               completed = true
             } finally {
-              await handle.close()
+              await handle?.close().catch(() => {})
               if (completed) {
                 directTickets.delete(id)
-              }
-              if (!completed) {
+              } else {
+                await unlink(ticket.destination).catch(() => {})
                 ticket.inFlight = false
               }
             }
@@ -334,7 +343,17 @@ export function methods(engine: Engine, options: Options = {}) {
     await entry.handle.close().catch(() => {})
   }
 
-  return {
+  async function stopDirectResources() {
+    for (const id of [...openUploads.keys()]) {
+      await closeOpenUpload(id)
+    }
+    directTickets.clear()
+    directDownloads.clear()
+    directServer?.stop(true)
+    directServer = undefined
+  }
+
+  const result = {
     ...host,
     capabilities: async (request: ControlAgent.Request, context: ControlAgent.Context) => {
       const base = (
@@ -359,7 +378,7 @@ export function methods(engine: Engine, options: Options = {}) {
         fsDownload: true,
       }
     },
-    "fs.list": (request: ControlAgent.Request, _context: ControlAgent.Context) =>
+    "fs.list": (request: ControlAgent.Request, context: ControlAgent.Context) =>
       guard(false, async () => {
         const payload = record(request.payload) ?? {}
         const rawPath = text(payload.path)?.trim() ?? ""
@@ -375,6 +394,7 @@ export function methods(engine: Engine, options: Options = {}) {
           }
         }
         const resolved = resolveBrowsePath(rawPath)
+        await assertPathAllowedForGrant(resolved, context.grant, false)
         const dirEntries = await readdir(resolved, { withFileTypes: true }).catch((error) => {
           const code = record(error)?.code
           if (code === "EACCES" || code === "EPERM") {
@@ -423,13 +443,14 @@ export function methods(engine: Engine, options: Options = {}) {
           entries,
         }
       }),
-    "fs.download": (request: ControlAgent.Request, _context: ControlAgent.Context) =>
+    "fs.download": (request: ControlAgent.Request, context: ControlAgent.Context) =>
       guard(false, async () => {
         const payload = record(request.payload) ?? {}
         const action = text(payload.action)?.trim() ?? "stat"
         const rawPath = text(payload.path)?.trim() ?? ""
         if (!rawPath) throw new ControlAgent.RequestError("invalid_request")
         const resolved = normalizeDownloadPath(rawPath)
+        await assertPathAllowedForGrant(resolved, context.grant, true)
         const fileStat = await stat(resolved).catch(() => undefined)
         const fileName = path.basename(resolved)
         const mimeType = inferMimeType(resolved)
@@ -859,7 +880,7 @@ export function methods(engine: Engine, options: Options = {}) {
           ...(current ? { current } : {}),
         }
       }),
-    "operation.get": (request: ControlAgent.Request, _context: ControlAgent.Context) =>
+    "operation.get": (request: ControlAgent.Request, context: ControlAgent.Context) =>
       guard(false, async () => {
         const payload = record(request.payload) ?? {}
         const operationID = text(payload.operationID) ?? request.operationID
@@ -869,7 +890,16 @@ export function methods(engine: Engine, options: Options = {}) {
           const rows = catalog(await engine.command("session_catalog"))
           const row = rows.find((entry) => entry.session_id === createdID)
           const created = createdSessions.get(createdID)
-          if (row) return { status: "completed", data: info(row, created !== undefined, created?.projectID) }
+        if (row) {
+          const proj = text(row.location) ?? created?.projectID
+          if (context?.grant) {
+            const allowed =
+              context.grant.sessionIDs.includes(createdID) ||
+              (proj !== undefined && context.grant.projectIDs.includes(proj))
+            if (!allowed) throw new ControlAgent.RequestError("forbidden")
+          }
+          return { status: "completed", data: info(row, created !== undefined, created?.projectID) }
+        }
           return { status: "rejected", code: "not_found" }
         }
         const result = record(
@@ -883,17 +913,27 @@ export function methods(engine: Engine, options: Options = {}) {
         if (!result) return { status: "outcome_unknown" }
         return { status: "accepted", ...result }
       }),
-    "session.list": (request: ControlAgent.Request, _context: ControlAgent.Context) =>
+    "session.list": (request: ControlAgent.Request, context: ControlAgent.Context) =>
       guard(false, async () => {
         const payload = record(request.payload) ?? {}
         const search = text(payload.search)?.toLowerCase()
         const limit = Math.min(Math.max(number(payload.limit) ?? 100, 1), 200)
         const start = offset(payload.cursor)
         const visible = options.visible ?? (() => true)
+        const grantAllowsMtty =
+          !context?.grant ||
+          context.grant.projectIDs.includes(MttyBridge.PROJECT_ID) ||
+          context.grant.sessionIDs.some((id) => MttyBridge.isSessionID(id))
         const rows = request.projectID === MttyBridge.PROJECT_ID ? [] : catalog(await engine.command("session_catalog"))
         const mttyPanes =
-          options.mtty && (!request.projectID || request.projectID === MttyBridge.PROJECT_ID)
-            ? (await options.mtty.listPanes()).filter((pane) => visible(pane.sessionID))
+          options.mtty && grantAllowsMtty && (!request.projectID || request.projectID === MttyBridge.PROJECT_ID)
+            ? (await options.mtty.listPanes()).filter(
+                (pane) =>
+                  visible(pane.sessionID) &&
+                  (!context?.grant ||
+                    context.grant.projectIDs.includes(MttyBridge.PROJECT_ID) ||
+                    context.grant.sessionIDs.includes(pane.sessionID)),
+              )
             : []
         // A mtty tab hosting a native miao TUI sets its title to the session
         // title (often truncated with `…`). Promote that real miao session to
@@ -926,8 +966,16 @@ export function methods(engine: Engine, options: Options = {}) {
         const scoped = rows
           .filter((row) => visible(String(row.session_id)))
           .filter((row) => {
+            const sid = String(row.session_id)
+            const project = text(row.location) ?? createdSessions.get(sid)?.projectID
+            if (
+              context?.grant &&
+              !context.grant.sessionIDs.includes(sid) &&
+              (!project || !context.grant.projectIDs.includes(project))
+            ) {
+              return false
+            }
             if (!request.projectID) return true
-            const project = text(row.location) ?? createdSessions.get(String(row.session_id))?.projectID
             return project === request.projectID
           })
         const matched = search
@@ -1023,6 +1071,7 @@ export function methods(engine: Engine, options: Options = {}) {
                 now - prev.submittedAt < MTTY_SUBMIT_GRACE_MS
               const awaitingUserReply =
                 !realActivity &&
+                !snapshot.settled &&
                 !inSubmitGrace &&
                 !snapshot.pendingQuestion &&
                 prev?.interruptedAt === undefined &&
@@ -1078,6 +1127,9 @@ export function methods(engine: Engine, options: Options = {}) {
                   startedAt: now,
                 }
                 liveRecords.push(activeRecord)
+                if (liveRecords.length > 50) {
+                  liveRecords.splice(0, liveRecords.length - 50)
+                }
                 nextSeqBase += 10
               }
 
@@ -1694,6 +1746,8 @@ export function methods(engine: Engine, options: Options = {}) {
         return { status: "completed" }
       }),
   } satisfies Partial<Record<ControlAgent.Method, ControlAgent.Handler>>
+  stopHandles.set(result, stopDirectResources)
+  return result
 }
 
 function boundedPage(events: ReadonlyArray<ControlProjection.Event>, after: number, limit: number) {
@@ -1841,6 +1895,89 @@ type BrowseEntry = {
   readonly path: string
   readonly kind: "drive" | "home" | "folder"
   readonly childCount?: number
+}
+
+const SENSITIVE_PATH_SEGMENTS = new Set([
+  ".ssh",
+  ".gnupg",
+  ".aws",
+  ".kube",
+  ".netrc",
+  ".npmrc",
+  ".pypirc",
+  ".git-credentials",
+])
+
+const SENSITIVE_FILE_NAMES = new Set([
+  "devices.json",
+  "remote-host.json",
+  "miao-account.json",
+  "id_rsa",
+  "id_ed25519",
+  "id_ecdsa",
+  "id_dsa",
+  "authorized_keys",
+])
+
+function isSensitiveHostPath(resolved: string): boolean {
+  const parts = resolved.split(/[\\/]+/).filter(Boolean)
+  for (const part of parts) {
+    const lower = part.toLowerCase()
+    if (SENSITIVE_PATH_SEGMENTS.has(lower)) return true
+  }
+  const base = (parts.at(-1) ?? "").toLowerCase()
+  if (SENSITIVE_FILE_NAMES.has(base)) return true
+  if (parts.length >= 2) {
+    const parent = parts[parts.length - 2]!.toLowerCase()
+    if (parent === ".docker" && base === "config.json") return true
+    if (parent === "miao" && (base === "miao.db" || base === "credential.db" || base.endsWith(".sqlite"))) {
+      return true
+    }
+  }
+  return false
+}
+
+async function resolveCanonicalForCheck(target: string): Promise<string> {
+  const real = await realpath(target).catch(() => undefined)
+  if (real) return real
+  const parentReal = await realpath(path.dirname(target)).catch(() => undefined)
+  return parentReal ? path.join(parentReal, path.basename(target)) : path.resolve(target)
+}
+
+function isWithinRoot(candidate: string, root: string): boolean {
+  const rel = path.relative(root, candidate)
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel))
+}
+
+async function assertPathAllowedForGrant(
+  target: string,
+  grant: { readonly projectIDs: ReadonlyArray<string> } | undefined,
+  isDownload: boolean,
+): Promise<void> {
+  const canonical = await resolveCanonicalForCheck(target)
+  if (isSensitiveHostPath(canonical)) {
+    throw new ControlAgent.RequestError("forbidden")
+  }
+  if (!grant) return
+  // Full-host terminal grants (mtty) allow browsing user workspaces, while
+  // project-scoped grants confine downloads/listings to granted projects + uploads/.
+  if (grant.projectIDs.includes(MttyBridge.PROJECT_ID)) return
+  if (!isDownload && grant.projectIDs.length === 0) return
+  const allowedRoots: string[] = []
+  const uploadsDir = path.join(os.homedir(), ".local", "share", "miao", "uploads")
+  allowedRoots.push(await resolveCanonicalForCheck(uploadsDir))
+  for (const pid of grant.projectIDs) {
+    if (!pid || pid === "default" || pid === MttyBridge.PROJECT_ID) continue
+    if (path.isAbsolute(pid)) {
+      allowedRoots.push(await resolveCanonicalForCheck(pid))
+    }
+  }
+  if (allowedRoots.some((root) => isWithinRoot(canonical, root))) return
+  // If grant only has non-path sentinel project IDs (e.g. "default"), allow home workspace except sensitive paths
+  if (grant.projectIDs.length > 0 && grant.projectIDs.every((pid) => !path.isAbsolute(pid))) {
+    return
+  }
+  throw new ControlAgent.RequestError("forbidden")
 }
 
 function resolveBrowsePath(raw: string): string {

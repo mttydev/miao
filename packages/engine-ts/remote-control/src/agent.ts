@@ -394,6 +394,7 @@ export function connect(options: Options) {
         // Membership reads the post-accept roster state, not the pre-claim snapshot.
         const current = options.grants.accountTrust()
         if (
+          (peer.accountID === undefined || peer.accountID === options.accountID) &&
           current &&
           current.accountID === options.accountID &&
           current.hubURL === new URL(options.hubURL).origin &&
@@ -553,6 +554,7 @@ export function connect(options: Options) {
           if (Date.now() - lastActivityAt > 75_000) {
             clearInterval(state.heartbeat)
             socket.close(1001, "Heartbeat timeout")
+            ;(socket as { terminate?: () => void }).terminate?.()
             return
           }
           try {
@@ -560,6 +562,7 @@ export function connect(options: Options) {
           } catch {
             clearInterval(state.heartbeat)
             socket.close(1001, "Heartbeat failed")
+            ;(socket as { terminate?: () => void }).terminate?.()
           }
         }, 25_000)
       }
