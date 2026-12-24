@@ -214,6 +214,40 @@ pub fn capture_screen_png(out_path: &Path) -> Result<Vec<u8>, String> {
         .map_err(|error| format!("read screenshot {}: {error}", out_path.display()))
 }
 
+fn resolve_workspace_capture_path(workspace: &Path, raw: &str) -> Result<PathBuf, String> {
+    let root = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_path_buf());
+    let p = PathBuf::from(raw);
+    let candidate = if p.is_absolute() { p } else { root.join(p) };
+    let mut normalized = PathBuf::new();
+    for comp in candidate.components() {
+        match comp {
+            std::path::Component::ParentDir => {
+                if !normalized.pop() {
+                    return Err("computer_use path escapes workspace".into());
+                }
+            }
+            std::path::Component::CurDir => {}
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    if !normalized.starts_with(&root) {
+        return Err("computer_use path must stay inside the workspace".into());
+    }
+    Ok(normalized)
+}
+
+async fn capture_screen_png_async(out_path: PathBuf) -> Result<Vec<u8>, String> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        tokio::task::spawn_blocking(move || capture_screen_png(&out_path)),
+    )
+    .await
+    .map_err(|_| "screen capture timed out after 15s".to_string())?
+    .map_err(|error| format!("screen capture task failed: {error}"))?
+}
+
 pub async fn execute_tool(input: Value, workspace: &Path) -> Result<Value, String> {
     let action = input["action"]
         .as_str()
@@ -223,10 +257,12 @@ pub async fn execute_tool(input: Value, workspace: &Path) -> Result<Value, Strin
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let out_dir = workspace.join(".miao/computer-use");
-    let raw_path = input["path"]
-        .as_str()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| out_dir.join(format!("step-{ts}.png")));
+    std::fs::create_dir_all(&out_dir)
+        .map_err(|error| format!("{}: {error}", out_dir.display()))?;
+    let raw_path = match input["path"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => resolve_workspace_capture_path(workspace, p)?,
+        None => out_dir.join(format!("step-{ts}.png")),
+    };
 
     let target_point = match (input["x"].as_u64(), input["y"].as_u64()) {
         (Some(x), Some(y)) => Some(PointerPoint {
@@ -245,7 +281,7 @@ pub async fn execute_tool(input: Value, workspace: &Path) -> Result<Value, Strin
 
     match action {
         "screenshot" => {
-            let png = capture_screen_png(&raw_path)?;
+            let png = capture_screen_png_async(raw_path.clone()).await?;
             let mut result = json!({
                 "action": "screenshot",
                 "path": raw_path.display().to_string(),
@@ -262,7 +298,7 @@ pub async fn execute_tool(input: Value, workspace: &Path) -> Result<Value, Strin
             Ok(result)
         }
         "click" | "type" | "scroll" => {
-            let png = capture_screen_png(&raw_path)?;
+            let png = capture_screen_png_async(raw_path.clone()).await?;
             let annotated_path = if let Some(to) = target_point {
                 let annotated = annotate_pointer_trail(&png, from_point, to)?;
                 let ann_path = out_dir.join(format!("step-{ts}-trail.png"));

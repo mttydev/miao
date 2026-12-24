@@ -5,7 +5,7 @@ APP=miao
 # dl.mtty.dev is a Cloudflare Worker mirroring this repository's GitHub
 # release paths (/releases/*, /raw/main/*) for networks that cannot reach
 # GitHub; GitHub itself stays as the fallback for every request.
-MIRROR_BASE="https://dl.mtty.dev"
+MIRROR_BASE="${MIAO_MIRROR_BASE:-https://dl.mtty.dev}"
 GITHUB_BASE="https://github.com/mttydev/miao"
 
 case "$(uname -s)" in
@@ -210,16 +210,17 @@ else
         # Every probe is failure-tolerant: under `set -e` an unguarded
         # failing curl would abort the whole install instead of falling
         # through to GitHub, which is exactly what a blocked mirror must do.
-        specific_version=$(curl -sI "$MIRROR_BASE/releases/latest" | sed -n 's|^[Ll]ocation: .*/releases/tag/v\{0,1\}\([^[:space:]]*\).*|\1|p' | tr -d '\r' || true)
+        specific_version=$(curl -sI --connect-timeout 8 --max-time 15 "$MIRROR_BASE/releases/latest" | sed -n 's|^[Ll]ocation: .*/releases/tag/v\{0,1\}\([^[:space:]]*\).*|\1|p' | tr -d '\r' || true)
+        url="$MIRROR_BASE/releases/latest/download/$filename"
         if [[ -z "$specific_version" ]]; then
-            specific_version=$(curl -sI "$GITHUB_BASE/releases/latest" | sed -n 's|^[Ll]ocation: .*/releases/tag/v\{0,1\}\([^[:space:]]*\).*|\1|p' | tr -d '\r' || true)
+            specific_version=$(curl -sI --connect-timeout 8 --max-time 15 "$GITHUB_BASE/releases/latest" | sed -n 's|^[Ll]ocation: .*/releases/tag/v\{0,1\}\([^[:space:]]*\).*|\1|p' | tr -d '\r' || true)
+            url="$GITHUB_BASE/releases/latest/download/$filename"
         fi
 
         if [[ -z "$specific_version" ]]; then
             echo -e "${RED}Failed to fetch version information${NC}"
             exit 1
         fi
-        url="$MIRROR_BASE/releases/latest/download/$filename"
     else
         # Strip leading 'v' if present
         requested_version="${requested_version#v}"
@@ -261,6 +262,8 @@ check_version() {
 
         ## Check the installed version
         installed_version=$("$INSTALL_DIR/${APP}${EXE}" --version 2>/dev/null || echo "")
+        installed_version="${installed_version##* }"
+        installed_version="${installed_version#v}"
 
         if [[ "$installed_version" != "$specific_version" ]]; then
             print_message info "${MUTED}Installed version: ${NC}$installed_version."

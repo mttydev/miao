@@ -150,9 +150,11 @@ function Install-MiaoEngine {
         "https://github.com/mttydev/miao/releases/download/v$Version/$asset"
       )
       $downloaded = $false
-      foreach ($candidate in $urls) {
+      $url = ''
+      foreach ($downloadUrl in $urls) {
         try {
-          Invoke-WebRequest -UseBasicParsing -Uri $candidate -OutFile $archive -TimeoutSec 300
+          Invoke-WebRequest -UseBasicParsing -Uri $downloadUrl -OutFile $archive -TimeoutSec 300
+          $url = $downloadUrl
           $downloaded = $true
           break
         } catch {

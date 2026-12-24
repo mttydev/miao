@@ -356,8 +356,8 @@ async fn check_desktop_update(app: AppHandle) -> Result<DesktopUpdateCheck, Stri
         .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
 
     let endpoints = [
-        "https://api.github.com/repos/mttydev/miao/releases/latest",
         "https://miao.biz/downloads/miao/latest.json",
+        "https://api.github.com/repos/mttydev/miao/releases/latest",
     ];
     let mut last_error = String::new();
     let mut body = None;
@@ -428,9 +428,11 @@ async fn check_desktop_update(app: AppHandle) -> Result<DesktopUpdateCheck, Stri
                                 name == "miao-desktop-macos-x64.dmg"
                                     || name.ends_with("-macos-x64.dmg")
                             }
-                        } else {
+                        } else if cfg!(target_os = "windows") {
                             name == "miao-desktop-windows-x64-setup.exe"
                                 || name.ends_with("-windows-x64-setup.exe")
+                        } else {
+                            name.ends_with(".AppImage") || name.ends_with(".deb")
                         }
                     })
             })
@@ -497,7 +499,7 @@ async fn install_desktop_update(app: AppHandle, download_url: String) -> Result<
         std::fs::write(&installer, &bytes)
             .map_err(|e| format!("Failed to write update installer: {e}"))?;
 
-        kill_sidecar(app.clone());
+        stop_sidecar(&app).await;
         Command::new(&installer)
             .spawn()
             .map_err(|e| format!("Failed to launch update installer: {e}"))?;
@@ -568,13 +570,35 @@ fn encode_base64(bytes: &[u8]) -> String {
 
 #[tauri::command]
 #[specta::specta]
-fn read_workspace_file_base64(path: String) -> Result<String, String> {
+fn read_workspace_file_base64(app: AppHandle, path: String) -> Result<String, String> {
     const MAX_PREVIEW_BYTES: u64 = 15 * 1024 * 1024;
     let file_path = PathBuf::from(path.trim());
-    let meta = std::fs::metadata(&file_path)
-        .map_err(|e| format!("Failed to inspect {}: {e}", file_path.display()))?;
+    let canonical = file_path
+        .canonicalize()
+        .map_err(|e| format!("Failed to resolve {}: {e}", file_path.display()))?;
+    let mut allowed_roots: Vec<PathBuf> = Vec::new();
+    let default_ws = cli::default_workspace_dir(&app);
+    if let Ok(c) = default_ws.canonicalize() {
+        allowed_roots.push(c);
+    }
+    if let Ok(Some(saved_ws)) = server::get_workspace_dir(app.clone()) {
+        if let Ok(c) = PathBuf::from(saved_ws).canonicalize() {
+            allowed_roots.push(c);
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        let uploads = home.join(".local").join("share").join("miao").join("uploads");
+        if let Ok(c) = uploads.canonicalize() {
+            allowed_roots.push(c);
+        }
+    }
+    if !allowed_roots.iter().any(|root| canonical.starts_with(root)) {
+        return Err("Access denied: file is outside the active workspace".to_string());
+    }
+    let meta = std::fs::metadata(&canonical)
+        .map_err(|e| format!("Failed to inspect {}: {e}", canonical.display()))?;
     if !meta.is_file() {
-        return Err(format!("Not a regular file: {}", file_path.display()));
+        return Err(format!("Not a regular file: {}", canonical.display()));
     }
     if meta.len() > MAX_PREVIEW_BYTES {
         return Err(format!(
@@ -582,8 +606,8 @@ fn read_workspace_file_base64(path: String) -> Result<String, String> {
             meta.len()
         ));
     }
-    let bytes = std::fs::read(&file_path)
-        .map_err(|e| format!("Failed to read {}: {e}", file_path.display()))?;
+    let bytes = std::fs::read(&canonical)
+        .map_err(|e| format!("Failed to read {}: {e}", canonical.display()))?;
     Ok(encode_base64(&bytes))
 }
 
@@ -705,10 +729,8 @@ fn wsl_path(path: String, mode: Option<WslPathMode>) -> Result<String, String> {
 
     let output = if path.starts_with('~') {
         let suffix = path.strip_prefix('~').unwrap_or("");
-        let escaped = suffix.replace('"', "\\\"");
-        let cmd = format!("wslpath {flag} \"$HOME{escaped}\"");
         Command::new("wsl")
-            .args(["-e", "sh", "-lc", &cmd])
+            .args(["-e", "sh", "-lc", "wslpath \"$1\" \"$HOME$2\"", "_", flag, suffix])
             .output()
             .map_err(|e| format!("Failed to run wslpath: {e}"))?
     } else {
@@ -735,11 +757,6 @@ pub fn run() {
 
     #[cfg(debug_assertions)] // <- Only export on non-release builds
     export_types(&builder);
-
-    #[cfg(all(target_os = "macos", not(debug_assertions)))]
-    let _ = std::process::Command::new("killall")
-        .arg("miao-cli")
-        .output();
 
     let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {

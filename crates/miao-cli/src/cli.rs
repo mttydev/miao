@@ -602,7 +602,11 @@ fn remote_sync_wallet(silent_if_unsupported: bool) -> Result<(), String> {
         .and_then(serde_json::Value::as_str)
         .unwrap_or("cli");
 
-    if !hub_url.to_ascii_lowercase().contains("miao.biz") || host_token.is_empty() {
+    let is_miao_biz = reqwest::Url::parse(hub_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .is_some_and(|h| h == "miao.biz" || h.ends_with(".miao.biz"));
+    if !is_miao_biz || host_token.is_empty() {
         if silent_if_unsupported {
             return Ok(());
         }
@@ -778,6 +782,18 @@ fn remote_logout() -> Result<(), String> {
     if path.is_file() {
         std::fs::remove_file(&path)
             .map_err(|error| format!("remove {}: {error}", path.display()))?;
+    }
+    if let Some(account_path) = path.parent().map(|p| p.join("miao-account.json")) {
+        if account_path.is_file() {
+            let _ = std::fs::remove_file(&account_path);
+        }
+    }
+    if let Ok(db) = credential_db_path() {
+        if db.is_file() {
+            if let Ok(conn) = rusqlite::Connection::open(&db) {
+                let _ = conn.execute("DELETE FROM credential WHERE integration_id = 'miao-cn'", []);
+            }
+        }
     }
     println!("remote    signed out");
     Ok(())
@@ -5487,8 +5503,26 @@ fn serve_forever(rest: &[String]) -> Result<(), String> {
         )
         .await;
         if let Some(mut child) = remote {
-            let _ = child.kill();
-            let _ = child.wait();
+            #[cfg(unix)]
+            {
+                let pid = child.id();
+                if pid > 0 {
+                    let _ = std::process::Command::new("kill")
+                        .args(["-TERM", &pid.to_string()])
+                        .status();
+                    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                    while std::time::Instant::now() < deadline {
+                        if let Ok(Some(_)) = child.try_wait() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            }
+            if !matches!(child.try_wait(), Ok(Some(_))) {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
         }
         served.map_err(|error| error.to_string())
     })
@@ -6143,12 +6177,14 @@ fn auth_write(rest: &[String]) -> Result<(), String> {
             let mut key: Option<String> = None;
             let mut account: Option<String> = None;
             let mut oauth = false;
+            let mut read_stdin = false;
             while let Some(argument) = args.next() {
                 match argument.as_str() {
                     "--account" => {
                         account = Some(args.next().ok_or("--account needs a name")?.clone());
                     }
                     "--oauth" => oauth = true,
+                    "--stdin" => read_stdin = true,
                     other if other.starts_with('-') => {
                         return Err(format!("unknown auth login option {other}"))
                     }
@@ -6163,19 +6199,31 @@ fn auth_write(rest: &[String]) -> Result<(), String> {
             }
             let Some(integration) = integration else {
                 return Err(
-                    "usage: miao auth login INTEGRATION [KEY] [--account NAME] [--oauth]"
+                    "usage: miao auth login INTEGRATION [KEY | --stdin] [--account NAME] [--oauth]"
                         .into(),
                 );
             };
+            if read_stdin && key.is_none() {
+                use std::io::Read;
+                let mut buf = String::new();
+                std::io::stdin()
+                    .take(16_384)
+                    .read_to_string(&mut buf)
+                    .map_err(|error| format!("read key from stdin: {error}"))?;
+                let trimmed = buf.trim().to_string();
+                if !trimmed.is_empty() {
+                    key = Some(trimmed);
+                }
+            }
             let Some(key) = key else {
                 // An account login is the default for a provider whose real
                 // login page is the only safe place for a password. Every other
                 // integration still needs the key on this line.
-                if integration == "openai" {
+                if integration == "openai" && !read_stdin {
                     return login_openai(&db, account.as_deref());
                 }
                 return Err(
-                    "usage: miao auth login INTEGRATION [KEY] [--account NAME] [--oauth]"
+                    "usage: miao auth login INTEGRATION [KEY | --stdin] [--account NAME] [--oauth]"
                         .into(),
                 );
             };
@@ -7690,8 +7738,11 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         }
         Some("serve") => {
             // A resident server outlives one start, so it keeps the catalog and
-            // the account discovery fresh the way the terminal UI does.
+            // OAuth credentials fresh the way the terminal UI does.
             start_catalog_refresh();
+            if let Ok(store) = credential_db_path() {
+                start_credential_refresh(store);
+            }
             match serve_forever(&args.collect::<Vec<_>>()) {
                 Ok(()) => std::process::ExitCode::SUCCESS,
                 Err(message) => {

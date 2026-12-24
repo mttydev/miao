@@ -698,15 +698,84 @@ pub async fn refresh_due_oauth(
     }
 }
 
-/// Refreshes one OAuth row in place. The write is compare-and-swap on the
-/// encoded value, so a concurrent writer that already rotated the row wins and
-/// this one does not overwrite the newer token.
+struct OAuthRefreshLock {
+    #[cfg(unix)]
+    _file: std::fs::File,
+    #[cfg(not(unix))]
+    path: std::path::PathBuf,
+}
+
+impl OAuthRefreshLock {
+    fn acquire(db_path: &Path) -> Result<Self, Error> {
+        let lock_path = db_path.with_extension("oauth.lock");
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                .map_err(|_| Error::Io)?;
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if rc != 0 {
+                return Err(Error::Io);
+            }
+            Ok(Self { _file: file })
+        }
+        #[cfg(not(unix))]
+        {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            loop {
+                match std::fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .open(&lock_path)
+                {
+                    Ok(_) => return Ok(Self { path: lock_path }),
+                    Err(_) if std::time::Instant::now() < deadline => {
+                        if let Ok(meta) = std::fs::metadata(&lock_path) {
+                            if let Ok(modified) = meta.modified() {
+                                if modified.elapsed().unwrap_or_default()
+                                    > std::time::Duration::from_secs(60)
+                                {
+                                    let _ = std::fs::remove_file(&lock_path);
+                                    continue;
+                                }
+                            }
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                    Err(_) => return Err(Error::Io),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+impl Drop for OAuthRefreshLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Refreshes one OAuth row in place. Serialized across processes with a lock
+/// file so concurrent TUI/serve/Desktop instances cannot race and burn a
+/// single-use OpenAI refresh token; re-checks expiry under the lock.
 async fn refresh_oauth(path: &Path, integration: &str, id: &str, agent: &str) -> Result<(), Error> {
+    const MARGIN_MS: u64 = 5 * 60 * 1000;
     let profile = match integration {
         "openai" => miao_credential::profile::openai(),
         _ => return Err(Error::Integration),
     };
+    let lock_db = path.to_path_buf();
+    let _lock = tokio::task::spawn_blocking(move || OAuthRefreshLock::acquire(&lock_db))
+        .await
+        .map_err(|_| Error::Io)??;
+
     let connection = Connection::open(path).map_err(|_| Error::Database)?;
+    let _ = connection.busy_timeout(std::time::Duration::from_secs(5));
     let encoded: String = connection
         .query_row(
             "SELECT value FROM credential WHERE id=?1 AND integration_id=?2",
@@ -726,6 +795,12 @@ async fn refresh_oauth(path: &Path, integration: &str, id: &str, agent: &str) ->
         .is_some_and(|socket| !socket.is_empty())
     {
         return Err(Error::Owned);
+    }
+    // Another process may have already refreshed this row while we waited for the lock.
+    if let Some(expires) = value["expires"].as_u64() {
+        if expires > now_ms().saturating_add(MARGIN_MS) {
+            return Ok(());
+        }
     }
     let refresh = value["refresh"]
         .as_str()

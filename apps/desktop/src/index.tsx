@@ -63,7 +63,7 @@ function Desktop() {
   const [ready, { refetch }] = createResource(awaitInitialization)
   const [appInfo] = createResource<DesktopAppInfo>(async () => {
     if (!isTauri) {
-      return { version: "0.5.38", platform: "web", arch: "x64", config_dir: "~/.config/miao" }
+      return { version: "dev", platform: "web", arch: "x64", config_dir: "~/.config/miao" }
     }
     return invoke<DesktopAppInfo>("get_app_info")
   })
@@ -75,21 +75,6 @@ function Desktop() {
 
   const active = () => override() ?? ready.latest
 
-  // Silently sync miao.biz recharge wallet when this machine is already signed in
-  // via `miao remote login --hub https://hub.miao.biz` or Desktop account login.
-  let walletBootSynced = false
-  createEffect(() => {
-    const current = active()
-    if (!isTauri || !current || walletBootSynced) return
-    walletBootSynced = true
-    void invoke<MiaoAccountStatus>("sync_miao_account_wallet")
-      .then((res) => {
-        if (res.connected && res.newly_synced) {
-          void switchWorkspace(current.workspace ?? undefined, targetSessionId(), false, false)
-        }
-      })
-      .catch(() => {})
-  })
   const failure = () => {
     const cause = switchError() ?? ready.error
     return cause instanceof Error ? cause.message : String(cause ?? "")

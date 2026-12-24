@@ -1144,8 +1144,9 @@ fn remote_host_json_path() -> Result<PathBuf, String> {
 }
 
 fn wallet_origin_for_hub(hub_url: &str) -> Option<&'static str> {
-    let lower = hub_url.trim().to_ascii_lowercase();
-    if lower.contains("miao.biz") {
+    let parsed = reqwest::Url::parse(hub_url.trim()).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host == "miao.biz" || host.ends_with(".miao.biz") {
         return Some(MIAO_CN_WALLET_ORIGIN);
     }
     None
@@ -1221,8 +1222,18 @@ fn wait_for_loopback_code(
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                 let mut buf = [0u8; 4096];
                 let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
                 let text = String::from_utf8_lossy(&buf[..n]);
                 let first_line = text.lines().next().unwrap_or("");
+                let req_path = first_line.split_whitespace().nth(1).unwrap_or("");
+                if !req_path.starts_with("/callback") {
+                    let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                    continue;
+                }
                 let result = extract_callback_code(first_line);
                 let html = match &result {
                     Ok(_) => {
@@ -1273,7 +1284,20 @@ fn persist_miao_account_token(hub_url: &str, token: &str, user_name: &str) -> Re
     let encoded = serde_json::to_string_pretty(&payload)
         .map_err(|e| format!("Failed to serialize account file: {e}"))?;
     std::fs::write(&path, format!("{encoded}\n"))
-        .map_err(|e| format!("Failed to write {}: {e}", path.display()))
+        .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    if let Ok(marker) = miao_wallet_logout_marker_path() {
+        let _ = std::fs::remove_file(marker);
+    }
+    Ok(())
+}
+
+fn miao_wallet_logout_marker_path() -> Result<PathBuf, String> {
+    Ok(data_dir_path()?.join(".miao-wallet-logged-out"))
 }
 
 async fn sync_miao_wallet_with_auth(
@@ -1415,37 +1439,7 @@ async fn sync_miao_wallet_with_auth(
 #[tauri::command]
 #[specta::specta]
 pub async fn sync_miao_account_wallet() -> Result<MiaoAccountStatus, String> {
-    // 1. Auto-detect existing `miao remote login --hub https://hub.miao.biz` host registration.
-    if let Ok(path) = remote_host_json_path()
-        && path.is_file()
-        && let Ok(text) = std::fs::read_to_string(&path)
-        && let Ok(parsed) = serde_json::from_str::<Value>(&text)
-    {
-        let hub_url = parsed
-            .get("hubURL")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let host_token = parsed
-            .get("hostToken")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let host_name = parsed.get("name").and_then(Value::as_str);
-        if !host_token.is_empty()
-            && let Some(wallet_origin) = wallet_origin_for_hub(hub_url)
-        {
-            return sync_miao_wallet_with_auth(
-                &format!("Host {host_token}"),
-                hub_url,
-                wallet_origin,
-                host_name,
-                "remote-host",
-                None,
-            )
-            .await;
-        }
-    }
-
-    // 2. Otherwise check stored Desktop miao.biz account session token.
+    // 1. Prefer explicit Desktop miao.biz account session token.
     if let Ok(path) = miao_account_token_path()
         && path.is_file()
         && let Ok(text) = std::fs::read_to_string(&path)
@@ -1463,7 +1457,7 @@ pub async fn sync_miao_account_wallet() -> Result<MiaoAccountStatus, String> {
             && let Some(wallet_origin) = wallet_origin_for_hub(hub_url)
         {
             let dev = default_device_name();
-            return sync_miao_wallet_with_auth(
+            if let Ok(status) = sync_miao_wallet_with_auth(
                 &format!("Bearer {token}"),
                 hub_url,
                 wallet_origin,
@@ -1471,7 +1465,48 @@ pub async fn sync_miao_account_wallet() -> Result<MiaoAccountStatus, String> {
                 "account-token",
                 None,
             )
-            .await;
+            .await
+            {
+                return Ok(status);
+            }
+        }
+    }
+
+    // 2. Auto-detect existing `miao remote login --hub https://hub.miao.biz` host registration,
+    // unless the user explicitly logged out of the Desktop wallet.
+    let opted_out = miao_wallet_logout_marker_path()
+        .map(|p| p.is_file())
+        .unwrap_or(false);
+    if !opted_out
+        && let Ok(path) = remote_host_json_path()
+        && path.is_file()
+        && let Ok(text) = std::fs::read_to_string(&path)
+        && let Ok(parsed) = serde_json::from_str::<Value>(&text)
+    {
+        let hub_url = parsed
+            .get("hubURL")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let host_token = parsed
+            .get("hostToken")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let host_name = parsed.get("name").and_then(Value::as_str);
+        if !host_token.is_empty()
+            && let Some(wallet_origin) = wallet_origin_for_hub(hub_url)
+        {
+            if let Ok(status) = sync_miao_wallet_with_auth(
+                &format!("Host {host_token}"),
+                hub_url,
+                wallet_origin,
+                host_name,
+                "remote-host",
+                None,
+            )
+            .await
+            {
+                return Ok(status);
+            }
         }
     }
 
@@ -1650,6 +1685,12 @@ pub fn logout_miao_account_wallet() -> Result<(), String> {
         && path.is_file()
     {
         let _ = std::fs::remove_file(path);
+    }
+    if let Ok(marker) = miao_wallet_logout_marker_path() {
+        if let Some(parent) = marker.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(marker, b"1\n");
     }
     let db_path = credential_db_path()?;
     let _ = remove_credential_in(&db_path, MIAO_CN_INTEGRATION, None);

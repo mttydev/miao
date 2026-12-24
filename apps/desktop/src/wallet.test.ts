@@ -62,6 +62,27 @@ describe("pickAutoSyncedWalletModel", () => {
       "miao-cn/deepseek-v4-1-flash-261214",
     )
   })
+
+  test("matches real EngineModelRow shape (route_id/protocol/model/model_key)", () => {
+    const engineRowValue = (row: EngineModelRow) => {
+      const route = String(row.route_id ?? row.protocol ?? "")
+      const model = String(row.model ?? "")
+      return route ? `${route}/${model}` : model
+    }
+    const realCatalog: EngineModelRow[] = [
+      { route_id: "openai", protocol: "openai", model: "gpt-5.4", model_key: "openai/gpt-5.4" },
+      { route_id: "miao-cn", protocol: "openai", model: "glm-5.4", model_key: "miao-cn/glm-5.4" },
+      {
+        route_id: "miao-cn",
+        protocol: "openai",
+        model: "deepseek-v4-1-flash-261214",
+        model_key: "miao-cn/deepseek-v4-1-flash-261214",
+      },
+    ]
+    expect(pickAutoSyncedWalletModel(baseWallet, realCatalog, "", engineRowValue)).toBe(
+      "miao-cn/deepseek-v4-1-flash-261214",
+    )
+  })
 })
 
 describe("getMiaoPricingWindow", () => {
@@ -71,6 +92,8 @@ describe("getMiaoPricingWindow", () => {
     expect(morningPeak.isPeak).toBe(true)
     expect(morningPeak.shortLabel).toBe("峰")
     expect(morningPeak.nextChangeText).toBe("12:00 切谷时")
+    expect(morningPeak.tooltip).toContain("¥1.50")
+    expect(morningPeak.tooltip).toContain("¥6.00")
 
     // Thu 2026-12-24 12:15 UTC+8 -> 04:15 UTC (lunch off-peak)
     const lunchOff = getMiaoPricingWindow(new Date("2026-12-24T04:15:00Z"), true)
@@ -78,6 +101,8 @@ describe("getMiaoPricingWindow", () => {
     expect(lunchOff.shortLabel).toBe("谷")
     expect(lunchOff.badgeLabel).toBe("谷时·半价")
     expect(lunchOff.nextChangeText).toBe("14:00 切峰时")
+    expect(lunchOff.tooltip).toContain("¥0.75")
+    expect(lunchOff.tooltip).toContain("¥3.00")
 
     // Thu 2026-12-24 17:30 UTC+8 -> 09:30 UTC (afternoon peak)
     const afternoonPeak = getMiaoPricingWindow(new Date("2026-12-24T09:30:00Z"), true)

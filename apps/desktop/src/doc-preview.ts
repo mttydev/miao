@@ -101,6 +101,11 @@ export function parseDelimitedTable(text: string, delimiter = ",", maxRows = 200
   return rows.slice(0, maxRows)
 }
 
+function safeFromCodePoint(cp: number): string {
+  if (!Number.isInteger(cp) || cp < 0 || cp > 0x10ffff) return ""
+  return String.fromCodePoint(cp)
+}
+
 function decodeXmlEntities(text: string): string {
   return text
     .replaceAll("&amp;", "&")
@@ -108,11 +113,14 @@ function decodeXmlEntities(text: string): string {
     .replaceAll("&gt;", ">")
     .replaceAll("&quot;", '"')
     .replaceAll("&apos;", "'")
-    .replace(/&#(\d+);/g, (_, code) => String.fromCodePoint(Number(code)))
-    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, code) => safeFromCodePoint(Number(code)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => safeFromCodePoint(parseInt(hex, 16)))
 }
 
-async function inflateRawBytes(compressed: Uint8Array): Promise<Uint8Array> {
+const MAX_ZIP_ENTRY_BYTES = 10 * 1024 * 1024
+const MAX_ZIP_TOTAL_BYTES = 32 * 1024 * 1024
+
+async function inflateRawBytes(compressed: Uint8Array, maxBytes = MAX_ZIP_ENTRY_BYTES): Promise<Uint8Array> {
   const ds = new DecompressionStream("deflate-raw")
   const writer = ds.writable.getWriter()
   const copy = new Uint8Array(compressed.byteLength)
@@ -120,13 +128,20 @@ async function inflateRawBytes(compressed: Uint8Array): Promise<Uint8Array> {
   void writer.write(copy)
   void writer.close()
   const chunks: Uint8Array[] = []
+  let total = 0
   const reader = ds.readable.getReader()
   while (true) {
     const { value, done } = await reader.read()
     if (done) break
-    if (value) chunks.push(value)
+    if (value) {
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {})
+        throw new Error("ZIP entry exceeds safe inflation size limit")
+      }
+      chunks.push(value)
+    }
   }
-  const total = chunks.reduce((sum, part) => sum + part.byteLength, 0)
   const out = new Uint8Array(total)
   let offset = 0
   for (const part of chunks) {
@@ -159,6 +174,7 @@ export async function readZipEntries(bytes: Uint8Array): Promise<Map<string, Uin
   const files = new Map<string, Uint8Array>()
 
   let ptr = cdOffset
+  let totalBytes = 0
   for (let i = 0; i < cdEntries && ptr + 46 <= bytes.byteLength; i += 1) {
     if (view.getUint32(ptr, true) !== 0x02014b50) break
     const method = view.getUint16(ptr + 10, true)
@@ -176,12 +192,20 @@ export async function readZipEntries(bytes: Uint8Array): Promise<Map<string, Uin
     const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen
     const rawSlice = bytes.subarray(dataStart, dataStart + compSize)
     if (method === 0) {
+      if (rawSlice.byteLength > MAX_ZIP_ENTRY_BYTES || totalBytes + rawSlice.byteLength > MAX_ZIP_TOTAL_BYTES) {
+        continue
+      }
+      totalBytes += rawSlice.byteLength
       files.set(name, rawSlice)
     } else if (method === 8) {
       try {
-        files.set(name, await inflateRawBytes(rawSlice))
+        const remaining = Math.min(MAX_ZIP_ENTRY_BYTES, MAX_ZIP_TOTAL_BYTES - totalBytes)
+        if (remaining <= 0) break
+        const inflated = await inflateRawBytes(rawSlice, remaining)
+        totalBytes += inflated.byteLength
+        files.set(name, inflated)
       } catch {
-        // Ignore corrupted optional entries
+        // Ignore corrupted or oversized optional entries
       }
     }
   }

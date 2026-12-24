@@ -1,9 +1,9 @@
 use futures::{future, FutureExt, Stream, StreamExt};
-use process_wrap::tokio::CommandWrap;
+use process_wrap::tokio::{CommandWrap, KillOnDrop};
 #[cfg(unix)]
 use process_wrap::tokio::ProcessGroup;
 #[cfg(windows)]
-use process_wrap::tokio::{CommandWrapper, JobObject, KillOnDrop};
+use process_wrap::tokio::{CommandWrapper, JobObject};
 use std::collections::HashMap;
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
@@ -73,13 +73,23 @@ pub struct TerminatedPayload {
 pub struct CommandChild {
     kill: mpsc::Sender<()>,
     exited: watch::Receiver<bool>,
+    #[cfg(unix)]
+    pgid: Option<i32>,
 }
 
 impl CommandChild {
     pub fn kill(&self) -> std::io::Result<()> {
-        self.kill
+        let res = self
+            .kill
             .try_send(())
-            .map_err(|e| std::io::Error::other(e.to_string()))
+            .map_err(|e| std::io::Error::other(e.to_string()));
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid.filter(|&p| p > 0) {
+            let _ = std::process::Command::new("kill")
+                .args(["-TERM", &format!("-{pgid}")])
+                .status();
+        }
+        res
     }
 
     pub async fn kill_and_wait(&self, wait_timeout: Duration) {
@@ -511,7 +521,7 @@ pub fn spawn_command(
 
     #[cfg(unix)]
     {
-        wrap.wrap(ProcessGroup::leader());
+        wrap.wrap(ProcessGroup::leader()).wrap(KillOnDrop);
     }
 
     #[cfg(windows)]
@@ -520,6 +530,8 @@ pub fn spawn_command(
     }
 
     let mut child = wrap.spawn()?;
+    #[cfg(unix)]
+    let pgid = child.id().map(|id| id as i32);
     let guard = Arc::new(tokio::sync::RwLock::new(()));
     let (tx, rx) = mpsc::channel(256);
     let (kill_tx, mut kill_rx) = mpsc::channel(1);
@@ -585,6 +597,8 @@ pub fn spawn_command(
         CommandChild {
             kill: kill_tx,
             exited: exited_rx,
+            #[cfg(unix)]
+            pgid,
         },
     ))
 }
@@ -853,7 +867,12 @@ pub fn serve(
             .for_each(move |event| {
                 match event {
                     CommandEvent::Stdout(line) => {
-                        tracing::info!("{line}");
+                        let safe = if let Some(idx) = line.find("token=") {
+                            format!("{}token=[REDACTED]", &line[..idx])
+                        } else {
+                            line
+                        };
+                        tracing::info!("{safe}");
                     }
                     CommandEvent::Stderr(line) => {
                         tracing::info!("{line}");
@@ -951,10 +970,11 @@ async fn read_line<F: Fn(String) -> CommandEvent + Send + Copy + 'static>(
         let line = lines.next_line().await;
 
         match line {
-            Ok(s) => {
-                if let Some(s) = s {
-                    let _ = tx.clone().send(wrapper(s)).await;
-                }
+            Ok(Some(s)) => {
+                let _ = tx.clone().send(wrapper(s)).await;
+            }
+            Ok(None) => {
+                break;
             }
             Err(e) => {
                 let tx_ = tx.clone();

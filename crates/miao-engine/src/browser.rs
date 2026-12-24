@@ -181,10 +181,32 @@ pub async fn execute_with_options(
     #[cfg(unix)]
     command.process_group(0);
     command.kill_on_drop(true);
+    struct ProcessGuard {
+        child: Option<Child>,
+        pgid: i32,
+    }
+    impl Drop for ProcessGuard {
+        fn drop(&mut self) {
+            if let Some(child) = self.child.as_mut() {
+                #[cfg(unix)]
+                if self.pgid != 0 {
+                    unsafe {
+                        libc::kill(-self.pgid, libc::SIGKILL);
+                    }
+                }
+                let _ = child.start_kill();
+            }
+        }
+    }
+
     let child = command
         .spawn()
         .map_err(|error| format!("could not start {}: {error}", chrome.display()))?;
     let pgid = child.id().unwrap_or(0) as i32;
+    let mut guard = ProcessGuard {
+        child: Some(child),
+        pgid,
+    };
     let active = profile.join("DevToolsActivePort");
     let (port, browser_path) = wait_for_port(&active, timeout).await?;
     let browser = if browser_path.is_empty() {
@@ -200,7 +222,7 @@ pub async fn execute_with_options(
         .await
         .map_err(|error| format!("could not attach to Chrome: {error}"))?;
     let mut session = Session {
-        child: Some(child),
+        child: guard.child.take(),
         socket,
         browser,
         next: 1,
@@ -484,10 +506,10 @@ pub async fn execute_tool(input: Value, workspace: &Path) -> Result<Value, Strin
         },
         "screenshot" => {
             let target_url = url.ok_or_else(|| "screenshot requires url".to_string())?;
-            let path = input["path"]
-                .as_str()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| workspace.join(".miao/browser-screenshot.png"));
+            let path = match input["path"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw) => resolve_workspace_output_path(workspace, raw)?,
+                None => workspace.join(".miao/browser-screenshot.png"),
+            };
             Action::Screenshot {
                 url: target_url,
                 path,
@@ -543,10 +565,48 @@ async fn wait_for_port(path: &Path, timeout: Duration) -> Result<(u16, String), 
     }
 }
 
+fn resolve_workspace_output_path(workspace: &Path, raw: &str) -> Result<PathBuf, String> {
+    let root = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_path_buf());
+    let candidate = {
+        let p = PathBuf::from(raw);
+        if p.is_absolute() {
+            p
+        } else {
+            root.join(p)
+        }
+    };
+    let mut normalized = PathBuf::new();
+    for comp in candidate.components() {
+        match comp {
+            std::path::Component::ParentDir => {
+                if !normalized.pop() {
+                    return Err("screenshot path escapes workspace".into());
+                }
+            }
+            std::path::Component::CurDir => {}
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    if !normalized.starts_with(&root) {
+        return Err("screenshot path must stay inside the workspace".into());
+    }
+    Ok(normalized)
+}
+
 async fn wait_for_page(port: u16, timeout: Duration) -> Result<String, String> {
     let deadline = tokio::time::Instant::now() + timeout;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|error| error.to_string())?;
     loop {
-        let response = reqwest::get(format!("http://127.0.0.1:{port}/json/list")).await;
+        let response = client
+            .get(format!("http://127.0.0.1:{port}/json/list"))
+            .send()
+            .await;
         if let Ok(response) = response {
             if let Ok(targets) = response.json::<Value>().await {
                 if let Some(target) = targets.as_array().and_then(|targets| {
