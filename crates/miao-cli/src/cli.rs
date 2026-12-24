@@ -2758,7 +2758,8 @@ fn model_in_text(text: &str) -> Option<String> {
 /// Where the product keeps its configuration. Resolving this in one place
 /// keeps every subcommand deriving the same routes from the same files.
 fn product_config_dir(explicit: Option<PathBuf>) -> Option<PathBuf> {
-    explicit.or_else(|| default_config_dir(&|name| std::env::var(name).ok().filter(|v| !v.is_empty())))
+    explicit
+        .or_else(|| default_config_dir(&|name| std::env::var(name).ok().filter(|v| !v.is_empty())))
 }
 
 /// The global config directory the environment names, the same one
@@ -9663,7 +9664,10 @@ mod runtime_access_tests {
             "USERPROFILE" => Some("/tmp/win-user".to_string()),
             _ => None,
         });
-        assert_eq!(dir, Some(PathBuf::from("/tmp/win-user").join(".config").join("miao")));
+        assert_eq!(
+            dir,
+            Some(PathBuf::from("/tmp/win-user").join(".config").join("miao"))
+        );
 
         let explicit = default_config_dir(&|name| match name {
             "MIAO_CONFIG_DIR" => Some("/tmp/explicit".to_string()),
