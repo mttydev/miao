@@ -6,6 +6,7 @@ import {
   type EnginePendingInput,
   type EnginePlanQuota,
   type EngineProviderCatalogRow,
+  type EngineRecoveryCall,
   type EngineRevertPreview,
   type EngineSessionState,
   type EngineSessionStateDocument,
@@ -81,6 +82,7 @@ import { createImeGuard } from "./ime"
 import { InspectorPanel, type InspectorTab, type ShellExecutionResult } from "./inspector"
 import { countOpenTodos, extractSessionTodos } from "./inspector-usage"
 import {
+  buildSessionReferenceSnapshot,
   composePromptWithMentions,
   extractActiveMentionQuery,
   parseWorkspaceFileList,
@@ -88,6 +90,12 @@ import {
   removeMentionTrigger,
   type ContextMention,
 } from "./mentions"
+import {
+  buildGoalResumePrompt,
+  deriveSessionGoalState,
+  loadAutoResumeEnabled,
+  saveAutoResumeEnabled,
+} from "./goal-resume"
 import {
   bindingFromCatalogRow,
   bindingFromValue,
@@ -514,6 +522,14 @@ export function SessionSurface(props: {
     setNotifyEnabledRaw(next)
     writeStoredBool(NOTIFY_ENABLED_KEY, next)
   }
+  const [autoResume, setAutoResumeRaw] = createSignal(loadAutoResumeEnabled())
+  const setAutoResume = (next: boolean) => {
+    setAutoResumeRaw(next)
+    saveAutoResumeEnabled(next)
+  }
+  const [recoveries, setRecoveries] = createSignal<EngineRecoveryCall[]>([])
+  const [dismissedRecoveryKey, setDismissedRecoveryKey] = createSignal<string>()
+  const autoResumedKeys = new Set<string>()
   const activeGuardrail = createMemo<GuardrailTier>(() => resolveGuardrailTier(mode(), autoApprove()))
   let ecosystemMenuRef: HTMLDivElement | undefined
   const [sidebarOpen, setSidebarOpenRaw] = createSignal(readStoredBool(SIDEBAR_OPEN_KEY, true))
@@ -1034,16 +1050,86 @@ export function SessionSurface(props: {
     const trigger = activeMentionTrigger()
     if (!trigger) return []
     const selectedIds = new Set(mentions().map((item) => item.id))
+    const currentId = selected()
+    const sessionCandidates = visibleSessions()
+      .filter((s) => s.id !== currentId && !s.archived)
+      .slice(0, 40)
+      .map((s) => ({
+        id: s.id,
+        title: displayTitle(s.title, s.preview),
+        detail: isExternalSyncedSession(s.id)
+          ? desktop.t("composer.mentionSessionExternal")
+          : desktop.t("composer.mentionSession"),
+        isExternal: isExternalSyncedSession(s.id),
+      }))
     return rankMentionCandidates(
       trigger.query,
       {
         changedFiles: changedFilePaths(),
         artifactFiles: artifactFilePaths(),
         workspaceFiles: workspaceFiles(),
+        sessions: sessionCandidates,
         selectedIds,
       },
       10,
     )
+  })
+
+  const goalState = createMemo(() =>
+    deriveSessionGoalState({
+      sessionState: sessionStateDoc(),
+      events: events(),
+      todos: extractSessionTodos(sessionStateDoc()),
+      recoveries: recoveries(),
+      isRunning: view().running,
+    }),
+  )
+
+  const activeRecoveryKey = createMemo(() => {
+    const sid = selected()
+    const g = goalState()
+    if (!sid || !g.needsResume) return undefined
+    const recIds = g.unresolvedRecoveries.map((r) => r.call_id).join(",")
+    return `${sid}:${g.interruptedSeq ?? 0}:${recIds}`
+  })
+
+  const refreshRecoveries = async (sessionID = selected()) => {
+    if (!sessionID) {
+      setRecoveries([])
+      return
+    }
+    const list = await reader.recoveries(sessionID).catch(() => [])
+    if (selected() === sessionID) setRecoveries(list)
+  }
+
+  const handleResumeInterrupted = async () => {
+    const sessionID = selected()
+    if (!sessionID) return
+    const g = goalState()
+    if (g.unresolvedRecoveries.length > 0) {
+      const first = g.unresolvedRecoveries[0]
+      setBusy(true)
+      try {
+        await reader.resolveRecovery(sessionID, first.call_id, "retry", true)
+        await refreshRecoveries(sessionID)
+      } catch (cause) {
+        fail(cause)
+      } finally {
+        setBusy(false)
+      }
+      return
+    }
+    const key = activeRecoveryKey()
+    if (key) setDismissedRecoveryKey(key)
+    await submit(buildGoalResumePrompt(g, desktop.isZh()))
+  }
+
+  createEffect(() => {
+    if (!autoResume()) return
+    const key = activeRecoveryKey()
+    if (!key || autoResumedKeys.has(key) || busy() || loadingSession()) return
+    autoResumedKeys.add(key)
+    void handleResumeInterrupted()
   })
 
   createEffect(() => {
@@ -1522,6 +1608,7 @@ export function SessionSurface(props: {
     void refreshInspectorAux(session.id, { includeGlobal: false })
     void refreshVcs(session.id)
     void refreshPendingInputs(session.id)
+    void refreshRecoveries(session.id)
   }
 
   const closeSelected = () => {
@@ -2114,9 +2201,27 @@ export function SessionSurface(props: {
       return
     }
 
+    const sessionSnapshots: Record<string, string> = {}
+    const sessionMentions = currentMentions.filter((m) => m.kind === "session" && m.sessionId)
+    if (sessionMentions.length > 0) {
+      await Promise.all(
+        sessionMentions.map(async (m) => {
+          const sid = m.sessionId!
+          const cached = cachedSessionEvents.get(sid)
+          const evs = cached && cached.length > 0 ? cached : await reader.events(sid, 0).catch(() => [])
+          if (evs.length > 0) rememberSessionEvents(sid, evs)
+          sessionSnapshots[sid] = buildSessionReferenceSnapshot(evs, {
+            sessionId: sid,
+            title: m.label,
+          })
+        }),
+      )
+    }
+
     const composedPrompt = composePromptWithMentions(trimmed, currentMentions, {
       changedFiles: changedFilePaths(),
       artifactFiles: artifactFilePaths(),
+      sessionSnapshots,
     })
     const sessionID = await ensureSession(trimmed || composedPrompt)
     if (!sessionID) return
@@ -4031,6 +4136,47 @@ export function SessionSurface(props: {
                   </For>
                 </div>
               </Show>
+              <Show when={activeRecoveryKey() && activeRecoveryKey() !== dismissedRecoveryKey()}>
+                <div class="mx-auto mb-2 flex w-full max-w-[720px] flex-wrap items-center justify-between gap-2 rounded-2xl border border-v2-border-border-strong/70 bg-v2-background-bg-base px-3.5 py-2 text-11-regular">
+                  <div class="min-w-0 flex-1">
+                    <div class="flex items-center gap-1.5 font-medium text-v2-text-text-base">
+                      <span
+                        class="inline-block size-2 shrink-0 rounded-full"
+                        style={{ background: "#f59e0b" }}
+                      />
+                      <span>
+                        {goalState().unresolvedRecoveries.length > 0
+                          ? desktop.t("resume.bannerRecoveries", { count: goalState().unresolvedRecoveries.length })
+                          : desktop.t("resume.bannerTitle")}
+                      </span>
+                    </div>
+                    <Show when={goalState().interruptedReason || goalState().objective}>
+                      <div class="mt-0.5 truncate text-[11px] text-v2-text-text-faint">
+                        {goalState().interruptedReason || goalState().objective}
+                      </div>
+                    </Show>
+                  </div>
+                  <div class="flex shrink-0 items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={busy()}
+                      class="miao-press rounded-lg miao-accent-bg px-2.5 py-1 text-[11px] font-medium text-white hover:opacity-90 disabled:opacity-45"
+                      onClick={() => void handleResumeInterrupted()}
+                    >
+                      {goalState().unresolvedRecoveries.length > 0
+                        ? desktop.t("resume.retryTool")
+                        : desktop.t("resume.resumeNow")}
+                    </button>
+                    <button
+                      type="button"
+                      class="miao-press rounded-lg border border-v2-border-border-muted px-2 py-1 text-[11px] text-v2-text-text-muted hover:bg-v2-background-bg-layer-01"
+                      onClick={() => setDismissedRecoveryKey(activeRecoveryKey())}
+                    >
+                      {desktop.t("resume.dismiss")}
+                    </button>
+                  </div>
+                </div>
+              </Show>
               <div class="miao-composer-shell relative mx-auto flex w-full max-w-[720px] flex-col rounded-2xl border border-v2-border-border-muted/90 bg-v2-background-bg-base focus-within:border-v2-border-border-strong">
                 {/* Slash Command Autocomplete */}
                 <Show when={slashSuggestions().length > 0}>
@@ -4638,6 +4784,8 @@ export function SessionSurface(props: {
         workspace={props.workspace}
         mode={mode()}
         autoApprove={autoApprove()}
+        autoResume={autoResume()}
+        onToggleAutoResume={() => setAutoResume(!autoResume())}
         models={catalog()}
         providerCatalog={providerCatalog()}
         providerBridge={effectiveProviderBridge()}

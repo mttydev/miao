@@ -261,6 +261,44 @@ export type EnginePlanQuota = {
   }>
 }
 
+export type EngineRecoveryCall = {
+  call_id: string
+  run_id: string
+  tool: string
+  origin: string
+  outcome: string
+  resolution?: Record<string, unknown> | null
+}
+
+export type EngineChildSession = {
+  session_id: string
+  title: string
+  parent_message_seq?: number
+  created_at_ms?: number | null
+  updated_at_ms?: number | null
+  message_count?: number
+  status?: "busy" | "idle" | string
+  description?: string | null
+  explore?: boolean | null
+  background?: boolean | null
+  agent?: string | null
+  age_ms?: number | null
+  idle_ms?: number | null
+  stalled?: boolean
+  run?: {
+    id?: string
+    state?: string
+    reason?: string
+    started_at_ms?: number
+  } | null
+  tokens?: {
+    input?: number
+    output?: number
+    cached?: number
+  } | null
+  tools?: Array<{ name?: string; state?: string }> | null
+}
+
 export type EngineTransport = {
   request(method: string, params?: unknown): Promise<unknown>
   subscribe(session: string, after?: number): Promise<void>
@@ -428,6 +466,44 @@ export function createEngineReader(input: {
       return (await transport.request("jobs", { session_id: sessionID })) as {
         jobs?: Array<Record<string, unknown>>
         subagents?: Array<Record<string, unknown>>
+      }
+    },
+    /** Read delegated child sessions (named/continuable subagents) for this Session. */
+    async children(sessionID: string) {
+      const res = (await transport.request("session_children", { session_id: sessionID })) as {
+        children?: EngineChildSession[]
+        truncated?: boolean
+      }
+      return Array.isArray(res?.children) ? res.children : []
+    },
+    /** Read unresolved interrupted tool calls for this Session. */
+    async recoveries(sessionID: string, after = "") {
+      const res = (await transport.request("recoveries", { session_id: sessionID, after })) as {
+        calls?: EngineRecoveryCall[]
+        has_more?: boolean
+      }
+      return Array.isArray(res?.calls) ? res.calls : []
+    },
+    /** Resolve one interrupted tool call (retry or abandon), optionally resuming the Session. */
+    async resolveRecovery(
+      sessionID: string,
+      callID: string,
+      decision: "retry" | "abandon",
+      resume = true,
+    ) {
+      return transport.request("resolve_recovery", {
+        session_id: sessionID,
+        call_id: callID,
+        operation_id: `rec_${crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`,
+        decision,
+        resume,
+      })
+    },
+    /** Build a bounded durable recap for this Session without calling the model. */
+    async recap(sessionID: string) {
+      return (await transport.request("recap", { session_id: sessionID })) as {
+        seq?: number
+        text?: string
       }
     },
     /** Cancel one background job owned by this Session. */
