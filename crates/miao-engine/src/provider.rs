@@ -861,7 +861,13 @@ pub struct Anthropic {
 pub(crate) fn http_client_builder() -> reqwest::ClientBuilder {
     let no_proxy =
         reqwest::NoProxy::from_string(&no_proxy_entries(|name| std::env::var(name).ok()));
-    let mut builder = reqwest::Client::builder();
+    // Keep idle pool shorter than typical NAT/proxy/CDN idle cutoffs (30-60s)
+    // so subsequent turns do not inherit dead half-open sockets, and send
+    // TCP keepalives while long reasoning turns wait silently.
+    let mut builder = reqwest::Client::builder()
+        .pool_idle_timeout(Duration::from_secs(25))
+        .tcp_keepalive(Duration::from_secs(30))
+        .tcp_keepalive_interval(Duration::from_secs(15));
     for scheme in ["https", "http"] {
         if let Some(url) = proxy_url(scheme, |name| std::env::var(name).ok()) {
             let addressed = match scheme {
@@ -982,7 +988,7 @@ impl Anthropic {
         Ok(Self {
             client: http_client_builder()
                 .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(Duration::from_secs(15))
+                .connect_timeout(Duration::from_secs(30))
                 .build()?,
             endpoint,
             source,
@@ -1008,7 +1014,7 @@ impl Anthropic {
         Ok(Self {
             client: http_client_builder()
                 .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(Duration::from_secs(15))
+                .connect_timeout(Duration::from_secs(30))
                 .build()?,
             endpoint,
             source,

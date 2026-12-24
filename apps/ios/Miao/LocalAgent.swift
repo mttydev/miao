@@ -224,6 +224,7 @@ final class LocalAgent {
     private(set) var catalogFetchedAt: Double = 0
     private(set) var catalogLoading = false
     private(set) var oauthModelsRefreshing = false
+    private var openaiRefreshTasks: [UUID: Task<LocalProvider, Error>] = [:]
     /// Optional MCP server reachable over HTTP; stdio is unavailable on iOS.
     private(set) var mcpURL: String?
     var mcpError: String?
@@ -473,38 +474,70 @@ final class LocalAgent {
         }
     }
 
+    /// Serializes OpenAI OAuth token refreshes per provider ID so concurrent callers
+    /// (background model sync + active chat turn) never replay a single-use rotating
+    /// `refresh_token`, and persists the rotated token immediately before returning.
+    private func ensureFreshOpenAIToken(for providerID: UUID, force: Bool = false) async throws -> LocalProvider {
+        if let existingTask = openaiRefreshTasks[providerID] {
+            return try await existingTask.value
+        }
+        guard let current = providers.first(where: { $0.id == providerID }) else {
+            return provider
+        }
+        guard current.authKind == .openaiOAuth, !current.oauthRefreshToken.isEmpty else {
+            return current
+        }
+        let needsRefresh = force || (current.oauthExpiresAt > 0 && Date().timeIntervalSince1970 + 120 >= current.oauthExpiresAt)
+        guard needsRefresh else {
+            return current
+        }
+        let refreshToken = current.oauthRefreshToken
+        let accountID = current.oauthAccountID
+        let task = Task<LocalProvider, Error> { @MainActor [weak self] in
+            let refreshed = try await LocalOAuthClient.refreshOpenAIToken(
+                refreshToken: refreshToken,
+                existingAccountID: accountID
+            )
+            guard let self else { return current }
+            var updated = self.providers.first(where: { $0.id == providerID }) ?? current
+            updated.apiKey = refreshed.accessToken
+            if !refreshed.refreshToken.isEmpty { updated.oauthRefreshToken = refreshed.refreshToken }
+            updated.oauthExpiresAt = refreshed.expiresAt
+            if !refreshed.accountID.isEmpty { updated.oauthAccountID = refreshed.accountID }
+            // Persist the rotated refresh_token immediately so a subsequent model-list
+            // timeout can never drop the new token and strand the user with a revoked one.
+            self.save(updated)
+            return updated
+        }
+        openaiRefreshTasks[providerID] = task
+        defer { openaiRefreshTasks.removeValue(forKey: providerID) }
+        return try await task.value
+    }
+
     func refreshActiveOAuthModels() async {
         guard !oauthModelsRefreshing else { return }
         oauthModelsRefreshing = true
         defer { oauthModelsRefreshing = false }
         let snapshot = providers
         for item in snapshot where item.isOAuth && !item.apiKey.isEmpty {
-            var active = item
+            var active = providers.first(where: { $0.id == item.id }) ?? item
             switch active.authKind {
             case .openaiOAuth:
-                if !active.oauthRefreshToken.isEmpty,
-                   active.oauthExpiresAt > 0,
-                   Date().timeIntervalSince1970 + 120 >= active.oauthExpiresAt,
-                   let refreshed = try? await LocalOAuthClient.refreshOpenAIToken(
-                       refreshToken: active.oauthRefreshToken,
-                       existingAccountID: active.oauthAccountID
-                   ) {
-                    active.apiKey = refreshed.accessToken
-                    if !refreshed.refreshToken.isEmpty { active.oauthRefreshToken = refreshed.refreshToken }
-                    active.oauthExpiresAt = refreshed.expiresAt
-                    if !refreshed.accountID.isEmpty { active.oauthAccountID = refreshed.accountID }
+                if let refreshed = try? await ensureFreshOpenAIToken(for: active.id, force: false) {
+                    active = refreshed
                 }
                 let fetched = await LocalOAuthClient.fetchOpenAICodexModels(
                     accessToken: active.apiKey,
                     accountID: active.oauthAccountID
                 )
                 if !fetched.ids.isEmpty {
-                    active.availableModels = fetched.ids
-                    active.modelNames.merge(fetched.names) { _, new in new }
+                    var latest = providers.first(where: { $0.id == active.id }) ?? active
+                    latest.availableModels = fetched.ids
+                    latest.modelNames.merge(fetched.names) { _, new in new }
                     if !fetched.efforts.isEmpty {
-                        active.modelReasoningEfforts.merge(fetched.efforts) { _, new in new }
+                        latest.modelReasoningEfforts.merge(fetched.efforts) { _, new in new }
                     }
-                    save(active)
+                    save(latest)
                 }
             case .githubCopilotOAuth:
                 let fetched = await LocalOAuthClient.fetchCopilotModels(token: active.apiKey)
@@ -1490,7 +1523,7 @@ final class LocalAgent {
         sessionID: UUID,
         initialPrefix: String? = nil
     ) async throws -> Reply {
-        let maxPreTokenAttempts = 3
+        let maxPreTokenAttempts = 4
         let maxAutoContinuations = 3
         let maxContinuationRetries = 2
 
@@ -1526,8 +1559,8 @@ final class LocalAgent {
                     preTokenAttempts += 1
                     guard preTokenAttempts < maxPreTokenAttempts else { throw error }
                     useFreshConnection = true
-                    sessionTransientStatuses[sessionID] = "网络波动，正在自动重连（\(preTokenAttempts + 1)/\(maxPreTokenAttempts)）…"
-                    let delayMs = preTokenAttempts == 1 ? 1500 : 3000
+                    sessionTransientStatuses[sessionID] = "网络波动，正在新建连接重试（\(preTokenAttempts + 1)/\(maxPreTokenAttempts)）…"
+                    let delayMs = preTokenAttempts == 1 ? 800 : (preTokenAttempts == 2 ? 1800 : 3000)
                     try await Task.sleep(for: .milliseconds(delayMs))
                 } else {
                     if latestPartial.count > accumulatedPrefix.count {
@@ -1618,26 +1651,26 @@ final class LocalAgent {
     ) async throws -> Reply {
         var active = provider
         if active.authKind == .openaiOAuth {
-            if !active.oauthRefreshToken.isEmpty,
-               active.oauthExpiresAt > 0,
-               Date().timeIntervalSince1970 + 120 >= active.oauthExpiresAt {
-                let refreshed = try await LocalOAuthClient.refreshOpenAIToken(
-                    refreshToken: active.oauthRefreshToken,
-                    existingAccountID: active.oauthAccountID
+            active = try await ensureFreshOpenAIToken(for: active.id, force: false)
+            do {
+                return try await completeOpenAIResponses(
+                    active,
+                    generation: generation,
+                    sessionID: sessionID,
+                    continuationPrefix: continuationPrefix,
+                    freshConnection: freshConnection
                 )
-                active.apiKey = refreshed.accessToken
-                if !refreshed.refreshToken.isEmpty { active.oauthRefreshToken = refreshed.refreshToken }
-                active.oauthExpiresAt = refreshed.expiresAt
-                if !refreshed.accountID.isEmpty { active.oauthAccountID = refreshed.accountID }
-                save(active)
+            } catch let LocalAgentError.provider(status, _) where status == 401 && !active.oauthRefreshToken.isEmpty {
+                // Access token was rejected early; force one serialized refresh and retry on a fresh socket.
+                let refreshed = try await ensureFreshOpenAIToken(for: active.id, force: true)
+                return try await completeOpenAIResponses(
+                    refreshed,
+                    generation: generation,
+                    sessionID: sessionID,
+                    continuationPrefix: continuationPrefix,
+                    freshConnection: true
+                )
             }
-            return try await completeOpenAIResponses(
-                active,
-                generation: generation,
-                sessionID: sessionID,
-                continuationPrefix: continuationPrefix,
-                freshConnection: freshConnection
-            )
         }
 
         var request = URLRequest(url: try endpoint(for: active))
@@ -1909,15 +1942,23 @@ final class LocalAgent {
                         deltaText = full
                         dirtyText = true
                     }
+                case "response.in_progress", "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
+                    if deltaText.isEmpty, isActiveRun(generation: generation, sessionID: sessionID) {
+                        sessionTransientStatuses[sessionID] = "正在深度思考…"
+                    }
                 case "response.output_item.added":
-                    if let item = event["item"] as? [String: Any],
-                       item["type"] as? String == "function_call" {
-                        let itemID = (item["id"] as? String) ?? (item["call_id"] as? String) ?? UUID().uuidString
-                        let callID = (item["call_id"] as? String) ?? itemID
-                        let name = item["name"] as? String ?? ""
-                        let args = item["arguments"] as? String ?? ""
-                        if callsByItemID[itemID] == nil { callOrder.append(itemID) }
-                        callsByItemID[itemID] = (callID: callID, name: name, arguments: args)
+                    if let item = event["item"] as? [String: Any] {
+                        let itemType = item["type"] as? String
+                        if itemType == "reasoning", deltaText.isEmpty, isActiveRun(generation: generation, sessionID: sessionID) {
+                            sessionTransientStatuses[sessionID] = "正在深度思考…"
+                        } else if itemType == "function_call" {
+                            let itemID = (item["id"] as? String) ?? (item["call_id"] as? String) ?? UUID().uuidString
+                            let callID = (item["call_id"] as? String) ?? itemID
+                            let name = item["name"] as? String ?? ""
+                            let args = item["arguments"] as? String ?? ""
+                            if callsByItemID[itemID] == nil { callOrder.append(itemID) }
+                            callsByItemID[itemID] = (callID: callID, name: name, arguments: args)
+                        }
                     }
                 case "response.function_call_arguments.delta":
                     if let itemID = event["item_id"] as? String,
@@ -5224,17 +5265,34 @@ enum LocalOAuthClient {
         req.httpMethod = "POST"
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         req.setValue("miao/ios", forHTTPHeaderField: "User-Agent")
-        req.timeoutInterval = 20
+        req.timeoutInterval = 45
         req.httpBody = formEncoded([
             ("grant_type", "refresh_token"),
             ("refresh_token", refreshToken),
             ("client_id", openaiClientID),
         ])
-        let (data, response) = try await URLSession.shared.data(for: req)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        // Use a dedicated ephemeral session so token refresh never collides with a stale
+        // pooled socket on URLSession.shared and has enough budget for slow cross-region proxies.
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 45
+        cfg.timeoutIntervalForResource = 60
+        let session = URLSession(configuration: cfg)
+        defer { session.finishTasksAndInvalidate() }
+
+        let (data, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else {
+            throw LocalAgentError.badResponse
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            if http.statusCode == 400 || http.statusCode == 401 {
+                throw LocalOAuthError.requestFailed("OpenAI 授权已失效，请在「本机配置」重新 OAuth 登录")
+            }
+            let detail = String(decoding: data.prefix(200), as: UTF8.self)
+            throw LocalAgentError.provider(http.statusCode, detail.isEmpty ? "OpenAI 刷新授权暂时失败，请稍后重试" : detail)
+        }
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let access = obj["access_token"] as? String, !access.isEmpty else {
-            throw LocalOAuthError.requestFailed("OpenAI 授权已失效，请在「本机配置」重新 OAuth 登录")
+            throw LocalOAuthError.requestFailed("OpenAI 授权响应异常，请稍后重试")
         }
         let refresh = obj["refresh_token"] as? String ?? refreshToken
         let expiresIn = (obj["expires_in"] as? Double) ?? Double((obj["expires_in"] as? Int) ?? 3600)

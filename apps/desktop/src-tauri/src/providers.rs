@@ -487,7 +487,10 @@ fn list_custom_providers_in(config_dir: &Path) -> Result<Vec<CustomProviderConfi
 fn oauth_http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(30))
+        .pool_idle_timeout(Duration::from_secs(20))
+        .tcp_keepalive(Duration::from_secs(20))
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(45))
         .build()
         .map_err(|e| format!("Failed to create HTTP client: {e}"))
 }
