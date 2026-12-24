@@ -300,12 +300,36 @@ jobs:
           repo="${{ needs.version.outputs.repo }}"
           gh release upload "$release" dist/miao-android.apk dist/miao-android.apk.sha256 --repo "$repo" --clobber
 
+  desktop-macos:
+    needs:
+      - version
+      - cli
+    uses: ./.github/workflows/desktop-macos.yml
+    with:
+      ref: ${{ needs.version.outputs.commit }}
+      sidecar_release: v${{ needs.version.outputs.version }}
+      upload_release: v${{ needs.version.outputs.version }}
+    secrets: inherit
+
+  desktop-windows:
+    needs:
+      - version
+      - cli
+    uses: ./.github/workflows/desktop-windows.yml
+    with:
+      ref: ${{ needs.version.outputs.commit }}
+      sidecar_release: v${{ needs.version.outputs.version }}
+      upload_release: v${{ needs.version.outputs.version }}
+    secrets: inherit
+
   publish:
     needs:
       - version
       - cli
       - engine-windows
       - android
+      - desktop-macos
+      - desktop-windows
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

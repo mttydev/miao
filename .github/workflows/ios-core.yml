@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   crypto-interop:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     # Both invitation and account UI scenarios have bounded multi-launch validation.
     timeout-minutes: 40
     steps:
@@ -62,7 +62,7 @@ jobs:
         run: bun apps/ios/scripts/check-account.ts
 
   roster-app:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1

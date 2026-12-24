@@ -23,9 +23,26 @@ on:
         required: false
         default: ""
         type: string
+  workflow_call:
+    inputs:
+      ref:
+        description: "Optional git ref/SHA to build"
+        required: false
+        default: ""
+        type: string
+      sidecar_release:
+        description: "Release tag for miao-windows-x64.zip sidecar (latest, vX.Y.Z, or build)"
+        required: false
+        default: "latest"
+        type: string
+      upload_release:
+        description: "Optional GitHub release tag (e.g. v0.5.38) to attach built Windows installers to"
+        required: false
+        default: ""
+        type: string
 
 concurrency:
-  group: desktop-windows-${{ github.ref }}
+  group: desktop-windows-${{ inputs.upload_release || github.ref }}
   cancel-in-progress: false
 
 permissions:
@@ -42,6 +59,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ inputs.ref || '' }}
 
       - name: Setup Node
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
@@ -67,7 +86,7 @@ jobs:
 
       - name: Prepare Windows miao.exe sidecar
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
           SIDECAR_RELEASE: ${{ inputs.sidecar_release || 'latest' }}
         run: |
           set -euo pipefail
