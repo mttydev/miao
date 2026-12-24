@@ -44,7 +44,7 @@ struct LocalView: View {
     @State private var viewing: String?
     @State private var previewingLocalFile: RemoteDownloadedFile?
     @State private var selectingMessageText: String?
-    @State private var inlineSelectingRowID: String?
+    @State private var inlineSelectingMessageID: String?
     @State private var activeLocalQuestion: QuestionPromptRequest?
     @State private var dismissedLocalQuestionID: String?
     @State private var localQuestionSubmitted = false
@@ -430,7 +430,7 @@ struct LocalView: View {
                 onConfigure: { configuring = true },
                 onFocusOpened: { focusPinToken &+= 1 },
                 onSend: { text, pendingAttachments in
-                    inlineSelectingRowID = nil
+                    inlineSelectingMessageID = nil
                     followsLatest = true
                     suppressUnpinUntil = Date().addingTimeInterval(0.75)
                     Task {
@@ -714,36 +714,63 @@ struct LocalView: View {
                     ))
                 }
                 if !message.text.isEmpty {
-                    let chunks = MarkdownChunkCache.shared.plainTextChunks(for: message.text)
-                    for (chunkIdx, chunk) in chunks.enumerated() {
-                        let position = BubbleSegmentPosition.position(at: chunkIdx, count: chunks.count)
+                    let messageID = message.id.uuidString
+                    if inlineSelectingMessageID == messageID {
                         rows.append(LocalTranscriptRow(
-                            id: chunkIdx == 0 ? message.id.uuidString : "\(message.id.uuidString):u:\(chunkIdx)",
+                            id: messageID,
                             message: message,
                             kind: .userText(
-                                chunk: chunk,
-                                position: position,
-                                isShortSingle: chunks.count == 1 && message.text.count <= 600,
-                                showDivider: !hasMedia && showDivider && chunkIdx == 0
+                                chunk: message.text,
+                                position: .single,
+                                isShortSingle: message.text.count <= 600,
+                                showDivider: !hasMedia && showDivider
                             )
                         ))
+                    } else {
+                        let chunks = MarkdownChunkCache.shared.plainTextChunks(for: message.text)
+                        for (chunkIdx, chunk) in chunks.enumerated() {
+                            let position = BubbleSegmentPosition.position(at: chunkIdx, count: chunks.count)
+                            rows.append(LocalTranscriptRow(
+                                id: chunkIdx == 0 ? messageID : "\(messageID):u:\(chunkIdx)",
+                                message: message,
+                                kind: .userText(
+                                    chunk: chunk,
+                                    position: position,
+                                    isShortSingle: chunks.count == 1 && message.text.count <= 600,
+                                    showDivider: !hasMedia && showDivider && chunkIdx == 0
+                                )
+                            ))
+                        }
                     }
                 }
             case .assistant:
-                let chunks = message.text.isEmpty
-                    ? []
-                    : MarkdownChunkCache.shared.markdownChunks(for: message.text)
-                for (chunkIdx, chunk) in chunks.enumerated() {
-                    let position = BubbleSegmentPosition.position(at: chunkIdx, count: chunks.count)
+                let messageID = message.id.uuidString
+                if !message.text.isEmpty, inlineSelectingMessageID == messageID {
                     rows.append(LocalTranscriptRow(
-                        id: chunkIdx == 0 ? message.id.uuidString : "\(message.id.uuidString):a:\(chunkIdx)",
+                        id: messageID,
                         message: message,
                         kind: .assistantChunk(
-                            chunk: chunk,
-                            position: position,
-                            isShortSingle: chunks.count == 1 && message.text.count <= 600
+                            chunk: message.text,
+                            position: .single,
+                            isShortSingle: message.text.count <= 600
                         )
                     ))
+                } else {
+                    let chunks = message.text.isEmpty
+                        ? []
+                        : MarkdownChunkCache.shared.markdownChunks(for: message.text)
+                    for (chunkIdx, chunk) in chunks.enumerated() {
+                        let position = BubbleSegmentPosition.position(at: chunkIdx, count: chunks.count)
+                        rows.append(LocalTranscriptRow(
+                            id: chunkIdx == 0 ? messageID : "\(messageID):a:\(chunkIdx)",
+                            message: message,
+                            kind: .assistantChunk(
+                                chunk: chunk,
+                                position: position,
+                                isShortSingle: chunks.count == 1 && message.text.count <= 600
+                            )
+                        ))
+                    }
                 }
                 let generatedFiles = agent.generatedFiles(for: message)
                 if !generatedFiles.isEmpty || !message.text.isEmpty {
@@ -771,18 +798,26 @@ struct LocalView: View {
                         row: row,
                         isCopied: copiedMessageID == row.message.id,
                         isLastAssistant: row.message.id == lastAssistantID,
-                        isInlineSelecting: inlineSelectingRowID == row.id,
+                        isInlineSelecting: inlineSelectingMessageID == row.message.id.uuidString,
                         agent: agent,
                         onViewImage: { viewing = $0 },
                         onPreviewFile: { previewingLocalFile = $0 },
                         onSelectText: { selectingMessageText = $0 },
                         onBeginInlineSelect: {
                             dismissComposerToken &+= 1
-                            inlineSelectingRowID = row.id
+                            var tx = Transaction()
+                            tx.disablesAnimations = true
+                            withTransaction(tx) {
+                                inlineSelectingMessageID = row.message.id.uuidString
+                            }
                         },
                         onEndInlineSelect: {
-                            if inlineSelectingRowID == row.id {
-                                inlineSelectingRowID = nil
+                            if inlineSelectingMessageID == row.message.id.uuidString {
+                                var tx = Transaction()
+                                tx.disablesAnimations = true
+                                withTransaction(tx) {
+                                    inlineSelectingMessageID = nil
+                                }
                             }
                         },
                         onCopy: { id, text in
@@ -908,7 +943,7 @@ struct LocalView: View {
             )
             .onChange(of: agent.currentID) { _, _ in
                 resetComposerToken &+= 1
-                inlineSelectingRowID = nil
+                inlineSelectingMessageID = nil
                 liveAssistantIDs.removeAll()
                 liveUserIDs.removeAll()
                 streamingPinTask?.cancel()
@@ -929,7 +964,7 @@ struct LocalView: View {
                 }
             }
             .onChange(of: focusPinToken) { _, _ in
-                inlineSelectingRowID = nil
+                inlineSelectingMessageID = nil
                 followsLatest = true
                 schedulePin(proxy, followUp: true)
             }
