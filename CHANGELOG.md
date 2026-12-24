@@ -16,6 +16,19 @@ at `docs/releases/vX.Y.Z.md` and `docs/releases/vX.Y.Z.zh.md`; both are required
 
 ## [Unreleased]
 
+## [0.5.41] - 2026-12-24
+
+### Added
+- **desktop**: add native Office/PDF preview and Creator Mode sandboxed widgets (#3733) (`449e85b22a`)
+- **engine**: add CDP attach browser_use and visual computer_use with pointer trails (#3731) (`9f73ec1ab3`)
+- **desktop**: add continuable named subagent cards with inspect, follow-up, and interrupt (#3732) (`15f37b3377`)
+- **desktop**: add @ cross-session references and goal auto-resume recovery (#3730) (`532f15d279`)
+- **desktop,remote**: add compact peak/off-peak pricing indicator across Desktop, iOS, and Android (#3729) (`f0fdf4cc1d`)
+- **ios**: remove closed remote sessions section and guide users to /resume (#3725) (`392c89489b`)
+
+### Fixed
+- **desktop**: wire miao.biz wallet balance, CNY pricing, error detail, and mirror updater (#3728) (`ceebaf5a8f`)
+
 ## [0.5.40] - 2026-12-23
 
 ### Added
