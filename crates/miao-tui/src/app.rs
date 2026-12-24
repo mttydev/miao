@@ -2556,6 +2556,10 @@ impl App {
                 self.run_lang(&arguments);
                 true
             }
+            Some(Builtin::Sessions) => {
+                self.run_sessions(&arguments);
+                true
+            }
             Some(builtin) => {
                 self.run_builtin(builtin);
                 true
@@ -2726,6 +2730,58 @@ impl App {
         self.open_dialog(Dialog::sessions_with_open(&self.catalog, open.as_deref()));
     }
 
+    /// `/sessions [query]` and `/resume [query]`: bare opens the Session
+    /// picker; an argument that uniquely names a Session by id, id prefix, or
+    /// title opens it directly, and anything else opens the picker pre-filtered
+    /// to that query.
+    fn run_sessions(&mut self, arguments: &str) {
+        let query = arguments.trim();
+        if query.is_empty() {
+            self.open_sessions();
+            return;
+        }
+        if let Some(id) = self.resolve_session_target(query) {
+            self.dialog = None;
+            match self.engine.as_ref() {
+                Some(engine) => engine.open(&id),
+                None => self.notice("Engine is not connected"),
+            }
+            return;
+        }
+        self.open_sessions_filtered(query);
+    }
+
+    fn resolve_session_target(&self, query: &str) -> Option<String> {
+        if let Some(exact) = self.catalog.iter().find(|row| row.id == query) {
+            return Some(exact.id.clone());
+        }
+        let mut prefix_matches = self.catalog.iter().filter(|row| row.id.starts_with(query));
+        if let (Some(first), None) = (prefix_matches.next(), prefix_matches.next()) {
+            return Some(first.id.clone());
+        }
+        let lower = query.to_lowercase();
+        let mut title_matches = self
+            .catalog
+            .iter()
+            .filter(|row| row.label().to_lowercase() == lower);
+        if let (Some(first), None) = (title_matches.next(), title_matches.next()) {
+            return Some(first.id.clone());
+        }
+        None
+    }
+
+    fn open_sessions_filtered(&mut self, query: &str) {
+        if let Some(engine) = self.engine.as_ref() {
+            engine.refresh_sessions();
+        }
+        let open = self.session_id();
+        let mut dialog = Dialog::sessions_with_open(&self.catalog, open.as_deref());
+        if let Some(list) = dialog.list_mut() {
+            list.restore_search(query, true);
+        }
+        self.open_dialog(dialog);
+    }
+
     /// The palette lists the same actions as the key chords, with the chord
     /// beside each label; template commands stay discoverable through slash
     /// completion because they still need their arguments typed.
@@ -2747,13 +2803,28 @@ impl App {
     fn open_help(&mut self) {
         let mut rows = Builtin::ALL
             .into_iter()
-            .map(|builtin| Row {
-                id: format!("/{}", builtin.name()),
-                label: format!("/{}", builtin.name()),
-                detail: match builtin.action().and_then(|action| self.keys.chord(action)) {
-                    Some(chord) => format!("{} · {chord}", builtin.label()),
-                    None => builtin.label().to_string(),
-                },
+            .map(|builtin| {
+                let aliases = builtin
+                    .aliases()
+                    .iter()
+                    .copied()
+                    .filter(|alias| *alias != builtin.name())
+                    .map(|alias| format!("/{alias}"))
+                    .collect::<Vec<_>>();
+                let mut detail = builtin.label().to_string();
+                if !aliases.is_empty() {
+                    detail.push_str(" · ");
+                    detail.push_str(&aliases.join(", "));
+                }
+                if let Some(chord) = builtin.action().and_then(|action| self.keys.chord(action)) {
+                    detail.push_str(" · ");
+                    detail.push_str(&chord);
+                }
+                Row {
+                    id: format!("/{}", builtin.name()),
+                    label: format!("/{}", builtin.name()),
+                    detail,
+                }
             })
             .collect::<Vec<_>>();
         // Keys come from the live keymap, not a hand-written summary: a help
@@ -7042,6 +7113,10 @@ impl App {
             }
             if Builtin::from_name(&name) == Some(Builtin::Lang) {
                 self.run_lang(&arguments);
+                return;
+            }
+            if Builtin::from_name(&name) == Some(Builtin::Sessions) {
+                self.run_sessions(&arguments);
                 return;
             }
             if let Some(builtin) = Builtin::from_name(&name) {
@@ -13917,6 +13992,84 @@ mod tests {
             panic!("expected a delete confirmation");
         };
         assert!(!confirm.confirmed, "delete must start on cancel");
+    }
+
+    #[test]
+    fn resume_command_completes_opens_picker_and_resumes_by_argument() {
+        let mut app = session_app();
+        let (handle, mut requests) = engine::Handle::recording();
+        app.attach_engine(handle);
+        let mut s1 = summary("ses_alpha123", 20);
+        s1.title = Some("Fix OAuth login".into());
+        let mut s2 = summary("ses_beta456", 10);
+        s2.title = Some("Fix search bar".into());
+        app.handle(AppEvent::Catalog(vec![s1.clone(), s2]));
+        app.handle(AppEvent::SessionOpened {
+            summary: Some(s1),
+            transcript: Box::new(Transcript::default()),
+            state: Box::new(SessionState::default()),
+        });
+        // Drain startup/open requests.
+        while requests.try_recv().is_ok() {}
+
+        // Typing `/res` offers `/resume` in slash completion.
+        for ch in "/res".chars() {
+            app.handle(key(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert!(
+            app.shell.composer.completion.items.contains(&"resume".to_string()),
+            "expected resume in completion items: {:?}",
+            app.shell.composer.completion.items
+        );
+        app.shell.composer.editor.set_text("");
+        app.shell.composer.dismiss_completion();
+
+        // Bare `/resume` opens the sessions picker and requests a refresh.
+        app.submit("/resume".into(), vec![]);
+        assert!(matches!(app.dialog, Some(Dialog::Sessions(_))));
+        let asked = std::iter::from_fn(|| requests.try_recv().ok()).collect::<Vec<_>>();
+        assert!(asked.iter().any(|req| matches!(req, engine::Request::RefreshSessions)));
+
+        // `/resume <unique-prefix>` opens that session directly.
+        app.dialog = None;
+        app.submit("/resume ses_beta".into(), vec![]);
+        assert!(app.dialog.is_none());
+        let asked = std::iter::from_fn(|| requests.try_recv().ok()).collect::<Vec<_>>();
+        assert!(
+            asked
+                .iter()
+                .any(|req| matches!(req, engine::Request::Open(session_id) if session_id == "ses_beta456")),
+            "expected direct open for unique prefix"
+        );
+
+        // `/resume <ambiguous-query>` opens the picker pre-filtered to that query.
+        app.submit("/resume Fix".into(), vec![]);
+        let Some(Dialog::Sessions(list)) = app.dialog.as_ref() else {
+            panic!("expected filtered sessions dialog");
+        };
+        assert_eq!(list.filter.text(), "Fix");
+        assert!(list.search);
+        assert_eq!(list.visible.len(), 2);
+    }
+
+    #[test]
+    fn resume_command_works_from_home_screen() {
+        let mut app = app();
+        let (handle, mut requests) = engine::Handle::recording();
+        app.attach_engine(handle);
+        app.handle(AppEvent::Catalog(vec![summary("ses_home_1", 10)]));
+        while requests.try_recv().is_ok() {}
+
+        assert!(app.run_home_command("/resume"));
+        assert!(matches!(app.dialog, Some(Dialog::Sessions(_))));
+
+        app.dialog = None;
+        assert!(app.run_home_command("/resume ses_home_1"));
+        assert!(app.dialog.is_none());
+        let asked = std::iter::from_fn(|| requests.try_recv().ok()).collect::<Vec<_>>();
+        assert!(asked.iter().any(
+            |req| matches!(req, engine::Request::Open(session_id) if session_id == "ses_home_1")
+        ));
     }
 
     #[test]
