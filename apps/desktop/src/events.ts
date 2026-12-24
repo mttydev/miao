@@ -247,9 +247,23 @@ export function deriveSessionView(events: EngineEvent[]): DerivedSessionView {
       vcsDirtySignal = event.seq
       usageRevision = event.seq
       const reason = typeof data.reason === "string" ? data.reason : ""
+      const detail = typeof data.message === "string" ? data.message.trim() : ""
       if (event.kind === "run.finished" && reason && reason !== "completed" && reason !== "cancelled" && reason !== "interrupted") {
-        rawItems.push({ kind: "failure", id: `fail_${event.seq}`, seq: event.seq, reason })
+        rawItems.push({ kind: "failure", id: `fail_${event.seq}`, seq: event.seq, reason: detail || reason })
       }
+      continue
+    }
+
+    if (event.kind === "stop_failure") {
+      isRunning = false
+      const message = typeof data.message === "string" ? data.message.trim() : ""
+      if (!message) continue
+      const last = rawItems[rawItems.length - 1]
+      if (last && last.kind === "failure" && (last.reason === "failed" || last.reason === "error")) {
+        last.reason = message
+        continue
+      }
+      rawItems.push({ kind: "failure", id: `fail_${event.seq}`, seq: event.seq, reason: message })
       continue
     }
 

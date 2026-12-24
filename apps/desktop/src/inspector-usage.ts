@@ -47,16 +47,55 @@ export function formatQuotaAmount(win: EngineQuotaWindow): string | undefined {
   return undefined
 }
 
-export function resolveProviderMeters(quota: EnginePlanQuota | undefined, activeProvider?: string | null) {
+export type WalletBalanceSource = {
+  connected: boolean
+  user_name?: string | null
+  currency?: string
+  used?: number
+  limit?: number | null
+}
+
+export function resolveProviderMeters(
+  quota: EnginePlanQuota | undefined,
+  activeProvider?: string | null,
+  miaoWallet?: WalletBalanceSource,
+) {
   const activeId = normalizeProviderId(activeProvider)
   const providers = quota?.providers ?? []
   const allPlanRows = providers.filter((p) => Array.isArray(p.windows) && p.windows.length > 0)
   const matchingPlanRows = activeId
     ? allPlanRows.filter((p) => normalizeProviderId(p.provider) === activeId)
     : allPlanRows
-  const matchingBalanceRows = activeId
+  const engineBalanceRows = activeId
     ? providers.filter((p) => normalizeProviderId(p.provider) === activeId && Array.isArray(p.balances) && p.balances.length > 0)
     : []
+  const isMiaoCn = activeId === "miao-cn" || activeId === "miao-biz"
+  const syntheticWalletRows: NonNullable<EnginePlanQuota["providers"]> =
+    engineBalanceRows.length === 0 && isMiaoCn && miaoWallet?.connected
+      ? [
+          {
+            provider: activeId,
+            label: miaoWallet.user_name?.trim() || "miao.biz",
+            plan: "",
+            windows: [],
+            balances: [
+              {
+                currency: (miaoWallet.currency || "CNY").trim().toUpperCase(),
+                amount:
+                  typeof miaoWallet.limit === "number" && Number.isFinite(miaoWallet.limit)
+                    ? Math.max(0, miaoWallet.limit - (miaoWallet.used ?? 0))
+                    : Math.max(0, miaoWallet.used ?? 0),
+                used: typeof miaoWallet.used === "number" && Number.isFinite(miaoWallet.used) ? Math.max(0, miaoWallet.used) : 0,
+                total:
+                  typeof miaoWallet.limit === "number" && Number.isFinite(miaoWallet.limit)
+                    ? Math.max(0, miaoWallet.limit)
+                    : undefined,
+              },
+            ],
+          },
+        ]
+      : []
+  const matchingBalanceRows = engineBalanceRows.length > 0 ? engineBalanceRows : syntheticWalletRows
   const isPlanProvider = Boolean(activeId && (PLAN_PROVIDERS.has(activeId) || matchingPlanRows.length > 0))
   const showPlanQuotaCard = isPlanProvider || (!activeId && allPlanRows.length > 0)
   return {

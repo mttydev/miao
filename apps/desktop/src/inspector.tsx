@@ -590,7 +590,7 @@ export function InspectorPanel(props: InspectorProps) {
       })
   })
 
-  const providerMeters = createMemo(() => resolveProviderMeters(props.quota, props.activeProvider))
+  const providerMeters = createMemo(() => resolveProviderMeters(props.quota, props.activeProvider, props.miaoWallet))
   const activeProviderId = () => providerMeters().activeId
   const matchingQuotaProviders = () => providerMeters().matchingPlanRows
   const matchingBalanceProviders = () => providerMeters().matchingBalanceRows

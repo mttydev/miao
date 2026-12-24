@@ -118,6 +118,7 @@ import {
   createSessionGroup,
   deleteSessionGroup,
   groupColorDot,
+  isExternalSyncedSession,
   loadSessionGroupState,
   renameSessionGroup,
   saveSessionGroupState,
@@ -917,8 +918,10 @@ export function SessionSurface(props: {
       ]
     }
     if (gState.mode === "folder") {
+      const nativeRows = rows.filter((row) => !isExternalSyncedSession(row.id))
+      const externalRows = rows.filter((row) => isExternalSyncedSession(row.id))
       const byFolder = new Map<string, { label: string; folderPath?: string; rows: EngineSessionSummary[] }>()
-      for (const row of rows) {
+      for (const row of nativeRows) {
         const key = normalizeWorkspacePath(row.location) || "__default__"
         const existing = byFolder.get(key)
         if (existing) {
@@ -931,13 +934,22 @@ export function SessionSurface(props: {
           })
         }
       }
-      return Array.from(byFolder.entries()).map(([key, bucket]) => ({
+      const folderSections: SidebarSection[] = Array.from(byFolder.entries()).map(([key, bucket]) => ({
         key: `folder:${key}`,
         label: bucket.label,
         folderPath: bucket.folderPath,
         rows: bucket.rows,
         collapsed: !searching && Boolean(gState.collapsedSections[`folder:${key}`]),
       }))
+      if (externalRows.length > 0) {
+        folderSections.push({
+          key: "external",
+          label: desktop.t("sidebar.externalSynced"),
+          rows: externalRows,
+          collapsed: !searching && (gState.collapsedSections.external ?? true),
+        })
+      }
+      return folderSections
     }
 
     const sections: SidebarSection[] = []
@@ -965,8 +977,10 @@ export function SessionSurface(props: {
       })
     }
     const ungrouped = unpinned.filter((row) => !assignedSet.has(row.id))
-    const todayRows = ungrouped.filter((row) => isSessionToday(row.updatedAt))
-    const earlierRows = ungrouped.filter((row) => !isSessionToday(row.updatedAt))
+    const nativeUngrouped = ungrouped.filter((row) => !isExternalSyncedSession(row.id))
+    const externalRows = ungrouped.filter((row) => isExternalSyncedSession(row.id))
+    const todayRows = nativeUngrouped.filter((row) => isSessionToday(row.updatedAt))
+    const earlierRows = nativeUngrouped.filter((row) => !isSessionToday(row.updatedAt))
     if (todayRows.length > 0) {
       sections.push({
         key: "today",
@@ -981,6 +995,14 @@ export function SessionSurface(props: {
         label: language.t("desktop.surface.group.earlier"),
         rows: earlierRows,
         collapsed: !searching && Boolean(gState.collapsedSections.earlier),
+      })
+    }
+    if (externalRows.length > 0) {
+      sections.push({
+        key: "external",
+        label: desktop.t("sidebar.externalSynced"),
+        rows: externalRows,
+        collapsed: !searching && (gState.collapsedSections.external ?? true),
       })
     }
     return sections
@@ -3020,7 +3042,9 @@ export function SessionSurface(props: {
                             if (group.customGroup) {
                               updateGroupState((prev) => toggleGroupCollapsed(prev, group.customGroup!.id))
                             } else {
-                              updateGroupState((prev) => toggleSectionCollapsed(prev, group.key))
+                              updateGroupState((prev) =>
+                                toggleSectionCollapsed(prev, group.key, group.key === "external"),
+                              )
                             }
                           }}
                         >

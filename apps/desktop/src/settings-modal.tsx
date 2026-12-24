@@ -145,9 +145,6 @@ export function SettingsModal(props: {
     try {
       const updated = await props.onExternalSyncConfigure({ enabled: nextEnabled })
       setSyncStatus(updated)
-      if (!wasEnabled) {
-        await runSyncSources([id])
-      }
     } catch (cause) {
       setSyncError(cause instanceof Error ? cause.message : String(cause))
     }
@@ -700,20 +697,40 @@ export function SettingsModal(props: {
                             role="switch"
                             aria-checked={src.enabled}
                             disabled={syncRunning()}
-                            class="relative inline-flex h-6 w-10 shrink-0 items-center rounded-full transition-colors disabled:opacity-45"
-                            classList={{
-                              "miao-accent-bg": src.enabled,
-                              "bg-v2-background-bg-layer-02 border border-v2-border-border-strong": !src.enabled,
+                            class="miao-press inline-flex shrink-0 items-center gap-2 rounded-full border px-2.5 py-1 text-11-medium transition-colors disabled:opacity-45"
+                            style={{
+                              background: src.enabled ? "var(--miao-accent, #d4551d)" : "transparent",
+                              "border-color": src.enabled ? "var(--miao-accent, #d4551d)" : "var(--v2-border-strong, #8886)",
+                              color: src.enabled ? "#ffffff" : "var(--v2-text-muted, inherit)",
                             }}
                             onClick={() => void toggleSyncSource(src.id)}
                           >
                             <span
-                              class="inline-block size-4 rounded-full bg-white shadow transition-transform"
-                              classList={{
-                                "translate-x-5": src.enabled,
-                                "translate-x-1": !src.enabled,
+                              class="inline-flex items-center justify-center rounded-full"
+                              style={{
+                                width: "16px",
+                                height: "16px",
+                                background: src.enabled ? "#ffffff" : "transparent",
+                                border: src.enabled ? "none" : "1.5px solid currentColor",
+                                color: src.enabled ? "var(--miao-accent, #d4551d)" : "transparent",
                               }}
-                            />
+                            >
+                              <Show when={src.enabled}>
+                                <svg
+                                  viewBox="0 0 12 12"
+                                  fill="none"
+                                  stroke="currentColor"
+                                  stroke-width="2"
+                                  stroke-linecap="round"
+                                  stroke-linejoin="round"
+                                  style={{ width: "10px", height: "10px" }}
+                                  aria-hidden="true"
+                                >
+                                  <path d="M2.5 6.2L5 8.7L9.5 3.5" />
+                                </svg>
+                              </Show>
+                            </span>
+                            <span>{src.enabled ? desktop.t("sync.selected") : desktop.t("sync.unselected")}</span>
                           </button>
                         </div>
                       )}
@@ -745,7 +762,9 @@ export function SettingsModal(props: {
                         </label>
                         <div class="flex items-center justify-between gap-3 pt-1">
                           <span class="text-11-regular text-v2-text-text-faint">
-                            {st().config.enabled.length === 0 ? desktop.t("sync.noneEnabled") : ""}
+                            {st().config.enabled.length === 0
+                              ? desktop.t("sync.noneEnabled")
+                              : desktop.t("sync.readyToSync", { count: st().config.enabled.length })}
                           </span>
                           <button
                             type="button"

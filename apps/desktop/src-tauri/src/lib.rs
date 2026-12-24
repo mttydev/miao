@@ -355,21 +355,38 @@ async fn check_desktop_update(app: AppHandle) -> Result<DesktopUpdateCheck, Stri
         .build()
         .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
 
-    let response = client
-        .get("https://api.github.com/repos/mttydev/miao/releases/latest")
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .map_err(|e| format!("Failed to check updates: {e}"))?;
-
-    if !response.status().is_success() {
-        return Err(format!("GitHub API returned HTTP {}", response.status()));
+    let endpoints = [
+        "https://api.github.com/repos/mttydev/miao/releases/latest",
+        "https://miao.biz/downloads/miao/latest.json",
+    ];
+    let mut last_error = String::new();
+    let mut body = None;
+    for url in endpoints {
+        match client
+            .get(url)
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => match resp.text().await {
+                Ok(text) if !text.trim().is_empty() => {
+                    body = Some(text);
+                    break;
+                }
+                Ok(_) => last_error = format!("Empty response from {url}"),
+                Err(e) => last_error = format!("Failed to read release metadata from {url}: {e}"),
+            },
+            Ok(resp) => last_error = format!("{url} returned HTTP {}", resp.status()),
+            Err(e) => last_error = format!("Failed to check updates ({url}): {e}"),
+        }
     }
-
-    let body = response
-        .text()
-        .await
-        .map_err(|e| format!("Failed to read release metadata: {e}"))?;
+    let body = body.ok_or_else(|| {
+        if last_error.is_empty() {
+            "Failed to check updates".to_string()
+        } else {
+            last_error
+        }
+    })?;
     let json: serde_json::Value = serde_json::from_str(&body)
         .map_err(|e| format!("Failed to parse release metadata: {e}"))?;
 
@@ -403,8 +420,18 @@ async fn check_desktop_update(app: AppHandle) -> Result<DesktopUpdateCheck, Stri
                     .get("name")
                     .and_then(|n| n.as_str())
                     .is_some_and(|name| {
-                        name == "miao-desktop-windows-x64-setup.exe"
-                            || name.ends_with("-windows-x64-setup.exe")
+                        if cfg!(target_os = "macos") {
+                            if cfg!(target_arch = "aarch64") {
+                                name == "miao-desktop-macos-arm64.dmg"
+                                    || name.ends_with("-macos-arm64.dmg")
+                            } else {
+                                name == "miao-desktop-macos-x64.dmg"
+                                    || name.ends_with("-macos-x64.dmg")
+                            }
+                        } else {
+                            name == "miao-desktop-windows-x64-setup.exe"
+                                || name.ends_with("-windows-x64-setup.exe")
+                        }
                     })
             })
         });
@@ -437,7 +464,8 @@ async fn check_desktop_update(app: AppHandle) -> Result<DesktopUpdateCheck, Stri
 async fn install_desktop_update(app: AppHandle, download_url: String) -> Result<(), String> {
     let trusted = download_url.starts_with("https://github.com/mttydev/miao/")
         || download_url.starts_with("https://objects.githubusercontent.com/")
-        || download_url.starts_with("https://release-assets.githubusercontent.com/");
+        || download_url.starts_with("https://release-assets.githubusercontent.com/")
+        || download_url.starts_with("https://miao.biz/downloads/");
     if !trusted {
         return Err("Untrusted update download URL".to_string());
     }

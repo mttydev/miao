@@ -136,4 +136,20 @@ describe("deriveSessionView", () => {
     const restored = deriveSessionView([...base, ev(6, "session.unreverted", { restored: 2 })])
     expect(restored.timeline.map((item) => item.kind)).toEqual(["user", "assistant", "user", "assistant"])
   })
+
+  test("replaces generic failed reason with detailed stop_failure message", () => {
+    const view = deriveSessionView([
+      ev(1, "input.promoted", { prompt: "你好" }),
+      ev(2, "run.started"),
+      ev(3, "run.finished", { reason: "failed" }),
+      ev(4, "stop_failure", { message: "provider returned 402: insufficient wallet balance" }),
+    ])
+    expect(view.running).toBe(false)
+    expect(view.timeline).toHaveLength(2)
+    const failure = view.timeline[1]
+    expect(failure.kind).toBe("failure")
+    if (failure.kind === "failure") {
+      expect(failure.reason).toBe("provider returned 402: insufficient wallet balance")
+    }
+  })
 })
