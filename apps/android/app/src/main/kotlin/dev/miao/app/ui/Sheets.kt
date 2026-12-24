@@ -89,15 +89,12 @@ fun AccountDialog(model: AppModel, onDismiss: () -> Unit) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     var showAdvanced by rememberSaveable { mutableStateOf(false) }
-    var showPhoneLogin by rememberSaveable { mutableStateOf(false) }
     var showEnrollment by rememberSaveable { mutableStateOf(false) }
     var manualCallback by rememberSaveable { mutableStateOf("") }
     var selectedRegion by rememberSaveable { mutableStateOf("cn") }
     var origin by rememberSaveable { mutableStateOf(if (model.accountURL == model.defaultAccountURL) "" else model.accountURL) }
     var email by rememberSaveable { mutableStateOf("") }
     var password by rememberSaveable { mutableStateOf("") }
-    var phone by rememberSaveable { mutableStateOf("") }
-    var phonePassword by rememberSaveable { mutableStateOf("") }
     val resolvedPresetOrigin = if (selectedRegion == "cn") "https://hub.miao.biz" else "https://hub.mtty.dev"
 
     ModalBottomSheet(
@@ -216,43 +213,6 @@ fun AccountDialog(model: AppModel, onDismiss: () -> Unit) {
                                 Icon(Icons.Rounded.Login, contentDescription = null, modifier = Modifier.size(19.dp))
                                 Spacer(Modifier.size(8.dp))
                                 Text("使用 GitHub 登录", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-                            }
-                        }
-
-                        if (selectedRegion == "cn") {
-                            TextButton(onClick = { showPhoneLogin = !showPhoneLogin }) {
-                                Text(if (showPhoneLogin) "收起手机号登录" else "使用手机号 + 密码登录", fontSize = 13.sp)
-                            }
-                            AnimatedVisibility(visible = showPhoneLogin) {
-                                Column(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    OutlinedTextField(
-                                        value = phone,
-                                        onValueChange = { phone = it },
-                                        label = { Text("手机号") },
-                                        singleLine = true,
-                                        modifier = Modifier.fillMaxWidth(),
-                                    )
-                                    OutlinedTextField(
-                                        value = phonePassword,
-                                        onValueChange = { phonePassword = it },
-                                        label = { Text("密码") },
-                                        singleLine = true,
-                                        visualTransformation = PasswordVisualTransformation(),
-                                        modifier = Modifier.fillMaxWidth(),
-                                    )
-                                    OutlinedButton(
-                                        onClick = {
-                                            model.signInWithPhone("https://hub.miao.biz", phone, phonePassword)
-                                            phonePassword = ""
-                                        },
-                                        enabled = !model.accountBusy && phone.isNotBlank() && phonePassword.isNotBlank(),
-                                        shape = RoundedCornerShape(12.dp),
-                                        modifier = Modifier.fillMaxWidth(),
-                                    ) { Text("登录并自动关联 miao.biz 钱包") }
-                                }
                             }
                         }
                     }

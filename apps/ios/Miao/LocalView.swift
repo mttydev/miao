@@ -4739,9 +4739,6 @@ private struct AccountSheetView: View {
     @State private var revokingBusy = false
     @State private var revokeError: String?
     @State private var selectedHubRegion = "cn"
-    @State private var phoneNumber = ""
-    @State private var phonePassword = ""
-    @State private var showPhoneLogin = false
     @State private var showWalletModels = true
     @State private var copiedWalletModel: String?
 
@@ -4834,38 +4831,6 @@ private struct AccountSheetView: View {
                             }
                         }
                         .disabled(remote.accountBusy)
-
-                        if selectedHubRegion == "cn" {
-                            DisclosureGroup("手机号 + 密码登录", isExpanded: $showPhoneLogin) {
-                                TextField("手机号", text: $phoneNumber)
-                                    .keyboardType(.phonePad)
-                                    .textInputAutocapitalization(.never)
-                                    .autocorrectionDisabled()
-                                SecureField("密码", text: $phonePassword)
-                                Button {
-                                    let secret = phonePassword
-                                    phonePassword = ""
-                                    remoteEnabled = true
-                                    Task {
-                                        await remote.signInWithPhone(origin: "https://hub.miao.biz", phone: phoneNumber, password: secret)
-                                        if remote.accountSignedIn {
-                                            onRefresh()
-                                        } else {
-                                            remoteEnabled = false
-                                        }
-                                    }
-                                } label: {
-                                    HStack {
-                                        Label("登录并自动关联钱包", systemImage: "iphone.and.arrow.forward")
-                                        if remote.accountBusy {
-                                            Spacer()
-                                            ProgressView().controlSize(.small)
-                                        }
-                                    }
-                                }
-                                .disabled(remote.accountBusy || phoneNumber.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || phonePassword.isEmpty)
-                            }
-                        }
                     }
 
                     if let error = remote.accountError {
