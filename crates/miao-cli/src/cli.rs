@@ -2739,11 +2739,7 @@ fn model_in_text(text: &str) -> Option<String> {
 /// Where the product keeps its configuration. Resolving this in one place
 /// keeps every subcommand deriving the same routes from the same files.
 fn product_config_dir(explicit: Option<PathBuf>) -> Option<PathBuf> {
-    explicit
-        .or_else(|| std::env::var_os("MIAO_CONFIG_DIR").map(PathBuf::from))
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config").join("miao"))
-        })
+    explicit.or_else(|| default_config_dir(&|name| std::env::var(name).ok().filter(|v| !v.is_empty())))
 }
 
 /// The global config directory the environment names, the same one
@@ -2751,8 +2747,19 @@ fn product_config_dir(explicit: Option<PathBuf>) -> Option<PathBuf> {
 /// defaulted directory rather than an operator's explicit choice.
 fn default_config_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     env("MIAO_CONFIG_DIR")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| env("HOME").map(|home| PathBuf::from(home).join(".config").join("miao")))
+        .or_else(|| {
+            env("XDG_CONFIG_HOME")
+                .filter(|v| !v.is_empty())
+                .map(|dir| PathBuf::from(dir).join("miao"))
+        })
+        .or_else(|| {
+            env("HOME")
+                .filter(|v| !v.is_empty())
+                .or_else(|| env("USERPROFILE").filter(|v| !v.is_empty()))
+                .map(|home| PathBuf::from(home).join(".config").join("miao"))
+        })
 }
 
 /// Encode ordered config layers as the engine's `--config-sources` plan.
@@ -9594,6 +9601,22 @@ mod runtime_access_tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
+    }
+
+    #[test]
+    fn default_config_dir_falls_back_to_userprofile_when_home_is_absent() {
+        let dir = default_config_dir(&|name| match name {
+            "USERPROFILE" => Some("/tmp/win-user".to_string()),
+            _ => None,
+        });
+        assert_eq!(dir, Some(PathBuf::from("/tmp/win-user").join(".config").join("miao")));
+
+        let explicit = default_config_dir(&|name| match name {
+            "MIAO_CONFIG_DIR" => Some("/tmp/explicit".to_string()),
+            "USERPROFILE" => Some("/tmp/win-user".to_string()),
+            _ => None,
+        });
+        assert_eq!(explicit, Some(PathBuf::from("/tmp/explicit")));
     }
 
     #[test]
