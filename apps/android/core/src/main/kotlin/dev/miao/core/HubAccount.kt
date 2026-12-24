@@ -136,6 +136,55 @@ data class MiaoWalletSnapshot(
     }
 }
 
+/**
+ * Volcengine Ark / miao.biz peak & off-peak window in Beijing Time (UTC+8).
+ * Peak: Mon-Fri 09:00-12:00 and 14:00-18:00 UTC+8 (no public-holiday exemption).
+ * Off-peak: all other hours and weekends (50% of peak rate on DeepSeek-V4.1-Flash).
+ */
+data class MiaoPricingWindow(
+    val isPeak: Boolean,
+    val shortLabel: String,
+    val badgeLabel: String,
+    val nextChangeText: String,
+    val rateSummary: String,
+    val scheduleNote: String,
+) {
+    companion object {
+        fun current(nowMillis: Long = System.currentTimeMillis()): MiaoPricingWindow {
+            val cal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("GMT+08:00"))
+            cal.timeInMillis = nowMillis
+            val weekday = cal.get(java.util.Calendar.DAY_OF_WEEK) // 1 = Sun, 2..6 = Mon..Fri, 7 = Sat
+            val hour = cal.get(java.util.Calendar.HOUR_OF_DAY)
+            val isWeekday = weekday in java.util.Calendar.MONDAY..java.util.Calendar.FRIDAY
+            val isPeak = isWeekday && (hour in 9 until 12 || hour in 14 until 18)
+
+            val nextChangeText = when {
+                isWeekday && hour in 9 until 12 -> "12:00 切谷时"
+                isWeekday && hour in 14 until 18 -> "18:00 切谷时"
+                isWeekday && hour < 9 -> "09:00 切峰时"
+                isWeekday && hour in 12 until 14 -> "14:00 切峰时"
+                weekday == java.util.Calendar.FRIDAY ||
+                    weekday == java.util.Calendar.SATURDAY ||
+                    weekday == java.util.Calendar.SUNDAY -> "周一 09:00 切峰时"
+                else -> "明日 09:00 切峰时"
+            }
+
+            return MiaoPricingWindow(
+                isPeak = isPeak,
+                shortLabel = if (isPeak) "峰" else "谷",
+                badgeLabel = if (isPeak) "峰时" else "谷时·半价",
+                nextChangeText = nextChangeText,
+                rateSummary = if (isPeak) {
+                    "DeepSeek-V4.1-Flash 输入 ¥1.00 / 输出 ¥4.00（每百万 Token）"
+                } else {
+                    "DeepSeek-V4.1-Flash 输入 ¥0.50 / 输出 ¥2.00（谷时半价）"
+                },
+                scheduleNote = "工作日 09:00–12:00、14:00–18:00（北京时间）为峰时，其余时段及周末为谷时。",
+            )
+        }
+    }
+}
+
 class HubAccountException(val kind: Kind, val status: Int = 0) : Exception(kind.name) {
     enum class Kind { INVALID_ENDPOINT, INVALID_CREDENTIALS, AUTHENTICATION_REQUIRED, REJECTED, MALFORMED, SUPERSEDED, STORAGE }
 }

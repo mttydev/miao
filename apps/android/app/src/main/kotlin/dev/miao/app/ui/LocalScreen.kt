@@ -292,6 +292,7 @@ fun LocalScreen(
                 onOpenDrawer = onOpenDrawer,
                 applyStatusBarPadding = applyStatusBarPadding,
             ) {
+                PricingWindowBadge(compact = true)
                 TopBarPillIcon(
                     icon = Icons.Rounded.EditNote,
                     contentDescription = "新对话",

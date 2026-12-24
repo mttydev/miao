@@ -6,7 +6,7 @@ import type {
   EngineVcsDiff,
   EngineVcsStatus,
 } from "@miao/app"
-import { For, Show, createMemo, createSignal } from "solid-js"
+import { For, Show, createMemo, createSignal, onCleanup } from "solid-js"
 import {
   buildDiscardFileCommand,
   buildEditInMttyCommand,
@@ -30,7 +30,7 @@ import {
   resolveProviderMeters,
 } from "./inspector-usage"
 import type { MiaoAccountStatus } from "./providers-modal"
-import { summarizeMiaoWallet } from "./wallet"
+import { getMiaoPricingWindow, summarizeMiaoWallet } from "./wallet"
 import {
   AlertCircleIcon,
   ArrowDownLeftIcon,
@@ -591,6 +591,10 @@ export function InspectorPanel(props: InspectorProps) {
   })
 
   const providerMeters = createMemo(() => resolveProviderMeters(props.quota, props.activeProvider, props.miaoWallet))
+  const [pricingNow, setPricingNow] = createSignal(new Date())
+  const pricingWindow = createMemo(() => getMiaoPricingWindow(pricingNow(), desktop.isZh()))
+  const pricingTimer = window.setInterval(() => setPricingNow(new Date()), 30_000)
+  onCleanup(() => window.clearInterval(pricingTimer))
   const activeProviderId = () => providerMeters().activeId
   const matchingQuotaProviders = () => providerMeters().matchingPlanRows
   const matchingBalanceProviders = () => providerMeters().matchingBalanceRows
@@ -705,6 +709,24 @@ export function InspectorPanel(props: InspectorProps) {
                         </span>
                       )}
                     </Show>
+                    <span
+                      class="inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-semibold leading-none"
+                      style={{
+                        background: pricingWindow().isPeak ? "rgba(217, 119, 6, 0.14)" : "rgba(16, 185, 129, 0.14)",
+                        color: pricingWindow().isPeak ? "#d97706" : "#059669",
+                      }}
+                      title={pricingWindow().tooltip}
+                    >
+                      <span
+                        class="inline-block rounded-full"
+                        style={{
+                          width: "5px",
+                          height: "5px",
+                          background: pricingWindow().isPeak ? "#f59e0b" : "#10b981",
+                        }}
+                      />
+                      {pricingWindow().badgeLabel}
+                    </span>
                   </div>
                   <Show when={props.miaoWallet?.connected && props.onSyncMiaoWallet}>
                     <button
@@ -772,6 +794,9 @@ export function InspectorPanel(props: InspectorProps) {
                         </Show>
                         <div class="flex flex-wrap items-center justify-between gap-1.5 text-[11px] text-v2-text-text-faint">
                           <span class="font-mono">{summary().detailText}</span>
+                          <span class="font-mono text-[10.5px]" title={pricingWindow().tooltip}>
+                            {pricingWindow().nextChangeText}
+                          </span>
                           <Show when={wallet().models.length > 0}>
                             <span class="miao-accent-pill rounded-md px-1.5 py-0.5 text-[10.5px] font-medium">
                               {desktop.t("wallet.modelsReady", { count: wallet().models.length })}

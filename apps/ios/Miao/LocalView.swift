@@ -446,6 +446,9 @@ struct LocalView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
+                MiaoPricingBadge(compact: true)
+            }
+            ToolbarItem(placement: .topBarTrailing) {
                 Button {
                     activeRemote = nil
                     agent.newSession()
@@ -4843,9 +4846,12 @@ private struct AccountSheetView: View {
                             VStack(alignment: .leading, spacing: 8) {
                                 HStack(alignment: .firstTextBaseline) {
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text(wallet.headlineLabel)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
+                                        HStack(spacing: 6) {
+                                            Text(wallet.headlineLabel)
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                            MiaoPricingBadge(compact: false)
+                                        }
                                         Text(wallet.formattedHeadlineAmount)
                                             .font(.title2.bold().monospacedDigit())
                                     }
@@ -5140,6 +5146,40 @@ private struct AccountSheetView: View {
                 Button("知道了", role: .cancel) { revokeError = nil }
             } message: {
                 if let revokeError { Text(revokeError) }
+            }
+        }
+    }
+}
+
+struct MiaoPricingBadge: View {
+    var compact: Bool = true
+    @State private var detailPresented = false
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 30)) { context in
+            let window = MiaoPricingWindow.current(at: context.date)
+            let tint: Color = window.isPeak ? .orange : .green
+            Button {
+                detailPresented = true
+            } label: {
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(tint)
+                        .frame(width: 5, height: 5)
+                    Text(compact ? window.shortLabel : window.badgeLabel)
+                        .font(.system(size: compact ? 11 : 11, weight: .semibold))
+                }
+                .padding(.horizontal, compact ? 7 : 8)
+                .padding(.vertical, 3)
+                .background(tint.opacity(0.14), in: Capsule())
+                .foregroundStyle(tint)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(window.isPeak ? "当前峰时计费" : "当前谷时半价计费")
+            .alert(window.isPeak ? "当前：峰时计费" : "当前：谷时半价", isPresented: $detailPresented) {
+                Button("知道了", role: .cancel) {}
+            } message: {
+                Text("\(window.rateSummary)\n\(window.nextChangeText)\n\n\(window.scheduleNote)")
             }
         }
     }

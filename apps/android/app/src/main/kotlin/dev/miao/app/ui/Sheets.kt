@@ -421,7 +421,13 @@ fun AccountDialog(model: AppModel, onDismiss: () -> Unit) {
                                 Icon(Icons.Rounded.AccountBalanceWallet, contentDescription = null, tint = MiaoOrange, modifier = Modifier.size(20.dp))
                             }
                             Column(Modifier.weight(1f)) {
-                                Text("miao.biz 钱包与内置模型", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = palette.primaryText)
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text("miao.biz 钱包与内置模型", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = palette.primaryText)
+                                    PricingWindowBadge(compact = false)
+                                }
                                 Text(
                                     if (wallet != null) "${wallet.models.size} 个模型已自动就绪 · 免配 API Key" else "登录后自动关联人民币余额与模型",
                                     fontSize = 12.sp,

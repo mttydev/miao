@@ -131,4 +131,26 @@ final class HubAccountTests: XCTestCase {
         XCTAssertEqual(payg.headlineLabel, "累计已用")
         XCTAssertEqual(payg.formattedHeadlineAmount, "¥3.25")
     }
+
+    func testPricingWindowPeakAndOffPeakSchedule() {
+        let iso = ISO8601DateFormatter()
+        let morningPeak = MiaoPricingWindow.current(at: iso.date(from: "2026-12-24T02:30:00Z")!)
+        XCTAssertTrue(morningPeak.isPeak)
+        XCTAssertEqual(morningPeak.shortLabel, "峰")
+        XCTAssertEqual(morningPeak.nextChangeText, "12:00 切谷时")
+
+        let lunchOffPeak = MiaoPricingWindow.current(at: iso.date(from: "2026-12-24T04:15:00Z")!)
+        XCTAssertFalse(lunchOffPeak.isPeak)
+        XCTAssertEqual(lunchOffPeak.shortLabel, "谷")
+        XCTAssertEqual(lunchOffPeak.badgeLabel, "谷时·半价")
+        XCTAssertEqual(lunchOffPeak.nextChangeText, "14:00 切峰时")
+
+        let afternoonPeak = MiaoPricingWindow.current(at: iso.date(from: "2026-12-24T09:30:00Z")!)
+        XCTAssertTrue(afternoonPeak.isPeak)
+        XCTAssertEqual(afternoonPeak.nextChangeText, "18:00 切谷时")
+
+        let weekend = MiaoPricingWindow.current(at: iso.date(from: "2026-12-26T02:00:00Z")!)
+        XCTAssertFalse(weekend.isPeak)
+        XCTAssertEqual(weekend.nextChangeText, "周一 09:00 切峰时")
+    }
 }

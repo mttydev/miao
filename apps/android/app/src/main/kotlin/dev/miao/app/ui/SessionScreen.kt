@@ -285,6 +285,7 @@ fun SessionScreen(
                     onOpenDrawer = onBack,
                     applyStatusBarPadding = applyStatusBarPadding,
                 ) {
+                    PricingWindowBadge(compact = true)
                     TopBarPillIcon(
                         icon = Icons.Rounded.Search,
                         contentDescription = "搜索消息",

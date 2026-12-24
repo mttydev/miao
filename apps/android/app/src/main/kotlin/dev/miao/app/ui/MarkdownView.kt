@@ -48,12 +48,14 @@ import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FormatListBulleted
 import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.SelectAll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -169,6 +171,65 @@ fun TopBarPillIcon(
             contentDescription = contentDescription,
             tint = tint,
             modifier = Modifier.size(20.dp),
+        )
+    }
+}
+
+@Composable
+fun PricingWindowBadge(
+    compact: Boolean = true,
+) {
+    var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
+    var showDetail by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            kotlinx.coroutines.delay(30_000L)
+            nowMs = System.currentTimeMillis()
+        }
+    }
+    val window = remember(nowMs) { dev.miao.core.MiaoPricingWindow.current(nowMs) }
+    val tint = if (window.isPeak) MiaoOrange else MiaoGreen
+
+    Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = tint.copy(alpha = 0.14f),
+        modifier = Modifier
+            .padding(horizontal = if (compact) 3.dp else 0.dp)
+            .clip(RoundedCornerShape(999.dp))
+            .clickable { showDetail = true },
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            modifier = Modifier.padding(
+                horizontal = if (compact) 7.dp else 8.dp,
+                vertical = 3.dp,
+            ),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(5.dp)
+                    .background(tint, CircleShape),
+            )
+            Text(
+                text = if (compact) window.shortLabel else window.badgeLabel,
+                color = tint,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
+    }
+
+    if (showDetail) {
+        AlertDialog(
+            onDismissRequest = { showDetail = false },
+            title = { Text(if (window.isPeak) "当前：峰时计费" else "当前：谷时半价") },
+            text = {
+                Text("${window.rateSummary}\n${window.nextChangeText}\n\n${window.scheduleNote}")
+            },
+            confirmButton = {
+                TextButton(onClick = { showDetail = false }) { Text("知道了") }
+            },
         )
     }
 }

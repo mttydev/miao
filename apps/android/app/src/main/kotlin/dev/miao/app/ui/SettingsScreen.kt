@@ -125,12 +125,13 @@ fun SettingsScreen(
                         onClick = onOpenAccount,
                     )
                     model.walletSnapshot?.let { wallet ->
+                        val window = dev.miao.core.MiaoPricingWindow.current()
                         SettingsDivider()
                         SettingsNavRow(
                             icon = Icons.Rounded.AccountBalanceWallet,
                             badgeColor = MiaoOrange,
                             title = "miao.biz 钱包",
-                            trailingText = "${wallet.headlineLabel} ${wallet.formattedHeadlineAmount}",
+                            trailingText = "${window.shortLabel} · ${wallet.formattedHeadlineAmount}",
                             onClick = onOpenAccount,
                         )
                     }

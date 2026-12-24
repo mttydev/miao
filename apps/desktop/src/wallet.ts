@@ -95,3 +95,51 @@ export function pickAutoSyncedWalletModel(
 
   return rowValue(miaoRows[0])
 }
+
+export type MiaoPricingWindow = {
+  isPeak: boolean
+  shortLabel: string
+  badgeLabel: string
+  nextChangeText: string
+  tooltip: string
+}
+
+/**
+ * Volcengine Ark / miao.biz peak & off-peak window in Beijing Time (UTC+8).
+ * Peak: Mon-Fri 09:00-12:00 and 14:00-18:00 UTC+8 (no China public-holiday exemption).
+ * Off-peak: all other hours and weekends (50% of peak rate on DeepSeek-V4.1-Flash).
+ */
+export function getMiaoPricingWindow(now: Date = new Date(), isZh = true): MiaoPricingWindow {
+  const bj = new Date(now.getTime() + 8 * 3_600_000)
+  const day = bj.getUTCDay() // 0 = Sun, 1..5 = Mon..Fri, 6 = Sat
+  const hour = bj.getUTCHours()
+  const isWeekday = day >= 1 && day <= 5
+  const isPeak = isWeekday && ((hour >= 9 && hour < 12) || (hour >= 14 && hour < 18))
+
+  let nextChangeText: string
+  if (isWeekday && hour >= 9 && hour < 12) {
+    nextChangeText = isZh ? "12:00 切谷时" : "Off-peak at 12:00 UTC+8"
+  } else if (isWeekday && hour >= 14 && hour < 18) {
+    nextChangeText = isZh ? "18:00 切谷时" : "Off-peak at 18:00 UTC+8"
+  } else if (isWeekday && hour < 9) {
+    nextChangeText = isZh ? "09:00 切峰时" : "Peak at 09:00 UTC+8"
+  } else if (isWeekday && hour >= 12 && hour < 14) {
+    nextChangeText = isZh ? "14:00 切峰时" : "Peak at 14:00 UTC+8"
+  } else if (day === 5 || day === 6 || day === 0) {
+    nextChangeText = isZh ? "周一 09:00 切峰时" : "Peak Mon 09:00 UTC+8"
+  } else {
+    nextChangeText = isZh ? "明日 09:00 切峰时" : "Peak tomorrow 09:00 UTC+8"
+  }
+
+  const shortLabel = isPeak ? (isZh ? "峰" : "Peak") : isZh ? "谷" : "Off"
+  const badgeLabel = isPeak ? (isZh ? "峰时" : "Peak") : isZh ? "谷时·半价" : "Off-Peak · 50%"
+  const tooltip = isPeak
+    ? isZh
+      ? `当前峰时 · DeepSeek-V4.1-Flash 输入 ¥1.00 / 输出 ¥4.00 · ${nextChangeText}（工作日 09:00–12:00、14:00–18:00 为峰时）`
+      : `Peak window · DeepSeek-V4.1-Flash ¥1.00 in / ¥4.00 out · ${nextChangeText} (Mon–Fri 09:00–12:00 & 14:00–18:00 UTC+8)`
+    : isZh
+      ? `当前谷时（半价）· DeepSeek-V4.1-Flash 输入 ¥0.50 / 输出 ¥2.00 · ${nextChangeText}（工作日 09:00–12:00、14:00–18:00 为峰时）`
+      : `Off-peak window (50% off peak) · DeepSeek-V4.1-Flash ¥0.50 in / ¥2.00 out · ${nextChangeText}`
+
+  return { isPeak, shortLabel, badgeLabel, nextChangeText, tooltip }
+}
