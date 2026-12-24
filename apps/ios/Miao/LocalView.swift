@@ -79,89 +79,103 @@ struct LocalView: View {
         reduceMotion ? nil : .timingCurve(0.22, 1, 0.36, 1, duration: 0.3)
     }
 
-    var body: some View {
-        GeometryReader { geo in
-            let drawerWidth = min(geo.size.width * 0.82, 360)
-            ZStack(alignment: .leading) {
-                NavigationStack {
-                    Group {
-                        if let selected = activeRemote, let pair = remoteSession(for: selected) {
-                            SessionView(
-                                client: pair.0,
-                                session: pair.1,
-                                showsSidebarToggle: true,
-                                onSidebar: { sidebarVisible ? close() : open() },
-                                onNewSession: {
-                                    if pair.0.ready && pair.0.record.grant.permissions.contains(.sessionCreate) {
-                                        creatingRemoteForHost = selected.hostID
-                                    } else {
-                                        activeRemote = nil
-                                        agent.newSession()
-                                    }
-                                    tap()
-                                },
-                                onClosed: {
-                                    activeRemote = nil
-                                }
-                            )
-                            .id("\(selected.hostID.uuidString):\(selected.sessionID)")
+    private func handleIncomingURL(_ url: URL) {
+        if url.host?.lowercased() == "auth" { return }
+        let raw = url.absoluteString
+        guard raw.hasPrefix("miao://pair") || url.host?.lowercased() == "pair" else { return }
+        pairingURI = raw
+        if remote.accountSignedIn || AppTestConfiguration.allowLegacyTransport {
+            pairingPresented = true
+        } else {
+            accountPresented = true
+        }
+    }
+
+    @ViewBuilder
+    private var primarySurface: some View {
+        Group {
+            if let selected = activeRemote, let pair = remoteSession(for: selected) {
+                SessionView(
+                    client: pair.0,
+                    session: pair.1,
+                    showsSidebarToggle: true,
+                    onSidebar: { sidebarVisible ? close() : open() },
+                    onNewSession: {
+                        if pair.0.ready && pair.0.record.grant.permissions.contains(.sessionCreate) {
+                            creatingRemoteForHost = selected.hostID
                         } else {
-                            localChatSurface
+                            activeRemote = nil
+                            agent.newSession()
                         }
-                    }
-                    .simultaneousGesture(DragGesture(minimumDistance: 24).onEnded { value in
-                        // Only a drag that starts at the left edge opens the drawer.
-                        if !sidebarVisible, value.startLocation.x < 28, value.translation.width > 60 { open() }
-                    })
-            .alert("重命名会话", isPresented: $renamingCurrent) {
-                TextField("名称", text: $renameDraft)
-                Button("保存") {
-                    if let id = agent.currentID { agent.renameSession(id, title: renameDraft) }
-                }
-                Button("取消", role: .cancel) {}
-            }
-            .alert("新建分组", isPresented: $creatingGroupForCurrent) {
-                TextField("分组名称", text: $newGroupDraft)
-                Button("创建") {
-                    if let group = agent.createGroup(name: newGroupDraft), let id = agent.currentID {
-                        agent.moveSession(id, to: group.id)
-                    }
-                }
-                Button("取消", role: .cancel) {}
-            }
-            .sheet(isPresented: $configuring) {
-                LocalConfigView(agent: agent)
-                    .presentationDragIndicator(.visible)
-                    .presentationCornerRadius(28)
-            }
-            .fullScreenCover(isPresented: $settingsPresented) {
-                MiaoSettingsView(
-                    showsArchived: true,
-                    agent: agent,
-                    remote: remote,
-                    onOpenProviders: {
-                        settingsPresented = false
-                        configuring = true
+                        tap()
                     },
-                    onOpenGuide: {
-                        settingsPresented = false
-                        guidePresented = true
-                    },
-                    onSyncRemote: {
-                        Task { await manualRefreshRemote() }
-                    },
-                    onOpenLocalSession: { sessionID in
-                        settingsPresented = false
+                    onClosed: {
                         activeRemote = nil
-                        agent.selectSession(sessionID)
-                    },
-                    onOpenRemoteSession: { hostID, sessionID in
-                        settingsPresented = false
-                        remoteEnabled = true
-                        activeRemote = RemoteSelection(hostID: hostID, sessionID: sessionID)
                     }
                 )
+                .id("\(selected.hostID.uuidString):\(selected.sessionID)")
+            } else {
+                localChatSurface
             }
+        }
+        .simultaneousGesture(DragGesture(minimumDistance: 24).onEnded { value in
+            // Only a drag that starts at the left edge opens the drawer.
+            if !sidebarVisible, value.startLocation.x < 28, value.translation.width > 60 { open() }
+        })
+        .alert("重命名会话", isPresented: $renamingCurrent) {
+            TextField("名称", text: $renameDraft)
+            Button("保存") {
+                if let id = agent.currentID { agent.renameSession(id, title: renameDraft) }
+            }
+            Button("取消", role: .cancel) {}
+        }
+        .alert("新建分组", isPresented: $creatingGroupForCurrent) {
+            TextField("分组名称", text: $newGroupDraft)
+            Button("创建") {
+                if let group = agent.createGroup(name: newGroupDraft), let id = agent.currentID {
+                    agent.moveSession(id, to: group.id)
+                }
+            }
+            Button("取消", role: .cancel) {}
+        }
+        .sheet(isPresented: $configuring) {
+            LocalConfigView(agent: agent)
+                .presentationDragIndicator(.visible)
+                .presentationCornerRadius(28)
+        }
+        .fullScreenCover(isPresented: $settingsPresented) {
+            MiaoSettingsView(
+                showsArchived: true,
+                agent: agent,
+                remote: remote,
+                onOpenProviders: {
+                    settingsPresented = false
+                    configuring = true
+                },
+                onOpenGuide: {
+                    settingsPresented = false
+                    guidePresented = true
+                },
+                onSyncRemote: {
+                    Task { await manualRefreshRemote() }
+                },
+                onOpenLocalSession: { sessionID in
+                    settingsPresented = false
+                    activeRemote = nil
+                    agent.selectSession(sessionID)
+                },
+                onOpenRemoteSession: { hostID, sessionID in
+                    settingsPresented = false
+                    remoteEnabled = true
+                    activeRemote = RemoteSelection(hostID: hostID, sessionID: sessionID)
+                }
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var surfaceWithAccountAndMediaSheets: some View {
+        primarySurface
             .sheet(isPresented: $guidePresented) {
                 UserGuideView()
             }
@@ -188,17 +202,7 @@ struct LocalView: View {
             }) {
                 PairingView(model: remote, initialURI: $pairingURI)
             }
-            .onOpenURL { url in
-                if url.host?.lowercased() == "auth" { return }
-                let raw = url.absoluteString
-                guard raw.hasPrefix("miao://pair") || url.host?.lowercased() == "pair" else { return }
-                pairingURI = raw
-                if remote.accountSignedIn || AppTestConfiguration.allowLegacyTransport {
-                    pairingPresented = true
-                } else {
-                    accountPresented = true
-                }
-            }
+            .onOpenURL(perform: handleIncomingURL)
             .sheet(isPresented: Binding(get: { creatingRemoteForHost != nil }, set: { if !$0 { creatingRemoteForHost = nil } })) {
                 if let hostID = creatingRemoteForHost, let client = remote.clients[hostID] {
                     CreateSessionView(client: client) { created in
@@ -228,6 +232,11 @@ struct LocalView: View {
                     SelectableTextSheet(text: text)
                 }
             }
+    }
+
+    @ViewBuilder
+    private var surfaceWithLifecycle: some View {
+        surfaceWithAccountAndMediaSheets
             .sheet(item: $activeLocalQuestion, onDismiss: {
                 if let pending = agent.pendingQuestion {
                     dismissedLocalQuestionID = pending.id
@@ -268,7 +277,7 @@ struct LocalView: View {
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
                 agent.reloadProtectedDataIfNeeded()
             }
-        .sheet(isPresented: $appearance) {
+            .sheet(isPresented: $appearance) {
                 NavigationStack {
                     Form {
                         Section {
@@ -294,58 +303,66 @@ struct LocalView: View {
                 }
                 .presentationDetents([.medium])
             }
-                    .onDisappear {
-                        dismissComposerToken &+= 1
-                        Task { await detachRemote() }
+            .onDisappear {
+                dismissComposerToken &+= 1
+                Task { await detachRemote() }
+            }
+            .onChange(of: phase) { _, value in
+                if value == .active { agent.reloadProtectedDataIfNeeded() }
+                if value == .background { dismissComposerToken &+= 1 }
+                Task { await updateRemotePhase(value) }
+            }
+            .onChange(of: remote.accountSignedIn) { _, signedIn in
+                if !signedIn {
+                    activeRemote = nil
+                    agent.removeManagedMiaoWallet()
+                    if !remote.accountBusy { remoteEnabled = false }
+                } else if remoteEnabled {
+                    Task { await syncRemoteConnections() }
+                }
+            }
+            .onChange(of: remote.walletSnapshot) { _, snap in
+                if let snap {
+                    agent.applyManagedMiaoWallet(snap)
+                }
+            }
+            .onChange(of: remote.notificationDestination?.id) { _, _ in
+                if let destination = remote.notificationDestination {
+                    remote.notificationDestination = nil
+                    remoteEnabled = true
+                    activeRemote = RemoteSelection(hostID: destination.hostID, sessionID: destination.summary.id)
+                }
+            }
+            .task {
+                await remote.load()
+                if let snap = remote.walletSnapshot {
+                    agent.applyManagedMiaoWallet(snap)
+                }
+                if remoteEnabled && remote.accountSignedIn {
+                    await syncRemoteConnections()
+                }
+            }
+            .task(id: remoteEnabled) {
+                guard remoteEnabled else {
+                    activeRemote = nil
+                    await detachRemote()
+                    return
+                }
+                while !Task.isCancelled && remoteEnabled {
+                    if phase == .active && remote.accountSignedIn {
+                        await syncRemoteConnections()
                     }
-                    .onChange(of: phase) { _, value in
-                        if value == .active { agent.reloadProtectedDataIfNeeded() }
-                        if value == .background { dismissComposerToken &+= 1 }
-                        Task { await updateRemotePhase(value) }
-                    }
-                    .onChange(of: remote.accountSignedIn) { _, signedIn in
-                        if !signedIn {
-                            activeRemote = nil
-                            agent.removeManagedMiaoWallet()
-                            if !remote.accountBusy { remoteEnabled = false }
-                        } else if remoteEnabled {
-                            Task { await syncRemoteConnections() }
-                        }
-                    }
-                    .onChange(of: remote.walletSnapshot) { _, snap in
-                        if let snap {
-                            agent.applyManagedMiaoWallet(snap)
-                        }
-                    }
-                    .onChange(of: remote.notificationDestination?.id) { _, _ in
-                        if let destination = remote.notificationDestination {
-                            remote.notificationDestination = nil
-                            remoteEnabled = true
-                            activeRemote = RemoteSelection(hostID: destination.hostID, sessionID: destination.summary.id)
-                        }
-                    }
-                    .task {
-                        await remote.load()
-                        if let snap = remote.walletSnapshot {
-                            agent.applyManagedMiaoWallet(snap)
-                        }
-                        if remoteEnabled && remote.accountSignedIn {
-                            await syncRemoteConnections()
-                        }
-                    }
-                    .task(id: remoteEnabled) {
-                        guard remoteEnabled else {
-                            activeRemote = nil
-                            await detachRemote()
-                            return
-                        }
-                        while !Task.isCancelled && remoteEnabled {
-                            if phase == .active && remote.accountSignedIn {
-                                await syncRemoteConnections()
-                            }
-                            do { try await Task.sleep(for: .seconds(60)) } catch { return }
-                        }
-                    }
+                    do { try await Task.sleep(for: .seconds(60)) } catch { return }
+                }
+            }
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let drawerWidth = min(geo.size.width * 0.82, 360)
+            ZStack(alignment: .leading) {
+                NavigationStack {
+                    surfaceWithLifecycle
                 }
                 .offset(x: sidebarVisible ? drawerWidth : 0)
                 .allowsHitTesting(!sidebarVisible)
