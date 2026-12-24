@@ -254,7 +254,7 @@ class HostClient(
                     }
                 } catch (rejected: RemoteRPCException.Rejected) {
                     if (rejected.code != "uncertain") {
-                        store.resolve(operation.id, OperationStatus.REJECTED, null)
+                        store.resolve(operation.id, OperationStatus.Rejected, null)
                     } else {
                         throw rejected
                     }
