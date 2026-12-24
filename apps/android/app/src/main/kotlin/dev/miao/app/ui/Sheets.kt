@@ -188,7 +188,10 @@ fun AccountDialog(model: AppModel, onDismiss: () -> Unit) {
                                     shape = RoundedCornerShape(12.dp),
                                     color = if (active) palette.accent.copy(alpha = 0.14f) else palette.groupedBackground,
                                     border = BorderStroke(1.dp, if (active) palette.accent else palette.hairline),
-                                    modifier = Modifier.weight(1f).clickable { selectedRegion = key },
+                                    modifier = Modifier.weight(1f).clickable {
+                                        selectedRegion = key
+                                        origin = ""
+                                    },
                                 ) {
                                     Text(
                                         text = label,

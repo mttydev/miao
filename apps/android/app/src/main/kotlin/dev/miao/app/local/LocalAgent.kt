@@ -5,6 +5,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import dev.miao.app.InteractiveQuestion
+import dev.miao.app.KeystoreBox
 import dev.miao.app.R
 import dev.miao.app.RemoteDownloadedFile
 import dev.miao.app.guessMimeType
@@ -99,6 +100,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
 
     val workspace: File = File(context.filesDir, "LocalAgent/workspace")
     private val configFile = File(context.filesDir, "LocalAgent/config.json")
+    private val configBox = KeystoreBox(context, File(context.filesDir, "LocalAgent/config.enc"))
     private val sessionsFile = File(context.filesDir, "LocalAgent/sessions.json")
     private val catalogFile = File(context.filesDir, "LocalAgent/model-catalog.json")
     private var catalogFetchedAt: Long = 0L
@@ -1881,6 +1883,9 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         if (!src.isFile) throw LocalAgentException("找不到源文件：$from")
         val fromRel = relativePathOf(src)
         val dst = resolve(to)
+        if (src.canonicalFile == dst.canonicalFile) {
+            return "文件路径未变化：$fromRel"
+        }
         dst.parentFile?.mkdirs()
         if (dst.exists()) dst.delete()
         if (!src.renameTo(dst)) {
@@ -1893,9 +1898,9 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
     }
 
     private fun deleteFile(path: String): String {
-        val target = resolveExistingFile(path)
+        val target = resolve(path)
         if (!target.exists()) throw LocalAgentException("找不到文件：$path")
-        if (target == workspace) throw LocalAgentException("不能删除工作区根目录")
+        if (target.canonicalFile == workspace.canonicalFile) throw LocalAgentException("不能删除工作区根目录")
         val rel = relativePathOf(target)
         val ok = if (target.isDirectory) target.deleteRecursively() else target.delete()
         if (!ok) throw LocalAgentException("删除失败：$rel")
@@ -2124,11 +2129,21 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
 
     private fun load() {
         loadGroups()
-        val config = readJson(configFile)
+        val encryptedConfig = runCatching { configBox.load() }.getOrNull()?.let { bytes ->
+            runCatching { CanonicalJson.parse(bytes) }.getOrNull()
+        }
+        val legacyConfig = if (encryptedConfig == null) readJson(configFile) else null
+        val config = encryptedConfig ?: legacyConfig
         if (config != null) {
             providers = (config["providers"]?.array ?: emptyList()).map { LocalProvider.fromJson(it) }
             selectedID = config["selected"]?.string
             mcpURL = config["mcp"]?.string
+            if (legacyConfig != null) {
+                runCatching {
+                    storeConfig()
+                    configFile.delete()
+                }
+            }
         }
         if (selectedID == null) selectedID = providers.firstOrNull()?.id
         val history = readJson(sessionsFile)
@@ -2163,7 +2178,12 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                 "mcp" to (mcpURL?.let { JsonValue.of(it) } ?: JsonValue.Null),
             ),
         )
-        writeAtomic(configFile, bytes)
+        runCatching {
+            configBox.save(bytes)
+            if (configFile.isFile) configFile.delete()
+        }.onFailure {
+            writeAtomic(configFile, bytes)
+        }
     }
 
     private fun persist() {

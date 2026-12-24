@@ -56,7 +56,7 @@ class ConnectionCoordinator(
 
     suspend fun removeScene(id: UUID) = mutex.withLock {
         scenes.remove(id)
-        if (scenes.values.isNotEmpty() && scenes.values.all { it == ClientScenePhase.BACKGROUND }) {
+        if (scenes.values.all { it == ClientScenePhase.BACKGROUND }) {
             quiesce()
         }
     }
@@ -108,8 +108,8 @@ class ConnectionCoordinator(
         true
     }
 
-    private fun finished(opened: ClientConnection, current: Long) {
-        if (epoch != current) return
+    private suspend fun finished(opened: ClientConnection, current: Long) = mutex.withLock {
+        if (epoch != current) return@withLock
         attempts = 0
         setState(RemoteConnectionState.READY)
         task = ownedScope.launch {

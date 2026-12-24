@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Internet endpoints enforce HTTPS in code (HubAccount / ControlAgent);
+         cleartext is permitted only for local RFC1918 LAN direct file transfer. -->
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

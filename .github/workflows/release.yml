@@ -286,7 +286,22 @@ jobs:
 
       - name: Build Android APK
         working-directory: apps/android
-        run: ./gradlew :app:assembleDebug --console=plain
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ] && [ -n "${ANDROID_KEYSTORE_PASSWORD:-}" ] && [ -n "${ANDROID_KEY_ALIAS:-}" ] && [ -n "${ANDROID_KEY_PASSWORD:-}" ]; then
+            export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/miao-release.p12"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$ANDROID_KEYSTORE_PATH"
+            ./gradlew :app:assembleRelease --console=plain
+            echo "APK_PATH=apps/android/app/build/outputs/apk/release/app-release.apk" >> "$GITHUB_ENV"
+          else
+            ./gradlew :app:assembleDebug --console=plain
+            echo "APK_PATH=apps/android/app/build/outputs/apk/debug/app-debug.apk" >> "$GITHUB_ENV"
+          fi
 
       - name: Upload Android APK to draft release
         env:
@@ -294,7 +309,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          cp apps/android/app/build/outputs/apk/debug/app-debug.apk dist/miao-android.apk
+          cp "$APK_PATH" dist/miao-android.apk
           (cd dist && sha256sum miao-android.apk > miao-android.apk.sha256)
           release="v${{ needs.version.outputs.version }}"
           repo="${{ needs.version.outputs.repo }}"

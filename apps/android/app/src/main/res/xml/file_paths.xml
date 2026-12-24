@@ -2,5 +2,5 @@
 <paths>
     <cache-path name="remote_files" path="miao-remote-files/" />
     <cache-path name="cache_root" path="." />
-    <files-path name="app_files" path="." />
+    <files-path name="local_workspace" path="LocalAgent/workspace/" />
 </paths>

@@ -1253,7 +1253,7 @@ $rowsXml
         val pw = page.width.coerceAtLeast(1)
         val ph = page.height.coerceAtLeast(1)
         val longest = maxOf(pw, ph)
-        val scale = (maxEdge.toFloat() / longest.toFloat()).coerceIn(1f, 3f)
+        val scale = (maxEdge.toFloat() / longest.toFloat()).coerceIn(0.1f, 3f)
         val bmpW = (pw * scale).toInt().coerceAtLeast(1)
         val bmpH = (ph * scale).toInt().coerceAtLeast(1)
         val bmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)

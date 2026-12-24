@@ -36,6 +36,7 @@ import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -89,7 +90,7 @@ class HostClient(
     private var connection: HubConnection? = null
     private var runtimeID = initial.host.target.runtimeID
     private var closed = false
-    private var writes = 0
+    private val writes = AtomicInteger(0)
     private var scene: UUID? = null
     private var observer: Job? = null
     private val coordinator = ConnectionCoordinator(scope = scope, connect = { connect() })
@@ -146,7 +147,7 @@ class HostClient(
         scene?.let { coordinator.removeScene(it) }
         connection?.close()
         sessions.values.forEach { it.drain() }
-        while (writes > 0) delay(20)
+        while (writes.get() > 0) delay(20)
         state = RemoteConnectionState.QUIESCENT
     }
 
@@ -164,21 +165,28 @@ class HostClient(
     }
 
     private fun beginWrite() {
-        writes += 1
+        writes.incrementAndGet()
     }
 
     private fun endWrite() {
-        writes -= 1
+        writes.decrementAndGet()
     }
 
     private suspend fun connect(): HubConnection {
         val currentRecord = record
         if (currentRecord.accountID != null && account != null) {
             if (account.authenticatedAccountID() != currentRecord.accountID) throw AuthorizationBlockedException()
-            val discovered = account.cachedOrFreshHosts().firstOrNull {
-                it.hostID == currentRecord.host.target.hostID && it.runtimeID == currentRecord.host.target.runtimeID &&
-                    it.online && it.revokedAt == null
-            } ?: throw AuthorizationBlockedException()
+            val matching = account.cachedOrFreshHosts().filter {
+                it.hostID == currentRecord.host.target.hostID
+            }
+            if (matching.isNotEmpty() && matching.all { it.revokedAt != null }) {
+                throw AuthorizationBlockedException()
+            }
+            val discovered = matching.firstOrNull {
+                it.runtimeID == currentRecord.host.target.runtimeID && it.online && it.revokedAt == null
+            } ?: matching.firstOrNull {
+                it.online && it.revokedAt == null
+            } ?: throw RemoteRPCException.Disconnected()
             val admitted = HubConnection.autoAdmit(
                 account = account,
                 discovered = discovered,
@@ -229,19 +237,27 @@ class HostClient(
     private suspend fun synchronize(connection: HubConnection) {
         if (closed) throw CancellationException()
         capabilities = connection.capabilities
-        writes += 1
+        writes.incrementAndGet()
         try {
             // Query uncertain operations with their original IDs and payloads. Never resend them here.
             for (operation in store.reconciliation()) {
-                val result = connection.request(
-                    RemoteMethod.OperationGet,
-                    sessionID = operation.target.sessionID,
-                    projectID = operation.target.projectID,
-                    payload = JsonValue.obj("operationID" to JsonValue.of(operation.id.toString().lowercase())),
-                )
-                if (closed) throw CancellationException()
-                OperationStatus.fromWireStatus(result["status"]?.string)?.let { status ->
-                    store.resolve(operation.id, status, CanonicalJson.encodeBytes(result))
+                try {
+                    val result = connection.request(
+                        RemoteMethod.OperationGet,
+                        sessionID = operation.target.sessionID,
+                        projectID = operation.target.projectID,
+                        payload = JsonValue.obj("operationID" to JsonValue.of(operation.id.toString().lowercase())),
+                    )
+                    if (closed) throw CancellationException()
+                    OperationStatus.fromWireStatus(result["status"]?.string)?.let { status ->
+                        store.resolve(operation.id, status, CanonicalJson.encodeBytes(result))
+                    }
+                } catch (rejected: RemoteRPCException.Rejected) {
+                    if (rejected.code != "uncertain") {
+                        store.resolve(operation.id, OperationStatus.REJECTED, null)
+                    } else {
+                        throw rejected
+                    }
                 }
             }
             operations = store.snapshot().operations
@@ -255,7 +271,7 @@ class HostClient(
                 for (project in record.grant.projectIDs) loadList(project, connection)
             }
         } finally {
-            writes -= 1
+            writes.decrementAndGet()
         }
     }
 
@@ -872,8 +888,12 @@ class HostClient(
         val pairs = rawUrls.mapNotNull { raw ->
             runCatching {
                 val uri = URI(raw)
+                val host = uri.host ?: return@runCatching null
+                if (host.startsWith("127.") || host.startsWith("169.254.") || host.equals("localhost", ignoreCase = true)) {
+                    return@runCatching null
+                }
                 val port = if (uri.port == -1) "" else ":${uri.port}"
-                val health = "${uri.scheme}://${uri.host}$port/health"
+                val health = "${uri.scheme}://$host$port/health"
                 raw to health
             }.getOrNull()
         }

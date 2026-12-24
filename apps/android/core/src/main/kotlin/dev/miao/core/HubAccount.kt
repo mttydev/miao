@@ -175,9 +175,9 @@ data class MiaoPricingWindow(
                 badgeLabel = if (isPeak) "峰时" else "谷时·半价",
                 nextChangeText = nextChangeText,
                 rateSummary = if (isPeak) {
-                    "DeepSeek-V4.1-Flash 输入 ¥1.00 / 输出 ¥4.00（每百万 Token）"
+                    "DeepSeek-V4.1-Flash 输入 ¥1.50 / 输出 ¥6.00（7.5折起，每百万 Token）"
                 } else {
-                    "DeepSeek-V4.1-Flash 输入 ¥0.50 / 输出 ¥2.00（谷时半价）"
+                    "DeepSeek-V4.1-Flash 输入 ¥0.75 / 输出 ¥3.00（谷时半价，7.5折起）"
                 },
                 scheduleNote = "工作日 09:00–12:00、14:00–18:00（北京时间）为峰时，其余时段及周末为谷时。",
             )
