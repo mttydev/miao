@@ -34,8 +34,9 @@ concurrency:
 jobs:
   upload:
     # App Store Connect rejects an upload built with an SDK older than iOS 26,
-    # and only the macOS 26 image carries Xcode 26.
-    runs-on: macos-26
+    # and only the macOS 26 images carry Xcode 26. Use macos-26-intel because
+    # hosted macos-26 (ARM64) regularly cancels queued jobs at 15m.
+    runs-on: macos-26-intel
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
