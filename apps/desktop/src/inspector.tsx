@@ -9,6 +9,18 @@ import type {
 } from "@miao/app"
 import { For, Show, createMemo, createSignal, onCleanup } from "solid-js"
 import {
+  buildCreatorModePrompt,
+  buildSandboxedWidgetSrcDoc,
+  builtinStarterWidgets,
+  loadCreatorWidgets,
+  parseWidgetManifestJson,
+  removeCreatorWidget,
+  saveCreatorWidgets,
+  upsertCreatorWidget,
+  type CreatorWidget,
+} from "./creator-widgets"
+import { detectPreviewKind } from "./doc-preview"
+import {
   buildDiscardFileCommand,
   buildEditInMttyCommand,
   buildOpenInMttyCommand,
@@ -103,6 +115,8 @@ export type InspectorProps = {
   onCancelJob?: (jobID: string) => Promise<void> | void
   onStopAllJobs?: () => Promise<void> | void
   onOpenPath: (path: string) => void
+  onPreviewPath?: (path: string) => void
+  onLoadWorkspaceWidgets?: (workspace: string) => Promise<string[]>
   onSendPrompt?: (prompt: string) => Promise<void> | void
   latestTurnPaths?: ReadonlySet<string>
   workspace?: string
@@ -343,6 +357,44 @@ export function InspectorPanel(props: InspectorProps) {
       setSubagentBusyId(undefined)
     }
   }
+
+  const [creatorWidgets, setCreatorWidgets] = createSignal<CreatorWidget[]>(loadCreatorWidgets())
+  const [creatorDraft, setCreatorDraft] = createSignal("")
+  const [creatorScanning, setCreatorScanning] = createSignal(false)
+
+  const mountWidget = (widget: CreatorWidget) => {
+    const next = upsertCreatorWidget(creatorWidgets(), widget)
+    setCreatorWidgets(next)
+    saveCreatorWidgets(next)
+  }
+
+  const unmountWidget = (id: string) => {
+    const next = removeCreatorWidget(creatorWidgets(), id)
+    setCreatorWidgets(next)
+    saveCreatorWidgets(next)
+  }
+
+  const scanWorkspaceWidgets = async () => {
+    if (!props.workspace || !props.onLoadWorkspaceWidgets || creatorScanning()) return
+    setCreatorScanning(true)
+    try {
+      const manifests = await props.onLoadWorkspaceWidgets(props.workspace)
+      let next = creatorWidgets()
+      for (const raw of manifests) {
+        const parsed = parseWidgetManifestJson(raw)
+        if (parsed) next = upsertCreatorWidget(next, parsed)
+      }
+      setCreatorWidgets(next)
+      saveCreatorWidgets(next)
+    } finally {
+      setCreatorScanning(false)
+    }
+  }
+
+  const isDarkSurface = () =>
+    typeof document !== "undefined" &&
+    (document.documentElement.classList.contains("dark") ||
+      document.documentElement.getAttribute("data-theme") === "dark")
 
   const addReviewComment = (input: Omit<DiffReviewComment, "id">) => {
     const id = `rc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
@@ -1977,6 +2029,115 @@ export function InspectorPanel(props: InspectorProps) {
                 </Show>
               </div>
 
+              {/* Creator Mode · Sandboxed Workspace Widgets */}
+              <div class="rounded-2xl border border-v2-border-border-muted/75 bg-v2-background-bg-base p-3.5">
+                <div class="flex items-center justify-between gap-2">
+                  <div class="flex items-center gap-1.5">
+                    <SparklesIcon class="size-3.5 shrink-0 miao-accent-text opacity-85" />
+                    <span class="miao-kicker text-v2-text-text-faint">{desktop.t("creator.title")}</span>
+                  </div>
+                  <Show when={props.workspace && props.onLoadWorkspaceWidgets}>
+                    <button
+                      type="button"
+                      disabled={creatorScanning()}
+                      class="miao-press inline-flex items-center gap-1 rounded-lg border border-v2-border-border-muted px-2 py-0.5 text-[10.5px] text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base disabled:opacity-45"
+                      onClick={() => void scanWorkspaceWidgets()}
+                    >
+                      <RefreshIcon class="size-2.5" />
+                      <span>{desktop.t("creator.scan")}</span>
+                    </button>
+                  </Show>
+                </div>
+
+                <Show when={props.onSendPrompt}>
+                  <div class="mt-2 flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      class="min-w-0 flex-1 rounded-xl border border-v2-border-border-muted bg-v2-background-bg-deep px-2.5 py-1.5 text-[11px] outline-none placeholder:text-v2-text-text-faint focus:border-v2-border-border-strong"
+                      placeholder={desktop.t("creator.placeholder")}
+                      value={creatorDraft()}
+                      onInput={(event) => setCreatorDraft(event.currentTarget.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter" && creatorDraft().trim()) {
+                          event.preventDefault()
+                          const req = creatorDraft().trim()
+                          setCreatorDraft("")
+                          void props.onSendPrompt?.(buildCreatorModePrompt(req, desktop.isZh()))
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      disabled={!creatorDraft().trim()}
+                      class="miao-press rounded-xl miao-accent-bg px-2.5 py-1.5 text-[11px] font-medium text-white hover:opacity-90 disabled:opacity-40"
+                      onClick={() => {
+                        const req = creatorDraft().trim()
+                        if (!req) return
+                        setCreatorDraft("")
+                        void props.onSendPrompt?.(buildCreatorModePrompt(req, desktop.isZh()))
+                      }}
+                    >
+                      {desktop.t("creator.generate")}
+                    </button>
+                  </div>
+                </Show>
+
+                <div class="mt-2 flex flex-wrap items-center gap-1.5">
+                  <span class="text-[10.5px] text-v2-text-text-faint">{desktop.t("creator.starters")}</span>
+                  <For each={builtinStarterWidgets(desktop.isZh())}>
+                    {(starter) => (
+                      <button
+                        type="button"
+                        class="miao-press rounded-lg border border-v2-border-border-muted/80 bg-v2-background-bg-deep/75 px-2 py-0.5 text-[10.5px] text-v2-text-text-muted hover:border-v2-border-border-strong hover:text-v2-text-text-base"
+                        onClick={() => mountWidget(starter)}
+                      >
+                        + {starter.title}
+                      </button>
+                    )}
+                  </For>
+                </div>
+
+                <Show
+                  when={creatorWidgets().length > 0}
+                  fallback={
+                    <p class="mt-2 text-11-regular leading-relaxed text-v2-text-text-faint">
+                      {desktop.t("creator.emptyHint")}
+                    </p>
+                  }
+                >
+                  <div class="mt-2.5 flex flex-col gap-2.5">
+                    <For each={creatorWidgets()}>
+                      {(widget) => (
+                        <div class="overflow-hidden rounded-xl border border-v2-border-border-muted/75 bg-v2-background-bg-deep/70">
+                          <div class="flex items-center justify-between gap-2 border-b border-v2-border-border-muted/60 px-2.5 py-1.5">
+                            <div class="min-w-0">
+                              <div class="truncate text-11-medium text-v2-text-text-base">{widget.title}</div>
+                              <Show when={widget.description}>
+                                <div class="truncate text-[10px] text-v2-text-text-faint">{widget.description}</div>
+                              </Show>
+                            </div>
+                            <button
+                              type="button"
+                              class="miao-press shrink-0 rounded-md border border-v2-border-border-muted px-1.5 py-0.5 text-[10px] text-v2-text-text-faint hover:text-v2-text-text-base"
+                              onClick={() => unmountWidget(widget.id)}
+                            >
+                              {desktop.t("creator.remove")}
+                            </button>
+                          </div>
+                          <iframe
+                            sandbox="allow-scripts"
+                            title={widget.title}
+                            srcdoc={buildSandboxedWidgetSrcDoc(widget, isDarkSurface())}
+                            style={{ height: `${widget.height}px` }}
+                            class="block w-full border-0 bg-transparent"
+                          />
+                        </div>
+                      )}
+                    </For>
+                  </div>
+                </Show>
+              </div>
+
               {/* Touched Artifacts */}
               <div class="rounded-2xl border border-v2-border-border-muted/75 bg-v2-background-bg-base p-3.5">
                 <div class="flex items-center gap-1.5">
@@ -2000,14 +2161,25 @@ export function InspectorPanel(props: InspectorProps) {
                               <div class="text-[11px] text-v2-text-text-faint">{artifact.action}</div>
                             </div>
                           </div>
-                          <button
-                            type="button"
-                            class="miao-press inline-flex size-6 shrink-0 items-center justify-center rounded-md text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
-                            title={desktop.t("inspector.openFile")}
-                            onClick={() => props.onOpenPath(resolveFilePath(props.workspace, artifact.path))}
-                          >
-                            <ExternalLinkIcon class="size-3" />
-                          </button>
+                          <div class="flex shrink-0 items-center gap-1">
+                            <Show when={props.onPreviewPath && detectPreviewKind(artifact.path)}>
+                              <button
+                                type="button"
+                                class="miao-press rounded-md border border-v2-border-border-muted px-1.5 py-0.5 text-[10px] font-medium text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                                onClick={() => props.onPreviewPath?.(resolveFilePath(props.workspace, artifact.path))}
+                              >
+                                {desktop.t("preview.button")}
+                              </button>
+                            </Show>
+                            <button
+                              type="button"
+                              class="miao-press inline-flex size-6 shrink-0 items-center justify-center rounded-md text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                              title={desktop.t("inspector.openFile")}
+                              onClick={() => props.onOpenPath(resolveFilePath(props.workspace, artifact.path))}
+                            >
+                              <ExternalLinkIcon class="size-3" />
+                            </button>
+                          </div>
                         </div>
                       )}
                     </For>

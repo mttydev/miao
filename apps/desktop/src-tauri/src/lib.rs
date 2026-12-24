@@ -542,6 +542,87 @@ fn open_path(_app: AppHandle, path: String, app_name: Option<String>) -> Result<
         .map_err(|e| format!("Failed to open path: {e}"))
 }
 
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+#[tauri::command]
+#[specta::specta]
+fn read_workspace_file_base64(path: String) -> Result<String, String> {
+    const MAX_PREVIEW_BYTES: u64 = 15 * 1024 * 1024;
+    let file_path = PathBuf::from(path.trim());
+    let meta = std::fs::metadata(&file_path)
+        .map_err(|e| format!("Failed to inspect {}: {e}", file_path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("Not a regular file: {}", file_path.display()));
+    }
+    if meta.len() > MAX_PREVIEW_BYTES {
+        return Err(format!(
+            "File exceeds 15 MB preview limit ({} bytes)",
+            meta.len()
+        ));
+    }
+    let bytes = std::fs::read(&file_path)
+        .map_err(|e| format!("Failed to read {}: {e}", file_path.display()))?;
+    Ok(encode_base64(&bytes))
+}
+
+#[tauri::command]
+#[specta::specta]
+fn list_workspace_widgets(workspace: String) -> Result<Vec<String>, String> {
+    const MAX_WIDGET_FILES: usize = 24;
+    const MAX_WIDGET_BYTES: u64 = 512 * 1024;
+    let dir = PathBuf::from(workspace.trim()).join(".miao").join("widgets");
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .map_err(|e| format!("Failed to read {}: {e}", dir.display()))?
+        .filter_map(|res| res.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        })
+        .collect();
+    entries.sort();
+    let mut manifests = Vec::new();
+    for path in entries.into_iter().take(MAX_WIDGET_FILES) {
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if meta.len() > MAX_WIDGET_BYTES {
+            continue;
+        }
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            manifests.push(raw);
+        }
+    }
+    Ok(manifests)
+}
+
 #[cfg(target_os = "macos")]
 fn check_macos_app(app_name: &str) -> bool {
     // Check common installation locations
@@ -745,6 +826,8 @@ fn make_specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             check_desktop_update,
             install_desktop_update,
             open_path,
+            read_workspace_file_base64,
+            list_workspace_widgets,
             providers::list_stored_credentials,
             providers::list_custom_providers,
             providers::save_provider_api_key,
