@@ -3102,12 +3102,27 @@ impl Runtime {
                 }
             }
         }
-        let Some(document) = crate::model_catalog::models_snapshot() else {
-            return json!({ "providers": [] });
-        };
-        let Some(entries) = document.as_object() else {
-            return json!({ "providers": [] });
-        };
+        // Count served models per provider so custom providers not listed in
+        // the static models.dev snapshot (such as `miao-cn` / miao.biz or user
+        // custom OpenAI/Anthropic endpoints) still appear in provider pickers.
+        let mut served_counts: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        for info in &served {
+            let named = info
+                .route_id
+                .as_deref()
+                .and_then(|id| id.split_once('/'))
+                .map(|(provider, _)| provider.to_string())
+                .or_else(|| {
+                    info.model_key
+                        .as_deref()
+                        .and_then(|key| key.split_once('/'))
+                        .map(|(provider, _)| provider.to_string())
+                });
+            if let Some(named) = named {
+                *served_counts.entry(named).or_default() += 1;
+            }
+        }
         // How many accounts this install holds per provider. `configured`
         // answers "does this engine serve one of its models"; this answers
         // "is there a key at all", and the two have different next steps.
@@ -3126,19 +3141,45 @@ impl Runtime {
                 counts
             })
             .unwrap_or_default();
-        let mut providers: Vec<serde_json::Value> = entries
+        let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut providers: Vec<serde_json::Value> = crate::model_catalog::models_snapshot()
+            .and_then(|document| document.as_object().cloned())
+            .unwrap_or_default()
             .iter()
             .map(|(id, entry)| {
-                let configured = configured.iter().any(|known| known == id);
+                seen.insert(id.clone());
+                let is_configured = configured.iter().any(|known| known == id);
+                let model_count = entry
+                    .get("models")
+                    .and_then(|models| models.as_object())
+                    .map(|models| models.len())
+                    .unwrap_or_else(|| served_counts.get(id).copied().unwrap_or(0));
                 json!({
                     "id": id,
                     "name": entry.get("name").and_then(|name| name.as_str()).unwrap_or(id),
-                    "models": entry.get("models").and_then(|models| models.as_object()).map(|models| models.len()).unwrap_or(0),
-                    "configured": configured,
+                    "models": model_count,
+                    "configured": is_configured,
                     "accounts": accounts.get(id).copied().unwrap_or(0),
                 })
             })
             .collect();
+        for id in configured.iter().chain(accounts.keys()) {
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            let display_name = if id == "miao-cn" {
+                "miao.biz (miao-cn)"
+            } else {
+                id.as_str()
+            };
+            providers.push(json!({
+                "id": id,
+                "name": display_name,
+                "models": served_counts.get(id).copied().unwrap_or(0),
+                "configured": configured.iter().any(|known| known == id),
+                "accounts": accounts.get(id).copied().unwrap_or(0),
+            }));
+        }
         providers.sort_by(|a, b| {
             let configured = |value: &serde_json::Value| {
                 !value
