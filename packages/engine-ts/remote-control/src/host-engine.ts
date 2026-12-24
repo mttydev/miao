@@ -95,6 +95,12 @@ type MttyPaneState = {
   updatedAt: number
 }
 
+const stopHandles = new WeakMap<object, () => Promise<void>>()
+
+export async function stop(methods: object): Promise<void> {
+  await stopHandles.get(methods)?.()
+}
+
 export function methods(engine: Engine, options: Options = {}) {
   const mttyState = new Map<string, MttyPaneState>()
   const createdSessions = new Map<string, { projectID: string; createdAt: number }>()
@@ -347,9 +353,8 @@ export function methods(engine: Engine, options: Options = {}) {
     directServer = undefined
   }
 
-  return {
+  const result = {
     ...host,
-    stop: stopDirectResources,
     capabilities: async (request: ControlAgent.Request, context: ControlAgent.Context) => {
       const base = (
         host.capabilities
@@ -1741,6 +1746,8 @@ export function methods(engine: Engine, options: Options = {}) {
         return { status: "completed" }
       }),
   } satisfies Partial<Record<ControlAgent.Method, ControlAgent.Handler>>
+  stopHandles.set(result, stopDirectResources)
+  return result
 }
 
 function boundedPage(events: ReadonlyArray<ControlProjection.Event>, after: number, limit: number) {

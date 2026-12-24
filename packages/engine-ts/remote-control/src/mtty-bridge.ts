@@ -89,6 +89,7 @@ export type TranscriptSnapshot = {
   readonly activity?: string
   readonly activityStep?: number
   readonly pendingQuestion?: PendingQuestionRequest
+  readonly settled?: boolean
 }
 
 export type CommandOutput = {

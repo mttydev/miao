@@ -248,7 +248,7 @@ export async function start(options: Options): Promise<Runner> {
         await rm(admin.file, { force: true })
       }
       agent.stop()
-      await Promise.all([pairing.stop(), push?.stop(), methods.stop?.()])
+      await Promise.all([pairing.stop(), push?.stop(), ControlHostEngine.stop(methods)])
     },
   }
 }
