@@ -1786,6 +1786,36 @@ impl Tools {
                 batchable_read: false,
             });
         }
+        if name == "browser_use" {
+            let resource = input["url"]
+                .as_str()
+                .or_else(|| input["action"].as_str())
+                .unwrap_or("browser")
+                .to_owned();
+            return Ok(Prepared {
+                name: name.into(),
+                input,
+                path: self.root.clone(),
+                resource,
+                targets: vec![],
+                access: Access::Web,
+                select: None,
+                batchable_read: false,
+            });
+        }
+        if name == "computer_use" {
+            let resource = input["action"].as_str().unwrap_or("desktop").to_owned();
+            return Ok(Prepared {
+                name: name.into(),
+                input,
+                path: self.root.clone(),
+                resource,
+                targets: vec![],
+                access: Access::Execute,
+                select: None,
+                batchable_read: false,
+            });
+        }
         let invocation = if self.compact_disclosure && name == "tool_call" {
             Some(crate::tool_catalog::Invocation::parse(input.clone())?)
         } else {
@@ -3208,6 +3238,12 @@ impl Tools {
         if let Some(web) = self.web() {
             definitions.extend(web.definitions());
         }
+        if crate::browser::enabled_by_env() {
+            definitions.push(crate::browser::tool_definition());
+        }
+        if crate::computer_use::enabled_by_env() {
+            definitions.push(crate::computer_use::tool_definition());
+        }
         definitions.extend(if self.code_mode_enabled() {
             let mut defs = crate::tool_catalog::definitions();
             defs.push(crate::codemode::definition());
@@ -3373,6 +3409,12 @@ impl Tools {
                 }
                 "worktree_list" => Ok(json!(crate::worktree::list(self.engine_root())
                     .map_err(|error| ToolError::External(error.to_string()))?)),
+                "browser_use" => crate::browser::execute_tool(input, &self.root)
+                    .await
+                    .map_err(ToolError::External),
+                "computer_use" => crate::computer_use::execute_tool(input, &self.root)
+                    .await
+                    .map_err(ToolError::External),
                 "worktree_create" => {
                     let name = input
                         .get("name")

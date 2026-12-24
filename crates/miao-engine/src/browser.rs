@@ -18,12 +18,32 @@ use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, Web
 
 pub enum Action {
     Open(String),
-    Screenshot { url: String, path: PathBuf },
-    Eval { url: String, expression: String },
+    Screenshot {
+        url: String,
+        path: PathBuf,
+    },
+    Eval {
+        url: String,
+        expression: String,
+    },
+    Snapshot {
+        url: Option<String>,
+        max_elements: usize,
+    },
+    Click {
+        url: Option<String>,
+        selector: String,
+    },
+    Type {
+        url: Option<String>,
+        selector: String,
+        text: String,
+        submit: bool,
+    },
 }
 
 struct Session {
-    child: Child,
+    child: Option<Child>,
     socket: WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
     browser: Option<WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>>,
     next: u64,
@@ -32,13 +52,15 @@ struct Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        if self.pgid != 0 {
-            unsafe {
-                libc::kill(-self.pgid, libc::SIGKILL);
+        if let Some(child) = self.child.as_mut() {
+            #[cfg(unix)]
+            if self.pgid != 0 {
+                unsafe {
+                    libc::kill(-self.pgid, libc::SIGKILL);
+                }
             }
+            let _ = child.start_kill();
         }
-        let _ = self.child.start_kill();
     }
 }
 
@@ -89,12 +111,43 @@ pub async fn execute(
     profile: Option<&Path>,
     timeout: Duration,
 ) -> Result<Value, String> {
-    let url = match &action {
-        Action::Open(url) | Action::Screenshot { url, .. } | Action::Eval { url, .. } => url,
-    };
-    require_http_url(url)?;
+    execute_with_options(action, workspace, chrome, profile, None, timeout).await
+}
+
+/// Execute a CDP browser action either by attaching to an already-running
+/// Chrome/Edge debugging port (`attach_port`, leaving the user's browser and
+/// login state untouched) or by launching an isolated headless instance.
+pub async fn execute_with_options(
+    action: Action,
+    workspace: &Path,
+    chrome: Option<&str>,
+    profile: Option<&Path>,
+    attach_port: Option<u16>,
+    timeout: Duration,
+) -> Result<Value, String> {
+    if let Some(url) = action_url(&action) {
+        require_http_url(url)?;
+    } else if attach_port.is_none() {
+        return Err("url is required unless attach_port is provided".into());
+    }
+
+    if let Some(port) = attach_port {
+        let target = wait_for_page(port, timeout).await?;
+        let (socket, _) = connect_async(&target)
+            .await
+            .map_err(|error| format!("could not attach to browser on port {port}: {error}"))?;
+        let mut session = Session {
+            child: None,
+            socket,
+            browser: None,
+            next: 1,
+            pgid: 0,
+        };
+        return drive(&mut session, action, timeout).await;
+    }
+
     let chrome = find_chrome(chrome).ok_or_else(|| {
-        "Chrome/Chromium not found; set MIAO_CHROME to its executable".to_string()
+        "Chrome/Chromium/Edge not found; set MIAO_CHROME to its executable".to_string()
     })?;
     let profile = profile
         .map(Path::to_path_buf)
@@ -147,7 +200,7 @@ pub async fn execute(
         .await
         .map_err(|error| format!("could not attach to Chrome: {error}"))?;
     let mut session = Session {
-        child,
+        child: Some(child),
         socket,
         browser,
         next: 1,
@@ -158,7 +211,19 @@ pub async fn execute(
     outcome
 }
 
+fn action_url(action: &Action) -> Option<&str> {
+    match action {
+        Action::Open(url) | Action::Screenshot { url, .. } | Action::Eval { url, .. } => Some(url),
+        Action::Snapshot { url, .. } | Action::Click { url, .. } | Action::Type { url, .. } => {
+            url.as_deref()
+        }
+    }
+}
+
 async fn shutdown(session: &mut Session) {
+    let Some(child) = session.child.as_mut() else {
+        return;
+    };
     // `Browser.close` is the protocol's normal shutdown: Chrome flushes the
     // profile's cookies and storage before exiting. A signal alone can leave
     // the profile without the login the next command expects.
@@ -171,7 +236,7 @@ async fn shutdown(session: &mut Session) {
             ))
             .await;
     }
-    if tokio::time::timeout(Duration::from_secs(5), session.child.wait())
+    if tokio::time::timeout(Duration::from_secs(5), child.wait())
         .await
         .is_ok()
     {
@@ -185,7 +250,7 @@ async fn shutdown(session: &mut Session) {
     }
     #[cfg(not(unix))]
     let _ = session.pgid;
-    if tokio::time::timeout(Duration::from_secs(3), session.child.wait())
+    if tokio::time::timeout(Duration::from_secs(3), child.wait())
         .await
         .is_err()
     {
@@ -195,28 +260,27 @@ async fn shutdown(session: &mut Session) {
                 libc::kill(-session.pgid, libc::SIGKILL);
             }
         }
-        let _ = session.child.kill().await;
-        let _ = session.child.wait().await;
+        let _ = child.kill().await;
+        let _ = child.wait().await;
     }
 }
 
 async fn drive(session: &mut Session, action: Action, timeout: Duration) -> Result<Value, String> {
-    let url = match &action {
-        Action::Open(url) | Action::Screenshot { url, .. } | Action::Eval { url, .. } => url,
-    };
     session.call("Page.enable", json!({}), timeout).await?;
     session.call("Runtime.enable", json!({}), timeout).await?;
-    session
-        .call("Page.navigate", json!({"url": url}), timeout)
-        .await?;
-    wait_for_load(session, timeout).await?;
+    if let Some(url) = action_url(&action) {
+        session
+            .call("Page.navigate", json!({"url": url}), timeout)
+            .await?;
+        wait_for_load(session, timeout).await?;
+    }
     match action {
         Action::Open(_) => {
             let value = session
                 .call(
                     "Runtime.evaluate",
                     json!({
-                        "expression": "JSON.stringify({title: document.title, text: (document.body ? document.body.innerText : '').slice(0, 20000)})",
+                        "expression": "JSON.stringify({title: document.title, url: location.href, text: (document.body ? document.body.innerText : '').slice(0, 20000)})",
                         "returnByValue": true,
                     }),
                     timeout,
@@ -224,6 +288,92 @@ async fn drive(session: &mut Session, action: Action, timeout: Duration) -> Resu
                 .await?;
             let text = value["result"]["value"].as_str().unwrap_or("{}");
             Ok(serde_json::from_str(text).unwrap_or_else(|_| json!({"title": "", "text": text})))
+        }
+        Action::Snapshot { max_elements, .. } => {
+            let limit = max_elements.clamp(1, 200);
+            let expr = format!(
+                r#"(() => {{
+  const els = Array.from(document.querySelectorAll('a,button,input,textarea,select,[role="button"],[role="link"]')).slice(0, {limit});
+  const items = els.map((el, i) => {{
+    const rect = el.getBoundingClientRect();
+    const sel = el.id ? '#' + CSS.escape(el.id) : (el.getAttribute('name') ? el.tagName.toLowerCase() + '[name="' + el.getAttribute('name') + '"]' : el.tagName.toLowerCase());
+    return {{
+      index: i + 1,
+      tag: el.tagName.toLowerCase(),
+      text: (el.innerText || el.value || el.getAttribute('aria-label') || el.getAttribute('placeholder') || '').trim().slice(0, 120),
+      href: el.getAttribute('href') || undefined,
+      selector: sel,
+      visible: rect.width > 0 && rect.height > 0
+    }};
+  }}).filter(x => x.visible || x.text);
+  return JSON.stringify({{
+    title: document.title,
+    url: location.href,
+    text: (document.body ? document.body.innerText : '').slice(0, 8000),
+    elements: items
+  }});
+}})()"#
+            );
+            let value = session
+                .call(
+                    "Runtime.evaluate",
+                    json!({"expression": expr, "returnByValue": true}),
+                    timeout,
+                )
+                .await?;
+            let text = value["result"]["value"].as_str().unwrap_or("{}");
+            Ok(serde_json::from_str(text).unwrap_or_else(|_| json!({"title": "", "text": text})))
+        }
+        Action::Click { selector, .. } => {
+            let sel_json = serde_json::to_string(&selector).map_err(|e| e.to_string())?;
+            let expr = format!(
+                r#"(() => {{
+  const el = document.querySelector({sel_json});
+  if (!el) return JSON.stringify({{ok: false, error: 'selector not found'}});
+  el.scrollIntoView({{block: 'center'}});
+  el.click();
+  return JSON.stringify({{ok: true, url: location.href, title: document.title}});
+}})()"#
+            );
+            let value = session
+                .call(
+                    "Runtime.evaluate",
+                    json!({"expression": expr, "returnByValue": true}),
+                    timeout,
+                )
+                .await?;
+            let text = value["result"]["value"].as_str().unwrap_or("{}");
+            Ok(serde_json::from_str(text).unwrap_or_else(|_| json!({"ok": false, "raw": text})))
+        }
+        Action::Type {
+            selector,
+            text: typed,
+            submit,
+            ..
+        } => {
+            let sel_json = serde_json::to_string(&selector).map_err(|e| e.to_string())?;
+            let text_json = serde_json::to_string(&typed).map_err(|e| e.to_string())?;
+            let expr = format!(
+                r#"(() => {{
+  const el = document.querySelector({sel_json});
+  if (!el) return JSON.stringify({{ok: false, error: 'selector not found'}});
+  el.focus();
+  if ('value' in el) {{ el.value = {text_json}; }} else {{ el.textContent = {text_json}; }}
+  el.dispatchEvent(new Event('input', {{bubbles: true}}));
+  el.dispatchEvent(new Event('change', {{bubbles: true}}));
+  if ({submit} && el.form) {{ el.form.requestSubmit ? el.form.requestSubmit() : el.form.submit(); }}
+  return JSON.stringify({{ok: true, url: location.href, title: document.title}});
+}})()"#
+            );
+            let value = session
+                .call(
+                    "Runtime.evaluate",
+                    json!({"expression": expr, "returnByValue": true}),
+                    timeout,
+                )
+                .await?;
+            let text = value["result"]["value"].as_str().unwrap_or("{}");
+            Ok(serde_json::from_str(text).unwrap_or_else(|_| json!({"ok": false, "raw": text})))
         }
         Action::Screenshot { path, .. } => {
             let value = session
@@ -262,6 +412,106 @@ async fn drive(session: &mut Session, action: Action, timeout: Duration) -> Resu
             Ok(value)
         }
     }
+}
+
+pub fn enabled_by_env() -> bool {
+    matches!(
+        std::env::var("MIAO_BROWSER_USE").ok().as_deref(),
+        Some("1" | "true" | "TRUE" | "yes")
+    )
+}
+
+pub fn tool_definition() -> crate::protocol::ToolDefinition {
+    crate::protocol::ToolDefinition {
+        name: "browser_use".into(),
+        description: "Control a local Chrome/Chromium/Edge browser over native CDP (no Node/Playwright required). Supports attaching to an already-open debugging port (`attach_port`, preserving user login state) or launching an isolated headless profile. Actions: open, snapshot, click, type, screenshot, eval.".into(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["open", "snapshot", "click", "type", "screenshot", "eval"]
+                },
+                "url": { "type": "string" },
+                "selector": { "type": "string" },
+                "text": { "type": "string" },
+                "submit": { "type": "boolean" },
+                "expression": { "type": "string" },
+                "path": { "type": "string" },
+                "attach_port": { "type": "integer", "minimum": 1024, "maximum": 65535 },
+                "max_elements": { "type": "integer", "minimum": 1, "maximum": 200 }
+            },
+            "required": ["action"],
+            "additionalProperties": false
+        }),
+    }
+}
+
+pub async fn execute_tool(input: Value, workspace: &Path) -> Result<Value, String> {
+    let kind = input["action"]
+        .as_str()
+        .ok_or_else(|| "browser_use requires an action".to_string())?;
+    let url = input["url"].as_str().map(str::to_owned);
+    let attach_port = input["attach_port"]
+        .as_u64()
+        .and_then(|p| u16::try_from(p).ok());
+    let action = match kind {
+        "open" => Action::Open(url.ok_or_else(|| "open requires url".to_string())?),
+        "snapshot" => Action::Snapshot {
+            url,
+            max_elements: input["max_elements"].as_u64().unwrap_or(60) as usize,
+        },
+        "click" => Action::Click {
+            url,
+            selector: input["selector"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "click requires selector".to_string())?
+                .to_owned(),
+        },
+        "type" => Action::Type {
+            url,
+            selector: input["selector"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "type requires selector".to_string())?
+                .to_owned(),
+            text: input["text"]
+                .as_str()
+                .ok_or_else(|| "type requires text".to_string())?
+                .to_owned(),
+            submit: input["submit"].as_bool().unwrap_or(false),
+        },
+        "screenshot" => {
+            let target_url = url.ok_or_else(|| "screenshot requires url".to_string())?;
+            let path = input["path"]
+                .as_str()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| workspace.join(".miao/browser-screenshot.png"));
+            Action::Screenshot {
+                url: target_url,
+                path,
+            }
+        }
+        "eval" => Action::Eval {
+            url: url.ok_or_else(|| "eval requires url".to_string())?,
+            expression: input["expression"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "eval requires expression".to_string())?
+                .to_owned(),
+        },
+        other => return Err(format!("unsupported browser_use action: {other}")),
+    };
+    execute_with_options(
+        action,
+        workspace,
+        None,
+        None,
+        attach_port,
+        Duration::from_secs(30),
+    )
+    .await
 }
 
 fn require_http_url(url: &str) -> Result<(), String> {
@@ -350,15 +600,23 @@ pub fn find_chrome(overridden: Option<&str>) -> Option<PathBuf> {
     }
     let mut candidates = vec![
         PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+        PathBuf::from("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
         PathBuf::from("/Applications/Chromium.app/Contents/MacOS/Chromium"),
         PathBuf::from("/opt/google/chrome/chrome"),
         PathBuf::from("/usr/bin/google-chrome"),
         PathBuf::from("/usr/bin/google-chrome-stable"),
         PathBuf::from("/usr/bin/chromium"),
         PathBuf::from("/usr/bin/chromium-browser"),
+        PathBuf::from("/usr/bin/microsoft-edge"),
     ];
     if let Some(program_files) = std::env::var_os("ProgramFiles") {
-        candidates.push(PathBuf::from(program_files).join("Google/Chrome/Application/chrome.exe"));
+        candidates.push(PathBuf::from(&program_files).join("Google/Chrome/Application/chrome.exe"));
+        candidates
+            .push(PathBuf::from(&program_files).join("Microsoft/Edge/Application/msedge.exe"));
+    }
+    if let Some(program_files_x86) = std::env::var_os("ProgramFiles(x86)") {
+        candidates
+            .push(PathBuf::from(program_files_x86).join("Microsoft/Edge/Application/msedge.exe"));
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         candidates.push(PathBuf::from(local).join("Google/Chrome/Application/chrome.exe"));
@@ -370,6 +628,8 @@ pub fn find_chrome(overridden: Option<&str>) -> Option<PathBuf> {
             "chromium",
             "chromium-browser",
             "chrome",
+            "msedge",
+            "microsoft-edge",
         ] {
             for directory in std::env::split_paths(&path) {
                 let candidate = directory.join(if cfg!(windows) {
@@ -400,5 +660,15 @@ mod tests {
     #[test]
     fn an_explicit_missing_chrome_is_not_silently_replaced() {
         assert!(find_chrome(Some("/definitely/missing/chrome")).is_none());
+    }
+
+    #[test]
+    fn browser_use_definition_declares_interactive_and_attach_fields() {
+        let def = tool_definition();
+        assert_eq!(def.name, "browser_use");
+        let props = def.input_schema["properties"].as_object().unwrap();
+        assert!(props.contains_key("attach_port"));
+        assert!(props.contains_key("selector"));
+        assert!(props.contains_key("max_elements"));
     }
 }
