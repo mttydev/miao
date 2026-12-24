@@ -6,6 +6,7 @@ import MiaoCore
 import PDFKit
 import UIKit
 import UniformTypeIdentifiers
+import Vision
 import Observation
 
 /// On-device assistant: it talks to a provider the owner configured on the phone
@@ -1345,8 +1346,10 @@ final class LocalAgent {
     ) async {
         beginBackgroundRun()
         var turnWrittenFiles: [String] = initialWrittenFiles
+        var lastToolSignature: String?
+        var consecutiveRepeatCount = 0
         // The loop is bounded so a model that keeps asking for tools cannot spin forever.
-        for step in 0..<12 {
+        for step in 0..<16 {
             guard isActiveRun(generation: generation, sessionID: sessionID), !Task.isCancelled else { return }
             do {
                 let reply = try await completeWithRetry(
@@ -1368,7 +1371,27 @@ final class LocalAgent {
                     }
                     for call in reply.tools {
                         guard isActiveRun(generation: generation, sessionID: sessionID), !Task.isCancelled else { return }
-                        if let written = try await perform(call, sessionID: sessionID), !turnWrittenFiles.contains(written) {
+                        let signature = "\(call.name)|\(call.arguments.trimmingCharacters(in: .whitespacesAndNewlines))"
+                        if signature == lastToolSignature {
+                            consecutiveRepeatCount += 1
+                        } else {
+                            lastToolSignature = signature
+                            consecutiveRepeatCount = 1
+                        }
+                        if consecutiveRepeatCount >= 3 {
+                            appendToolMessage(
+                                LocalMessage(
+                                    role: .tool,
+                                    text: "你已连续多次用完全相同的参数调用 \(call.name) 且结果未变化，请不要再重复调用，请直接向用户说明情况或改用其他工具。",
+                                    toolName: call.name
+                                ),
+                                to: sessionID
+                            )
+                            persist()
+                            continue
+                        }
+                        let writtenPaths = try await perform(call, sessionID: sessionID)
+                        for written in writtenPaths where !turnWrittenFiles.contains(written) {
                             turnWrittenFiles.append(written)
                         }
                     }
@@ -1987,18 +2010,23 @@ final class LocalAgent {
         return """
         You are miao running inside the user's phone. Current local time: \(now). \
         You can search the internet with web_search for news and real-time information, fetch a \
-        specific webpage with fetch_url, read/list/write text files in your workspace, generate \
-        real binary Office and PDF files directly on the phone with create_pptx (.pptx PowerPoint \
-        slides), create_docx (.docx Word documents), create_xlsx (.xlsx Excel spreadsheets), and \
-        create_pdf (.pdf documents), and call ask_question when you want the user to pick among \
-        options or clarify requirements via an interactive popup card. The user may attach multiple \
-        images, videos (keyframes are automatically extracted as images for you to inspect), and \
-        documents/files (saved under `uploads/` in the workspace with extracted text provided when \
-        available). Paths are relative to the \
-        workspace (for example `slides.pptx`, `report.docx`, `budget.xlsx`, `summary.pdf`, or \
-        `hello.md`). Whenever the user asks for a PPT / PowerPoint, Word, Excel, PDF, or any \
-        downloadable file, ALWAYS call the corresponding creation tool directly (NEVER write \
-        Python scripts to generate Office files) so the app immediately shows a native preview \
+        specific webpage with fetch_url, inspect/manage workspace files with list_files, read_file \
+        (supports text, code, PDF with OCR fallback, DOCX, PPTX, and XLSX), write_file, rename_file, \
+        delete_file, and create_zip, generate real binary Office and PDF files directly on the phone \
+        with create_pptx (.pptx PowerPoint slides), create_docx (.docx Word documents), create_xlsx \
+        (.xlsx Excel spreadsheets), and create_pdf (.pdf from text/Markdown AND/OR images), manipulate \
+        PDFs natively with merge_pdf (combine PDFs and/or images), split_pdf (extract page ranges), \
+        and pdf_to_images (export PDF pages as JPG/PNG images), and call ask_question when you want \
+        the user to pick among options or clarify requirements via an interactive popup card. \
+        Every user-attached image, video, and document is automatically saved under `uploads/` in \
+        the workspace and its exact relative path is given in the message context (videos also have \
+        keyframes extracted; scanned PDFs automatically run on-device OCR and page rendering). \
+        When the user asks to put images into a PDF, call create_pdf with `path` and `images` \
+        (the `uploads/...` paths, or `use_attached_images: true`). \
+        Paths are relative to the workspace (for example `slides.pptx`, `report.docx`, `budget.xlsx`, \
+        `summary.pdf`, or `bundle.zip`). Whenever the user asks for a PPT / PowerPoint, Word, Excel, \
+        PDF, ZIP, or any downloadable file, ALWAYS call the corresponding creation tool directly \
+        (NEVER write Python scripts to generate files) so the app immediately shows a native preview \
         and download card below your reply. Be concise. When you create or change a file, say \
         which file you created or changed.
         """
@@ -2054,6 +2082,9 @@ final class LocalAgent {
                 }
 
                 // 1. Image attachment (photo picker or image file)
+                // Always persist a full-resolution copy under workspace/uploads/ so tools like
+                // create_pdf, merge_pdf, rename_file, and create_zip can operate on the original
+                // images directly, while sending a compact JPEG copy to the vision model.
                 if !item.isVideo && item.mimeType.hasPrefix("image/") {
                     var loadedImage: UIImage?
                     if !item.data.isEmpty {
@@ -2068,6 +2099,16 @@ final class LocalAgent {
                     if let uiImage = loadedImage,
                        let encoded = Self.jpeg(uiImage, maxEdge: imageMaxEdge, quality: imageQuality) {
                         userImages.append(encoded)
+                        let savedImage = Self.saveAttachmentToWorkspace(item, uploadsDir: uploadsDir)
+                            ?? Self.saveUIImageToWorkspace(uiImage, suggestedName: item.name, uploadsDir: uploadsDir)
+                        if let savedImage {
+                            let sizeLabel = ByteCountFormatter.string(fromByteCount: savedImage.size, countStyle: .file)
+                            let pxW = Int((uiImage.size.width * uiImage.scale).rounded())
+                            let pxH = Int((uiImage.size.height * uiImage.scale).rounded())
+                            contextParts.append(
+                                "[附件图片: \(item.name) | 工作区路径: \(savedImage.relativePath) | 分辨率: \(pxW)×\(pxH) | 大小: \(sizeLabel)]"
+                            )
+                        }
                         continue
                     }
                 }
@@ -2108,18 +2149,39 @@ final class LocalAgent {
                     savedFiles.append(saved.relativePath)
                     let ext = (item.name as NSString).pathExtension.lowercased()
                     var extractedText: String?
+                    var scannedVisualNote = ""
                     if remainingTextBudget > 500 {
                         let perFileLimit = min(18_000, remainingTextBudget)
                         extractedText = Self.extractReadableText(from: saved.url, ext: ext, mimeType: item.mimeType, limit: perFileLimit)
                     }
+                    // For scanned/image-only PDFs, also render up to 3 preview pages into modelImages
+                    // so vision models can inspect stamps, signatures, tables, and layout directly.
+                    if ext == "pdf", modelImages.count < 4, let pdf = PDFDocument(url: saved.url) {
+                        let rawTextLen = Self.rawPDFTextLength(pdf, maxPages: 4)
+                        if rawTextLen < max(30, min(pdf.pageCount, 4) * 15) {
+                            let renderLimit = min(pdf.pageCount, min(3, 4 - modelImages.count))
+                            var renderedCount = 0
+                            for pageIdx in 0..<renderLimit {
+                                if let page = pdf.page(at: pageIdx),
+                                   let pageImg = Self.renderPDFPageImage(page, maxEdge: 1024),
+                                   let encoded = Self.jpeg(pageImg, maxEdge: 1024, quality: 0.72) {
+                                    modelImages.append(encoded)
+                                    renderedCount += 1
+                                }
+                            }
+                            if renderedCount > 0 {
+                                scannedVisualNote = " | 扫描版 PDF（已自动 OCR 并渲染前 \(renderedCount) 页图片供查看）"
+                            }
+                        }
+                    }
                     if let extractedText, !extractedText.isEmpty {
                         remainingTextBudget = max(0, remainingTextBudget - extractedText.count)
                         contextParts.append(
-                            "[附件文件: \(item.name) | 工作区路径: \(saved.relativePath) | 类型: \(item.mimeType) | 大小: \(sizeLabel)]\n<file_content>\n\(extractedText)\n</file_content>"
+                            "[附件文件: \(item.name) | 工作区路径: \(saved.relativePath) | 类型: \(item.mimeType) | 大小: \(sizeLabel)\(scannedVisualNote)]\n<file_content>\n\(extractedText)\n</file_content>"
                         )
                     } else {
                         contextParts.append(
-                            "[附件文件: \(item.name) | 工作区路径: \(saved.relativePath) | 类型: \(item.mimeType) | 大小: \(sizeLabel)（已保存到工作区）]"
+                            "[附件文件: \(item.name) | 工作区路径: \(saved.relativePath) | 类型: \(item.mimeType) | 大小: \(sizeLabel)\(scannedVisualNote)（已保存到工作区）]"
                         )
                     }
                 } else {
@@ -2167,6 +2229,103 @@ final class LocalAgent {
         } catch {
             return nil
         }
+    }
+
+    private nonisolated static func saveUIImageToWorkspace(
+        _ image: UIImage,
+        suggestedName: String,
+        uploadsDir: URL
+    ) -> (url: URL, relativePath: String, size: Int64)? {
+        guard let data = image.jpegData(compressionQuality: 0.92), !data.isEmpty else { return nil }
+        var baseName = suggestedName
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if baseName.isEmpty { baseName = "image.jpg" }
+        if (baseName as NSString).pathExtension.isEmpty { baseName += ".jpg" }
+        let uniqueName = "\(String(UUID().uuidString.prefix(8)))-\(baseName)"
+        let destination = uploadsDir.appendingPathComponent(uniqueName)
+        do {
+            try data.write(to: destination, options: .atomic)
+            return (url: destination, relativePath: "uploads/\(uniqueName)", size: Int64(data.count))
+        } catch {
+            return nil
+        }
+    }
+
+    private nonisolated static func rawPDFTextLength(_ pdf: PDFDocument, maxPages: Int) -> Int {
+        var total = 0
+        for idx in 0..<min(pdf.pageCount, maxPages) {
+            if let text = pdf.page(at: idx)?.string?.trimmingCharacters(in: .whitespacesAndNewlines) {
+                total += text.count
+            }
+        }
+        return total
+    }
+
+    private nonisolated static func renderPDFPageImage(_ page: PDFPage, maxEdge: CGFloat = 1600) -> UIImage? {
+        let box = page.bounds(for: .mediaBox)
+        guard box.width > 0, box.height > 0 else { return nil }
+        let rotation = ((page.rotation % 360) + 360) % 360
+        let orientedW = (rotation == 90 || rotation == 270) ? box.height : box.width
+        let orientedH = (rotation == 90 || rotation == 270) ? box.width : box.height
+        let longest = max(orientedW, orientedH)
+        let scale = maxEdge / max(1, longest)
+        let targetSize = CGSize(
+            width: max(1, (orientedW * scale).rounded()),
+            height: max(1, (orientedH * scale).rounded())
+        )
+        let thumb = page.thumbnail(of: targetSize, for: .mediaBox)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
+        return renderer.image { ctx in
+            UIColor.white.setFill()
+            ctx.fill(CGRect(origin: .zero, size: targetSize))
+            thumb.draw(in: CGRect(origin: .zero, size: targetSize))
+        }
+    }
+
+    private nonisolated static func recognizeText(in cgImage: CGImage) -> String? {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+        request.usesLanguageCorrection = true
+        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+        do {
+            try handler.perform([request])
+        } catch {
+            return nil
+        }
+        guard let observations = request.results, !observations.isEmpty else { return nil }
+        let lines = observations.compactMap { $0.topCandidates(1).first?.string }
+        let joined = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        return joined.isEmpty ? nil : joined
+    }
+
+    private nonisolated static func ocrPDFDocument(_ pdf: PDFDocument, maxPages: Int, limit: Int) -> String? {
+        var output = ""
+        let count = min(pdf.pageCount, maxPages)
+        for pageIndex in 0..<count {
+            guard let page = pdf.page(at: pageIndex),
+                  let image = renderPDFPageImage(page, maxEdge: 1600),
+                  let cgImage = image.cgImage,
+                  let text = recognizeText(in: cgImage),
+                  !text.isEmpty else { continue }
+            let block = "--- 第 \(pageIndex + 1) 页（OCR）---\n\(text)\n\n"
+            if output.count + block.count > limit {
+                let remain = max(0, limit - output.count)
+                if remain > 0 { output += String(block.prefix(remain)) + "\n…（已截断）" }
+                break
+            }
+            output += block
+        }
+        if pdf.pageCount > count && !output.isEmpty {
+            output += "（该 PDF 共 \(pdf.pageCount) 页，已对前 \(count) 页执行本地 OCR）"
+        }
+        let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     private nonisolated static func extractVideoAnalysis(
@@ -2237,7 +2396,13 @@ final class LocalAgent {
                 }
                 output += block
             }
-            return output.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.count < max(30, min(pdf.pageCount, 4) * 15),
+               let ocrText = Self.ocrPDFDocument(pdf, maxPages: 8, limit: limit),
+               ocrText.count > trimmed.count {
+                return ocrText
+            }
+            return trimmed
         }
 
         if ext == "docx" || ext == "pptx" || ext == "xlsx" {
@@ -2542,8 +2707,10 @@ final class LocalAgent {
         tool("web_search", "Search the web for up-to-date news, facts, and real-time information. Returns titles, URLs, and snippets.", ["query": "string"]),
         tool("fetch_url", "Fetch an HTTP(S) URL and return its readable text content", ["url": "string"]),
         tool("list_files", "List files under a workspace directory", ["path": "string"]),
-        tool("read_file", "Read a UTF-8 text file from the workspace", ["path": "string"]),
+        tool("read_file", "Read a file from the workspace (supports UTF-8 text/code as well as PDF with OCR fallback, DOCX, PPTX, and XLSX documents)", ["path": "string"]),
         tool("write_file", "Write a UTF-8 text file in the workspace", ["path": "string", "content": "string"]),
+        tool("rename_file", "Rename or move an existing file inside the workspace", ["from": "string", "to": "string"]),
+        tool("delete_file", "Delete a file from the workspace", ["path": "string"]),
         [
             "type": "function",
             "function": [
@@ -2659,15 +2826,99 @@ final class LocalAgent {
             "type": "function",
             "function": [
                 "name": "create_pdf",
-                "description": "Create a clean, paginated A4 PDF (.pdf) file in the workspace so the user can preview and download it directly on their phone.",
+                "description": "Create a clean, paginated PDF (.pdf) file in the workspace from text/Markdown AND/OR images (e.g. combining user-uploaded photos into a single PDF), so the user can preview and download it directly on their phone.",
                 "parameters": [
                     "type": "object",
                     "properties": [
                         "path": ["type": "string", "description": "Output filename ending in .pdf, e.g. summary.pdf"],
                         "title": ["type": "string", "description": "Optional document title"],
-                        "content": ["type": "string", "description": "Plain text or Markdown content (# headings, - bullets, paragraphs)"],
+                        "content": ["type": "string", "description": "Optional plain text or Markdown content (# headings, - bullets, paragraphs)"],
+                        "images": [
+                            "type": "array",
+                            "items": ["type": "string"],
+                            "description": "Optional ordered list of workspace image paths (e.g. uploads/xxx.jpg) to place into the PDF, one image per page",
+                        ],
+                        "use_attached_images": [
+                            "type": "boolean",
+                            "description": "If true, automatically include all images attached in the user's latest message in order",
+                        ],
+                        "page_size": [
+                            "type": "string",
+                            "description": "Image page layout: 'a4' (default, auto portrait/landscape A4 with margins) or 'fit' (match each image's aspect ratio edge-to-edge)",
+                        ],
                     ],
-                    "required": ["path", "content"],
+                    "required": ["path"],
+                ],
+            ],
+        ],
+        [
+            "type": "function",
+            "function": [
+                "name": "merge_pdf",
+                "description": "Merge multiple workspace PDF files and/or image files into a single PDF in the specified order.",
+                "parameters": [
+                    "type": "object",
+                    "properties": [
+                        "path": ["type": "string", "description": "Output filename ending in .pdf, e.g. merged.pdf"],
+                        "inputs": [
+                            "type": "array",
+                            "items": ["type": "string"],
+                            "description": "Ordered workspace paths of .pdf and/or image files (.jpg, .png, .heic, .webp) to merge",
+                        ],
+                    ],
+                    "required": ["path", "inputs"],
+                ],
+            ],
+        ],
+        [
+            "type": "function",
+            "function": [
+                "name": "split_pdf",
+                "description": "Extract specific pages or page ranges (1-based, e.g. '1-3,5,7-9') from a workspace PDF into a new PDF file.",
+                "parameters": [
+                    "type": "object",
+                    "properties": [
+                        "input": ["type": "string", "description": "Source PDF path in the workspace"],
+                        "pages": ["type": "string", "description": "1-based page specification, e.g. '1-3', '2,4,6-8'"],
+                        "path": ["type": "string", "description": "Output filename ending in .pdf"],
+                    ],
+                    "required": ["input", "pages", "path"],
+                ],
+            ],
+        ],
+        [
+            "type": "function",
+            "function": [
+                "name": "pdf_to_images",
+                "description": "Render pages of a workspace PDF into high-resolution JPG or PNG image files so the user can preview or save individual pages.",
+                "parameters": [
+                    "type": "object",
+                    "properties": [
+                        "input": ["type": "string", "description": "Source PDF path in the workspace"],
+                        "pages": ["type": "string", "description": "Optional 1-based page range, e.g. '1-5' (defaults to all pages, up to 20)"],
+                        "output_prefix": ["type": "string", "description": "Optional filename prefix for output images"],
+                        "format": ["type": "string", "description": "'jpg' (default) or 'png'"],
+                    ],
+                    "required": ["input"],
+                ],
+            ],
+        ],
+        [
+            "type": "function",
+            "function": [
+                "name": "create_zip",
+                "description": "Package one or more workspace files into a single downloadable .zip archive.",
+                "parameters": [
+                    "type": "object",
+                    "properties": [
+                        "path": ["type": "string", "description": "Output filename ending in .zip, e.g. archive.zip"],
+                        "files": [
+                            "type": "array",
+                            "items": ["type": "string"],
+                            "description": "Workspace relative paths of files to include in the archive",
+                        ],
+                    ],
+                    "required": ["path", "files"],
                 ],
             ],
         ],
@@ -2752,7 +3003,7 @@ final class LocalAgent {
     }
 
     @discardableResult
-    private func perform(_ call: ToolCall, sessionID: UUID) async throws -> String? {
+    private func perform(_ call: ToolCall, sessionID: UUID) async throws -> [String] {
         let arguments = (try? JSONSerialization.jsonObject(with: Data(call.arguments.utf8))) as? [String: Any] ?? [:]
         let summary: String
         if call.name == "web_search", let query = arguments["query"] as? String, !query.isEmpty {
@@ -2761,9 +3012,15 @@ final class LocalAgent {
             summary = "调用 fetch_url：\(url)"
         } else if call.name == "write_file", let path = arguments["path"] as? String, !path.isEmpty {
             summary = "写入文件：\(path)"
-        } else if ["create_pptx", "create_docx", "create_xlsx", "create_pdf"].contains(call.name),
+        } else if ["create_pptx", "create_docx", "create_xlsx", "create_pdf", "merge_pdf", "split_pdf", "create_zip"].contains(call.name),
                   let path = arguments["path"] as? String, !path.isEmpty {
             summary = "生成文档：\(path)"
+        } else if call.name == "pdf_to_images", let input = arguments["input"] as? String, !input.isEmpty {
+            summary = "导出 PDF 页面图片：\(input)"
+        } else if call.name == "rename_file", let to = arguments["to"] as? String, !to.isEmpty {
+            summary = "重命名文件：\(to)"
+        } else if call.name == "delete_file", let path = arguments["path"] as? String, !path.isEmpty {
+            summary = "删除文件：\(path)"
         } else if call.name == "ask_question" {
             summary = "等待你回答提问"
         } else {
@@ -2772,13 +3029,13 @@ final class LocalAgent {
         appendToolMessage(LocalMessage(role: .tool, text: summary, toolName: call.name), to: sessionID)
         persist()
         let result: String
-        var writtenPath: String?
+        var writtenPaths: [String] = []
         do {
             if !(await allowed(call, sessionID: sessionID)) {
                 result = "用户拒绝了这次操作。"
                 appendToolMessage(LocalMessage(role: .tool, text: result, toolName: call.name), to: sessionID)
                 persist()
-                return nil
+                return []
             }
             if mcpTools.contains(where: { $0.name == call.name }) {
                 result = try await callMCP(call)
@@ -2791,23 +3048,46 @@ final class LocalAgent {
                     let outcome = try write(arguments["path"] as? String ?? "",
                                             arguments["content"] as? String ?? "")
                     result = outcome.summary
-                    writtenPath = outcome.relativePath
+                    writtenPaths = [outcome.relativePath]
+                case "rename_file":
+                    let outcome = try renameFile(from: arguments["from"] as? String ?? "",
+                                                 to: arguments["to"] as? String ?? "")
+                    result = outcome.summary
+                    writtenPaths = [outcome.relativePath]
+                case "delete_file":
+                    result = try deleteFile(arguments["path"] as? String ?? "")
                 case "create_pptx":
                     let outcome = try createPPTX(arguments)
                     result = outcome.summary
-                    writtenPath = outcome.relativePath
+                    writtenPaths = [outcome.relativePath]
                 case "create_docx":
                     let outcome = try createDOCX(arguments)
                     result = outcome.summary
-                    writtenPath = outcome.relativePath
+                    writtenPaths = [outcome.relativePath]
                 case "create_xlsx":
                     let outcome = try createXLSX(arguments)
                     result = outcome.summary
-                    writtenPath = outcome.relativePath
+                    writtenPaths = [outcome.relativePath]
                 case "create_pdf":
-                    let outcome = try createPDF(arguments)
+                    let outcome = try createPDF(arguments, sessionID: sessionID)
                     result = outcome.summary
-                    writtenPath = outcome.relativePath
+                    writtenPaths = [outcome.relativePath]
+                case "merge_pdf":
+                    let outcome = try mergePDF(arguments)
+                    result = outcome.summary
+                    writtenPaths = [outcome.relativePath]
+                case "split_pdf":
+                    let outcome = try splitPDF(arguments)
+                    result = outcome.summary
+                    writtenPaths = [outcome.relativePath]
+                case "pdf_to_images":
+                    let outcome = try pdfToImages(arguments)
+                    result = outcome.summary
+                    writtenPaths = outcome.relativePaths
+                case "create_zip":
+                    let outcome = try createZip(arguments)
+                    result = outcome.summary
+                    writtenPaths = [outcome.relativePath]
                 case "fetch_url": result = try await fetch(arguments["url"] as? String ?? "")
                 case "ask_question": result = await askUserQuestion(arguments, sessionID: sessionID)
                 default: result = "未知工具：\(call.name)"
@@ -2818,7 +3098,7 @@ final class LocalAgent {
         }
         appendToolMessage(LocalMessage(role: .tool, text: result, toolName: call.name), to: sessionID)
         persist()
-        return writtenPath
+        return writtenPaths
     }
 
     private func askUserQuestion(_ arguments: [String: Any], sessionID: UUID) async -> String {
@@ -2905,10 +3185,82 @@ final class LocalAgent {
         return entries.isEmpty ? "（空目录）" : entries.joined(separator: "\n")
     }
 
+    private func resolveExistingFile(_ rawPath: String) throws -> URL {
+        let exact = try resolve(rawPath)
+        if FileManager.default.fileExists(atPath: exact.path) {
+            return exact
+        }
+        let needle = (rawPath as NSString).lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty else { return exact }
+        let uploadsDir = workspace.appendingPathComponent("uploads", isDirectory: true)
+        if let entries = try? FileManager.default.contentsOfDirectory(atPath: uploadsDir.path) {
+            let matches = entries
+                .filter { $0 == needle || $0.hasSuffix("-\(needle)") }
+                .compactMap { name -> (URL, Date)? in
+                    let candidate = uploadsDir.appendingPathComponent(name)
+                    let mtime = (try? FileManager.default.attributesOfItem(atPath: candidate.path)[.modificationDate] as? Date) ?? .distantPast
+                    return (candidate, mtime)
+                }
+                .sorted { $0.1 > $1.1 }
+            if let best = matches.first?.0 {
+                return best
+            }
+        }
+        return exact
+    }
+
     private func read(_ path: String) throws -> String {
-        let data = try Data(contentsOf: try resolve(path))
+        let url = try resolveExistingFile(path)
+        let ext = url.pathExtension.lowercased()
+        let mimeType = Self.inferLocalMimeType(for: ext)
+        if ["pdf", "docx", "pptx", "xlsx"].contains(ext) {
+            if let extracted = Self.extractReadableText(from: url, ext: ext, mimeType: mimeType, limit: 48_000),
+               !extracted.isEmpty {
+                return extracted
+            }
+            return "（无法从该 \(ext.uppercased()) 文件提取可读文本）"
+        }
+        let data = try Data(contentsOf: url)
         let text = String(decoding: data.prefix(200_000), as: UTF8.self)
         return text.isEmpty ? "（空文件）" : text
+    }
+
+    private func renameFile(from: String, to: String) throws -> (summary: String, relativePath: String) {
+        let fromRel = normalizedRelativePath(from)
+        let toRel = normalizedRelativePath(to)
+        guard !fromRel.isEmpty, !toRel.isEmpty else { throw LocalAgentError.outsideWorkspace }
+        let srcURL = try resolveExistingFile(fromRel)
+        let dstURL = try resolve(toRel)
+        guard FileManager.default.fileExists(atPath: srcURL.path) else {
+            throw LocalAgentError.toolFailed("找不到源文件：\(fromRel)")
+        }
+        if srcURL.standardizedFileURL == dstURL.standardizedFileURL {
+            return (summary: "文件名未变化：\(toRel)", relativePath: toRel)
+        }
+        try FileManager.default.createDirectory(at: dstURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if FileManager.default.fileExists(atPath: dstURL.path) {
+            try FileManager.default.removeItem(at: dstURL)
+        }
+        try FileManager.default.moveItem(at: srcURL, to: dstURL)
+        let base = workspace.standardizedFileURL.path
+        let resolvedRel = dstURL.path.hasPrefix(base + "/")
+            ? String(dstURL.path.dropFirst(base.count + 1))
+            : dstURL.lastPathComponent
+        return (summary: "已重命名为 \(resolvedRel)", relativePath: resolvedRel)
+    }
+
+    private func deleteFile(_ path: String) throws -> String {
+        let rel = normalizedRelativePath(path)
+        guard !rel.isEmpty else { throw LocalAgentError.outsideWorkspace }
+        let url = try resolve(rel)
+        guard url.standardizedFileURL != workspace.standardizedFileURL else {
+            throw LocalAgentError.outsideWorkspace
+        }
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            throw LocalAgentError.toolFailed("找不到文件：\(rel)")
+        }
+        try FileManager.default.removeItem(at: url)
+        return "已删除 \(rel)"
     }
 
     private func write(_ path: String, _ content: String) throws -> (summary: String, relativePath: String) {
@@ -3043,12 +3395,281 @@ final class LocalAgent {
         return try writeBinary(path, requiredExtension: "xlsx", data: data)
     }
 
-    private func createPDF(_ arguments: [String: Any]) throws -> (summary: String, relativePath: String) {
+    private func recentAttachedImagePaths(for sessionID: UUID) -> [String] {
+        guard let msgs = sessions.first(where: { $0.id == sessionID })?.messages else { return [] }
+        for msg in msgs.reversed() where msg.role == .user {
+            if let ctx = msg.attachmentContext, !ctx.isEmpty {
+                var found: [String] = []
+                let pattern = #"\[附件图片:[^\]\n]*工作区路径:\s*([^\|\]]+)"#
+                if let regex = try? NSRegularExpression(pattern: pattern) {
+                    let ns = ctx as NSString
+                    for match in regex.matches(in: ctx, range: NSRange(location: 0, length: ns.length)) {
+                        let rel = ns.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !rel.isEmpty, !found.contains(rel) { found.append(rel) }
+                    }
+                }
+                if !found.isEmpty { return found }
+            }
+            if !msg.images.isEmpty { break }
+        }
+        return []
+    }
+
+    private func loadWorkspaceImage(at relativePath: String) throws -> UIImage {
+        let url = try resolveExistingFile(relativePath)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            throw LocalAgentError.toolFailed("找不到图片文件：\(relativePath)")
+        }
+        let data = try Data(contentsOf: url)
+        guard let image = UIImage(data: data) else {
+            throw LocalAgentError.toolFailed("无法解析图片文件：\(relativePath)")
+        }
+        return image
+    }
+
+    private func createPDF(_ arguments: [String: Any], sessionID: UUID) throws -> (summary: String, relativePath: String) {
         let path = arguments["path"] as? String ?? "document.pdf"
         let title = (arguments["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let content = arguments["content"] as? String ?? ""
-        let data = LocalDocumentBuilder.buildPDF(title: title?.isEmpty == true ? nil : title, content: content)
-        return try writeBinary(path, requiredExtension: "pdf", data: data)
+        let pageSize = (arguments["page_size"] as? String ?? "a4").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let useAttached = (arguments["use_attached_images"] as? Bool) ?? false
+
+        var imagePaths: [String] = []
+        if let rawImages = arguments["images"] as? [Any] {
+            imagePaths = rawImages
+                .compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        }
+        if imagePaths.isEmpty && (useAttached || content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+            imagePaths = recentAttachedImagePaths(for: sessionID)
+        }
+
+        var loadedImages: [UIImage] = []
+        if !imagePaths.isEmpty {
+            for rel in imagePaths {
+                loadedImages.append(try loadWorkspaceImage(at: rel))
+            }
+        } else if useAttached || content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            // Fallback for older sessions whose user images were only stored as base64 in message.images
+            if let lastWithImages = sessions.first(where: { $0.id == sessionID })?.messages.last(where: { $0.role == .user && !$0.images.isEmpty }) {
+                for b64 in lastWithImages.images {
+                    if let raw = Data(base64Encoded: b64), let img = UIImage(data: raw) {
+                        loadedImages.append(img)
+                    }
+                }
+            }
+        }
+
+        if content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && loadedImages.isEmpty {
+            throw LocalAgentError.toolFailed("请提供文本内容或图片路径以生成 PDF。")
+        }
+
+        let data = LocalDocumentBuilder.buildPDF(
+            title: title?.isEmpty == true ? nil : title,
+            content: content,
+            images: loadedImages,
+            pageSize: pageSize
+        )
+        let outcome = try writeBinary(path, requiredExtension: "pdf", data: data)
+        if !loadedImages.isEmpty {
+            return (
+                summary: "已生成 \(outcome.relativePath)（含 \(loadedImages.count) 张图片，\(data.count) 字节）",
+                relativePath: outcome.relativePath
+            )
+        }
+        return outcome
+    }
+
+    private func mergePDF(_ arguments: [String: Any]) throws -> (summary: String, relativePath: String) {
+        let path = arguments["path"] as? String ?? "merged.pdf"
+        let inputs = ((arguments["inputs"] as? [Any]) ?? [])
+            .compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !inputs.isEmpty else {
+            throw LocalAgentError.toolFailed("merge_pdf 至少需要一个输入文件。")
+        }
+        let merged = PDFDocument()
+        var totalPages = 0
+        for rel in inputs {
+            let url = try resolveExistingFile(rel)
+            guard FileManager.default.fileExists(atPath: url.path) else {
+                throw LocalAgentError.toolFailed("找不到输入文件：\(rel)")
+            }
+            let ext = url.pathExtension.lowercased()
+            if ext == "pdf" {
+                guard let doc = PDFDocument(url: url) else {
+                    throw LocalAgentError.toolFailed("无法打开 PDF：\(rel)")
+                }
+                for idx in 0..<doc.pageCount {
+                    if let page = doc.page(at: idx) {
+                        let copy = (page.copy() as? PDFPage) ?? page
+                        merged.insert(copy, at: merged.pageCount)
+                        totalPages += 1
+                    }
+                }
+            } else {
+                let img = try loadWorkspaceImage(at: rel)
+                let singlePDFData = LocalDocumentBuilder.buildPDF(title: nil, content: "", images: [img], pageSize: "a4")
+                if let imgDoc = PDFDocument(data: singlePDFData), let page = imgDoc.page(at: 0) {
+                    let copy = (page.copy() as? PDFPage) ?? page
+                    merged.insert(copy, at: merged.pageCount)
+                    totalPages += 1
+                }
+            }
+        }
+        guard totalPages > 0, let data = merged.dataRepresentation() else {
+            throw LocalAgentError.toolFailed("合并 PDF 失败：没有可写入的页面。")
+        }
+        let outcome = try writeBinary(path, requiredExtension: "pdf", data: data)
+        return (
+            summary: "已合并生成 \(outcome.relativePath)（共 \(totalPages) 页，\(data.count) 字节）",
+            relativePath: outcome.relativePath
+        )
+    }
+
+    nonisolated static func parsePageRange(_ spec: String, pageCount: Int) -> [Int] {
+        guard pageCount > 0 else { return [] }
+        let cleaned = spec
+            .replacingOccurrences(of: "，", with: ",")
+            .replacingOccurrences(of: "、", with: ",")
+            .replacingOccurrences(of: "—", with: "-")
+            .replacingOccurrences(of: "–", with: "-")
+            .replacingOccurrences(of: "到", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.isEmpty || cleaned.lowercased() == "all" {
+            return Array(0..<pageCount)
+        }
+        var indices: [Int] = []
+        for token in cleaned.split(separator: ",") {
+            let part = token.trimmingCharacters(in: .whitespaces)
+            if part.contains("-") {
+                let bounds = part.split(separator: "-", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+                let startOne = Int(bounds.first ?? "") ?? 1
+                let endOne = bounds.count > 1 ? (Int(bounds[1]) ?? pageCount) : pageCount
+                let lo = max(1, min(startOne, endOne))
+                let hi = min(pageCount, max(startOne, endOne))
+                if lo <= hi {
+                    for p in lo...hi { indices.append(p - 1) }
+                }
+            } else if let oneBased = Int(part), oneBased >= 1, oneBased <= pageCount {
+                indices.append(oneBased - 1)
+            }
+        }
+        return indices
+    }
+
+    private func splitPDF(_ arguments: [String: Any]) throws -> (summary: String, relativePath: String) {
+        let input = (arguments["input"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let pagesSpec = (arguments["pages"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let path = arguments["path"] as? String ?? "split.pdf"
+        guard !input.isEmpty else { throw LocalAgentError.toolFailed("请提供源 PDF 路径。") }
+        let srcURL = try resolveExistingFile(input)
+        guard let doc = PDFDocument(url: srcURL) else {
+            throw LocalAgentError.toolFailed("无法打开源 PDF：\(input)")
+        }
+        let indices = Self.parsePageRange(pagesSpec, pageCount: doc.pageCount)
+        guard !indices.isEmpty else {
+            throw LocalAgentError.toolFailed("页码范围「\(pagesSpec)」无效（该 PDF 共 \(doc.pageCount) 页）。")
+        }
+        let outDoc = PDFDocument()
+        for idx in indices {
+            if let page = doc.page(at: idx) {
+                let copy = (page.copy() as? PDFPage) ?? page
+                outDoc.insert(copy, at: outDoc.pageCount)
+            }
+        }
+        guard outDoc.pageCount > 0, let data = outDoc.dataRepresentation() else {
+            throw LocalAgentError.toolFailed("导出拆分后的 PDF 失败。")
+        }
+        let outcome = try writeBinary(path, requiredExtension: "pdf", data: data)
+        return (
+            summary: "已提取 \(outDoc.pageCount) 页到 \(outcome.relativePath)（\(data.count) 字节）",
+            relativePath: outcome.relativePath
+        )
+    }
+
+    private func pdfToImages(_ arguments: [String: Any]) throws -> (summary: String, relativePaths: [String]) {
+        let input = (arguments["input"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !input.isEmpty else { throw LocalAgentError.toolFailed("请提供源 PDF 路径。") }
+        let srcURL = try resolveExistingFile(input)
+        guard let doc = PDFDocument(url: srcURL) else {
+            throw LocalAgentError.toolFailed("无法打开源 PDF：\(input)")
+        }
+        let pagesSpec = (arguments["pages"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var indices = Self.parsePageRange(pagesSpec, pageCount: doc.pageCount)
+        if indices.isEmpty {
+            throw LocalAgentError.toolFailed("页码范围「\(pagesSpec)」无效（该 PDF 共 \(doc.pageCount) 页）。")
+        }
+        if indices.count > 20 {
+            indices = Array(indices.prefix(20))
+        }
+        let format = (arguments["format"] as? String ?? "jpg").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "png" ? "png" : "jpg"
+        let rawPrefix = (arguments["output_prefix"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let defaultPrefix = srcURL.deletingPathExtension().lastPathComponent
+        let prefix = (rawPrefix?.isEmpty == false ? rawPrefix! : defaultPrefix)
+
+        var paths: [String] = []
+        for idx in indices {
+            guard let page = doc.page(at: idx),
+                  let image = Self.renderPDFPageImage(page, maxEdge: 2048) else { continue }
+            let data: Data?
+            if format == "png" {
+                data = image.pngData()
+            } else {
+                data = image.jpegData(compressionQuality: 0.9)
+            }
+            guard let imgData = data else { continue }
+            let outName = String(format: "%@_p%02d.%@", prefix, idx + 1, format)
+            let outcome = try writeBinary(outName, requiredExtension: format, data: imgData)
+            paths.append(outcome.relativePath)
+        }
+        guard !paths.isEmpty else {
+            throw LocalAgentError.toolFailed("未能渲染出 PDF 页面图片。")
+        }
+        return (
+            summary: "已导出 \(paths.count) 页图片：\(paths.joined(separator: "、"))",
+            relativePaths: paths
+        )
+    }
+
+    private func createZip(_ arguments: [String: Any]) throws -> (summary: String, relativePath: String) {
+        let path = arguments["path"] as? String ?? "archive.zip"
+        let files = ((arguments["files"] as? [Any]) ?? [])
+            .compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !files.isEmpty else {
+            throw LocalAgentError.toolFailed("create_zip 至少需要一个文件。")
+        }
+        var entries: [(path: String, data: Data)] = []
+        var usedNames = Set<String>()
+        for rel in files {
+            let url = try resolveExistingFile(rel)
+            guard FileManager.default.fileExists(atPath: url.path) else {
+                throw LocalAgentError.toolFailed("找不到要打包的文件：\(rel)")
+            }
+            let data = try Data(contentsOf: url)
+            var entryName = url.lastPathComponent
+            if !usedNames.insert(entryName).inserted {
+                let stem = url.deletingPathExtension().lastPathComponent
+                let ext = url.pathExtension
+                var suffix = 2
+                while true {
+                    let cand = ext.isEmpty ? "\(stem)_\(suffix)" : "\(stem)_\(suffix).\(ext)"
+                    if usedNames.insert(cand).inserted {
+                        entryName = cand
+                        break
+                    }
+                    suffix += 1
+                }
+            }
+            entries.append((path: entryName, data: data))
+        }
+        let zipData = LocalDocumentBuilder.buildArchive(entries)
+        let outcome = try writeBinary(path, requiredExtension: "zip", data: zipData)
+        return (
+            summary: "已打包 \(entries.count) 个文件到 \(outcome.relativePath)（\(zipData.count) 字节）",
+            relativePath: outcome.relativePath
+        )
     }
 
     private static func stringifyCell(_ value: Any) -> String {
@@ -3102,7 +3723,7 @@ final class LocalAgent {
             while idx >= 0 {
                 let prev = messages[idx]
                 if prev.role == .user { break }
-                if prev.role == .tool, ["write_file", "create_pptx", "create_docx", "create_xlsx", "create_pdf"].contains(prev.toolName ?? "") {
+                if prev.role == .tool, ["write_file", "create_pptx", "create_docx", "create_xlsx", "create_pdf", "merge_pdf", "split_pdf", "pdf_to_images", "rename_file", "create_zip"].contains(prev.toolName ?? "") {
                     for prefix in ["已写入 ", "已生成 "] {
                         if prev.text.hasPrefix(prefix),
                            let endRange = prev.text.range(of: "（") {
@@ -3345,6 +3966,7 @@ final class LocalAgent {
 enum LocalAgentError: Error {
     case badEndpoint, badResponse, outsideWorkspace
     case provider(Int, String)
+    case toolFailed(String)
 
     var text: String {
         switch self {
@@ -3352,6 +3974,7 @@ enum LocalAgentError: Error {
         case .badResponse: return "模型返回了无法解析的内容"
         case .outsideWorkspace: return "路径超出了本机工作区"
         case .provider(let status, let body): return "服务商返回 \(status)：\(body)"
+        case .toolFailed(let reason): return reason
         }
     }
 }
@@ -3411,6 +4034,10 @@ enum LocalDocumentBuilder {
     private static func appendLE32(_ buf: inout Data, _ v: UInt32) {
         var le = v.littleEndian
         withUnsafeBytes(of: &le) { buf.append(contentsOf: $0) }
+    }
+
+    static func buildArchive(_ entries: [(path: String, data: Data)]) -> Data {
+        buildZip(entries.map { ZipEntry(path: $0.path, data: $0.data) })
     }
 
     private static func buildZip(_ entries: [ZipEntry]) -> Data {
@@ -4173,15 +4800,19 @@ enum LocalDocumentBuilder {
         return buildZip(entries)
     }
 
-    // MARK: - Native Paginated A4 PDF Builder
+    // MARK: - Native Paginated A4 & Image PDF Builder
 
     @MainActor
-    static func buildPDF(title: String?, content: String) -> Data {
-        let pageRect = CGRect(x: 0, y: 0, width: 595, height: 842) // A4
+    static func buildPDF(title: String?, content: String, images: [UIImage] = [], pageSize: String = "a4") -> Data {
+        let pageRect = CGRect(x: 0, y: 0, width: 595, height: 842) // A4 portrait
+        let landscapeRect = CGRect(x: 0, y: 0, width: 842, height: 595) // A4 landscape
         let margin: CGFloat = 52
         let contentWidth = pageRect.width - margin * 2
         let footerY = pageRect.height - 34
         let maxBodyY = pageRect.height - 62
+
+        let trimmedContent = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasText = !trimmedContent.isEmpty || (title?.isEmpty == false && images.isEmpty)
 
         let renderer = UIGraphicsPDFRenderer(bounds: pageRect)
         return renderer.pdfData { ctx in
@@ -4189,7 +4820,7 @@ enum LocalDocumentBuilder {
             var cursorY: CGFloat = margin
 
             func startPage() {
-                ctx.beginPage()
+                ctx.beginPage(withBounds: pageRect, pageInfo: [:])
                 pageNum += 1
                 cursorY = margin
                 let footerAttr: [NSAttributedString.Key: Any] = [
@@ -4225,29 +4856,63 @@ enum LocalDocumentBuilder {
                 cursorY += height + spacingAfter
             }
 
-            startPage()
-            if let title, !title.isEmpty {
-                drawText(title, font: .boldSystemFont(ofSize: 22), color: .label, spacingAfter: 16)
+            if hasText {
+                startPage()
+                if let title, !title.isEmpty {
+                    drawText(title, font: .boldSystemFont(ofSize: 22), color: .label, spacingAfter: 16)
+                }
+                for rawLine in content.components(separatedBy: .newlines) {
+                    let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+                    if trimmed.isEmpty {
+                        cursorY += 6
+                        continue
+                    }
+                    if trimmed.hasPrefix("### ") {
+                        drawText(String(trimmed.dropFirst(4)), font: .boldSystemFont(ofSize: 13.5), color: .label, spacingAfter: 6)
+                    } else if trimmed.hasPrefix("## ") {
+                        cursorY += 4
+                        drawText(String(trimmed.dropFirst(3)), font: .boldSystemFont(ofSize: 15.5), color: .label, spacingAfter: 8)
+                    } else if trimmed.hasPrefix("# ") {
+                        cursorY += 6
+                        drawText(String(trimmed.dropFirst(2)), font: .boldSystemFont(ofSize: 18), color: .systemBlue, spacingAfter: 10)
+                    } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("• ") {
+                        drawText("•  " + String(trimmed.dropFirst(2)), font: .systemFont(ofSize: 11.5), color: .label, indent: 12, spacingAfter: 5)
+                    } else {
+                        drawText(trimmed, font: .systemFont(ofSize: 11.5), color: .label, spacingAfter: 8)
+                    }
+                }
             }
-            for rawLine in content.components(separatedBy: .newlines) {
-                let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
-                if trimmed.isEmpty {
-                    cursorY += 6
-                    continue
-                }
-                if trimmed.hasPrefix("### ") {
-                    drawText(String(trimmed.dropFirst(4)), font: .boldSystemFont(ofSize: 13.5), color: .label, spacingAfter: 6)
-                } else if trimmed.hasPrefix("## ") {
-                    cursorY += 4
-                    drawText(String(trimmed.dropFirst(3)), font: .boldSystemFont(ofSize: 15.5), color: .label, spacingAfter: 8)
-                } else if trimmed.hasPrefix("# ") {
-                    cursorY += 6
-                    drawText(String(trimmed.dropFirst(2)), font: .boldSystemFont(ofSize: 18), color: .systemBlue, spacingAfter: 10)
-                } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("• ") {
-                    drawText("•  " + String(trimmed.dropFirst(2)), font: .systemFont(ofSize: 11.5), color: .label, indent: 12, spacingAfter: 5)
+
+            for image in images {
+                let imgW = max(1, image.size.width * image.scale)
+                let imgH = max(1, image.size.height * image.scale)
+                let targetBounds: CGRect
+                let drawRect: CGRect
+                if pageSize == "fit" {
+                    let longest = max(imgW, imgH)
+                    let scale = 842.0 / longest
+                    let w = max(72, (imgW * scale).rounded())
+                    let h = max(72, (imgH * scale).rounded())
+                    targetBounds = CGRect(x: 0, y: 0, width: w, height: h)
+                    drawRect = targetBounds
                 } else {
-                    drawText(trimmed, font: .systemFont(ofSize: 11.5), color: .label, spacingAfter: 8)
+                    targetBounds = imgW > imgH * 1.15 ? landscapeRect : pageRect
+                    let inset = targetBounds.insetBy(dx: 24, dy: 24)
+                    let scale = min(inset.width / imgW, inset.height / imgH)
+                    let drawW = imgW * scale
+                    let drawH = imgH * scale
+                    drawRect = CGRect(
+                        x: inset.minX + (inset.width - drawW) / 2,
+                        y: inset.minY + (inset.height - drawH) / 2,
+                        width: drawW,
+                        height: drawH
+                    )
                 }
+                ctx.beginPage(withBounds: targetBounds, pageInfo: [:])
+                pageNum += 1
+                ctx.cgContext.setFillColor(UIColor.white.cgColor)
+                ctx.cgContext.fill(targetBounds)
+                image.draw(in: drawRect)
             }
         }
     }
