@@ -14,6 +14,7 @@ import dev.miao.core.JsonValue
 import dev.miao.core.McpClient
 import dev.miao.core.McpException
 import dev.miao.core.MiaoWalletSnapshot
+import java.io.ByteArrayOutputStream
 import java.io.EOFException
 import java.io.File
 import java.io.IOException
@@ -33,14 +34,21 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.Call
+import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 
-class LocalAgentException(val text: String, val retryable: Boolean = false) : Exception(text)
+class LocalAgentException(
+    val text: String,
+    val retryable: Boolean = false,
+    val statusCode: Int? = null,
+) : Exception(text)
 
 data class LocalApproval(val tool: String, val detail: String)
 
@@ -101,6 +109,8 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
     private val sessionDecisions = mutableMapOf<String, CompletableDeferred<Boolean>>()
     private val sessionQuestionWaiters = mutableMapOf<String, CompletableDeferred<String>>()
     private val sessionWrittenFiles = mutableMapOf<String, MutableList<String>>()
+    private val openaiRefreshLock = Mutex()
+    private val openaiRefreshInFlight = mutableMapOf<String, CompletableDeferred<LocalProvider>>()
     private var mcp: McpClient? = null
 
     init {
@@ -237,11 +247,12 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
 
     suspend fun refreshModelCatalog(force: Boolean = false) {
         if (catalogRefreshing) return
+        val pids = LocalPresets.all.mapNotNull { it.catalogProviderID }.toSet()
         val now = System.currentTimeMillis() / 1000L
-        if (!force && catalogProviders.isNotEmpty() && now - catalogFetchedAt < 12L * 3600L) return
+        val hasAllTracked = pids.all { catalogProviders.containsKey(it) }
+        if (!force && hasAllTracked && now - catalogFetchedAt < 6L * 3600L) return
         catalogRefreshing = true
         try {
-            val pids = LocalPresets.all.mapNotNull { it.catalogProviderID }.toSet()
             val fetched = LocalOAuthClient.fetchMttyModelCatalog(pids)
             if (!fetched.isNullOrEmpty()) {
                 catalogProviders = fetched
@@ -253,6 +264,64 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         }
     }
 
+    /**
+     * Serializes OpenAI OAuth token refreshes per provider ID so concurrent callers
+     * (background model sync + active chat turn) never replay OpenAI's single-use rotating
+     * `refresh_token`, and persists the rotated credentials immediately before returning.
+     */
+    private suspend fun ensureFreshOpenAIToken(providerID: String, force: Boolean = false): LocalProvider {
+        val current = providers.firstOrNull { it.id == providerID } ?: return provider
+        if (current.authKind != LocalProvider.AuthKind.OpenaiOAuth || current.oauthRefreshToken.isBlank()) {
+            return current
+        }
+        val nowSec = System.currentTimeMillis() / 1000L
+        val needsRefresh = force || (current.oauthExpiresAt > 0L && nowSec + 120L >= current.oauthExpiresAt)
+        if (!needsRefresh) return current
+
+        var ownerDeferred: CompletableDeferred<LocalProvider>? = null
+        val waitDeferred: CompletableDeferred<LocalProvider> = openaiRefreshLock.withLock {
+            val existing = openaiRefreshInFlight[providerID]
+            if (existing != null) {
+                existing
+            } else {
+                val created = CompletableDeferred<LocalProvider>()
+                openaiRefreshInFlight[providerID] = created
+                ownerDeferred = created
+                created
+            }
+        }
+        val owned = ownerDeferred ?: return waitDeferred.await()
+
+        return try {
+            val latest = providers.firstOrNull { it.id == providerID } ?: current
+            val refreshToken = latest.oauthRefreshToken
+            val accountID = latest.oauthAccountID
+            val refreshed = LocalOAuthClient.refreshOpenAIToken(refreshToken, accountID)
+            val updated = withContext(Dispatchers.Main.immediate) {
+                val base = providers.firstOrNull { it.id == providerID } ?: latest
+                val next = base.copy(
+                    apiKey = refreshed.accessToken,
+                    oauthRefreshToken = refreshed.refreshToken.ifBlank { base.oauthRefreshToken },
+                    oauthExpiresAt = refreshed.expiresAt,
+                    oauthAccountID = refreshed.accountID.ifBlank { base.oauthAccountID },
+                )
+                save(next)
+                next
+            }
+            owned.complete(updated)
+            updated
+        } catch (t: Throwable) {
+            owned.completeExceptionally(t)
+            throw t
+        } finally {
+            openaiRefreshLock.withLock {
+                if (openaiRefreshInFlight[providerID] === owned) {
+                    openaiRefreshInFlight.remove(providerID)
+                }
+            }
+        }
+    }
+
     suspend fun refreshActiveOAuthModels() {
         val current = provider
         if (!current.isOAuth || current.apiKey.isBlank()) return
@@ -261,18 +330,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
             val fetched: Pair<List<String>, Map<String, String>> = when (current.authKind) {
                 LocalProvider.AuthKind.GithubCopilotOAuth -> LocalOAuthClient.fetchCopilotModels(current.apiKey)
                 LocalProvider.AuthKind.OpenaiOAuth -> {
-                    var active = current
-                    val nowSec = System.currentTimeMillis() / 1000L
-                    if (active.oauthRefreshToken.isNotBlank() && active.oauthExpiresAt > 0L && nowSec + 120L >= active.oauthExpiresAt) {
-                        val refreshed = LocalOAuthClient.refreshOpenAIToken(active.oauthRefreshToken, active.oauthAccountID)
-                        active = active.copy(
-                            apiKey = refreshed.accessToken,
-                            oauthRefreshToken = refreshed.refreshToken.ifBlank { active.oauthRefreshToken },
-                            oauthExpiresAt = refreshed.expiresAt,
-                            oauthAccountID = refreshed.accountID.ifBlank { active.oauthAccountID },
-                        )
-                        save(active)
-                    }
+                    val active = runCatching { ensureFreshOpenAIToken(current.id, force = false) }.getOrDefault(current)
                     val codex = LocalOAuthClient.fetchOpenAICodexModels(active.apiKey, active.oauthAccountID)
                     fetchedEfforts = codex.efforts
                     codex.ids to codex.names
@@ -441,6 +499,13 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
             when (att.kind) {
                 LocalDraftAttachment.Kind.Image -> {
                     att.imageBase64?.let { mergedImages += it }
+                    att.workspacePath?.let { relPath ->
+                        val note = "[用户上传图片：${att.name}（原图工作区路径：$relPath）]"
+                        if (contextChars + note.length <= LocalImages.MAX_ATTACHMENT_CONTEXT_CHARS) {
+                            contextBlocks += note
+                            contextChars += note.length
+                        }
+                    }
                 }
                 LocalDraftAttachment.Kind.Video -> {
                     att.workspacePath?.let { mergedFiles += it }
@@ -453,13 +518,21 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                 }
                 LocalDraftAttachment.Kind.File -> {
                     att.workspacePath?.let { mergedFiles += it }
+                    if (att.modelImages.isNotEmpty()) {
+                        mergedModelImages.addAll(att.modelImages)
+                    }
                     val extracted = att.extractedText?.trim().orEmpty()
-                    val header = "[用户上传文件：${att.name}（路径：${att.workspacePath ?: att.name}）]"
+                    val visualNote = if (att.modelImages.isNotEmpty()) {
+                        " | 扫描版 PDF（已自动渲染前 ${att.modelImages.size} 页图片供查看）"
+                    } else {
+                        ""
+                    }
+                    val header = "[用户上传文件：${att.name}（路径：${att.workspacePath ?: att.name}$visualNote）]"
                     val block = if (extracted.isNotEmpty()) {
                         val remaining = (LocalImages.MAX_ATTACHMENT_CONTEXT_CHARS - contextChars - header.length - 8).coerceAtLeast(0)
                         if (remaining > 200) "$header\n${extracted.take(remaining)}" else header
                     } else {
-                        "$header（二进制文件，已保存到工作区，可用工具读取或引用）"
+                        "$header（已保存到工作区，可用工具读取或处理）"
                     }
                     if (contextChars + block.length <= LocalImages.MAX_ATTACHMENT_CONTEXT_CHARS) {
                         contextBlocks += block
@@ -677,7 +750,9 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         initialContinuationPrefix: String? = null,
     ) {
         var continuationPrefix = initialContinuationPrefix
-        repeat(8) {
+        var lastToolSignature: String? = null
+        var consecutiveRepeatCount = 0
+        repeat(16) {
             if (!isGenerationActive(sessionID, generation)) return
             val reply = try {
                 completeWithRetry(generation, sessionID, continuationPrefix)
@@ -720,6 +795,26 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
             }
             for (tool in reply.tools) {
                 if (!isGenerationActive(sessionID, generation)) return
+                val signature = "${tool.name}|${tool.arguments.trim()}"
+                if (signature == lastToolSignature) {
+                    consecutiveRepeatCount += 1
+                } else {
+                    lastToolSignature = signature
+                    consecutiveRepeatCount = 1
+                }
+                if (consecutiveRepeatCount >= 3) {
+                    updateMessages(sessionID, markUserInput = false) {
+                        it.add(
+                            LocalMessage(
+                                role = LocalMessage.Role.Tool,
+                                text = "你已连续多次用完全相同的参数调用 ${tool.name} 且结果未变化，请不要再重复调用，请直接向用户说明情况或改用其他工具。",
+                                toolName = tool.name,
+                            ),
+                        )
+                    }
+                    persist()
+                    continue
+                }
                 perform(sessionID, tool)
             }
         }
@@ -800,7 +895,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                     preTokenAttempts += 1
                     useFreshConnection = true
                     sessionTransientStatuses = sessionTransientStatuses + (sessionID to "网络波动，正在自动重试（$preTokenAttempts/$MAX_PRE_TOKEN_RETRIES）…")
-                    delay(1000L * preTokenAttempts)
+                    delay(800L * preTokenAttempts)
                     continue
                 }
                 sessionTransientStatuses = sessionTransientStatuses - sessionID
@@ -816,19 +911,18 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         freshConnection: Boolean,
     ): Reply {
         var active = provider
-        val nowSec = System.currentTimeMillis() / 1000L
         if (active.authKind == LocalProvider.AuthKind.OpenaiOAuth) {
-            if (active.oauthRefreshToken.isNotBlank() && active.oauthExpiresAt > 0L && nowSec + 120L >= active.oauthExpiresAt) {
-                val refreshed = LocalOAuthClient.refreshOpenAIToken(active.oauthRefreshToken, active.oauthAccountID)
-                active = active.copy(
-                    apiKey = refreshed.accessToken,
-                    oauthRefreshToken = refreshed.refreshToken.ifBlank { active.oauthRefreshToken },
-                    oauthExpiresAt = refreshed.expiresAt,
-                    oauthAccountID = refreshed.accountID.ifBlank { active.oauthAccountID },
-                )
-                save(active)
+            active = ensureFreshOpenAIToken(active.id, force = false)
+            return try {
+                completeOpenAIResponses(active, generation, sessionID, continuationPrefix, freshConnection)
+            } catch (err: LocalAgentException) {
+                if (err.statusCode == 401 && active.oauthRefreshToken.isNotBlank()) {
+                    val refreshed = ensureFreshOpenAIToken(active.id, force = true)
+                    completeOpenAIResponses(refreshed, generation, sessionID, continuationPrefix, freshConnection = true)
+                } else {
+                    throw err
+                }
             }
-            return completeOpenAIResponses(active, generation, sessionID, continuationPrefix, freshConnection)
         }
         return completeChatCompletions(active, generation, sessionID, continuationPrefix, freshConnection)
     }
@@ -907,6 +1001,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                     throw LocalAgentException(
                         context.getString(R.string.local_error_provider_status, response.code, preview),
                         retryable = retryable,
+                        statusCode = response.code,
                     )
                 }
                 val source = response.body?.source()
@@ -1097,6 +1192,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                     throw LocalAgentException(
                         context.getString(R.string.local_error_provider_status, response.code, preview),
                         retryable = retryable,
+                        statusCode = response.code,
                     )
                 }
                 val source = response.body?.source()
@@ -1133,9 +1229,25 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                             val msg = event["error"]?.get("message")?.string ?: event["message"]?.string ?: "模型返回错误"
                             throw LocalAgentException(msg, retryable = true)
                         }
+                        "response.in_progress", "response.reasoning_summary_text.delta", "response.reasoning_text.delta" -> {
+                            if (!sawAnyDelta) {
+                                withContext(Dispatchers.Main.immediate) {
+                                    if (isGenerationActive(sessionID, generation)) {
+                                        sessionTransientStatuses = sessionTransientStatuses + (sessionID to "正在深度思考…")
+                                    }
+                                }
+                            }
+                        }
                         "response.output_item.added", "response.output_item.done" -> {
                             val item = event["item"] ?: continue
-                            if (item["type"]?.string == "function_call") {
+                            val itemType = item["type"]?.string
+                            if (itemType == "reasoning" && !sawAnyDelta) {
+                                withContext(Dispatchers.Main.immediate) {
+                                    if (isGenerationActive(sessionID, generation)) {
+                                        sessionTransientStatuses = sessionTransientStatuses + (sessionID to "正在深度思考…")
+                                    }
+                                }
+                            } else if (itemType == "function_call") {
                                 val itemID = item["id"]?.string ?: item["call_id"]?.string ?: UUID.randomUUID().toString()
                                 val entry = callsByItemID.getOrPut(itemID) {
                                     callOrder += itemID
@@ -1202,17 +1314,21 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         val now = "${fmt.format(Date())} [${TimeZone.getDefault().id}]"
         return "You are miao running inside the user's phone. Current local time: $now. " +
             "You can search the internet with web_search for news and real-time information, fetch a specific webpage " +
-            "with fetch_url, read/list/write text files in your workspace, generate real binary Office and PDF files " +
-            "directly on the phone with create_pptx (.pptx PowerPoint slides), create_docx (.docx Word documents), " +
-            "create_xlsx (.xlsx Excel spreadsheets), and create_pdf (.pdf documents), and call ask_question when you " +
-            "want the user to pick among options or clarify requirements via an interactive popup card. " +
-            "The user may attach multiple images, videos (provided as sampled keyframes plus saved files under `uploads/`), " +
-            "and documents/files (whose extracted text is inline and original copies live under `uploads/`). " +
+            "with fetch_url, inspect and manage workspace files with list_files, read_file (supports UTF-8 text/code " +
+            "as well as PDF, DOCX, PPTX, and XLSX), write_file, rename_file, delete_file, and create_zip, generate " +
+            "real binary Office and PDF files directly on the phone with create_pptx (.pptx PowerPoint slides), " +
+            "create_docx (.docx Word documents), create_xlsx (.xlsx Excel spreadsheets), and create_pdf (.pdf from " +
+            "Markdown text AND/OR images such as user-uploaded photos), manipulate PDFs with merge_pdf, split_pdf, " +
+            "and pdf_to_images, and call ask_question when you want the user to pick among options or clarify " +
+            "requirements via an interactive popup card. " +
+            "The user may attach multiple images (also saved in full resolution under `uploads/`), videos (provided " +
+            "as sampled keyframes plus saved files under `uploads/`), and documents/files (whose extracted text is " +
+            "inline, scanned PDF pages are rendered as images, and original copies live under `uploads/`). " +
             "Paths are relative to the workspace (for example `slides.pptx`, `report.docx`, `budget.xlsx`, `summary.pdf`, or `hello.md`). " +
-            "Whenever the user asks for a PPT / PowerPoint, Word, Excel, PDF, or any downloadable file, ALWAYS call " +
-            "the corresponding creation tool directly (NEVER write Python scripts to generate Office files) so the app " +
-            "immediately shows a native preview and download card below your reply. Be concise. When you create or change " +
-            "a file, say which file you created or changed."
+            "Whenever the user asks to convert photos to PDF, merge/split/export PDFs, package files into ZIP, or " +
+            "create PPT / Word / Excel / PDF files, ALWAYS call the corresponding native tool directly (NEVER write " +
+            "Python scripts to generate files) so the app immediately shows a native preview and download card below your reply. " +
+            "Be concise. When you create or change a file, say which file you created or changed."
     }
 
     private fun wireMessages(sessionID: String, continuationPrefix: String? = null): List<JsonValue> {
@@ -1259,8 +1375,10 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         tool("web_search", "Search the web for up-to-date news, facts, and real-time information.", listOf("query")),
         tool("fetch_url", "Fetch an HTTP(S) URL and return its readable text content", listOf("url")),
         tool("list_files", "List files under a workspace directory", listOf("path")),
-        tool("read_file", "Read a UTF-8 text file from the workspace", listOf("path")),
+        tool("read_file", "Read a file from the workspace (supports UTF-8 text/code as well as PDF, DOCX, PPTX, and XLSX documents)", listOf("path")),
         tool("write_file", "Write a UTF-8 text file in the workspace", listOf("path", "content")),
+        tool("rename_file", "Rename or move an existing file inside the workspace", listOf("from", "to")),
+        tool("delete_file", "Delete a file from the workspace", listOf("path")),
         JsonValue.obj(
             "type" to JsonValue.of("function"),
             "function" to JsonValue.obj(
@@ -1362,15 +1480,99 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
             "type" to JsonValue.of("function"),
             "function" to JsonValue.obj(
                 "name" to JsonValue.of("create_pdf"),
-                "description" to JsonValue.of("Create a clean paginated A4 PDF (.pdf) file in the workspace."),
+                "description" to JsonValue.of("Create a clean paginated PDF (.pdf) file in the workspace from Markdown text AND/OR images (e.g. combining user-uploaded photos into one PDF)."),
                 "parameters" to JsonValue.obj(
                     "type" to JsonValue.of("object"),
                     "properties" to JsonValue.obj(
-                        "path" to JsonValue.obj("type" to JsonValue.of("string")),
-                        "title" to JsonValue.obj("type" to JsonValue.of("string")),
-                        "content" to JsonValue.obj("type" to JsonValue.of("string")),
+                        "path" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("Output filename ending in .pdf")),
+                        "title" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("Optional document title")),
+                        "content" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("Optional Markdown text content")),
+                        "images" to JsonValue.obj(
+                            "type" to JsonValue.of("array"),
+                            "items" to JsonValue.obj("type" to JsonValue.of("string")),
+                            "description" to JsonValue.of("Optional list of workspace image paths (e.g. uploads/photo.jpg) to embed as PDF pages"),
+                        ),
+                        "use_attached_images" to JsonValue.obj(
+                            "type" to JsonValue.of("boolean"),
+                            "description" to JsonValue.of("Set true to automatically embed the images attached in the user's message"),
+                        ),
+                        "page_size" to JsonValue.obj(
+                            "type" to JsonValue.of("string"),
+                            "description" to JsonValue.of("'a4' (default) or 'fit' (match each image's aspect ratio)"),
+                        ),
                     ),
-                    "required" to JsonValue.Arr(listOf(JsonValue.of("path"), JsonValue.of("content"))),
+                    "required" to JsonValue.Arr(listOf(JsonValue.of("path"))),
+                ),
+            ),
+        ),
+        JsonValue.obj(
+            "type" to JsonValue.of("function"),
+            "function" to JsonValue.obj(
+                "name" to JsonValue.of("merge_pdf"),
+                "description" to JsonValue.of("Merge two or more workspace PDF files into a single PDF file."),
+                "parameters" to JsonValue.obj(
+                    "type" to JsonValue.of("object"),
+                    "properties" to JsonValue.obj(
+                        "inputs" to JsonValue.obj(
+                            "type" to JsonValue.of("array"),
+                            "items" to JsonValue.obj("type" to JsonValue.of("string")),
+                            "description" to JsonValue.of("Ordered workspace paths of source PDF files"),
+                        ),
+                        "path" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("Output filename ending in .pdf")),
+                    ),
+                    "required" to JsonValue.Arr(listOf(JsonValue.of("inputs"), JsonValue.of("path"))),
+                ),
+            ),
+        ),
+        JsonValue.obj(
+            "type" to JsonValue.of("function"),
+            "function" to JsonValue.obj(
+                "name" to JsonValue.of("split_pdf"),
+                "description" to JsonValue.of("Extract specific pages or page ranges (1-based, e.g. '1-3,5,7-9') from a workspace PDF into a new PDF file."),
+                "parameters" to JsonValue.obj(
+                    "type" to JsonValue.of("object"),
+                    "properties" to JsonValue.obj(
+                        "input" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("Source PDF path in the workspace")),
+                        "pages" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("1-based page specification, e.g. '1-3', '2,4,6-8'")),
+                        "path" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("Output filename ending in .pdf")),
+                    ),
+                    "required" to JsonValue.Arr(listOf(JsonValue.of("input"), JsonValue.of("pages"), JsonValue.of("path"))),
+                ),
+            ),
+        ),
+        JsonValue.obj(
+            "type" to JsonValue.of("function"),
+            "function" to JsonValue.obj(
+                "name" to JsonValue.of("pdf_to_images"),
+                "description" to JsonValue.of("Render pages of a workspace PDF into high-resolution JPG or PNG image files."),
+                "parameters" to JsonValue.obj(
+                    "type" to JsonValue.of("object"),
+                    "properties" to JsonValue.obj(
+                        "input" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("Source PDF path in the workspace")),
+                        "pages" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("Optional 1-based page range, e.g. '1-5' (defaults to all pages, up to 20)")),
+                        "output_prefix" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("Optional filename prefix for output images")),
+                        "format" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("'jpg' (default) or 'png'")),
+                    ),
+                    "required" to JsonValue.Arr(listOf(JsonValue.of("input"))),
+                ),
+            ),
+        ),
+        JsonValue.obj(
+            "type" to JsonValue.of("function"),
+            "function" to JsonValue.obj(
+                "name" to JsonValue.of("create_zip"),
+                "description" to JsonValue.of("Package one or more workspace files into a single downloadable .zip archive."),
+                "parameters" to JsonValue.obj(
+                    "type" to JsonValue.of("object"),
+                    "properties" to JsonValue.obj(
+                        "path" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("Output filename ending in .zip")),
+                        "files" to JsonValue.obj(
+                            "type" to JsonValue.of("array"),
+                            "items" to JsonValue.obj("type" to JsonValue.of("string")),
+                            "description" to JsonValue.of("Workspace relative paths of files to include"),
+                        ),
+                    ),
+                    "required" to JsonValue.Arr(listOf(JsonValue.of("path"), JsonValue.of("files"))),
                 ),
             ),
         ),
@@ -1428,10 +1630,16 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                     "list_files" -> list(arguments["path"]?.string ?: ".")
                     "read_file" -> read(arguments["path"]?.string ?: "")
                     "write_file" -> write(sessionID, arguments["path"]?.string ?: "", arguments["content"]?.string ?: "")
+                    "rename_file" -> renameFile(sessionID, arguments["from"]?.string ?: "", arguments["to"]?.string ?: "")
+                    "delete_file" -> deleteFile(arguments["path"]?.string ?: "")
                     "create_pptx" -> createPptx(sessionID, arguments)
                     "create_docx" -> createDocx(sessionID, arguments)
                     "create_xlsx" -> createXlsx(sessionID, arguments)
                     "create_pdf" -> createPdf(sessionID, arguments)
+                    "merge_pdf" -> mergePdf(sessionID, arguments)
+                    "split_pdf" -> splitPdf(sessionID, arguments)
+                    "pdf_to_images" -> pdfToImages(sessionID, arguments)
+                    "create_zip" -> createZip(sessionID, arguments)
                     "web_search" -> webSearch(arguments["query"]?.string ?: "")
                     "ask_question" -> askUserQuestion(sessionID, JsonValue.Obj(arguments))
                     "fetch_url" -> fetch(arguments["url"]?.string ?: "")
@@ -1545,13 +1753,167 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         return "已生成 $rel（${file.length()} 字节，共 ${sheets.size} 个工作表）"
     }
 
+    private fun resolveExistingFile(rawPath: String): File {
+        val exact = resolve(rawPath)
+        if (exact.isFile) return exact
+        val needle = rawPath.replace('\\', '/').substringAfterLast('/').trim()
+        if (needle.isEmpty()) return exact
+        val uploadsDir = File(workspace, "uploads")
+        val entries = uploadsDir.listFiles()?.filter { it.isFile }.orEmpty()
+        val match = entries
+            .filter { f ->
+                f.name == needle ||
+                    f.name.endsWith("-$needle") ||
+                    f.name.startsWith("${needle.substringBeforeLast('.', needle)}_")
+            }
+            .maxByOrNull { it.lastModified() }
+        return match ?: exact
+    }
+
+    private fun recentAttachedImageFiles(sessionID: String): List<File> {
+        val session = sessions.firstOrNull { it.id == sessionID } ?: return emptyList()
+        val recentUser = session.messages.lastOrNull {
+            it.role == LocalMessage.Role.User && (it.images.isNotEmpty() || it.attachmentContext?.contains("原图工作区路径：") == true)
+        } ?: return emptyList()
+
+        val fromPaths = mutableListOf<File>()
+        recentUser.attachmentContext?.let { ctx ->
+            Regex("原图工作区路径：([^）\\n]+)").findAll(ctx).forEach { m ->
+                val rel = m.groupValues[1].trim()
+                val f = runCatching { resolveExistingFile(rel) }.getOrNull()
+                if (f != null && f.isFile) fromPaths += f
+            }
+        }
+        if (fromPaths.isNotEmpty()) return fromPaths
+
+        // Fallback for older sessions whose images were stored only as base64 in message.images
+        val uploadsDir = File(workspace, "uploads").apply { mkdirs() }
+        return recentUser.images.mapIndexedNotNull { idx, b64 ->
+            val bytes = dev.miao.core.BinaryEncoding.decodeOrNull(b64, null) ?: return@mapIndexedNotNull null
+            val tmp = File(uploadsDir, "attached_${recentUser.id.take(8)}_${idx + 1}.jpg")
+            if (!tmp.isFile) runCatching { writeAtomic(tmp, bytes) }
+            tmp.takeIf { it.isFile }
+        }
+    }
+
     private fun createPdf(sessionID: String, args: Map<String, JsonValue>): String {
         val rawPath = args["path"]?.string ?: "document.pdf"
         val title = args["title"]?.string
         val content = args["content"]?.string.orEmpty()
-        val bytes = LocalDocumentBuilder.buildPdf(title, content)
+        val pageSize = args["page_size"]?.string ?: "a4"
+        val explicitImages = (args["images"]?.array ?: emptyList()).mapNotNull { it.string?.trim()?.takeIf(String::isNotEmpty) }
+        val useAttached = args["use_attached_images"]?.bool == true || (content.isBlank() && explicitImages.isEmpty())
+        val imageFiles = mutableListOf<File>()
+        for (p in explicitImages) {
+            val f = resolveExistingFile(p)
+            if (f.isFile) imageFiles += f
+        }
+        if (useAttached && imageFiles.isEmpty()) {
+            imageFiles += recentAttachedImageFiles(sessionID)
+        }
+        val bytes = LocalDocumentBuilder.buildPdf(
+            title = title,
+            content = content,
+            imageFiles = imageFiles,
+            pageSize = pageSize,
+        )
         val (file, rel) = writeBinaryFile(sessionID, rawPath, "pdf", bytes)
-        return "已生成 $rel（${file.length()} 字节）"
+        val imgNote = if (imageFiles.isNotEmpty()) "，包含 ${imageFiles.size} 张图片" else ""
+        return "已生成 $rel（${file.length()} 字节$imgNote）"
+    }
+
+    private fun mergePdf(sessionID: String, args: Map<String, JsonValue>): String {
+        val rawInputs = (args["inputs"]?.array ?: emptyList()).mapNotNull { it.string?.trim()?.takeIf(String::isNotEmpty) }
+        if (rawInputs.size < 2) throw LocalAgentException("请提供至少 2 个 PDF 文件路径进行合并")
+        val inputFiles = rawInputs.map { p ->
+            val f = resolveExistingFile(p)
+            if (!f.isFile) throw LocalAgentException("找不到 PDF 文件：$p")
+            f
+        }
+        val rawPath = args["path"]?.string ?: "merged.pdf"
+        val (bytes, totalPages) = LocalDocumentBuilder.mergePdfs(inputFiles)
+        val (file, rel) = writeBinaryFile(sessionID, rawPath, "pdf", bytes)
+        return "已合并 ${inputFiles.size} 个 PDF 为 $rel（共 $totalPages 页，${file.length()} 字节）"
+    }
+
+    private fun splitPdf(sessionID: String, args: Map<String, JsonValue>): String {
+        val rawInput = args["input"]?.string?.trim().orEmpty()
+        if (rawInput.isEmpty()) throw LocalAgentException("请提供源 PDF 文件路径")
+        val inputFile = resolveExistingFile(rawInput)
+        if (!inputFile.isFile) throw LocalAgentException("找不到 PDF 文件：$rawInput")
+        val pagesSpec = args["pages"]?.string?.trim().orEmpty()
+        if (pagesSpec.isEmpty()) throw LocalAgentException("请提供要提取的页码范围，例如 '1-3,5'")
+        val rawPath = args["path"]?.string ?: "split.pdf"
+        val (bytes, extracted) = LocalDocumentBuilder.splitPdf(inputFile, pagesSpec)
+        val (file, rel) = writeBinaryFile(sessionID, rawPath, "pdf", bytes)
+        return "已提取第 ${extracted.joinToString(",")} 页生成 $rel（共 ${extracted.size} 页，${file.length()} 字节）"
+    }
+
+    private fun pdfToImages(sessionID: String, args: Map<String, JsonValue>): String {
+        val rawInput = args["input"]?.string?.trim().orEmpty()
+        if (rawInput.isEmpty()) throw LocalAgentException("请提供源 PDF 文件路径")
+        val inputFile = resolveExistingFile(rawInput)
+        if (!inputFile.isFile) throw LocalAgentException("找不到 PDF 文件：$rawInput")
+        val pagesSpec = args["pages"]?.string?.trim()?.takeIf { it.isNotEmpty() }
+        val format = args["format"]?.string?.trim().orEmpty().ifEmpty { "jpg" }
+        val rawPrefix = args["output_prefix"]?.string?.trim().orEmpty()
+            .ifEmpty { inputFile.nameWithoutExtension.ifEmpty { "pdf" } }
+            .replace(Regex("[/\\\\:*?\"<>|\\s]+"), "_")
+        val outDir = resolve("pdf_pages")
+        val files = LocalDocumentBuilder.renderPdfToImages(
+            inputFile = inputFile,
+            pagesSpec = pagesSpec,
+            format = format,
+            outputDir = outDir,
+            prefix = rawPrefix,
+        )
+        if (files.isEmpty()) throw LocalAgentException("未能从该 PDF 导出任何页面图片")
+        val relPaths = files.map { f ->
+            val rel = relativePathOf(f)
+            recordWrittenFile(sessionID, rel)
+            rel
+        }
+        return "已将 PDF 导出为 ${relPaths.size} 张图片：\n" + relPaths.joinToString("\n")
+    }
+
+    private fun renameFile(sessionID: String, from: String, to: String): String {
+        val src = resolveExistingFile(from)
+        if (!src.isFile) throw LocalAgentException("找不到源文件：$from")
+        val fromRel = relativePathOf(src)
+        val dst = resolve(to)
+        dst.parentFile?.mkdirs()
+        if (dst.exists()) dst.delete()
+        if (!src.renameTo(dst)) {
+            src.copyTo(dst, overwrite = true)
+            src.delete()
+        }
+        val rel = relativePathOf(dst)
+        recordWrittenFile(sessionID, rel)
+        return "已将 $fromRel 重命名为 $rel"
+    }
+
+    private fun deleteFile(path: String): String {
+        val target = resolveExistingFile(path)
+        if (!target.exists()) throw LocalAgentException("找不到文件：$path")
+        if (target == workspace) throw LocalAgentException("不能删除工作区根目录")
+        val rel = relativePathOf(target)
+        val ok = if (target.isDirectory) target.deleteRecursively() else target.delete()
+        if (!ok) throw LocalAgentException("删除失败：$rel")
+        return "已删除 $rel"
+    }
+
+    private fun createZip(sessionID: String, args: Map<String, JsonValue>): String {
+        val rawFiles = (args["files"]?.array ?: emptyList()).mapNotNull { it.string?.trim()?.takeIf(String::isNotEmpty) }
+        if (rawFiles.isEmpty()) throw LocalAgentException("请提供至少一个要打包的文件路径")
+        val resolved = rawFiles.map { p ->
+            val f = resolveExistingFile(p)
+            if (!f.isFile) throw LocalAgentException("找不到文件：$p")
+            f.name to f
+        }
+        val rawPath = args["path"]?.string ?: "archive.zip"
+        val bytes = LocalDocumentBuilder.createZipFromFiles(resolved)
+        val (file, rel) = writeBinaryFile(sessionID, rawPath, "zip", bytes)
+        return "已打包 ${resolved.size} 个文件为 $rel（${file.length()} 字节）"
     }
 
     fun localDownloadedFile(relativePath: String): RemoteDownloadedFile? {
@@ -1618,10 +1980,32 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
     }
 
     private fun read(path: String): String {
-        val file = resolve(path)
+        val file = resolveExistingFile(path)
         if (!file.isFile) throw LocalAgentException(context.getString(R.string.local_error_file_missing))
-        val bytes = file.inputStream().use { it.readNBytes(200_000) }
-        val text = String(bytes, Charsets.UTF_8)
+        val ext = file.extension.lowercase(Locale.ROOT)
+        if (ext in setOf("pdf", "docx", "pptx", "xlsx")) {
+            val extracted = LocalImages.extractDocumentText(file, maxChars = 48_000)
+            if (!extracted.isNullOrBlank()) return extracted
+            if (ext == "pdf") {
+                val pages = LocalDocumentBuilder.getPdfPageCount(file)
+                return "（该 PDF 共 $pages 页，未检测到可提取的文本层，可能为扫描版 PDF；可使用 pdf_to_images 导出页面图片或查看附带的页面渲染图）"
+            }
+            return "（无法从该 ${ext.uppercase(Locale.ROOT)} 文件提取可读文本）"
+        }
+        // Safe bounded read compatible with Android API 26+ (avoid Java 11 InputStream.readNBytes which requires API 33+).
+        val maxBytes = 200_000
+        val out = ByteArrayOutputStream(minOf(file.length().toInt().coerceAtLeast(0), maxBytes))
+        file.inputStream().use { input ->
+            val buf = ByteArray(8192)
+            var remaining = maxBytes
+            while (remaining > 0) {
+                val n = input.read(buf, 0, minOf(buf.size, remaining))
+                if (n <= 0) break
+                out.write(buf, 0, n)
+                remaining -= n
+            }
+        }
+        val text = String(out.toByteArray(), Charsets.UTF_8)
         return text.ifEmpty { context.getString(R.string.local_file_empty) }
     }
 
@@ -1658,6 +2042,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
 
     private fun isRetryableFailure(failure: Throwable): Boolean = when (failure) {
         is LocalAgentException -> failure.retryable
+        is LocalOAuthException -> failure.retryable
         is SocketTimeoutException, is EOFException, is ConnectException, is UnknownHostException, is IOException -> true
         else -> false
     }
@@ -1916,7 +2301,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
 
     companion object {
         private const val STREAM_FLUSH_MS = 100L
-        private const val MAX_PRE_TOKEN_RETRIES = 2
+        private const val MAX_PRE_TOKEN_RETRIES = 4
         private const val MAX_AUTO_CONTINUATIONS = 3
 
         private val streamingClient: OkHttpClient by lazy {
@@ -1925,6 +2310,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                 .readTimeout(600, TimeUnit.SECONDS)
                 .writeTimeout(30, TimeUnit.SECONDS)
                 .callTimeout(0, TimeUnit.MILLISECONDS)
+                .connectionPool(ConnectionPool(4, 25, TimeUnit.SECONDS))
                 .retryOnConnectionFailure(true)
                 .build()
         }
@@ -1935,6 +2321,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                 .readTimeout(600, TimeUnit.SECONDS)
                 .writeTimeout(30, TimeUnit.SECONDS)
                 .callTimeout(0, TimeUnit.MILLISECONDS)
+                .connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS))
                 .retryOnConnectionFailure(true)
                 .build()
 

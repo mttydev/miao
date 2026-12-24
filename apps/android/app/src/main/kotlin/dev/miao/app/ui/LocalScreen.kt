@@ -57,6 +57,7 @@ import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Login
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Mic
@@ -450,9 +451,10 @@ fun LocalScreen(
                     }
                 }
             } else {
+                Box(Modifier.weight(1f).fillMaxWidth()) {
                 LazyColumn(
                     state = listState,
-                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
@@ -591,6 +593,37 @@ fun LocalScreen(
                         item("local-typing") { TypingDotsBubble(label = agent.transientStatus ?: "正在等待回复…") }
                     }
                     item("local-spacer") { Spacer(Modifier.height(8.dp)) }
+                }
+
+                if (!followsLatest && (visibleMessages.isNotEmpty() || hasLiveRow)) {
+                    Surface(
+                        shape = CircleShape,
+                        color = palette.cardBackground,
+                        border = BorderStroke(0.75.dp, palette.hairline),
+                        shadowElevation = 4.dp,
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(end = 16.dp, bottom = 14.dp)
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .clickable {
+                                followsLatest = true
+                                scope.launch {
+                                    val lastIdx = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+                                    listState.animateScrollToItem(lastIdx)
+                                }
+                            },
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.KeyboardArrowDown,
+                                contentDescription = "回到底部",
+                                tint = palette.primaryText,
+                                modifier = Modifier.size(22.dp),
+                            )
+                        }
+                    }
+                }
                 }
             }
 
@@ -1484,7 +1517,6 @@ internal fun LocalConfigSheet(agent: LocalAgent, onDismiss: () -> Unit) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         TextButton(onClick = {
                             agent.setMcp(mcpDraft)
-                            scope.launch { agent.refreshMcp() }
                         }) { Text("保存并刷新工具") }
                         if (agent.mcpTools.isNotEmpty()) {
                             Text("已发现 ${agent.mcpTools.size} 个工具", fontSize = 12.sp, color = MiaoGreen)

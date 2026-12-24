@@ -51,7 +51,16 @@ class HubConnection private constructor(
         timeoutMs: Long = 15_000L,
     ): JsonValue {
         if (stopped.get()) throw RemoteRPCException.Disconnected()
-        if (pending.size >= 16) throw RemoteRPCException.Overloaded()
+        if (pending.size >= 32) throw RemoteRPCException.Overloaded()
+        val effectiveTimeoutMs = if (timeoutMs == 15_000L) {
+            when (method) {
+                RemoteMethod.SessionUpload -> 60_000L
+                RemoteMethod.SessionEvents, RemoteMethod.FsDownload -> 30_000L
+                else -> 20_000L
+            }
+        } else {
+            timeoutMs
+        }
         val id = UUID.randomUUID().toString().lowercase()
         val request = RemoteRequest(
             requestID = id,
@@ -71,7 +80,7 @@ class HubConnection private constructor(
         pending[id] = waiter
         // Sealing happens in the single sender so channel sequences stay ordered.
         outbound.trySend(bytes)
-        val result = withTimeoutOrNull(timeoutMs) { waiter.await() }
+        val result = withTimeoutOrNull(effectiveTimeoutMs) { waiter.await() }
         if (result == null) {
             pending.remove(id)
             throw RemoteRPCException.Timeout()

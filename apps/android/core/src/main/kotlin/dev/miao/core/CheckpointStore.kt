@@ -87,7 +87,12 @@ class CheckpointStore(directory: File, val scope: AuthorizationScope) {
     suspend fun save(draft: Draft) = mutex.withLock {
         if (draft.address.hostID != scope.hostID) throw ClientStateException(ClientStateException.Reason.SCOPE_MISMATCH)
         val current = load()
-        val others = current.drafts.filterNot { it.address == draft.address }
+        // Replace any draft for the same (hostID, sessionID) across prior runtimeIDs
+        // so clearing a draft after send can never resurrect an older runtime's draft.
+        val others = current.drafts.filterNot {
+            it.address == draft.address ||
+                (it.address.hostID == draft.address.hostID && it.address.sessionID == draft.address.sessionID)
+        }
         persist(current.copy(drafts = if (draft.text.isEmpty()) others else others + draft))
     }
 

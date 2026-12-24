@@ -97,6 +97,7 @@ import kotlin.math.abs
 import kotlinx.coroutines.launch
 
 private val DefaultSlashCommands = listOf(
+    SlashSuggestion("/resume", "恢复历史会话"),
     SlashSuggestion("/usage", "查看配额用量与重置时间", isInspection = true),
     SlashSuggestion("/plan", "规划模式 · 制定实现计划"),
     SlashSuggestion("/goal", "长任务目标模式"),
@@ -234,13 +235,28 @@ internal fun RemoteComposer(
     var showSlashBar by remember { mutableStateOf(false) }
     var showSendMenu by remember { mutableStateOf(false) }
 
-    val activeSlashFilter = remember(remote.draft, showSlashBar) {
+    val allSlashCommands = remember(remote.clientAccess().capabilities.commands) {
+        val hostCommands = remote.clientAccess().capabilities.commands.map { cmd ->
+            val normalized = if (cmd.name.startsWith("/")) cmd.name else "/${cmd.name}"
+            SlashSuggestion(
+                command = normalized,
+                description = cmd.description.ifBlank { "执行 $normalized" },
+                isInspection = normalized.equals("/usage", ignoreCase = true) || normalized.equals("/quota", ignoreCase = true),
+            )
+        }
+        val merged = LinkedHashMap<String, SlashSuggestion>()
+        for (item in DefaultSlashCommands) merged[item.command.lowercase(Locale.ROOT)] = item
+        for (item in hostCommands) merged.putIfAbsent(item.command.lowercase(Locale.ROOT), item)
+        merged.values.toList()
+    }
+
+    val activeSlashFilter = remember(remote.draft, showSlashBar, allSlashCommands) {
         val trimmed = remote.draft.trim()
         when {
             trimmed.startsWith("/") && !trimmed.contains(" ") -> {
-                DefaultSlashCommands.filter { it.command.startsWith(trimmed, ignoreCase = true) }
+                allSlashCommands.filter { it.command.startsWith(trimmed, ignoreCase = true) }
             }
-            showSlashBar -> DefaultSlashCommands
+            showSlashBar -> allSlashCommands
             else -> emptyList()
         }
     }
@@ -773,17 +789,34 @@ internal fun SpeechCapture(remote: RemoteSession, onDone: () -> Unit) {
     }
 }
 
-internal fun readUriAttachment(context: Context, uri: Uri): ComposerAttachment? {
+private const val MAX_REMOTE_ATTACHMENT_BYTES = 50L * 1024L * 1024L
+
+internal fun readUriAttachment(context: Context, uri: Uri): ComposerAttachment? = runCatching {
     val resolver = context.contentResolver
     val mime = resolver.getType(uri) ?: "application/octet-stream"
-    val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-        if (c.moveToFirst()) c.getString(0) else null
-    } ?: "attachment_${System.currentTimeMillis()}"
-    val bytes = resolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
-    return ComposerAttachment(
+    val name = runCatching {
+        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) c.getString(0) else null
+        }
+    }.getOrNull()?.takeIf { it.isNotBlank() } ?: "attachment_${System.currentTimeMillis()}"
+    val out = java.io.ByteArrayOutputStream()
+    val ok = resolver.openInputStream(uri)?.use { input ->
+        val buf = ByteArray(16 * 1024)
+        var total = 0L
+        while (true) {
+            val read = input.read(buf)
+            if (read <= 0) break
+            total += read
+            if (total > MAX_REMOTE_ATTACHMENT_BYTES) return@use false
+            out.write(buf, 0, read)
+        }
+        true
+    } ?: false
+    if (!ok) return@runCatching null
+    ComposerAttachment(
         name = name,
         mimeType = mime,
-        bytes = bytes,
+        bytes = out.toByteArray(),
         isVideo = mime.startsWith("video/"),
     )
-}
+}.getOrNull()

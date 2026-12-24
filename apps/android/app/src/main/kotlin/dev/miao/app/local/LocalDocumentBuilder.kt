@@ -1,14 +1,21 @@
 package dev.miao.app.local
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.pdf.PdfDocument
+import android.graphics.pdf.PdfRenderer
+import android.os.ParcelFileDescriptor
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.util.Locale
+import java.util.zip.Inflater
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -672,10 +679,15 @@ $rowsXml
     }
 
     // -------------------------------------------------------------------------
-    // PDF Builder (Native Android PdfDocument with full CJK wrapping)
+    // PDF Builder (Native Android PdfDocument: Markdown text AND/OR images)
     // -------------------------------------------------------------------------
 
-    fun buildPdf(title: String?, content: String): ByteArray {
+    fun buildPdf(
+        title: String?,
+        content: String,
+        imageFiles: List<File> = emptyList(),
+        pageSize: String = "a4",
+    ): ByteArray {
         val pageWidth = 595 // A4 pt
         val pageHeight = 842
         val marginX = 48f
@@ -683,6 +695,7 @@ $rowsXml
         val marginBottom = 56f
         val usableWidth = (pageWidth - marginX * 2).toInt()
         val maxY = pageHeight - marginBottom
+        val fitImages = pageSize.trim().lowercase(Locale.ROOT) == "fit"
 
         val doc = PdfDocument()
         var pageNum = 0
@@ -695,11 +708,16 @@ $rowsXml
             textAlign = Paint.Align.RIGHT
         }
 
-        fun startNewPage() {
+        fun finishCurrentTextPage() {
             page?.let { current ->
                 current.canvas.drawText("$pageNum", pageWidth - marginX, pageHeight - 28f, footerPaint)
                 doc.finishPage(current)
             }
+            page = null
+        }
+
+        fun startNewPage() {
+            finishCurrentTextPage()
             pageNum += 1
             page = doc.startPage(PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageNum).create())
             y = marginTop
@@ -739,54 +757,552 @@ $rowsXml
             y += layout.height + spaceAfter
         }
 
-        startNewPage()
-        if (!title.isNullOrBlank()) {
-            drawWrapped(title.trim(), textSizeSp = 21f, colorInt = Color.rgb(15, 23, 42), bold = true, spaceAfter = 14f)
+        try {
+            val hasText = !title.isNullOrBlank() || content.isNotBlank()
+            if (hasText || imageFiles.isEmpty()) {
+                startNewPage()
+                if (!title.isNullOrBlank()) {
+                    drawWrapped(title.trim(), textSizeSp = 21f, colorInt = Color.rgb(15, 23, 42), bold = true, spaceAfter = 14f)
+                }
+                val blocks = parseMarkdownBlocks(content)
+                for (block in blocks) {
+                    when (block) {
+                        is DocBlock.Heading -> {
+                            val sz = when (block.level) {
+                                1 -> 16f
+                                2 -> 13.5f
+                                else -> 12f
+                            }
+                            val col = if (block.level == 1) Color.rgb(29, 78, 216) else Color.rgb(15, 23, 42)
+                            drawWrapped(block.text, textSizeSp = sz, colorInt = col, bold = true, spaceBefore = 8f, spaceAfter = 6f)
+                        }
+                        is DocBlock.Paragraph -> {
+                            drawWrapped(block.text, textSizeSp = 11f, colorInt = Color.rgb(30, 41, 59), spaceAfter = 8f)
+                        }
+                        is DocBlock.Bullets -> {
+                            for (item in block.items) {
+                                drawWrapped("•  $item", textSizeSp = 11f, colorInt = Color.rgb(30, 41, 59), indentPx = 12f, spaceAfter = 5f)
+                            }
+                        }
+                        is DocBlock.Quote -> {
+                            drawWrapped("▎ ${block.text}", textSizeSp = 10.5f, colorInt = Color.rgb(71, 85, 105), indentPx = 10f, spaceBefore = 4f, spaceAfter = 8f)
+                        }
+                        is DocBlock.Table -> {
+                            for ((rIdx, row) in block.rows.withIndex()) {
+                                drawWrapped(
+                                    row.joinToString("   |   "),
+                                    textSizeSp = 10.5f,
+                                    colorInt = if (rIdx == 0) Color.rgb(30, 58, 138) else Color.rgb(30, 41, 59),
+                                    bold = rIdx == 0,
+                                    spaceAfter = 4f,
+                                )
+                            }
+                        }
+                    }
+                }
+                finishCurrentTextPage()
+            }
+
+            // Append image pages (one image per page, A4 fitted or native aspect ratio).
+            val imgPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+            for (imgFile in imageFiles) {
+                val bmp = decodeSampledBitmap(imgFile, maxEdge = 1800) ?: continue
+                try {
+                    pageNum += 1
+                    val imgW = bmp.width.coerceAtLeast(1)
+                    val imgH = bmp.height.coerceAtLeast(1)
+                    val (pw, ph, dest) = if (fitImages) {
+                        val longest = maxOf(imgW, imgH).toFloat()
+                        val scale = if (longest > 1200f) 1200f / longest else 1f
+                        val w = (imgW * scale).toInt().coerceAtLeast(72)
+                        val h = (imgH * scale).toInt().coerceAtLeast(72)
+                        Triple(w, h, RectF(0f, 0f, w.toFloat(), h.toFloat()))
+                    } else {
+                        val pad = 28f
+                        val availW = pageWidth - pad * 2f
+                        val availH = pageHeight - pad * 2f
+                        val scale = minOf(availW / imgW.toFloat(), availH / imgH.toFloat())
+                        val drawW = imgW * scale
+                        val drawH = imgH * scale
+                        val left = (pageWidth - drawW) / 2f
+                        val top = (pageHeight - drawH) / 2f
+                        Triple(pageWidth, pageHeight, RectF(left, top, left + drawW, top + drawH))
+                    }
+                    val imgPage = doc.startPage(PdfDocument.PageInfo.Builder(pw, ph, pageNum).create())
+                    imgPage.canvas.drawColor(Color.WHITE)
+                    imgPage.canvas.drawBitmap(bmp, null, dest, imgPaint)
+                    doc.finishPage(imgPage)
+                } finally {
+                    bmp.recycle()
+                }
+            }
+
+            if (pageNum == 0) {
+                startNewPage()
+                finishCurrentTextPage()
+            }
+
+            val out = ByteArrayOutputStream()
+            doc.writeTo(out)
+            return out.toByteArray()
+        } finally {
+            doc.close()
         }
-        val blocks = parseMarkdownBlocks(content)
-        for (block in blocks) {
-            when (block) {
-                is DocBlock.Heading -> {
-                    val sz = when (block.level) {
-                        1 -> 16f
-                        2 -> 13.5f
-                        else -> 12f
+    }
+
+    // -------------------------------------------------------------------------
+    // PDF Merge / Split / Render to Images / Lightweight Text Extraction / ZIP
+    // -------------------------------------------------------------------------
+
+    /**
+     * Parses a 1-based page specification like `"1-3,5,7-9"` into deduplicated 0-based
+     * page indices within `[0, pageCount)`. Preserves user-specified order.
+     */
+    fun parsePageSpec(spec: String?, pageCount: Int, maxPages: Int = 200): List<Int> {
+        if (pageCount <= 0) return emptyList()
+        val trimmed = spec?.trim().orEmpty()
+        if (trimmed.isEmpty() || trimmed.equals("all", ignoreCase = true)) {
+            return (0 until minOf(pageCount, maxPages)).toList()
+        }
+        val result = LinkedHashSet<Int>()
+        for (part in trimmed.split(',', '，', ';', ' ')) {
+            val token = part.trim()
+            if (token.isEmpty()) continue
+            val dashIdx = token.indexOf('-')
+            if (dashIdx > 0 && dashIdx < token.lastIndex) {
+                val start = token.substring(0, dashIdx).trim().toIntOrNull() ?: continue
+                val end = token.substring(dashIdx + 1).trim().toIntOrNull() ?: continue
+                val lo = minOf(start, end).coerceAtLeast(1)
+                val hi = maxOf(start, end).coerceAtMost(pageCount)
+                for (p in lo..hi) {
+                    result.add(p - 1)
+                    if (result.size >= maxPages) return result.toList()
+                }
+            } else {
+                val single = token.toIntOrNull() ?: continue
+                if (single in 1..pageCount) {
+                    result.add(single - 1)
+                    if (result.size >= maxPages) return result.toList()
+                }
+            }
+        }
+        return result.toList()
+    }
+
+    fun mergePdfs(inputFiles: List<File>): Pair<ByteArray, Int> {
+        val doc = PdfDocument()
+        var outPageNum = 0
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        try {
+            for (file in inputFiles) {
+                if (!file.isFile) continue
+                ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                    PdfRenderer(pfd).use { renderer ->
+                        for (idx in 0 until renderer.pageCount) {
+                            renderer.openPage(idx).use { src ->
+                                val pw = src.width.coerceAtLeast(72)
+                                val ph = src.height.coerceAtLeast(72)
+                                val bmp = renderPdfPageToBitmap(src, maxEdge = 1600)
+                                try {
+                                    outPageNum += 1
+                                    val dst = doc.startPage(PdfDocument.PageInfo.Builder(pw, ph, outPageNum).create())
+                                    dst.canvas.drawColor(Color.WHITE)
+                                    dst.canvas.drawBitmap(bmp, null, RectF(0f, 0f, pw.toFloat(), ph.toFloat()), paint)
+                                    doc.finishPage(dst)
+                                } finally {
+                                    bmp.recycle()
+                                }
+                            }
+                        }
                     }
-                    val col = if (block.level == 1) Color.rgb(29, 78, 216) else Color.rgb(15, 23, 42)
-                    drawWrapped(block.text, textSizeSp = sz, colorInt = col, bold = true, spaceBefore = 8f, spaceAfter = 6f)
                 }
-                is DocBlock.Paragraph -> {
-                    drawWrapped(block.text, textSizeSp = 11f, colorInt = Color.rgb(30, 41, 59), spaceAfter = 8f)
-                }
-                is DocBlock.Bullets -> {
-                    for (item in block.items) {
-                        drawWrapped("•  $item", textSizeSp = 11f, colorInt = Color.rgb(30, 41, 59), indentPx = 12f, spaceAfter = 5f)
+            }
+            if (outPageNum == 0) throw IllegalArgumentException("No readable PDF pages found")
+            val out = ByteArrayOutputStream()
+            doc.writeTo(out)
+            return out.toByteArray() to outPageNum
+        } finally {
+            doc.close()
+        }
+    }
+
+    fun splitPdf(inputFile: File, pagesSpec: String): Pair<ByteArray, List<Int>> {
+        val doc = PdfDocument()
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        val extractedOneBased = mutableListOf<Int>()
+        try {
+            ParcelFileDescriptor.open(inputFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                PdfRenderer(pfd).use { renderer ->
+                    val indices = parsePageSpec(pagesSpec, renderer.pageCount)
+                    if (indices.isEmpty()) {
+                        throw IllegalArgumentException("无效页码范围：$pagesSpec（共 ${renderer.pageCount} 页）")
+                    }
+                    var outPageNum = 0
+                    for (idx in indices) {
+                        renderer.openPage(idx).use { src ->
+                            val pw = src.width.coerceAtLeast(72)
+                            val ph = src.height.coerceAtLeast(72)
+                            val bmp = renderPdfPageToBitmap(src, maxEdge = 1600)
+                            try {
+                                outPageNum += 1
+                                val dst = doc.startPage(PdfDocument.PageInfo.Builder(pw, ph, outPageNum).create())
+                                dst.canvas.drawColor(Color.WHITE)
+                                dst.canvas.drawBitmap(bmp, null, RectF(0f, 0f, pw.toFloat(), ph.toFloat()), paint)
+                                doc.finishPage(dst)
+                                extractedOneBased += (idx + 1)
+                            } finally {
+                                bmp.recycle()
+                            }
+                        }
                     }
                 }
-                is DocBlock.Quote -> {
-                    drawWrapped("▎ ${block.text}", textSizeSp = 10.5f, colorInt = Color.rgb(71, 85, 105), indentPx = 10f, spaceBefore = 4f, spaceAfter = 8f)
-                }
-                is DocBlock.Table -> {
-                    for ((rIdx, row) in block.rows.withIndex()) {
-                        drawWrapped(
-                            row.joinToString("   |   "),
-                            textSizeSp = 10.5f,
-                            colorInt = if (rIdx == 0) Color.rgb(30, 58, 138) else Color.rgb(30, 41, 59),
-                            bold = rIdx == 0,
-                            spaceAfter = 4f,
-                        )
+            }
+            val out = ByteArrayOutputStream()
+            doc.writeTo(out)
+            return out.toByteArray() to extractedOneBased
+        } finally {
+            doc.close()
+        }
+    }
+
+    fun renderPdfToImages(
+        inputFile: File,
+        pagesSpec: String?,
+        format: String,
+        outputDir: File,
+        prefix: String,
+    ): List<File> {
+        outputDir.mkdirs()
+        val isPng = format.trim().lowercase(Locale.ROOT) == "png"
+        val ext = if (isPng) "png" else "jpg"
+        val compressFmt = if (isPng) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
+        val quality = if (isPng) 100 else 90
+        val created = mutableListOf<File>()
+        ParcelFileDescriptor.open(inputFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+            PdfRenderer(pfd).use { renderer ->
+                val indices = parsePageSpec(pagesSpec, renderer.pageCount, maxPages = 20)
+                for (idx in indices) {
+                    renderer.openPage(idx).use { page ->
+                        val bmp = renderPdfPageToBitmap(page, maxEdge = 1600)
+                        try {
+                            val outFile = File(outputDir, "${prefix}_page_${idx + 1}.$ext")
+                            outFile.outputStream().use { stream ->
+                                bmp.compress(compressFmt, quality, stream)
+                            }
+                            created += outFile
+                        } finally {
+                            bmp.recycle()
+                        }
                     }
                 }
             }
         }
+        return created
+    }
 
-        page?.let { current ->
-            current.canvas.drawText("$pageNum", pageWidth - marginX, pageHeight - 28f, footerPaint)
-            doc.finishPage(current)
+    fun renderPdfPagesToBase64Jpegs(inputFile: File, maxPages: Int = 3, maxEdge: Int = 1024): List<String> {
+        if (!inputFile.isFile || maxPages <= 0) return emptyList()
+        return runCatching {
+            val encoded = mutableListOf<String>()
+            ParcelFileDescriptor.open(inputFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                PdfRenderer(pfd).use { renderer ->
+                    val count = minOf(renderer.pageCount, maxPages)
+                    for (idx in 0 until count) {
+                        renderer.openPage(idx).use { page ->
+                            val bmp = renderPdfPageToBitmap(page, maxEdge = maxEdge)
+                            try {
+                                val out = ByteArrayOutputStream()
+                                bmp.compress(Bitmap.CompressFormat.JPEG, 72, out)
+                                encoded += android.util.Base64.encodeToString(out.toByteArray(), android.util.Base64.NO_WRAP)
+                            } finally {
+                                bmp.recycle()
+                            }
+                        }
+                    }
+                }
+            }
+            encoded
+        }.getOrDefault(emptyList())
+    }
+
+    fun getPdfPageCount(inputFile: File): Int = runCatching {
+        ParcelFileDescriptor.open(inputFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+            PdfRenderer(pfd).use { it.pageCount }
         }
+    }.getOrDefault(0)
+
+    /**
+     * Lightweight pure-Kotlin PDF text extractor for uncompressed and FlateDecode content streams.
+     * Falls back cleanly to empty text on scanned/CID-only PDFs so callers can attach rendered
+     * page images for multimodal models.
+     */
+    fun extractPdfText(file: File, maxChars: Int = 48_000): String? {
+        if (!file.isFile || file.length() == 0L || file.length() > 30L * 1024L * 1024L) return null
+        return runCatching {
+            val bytes = file.readBytes()
+            val latin = String(bytes, Charsets.ISO_8859_1)
+            val sb = StringBuilder()
+            var searchPos = 0
+            while (searchPos < latin.length && sb.length < maxChars) {
+                val streamStart = latin.indexOf("stream", searchPos)
+                if (streamStart < 0) break
+                val dictStart = (streamStart - 400).coerceAtLeast(0)
+                val headerSlice = latin.substring(dictStart, streamStart)
+                var dataStart = streamStart + 6
+                if (dataStart < latin.length && latin[dataStart] == '\r') dataStart += 1
+                if (dataStart < latin.length && latin[dataStart] == '\n') dataStart += 1
+                val endStream = latin.indexOf("endstream", dataStart)
+                if (endStream < 0) break
+                searchPos = endStream + 9
+                val streamLen = endStream - dataStart
+                if (streamLen <= 0 || streamLen > 8 * 1024 * 1024) continue
+                val isFlate = headerSlice.contains("/FlateDecode")
+                val content = if (isFlate) {
+                    inflatePdfStream(bytes, dataStart, streamLen) ?: continue
+                } else {
+                    String(bytes, dataStart, streamLen, Charsets.ISO_8859_1)
+                }
+                if (!content.contains("BT") && !content.contains("Tj") && !content.contains("TJ")) continue
+                val extracted = extractTextOperators(content)
+                if (extracted.isNotBlank()) {
+                    if (sb.isNotEmpty()) sb.append('\n')
+                    sb.append(extracted)
+                }
+            }
+            sb.toString().replace(Regex("\n{3,}"), "\n\n").trim().take(maxChars).takeIf { it.isNotEmpty() }
+        }.getOrNull()
+    }
+
+    private fun inflatePdfStream(bytes: ByteArray, offset: Int, length: Int): String? {
+        val inflater = Inflater()
+        return try {
+            inflater.setInput(bytes, offset, length)
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(8192)
+            var total = 0
+            while (!inflater.finished() && total < 2 * 1024 * 1024) {
+                val n = inflater.inflate(buf)
+                if (n <= 0) {
+                    if (inflater.needsInput() || inflater.needsDictionary()) break
+                    break
+                }
+                out.write(buf, 0, n)
+                total += n
+            }
+            out.toString(Charsets.ISO_8859_1.name())
+        } catch (_: Throwable) {
+            null
+        } finally {
+            inflater.end()
+        }
+    }
+
+    private fun extractTextOperators(stream: String): String {
+        val out = StringBuilder()
+        var i = 0
+        val n = stream.length
+        while (i < n) {
+            val ch = stream[i]
+            if (ch == '(') {
+                val (literal, nextIdx) = readPdfLiteralString(stream, i)
+                i = nextIdx
+                // Peek next non-space token for Tj / ' / "
+                var j = i
+                while (j < n && stream[j].isWhitespace()) j += 1
+                if (j + 1 < n && stream[j] == 'T' && stream[j + 1] == 'j') {
+                    appendPrintable(out, literal)
+                    i = j + 2
+                } else if (j < n && (stream[j] == '\'' || stream[j] == '"')) {
+                    out.append('\n')
+                    appendPrintable(out, literal)
+                    i = j + 1
+                }
+            } else if (ch == '[') {
+                val close = findArrayClose(stream, i)
+                if (close > i) {
+                    var j = close + 1
+                    while (j < n && stream[j].isWhitespace()) j += 1
+                    if (j + 1 < n && stream[j] == 'T' && stream[j + 1] == 'J') {
+                        extractTjArray(stream.substring(i + 1, close), out)
+                        i = j + 2
+                        continue
+                    }
+                }
+                i += 1
+            } else if (ch == 'T' && i + 1 < n && (stream[i + 1] == 'd' || stream[i + 1] == 'D' || stream[i + 1] == '*')) {
+                if (out.isNotEmpty() && out.last() != '\n') out.append('\n')
+                i += 2
+            } else {
+                i += 1
+            }
+        }
+        return out.toString()
+    }
+
+    private fun readPdfLiteralString(src: String, start: Int): Pair<String, Int> {
+        val sb = StringBuilder()
+        var depth = 0
+        var i = start
+        while (i < src.length) {
+            val c = src[i]
+            if (c == '\\' && i + 1 < src.length) {
+                val next = src[i + 1]
+                when (next) {
+                    'n' -> sb.append('\n')
+                    'r' -> sb.append('\r')
+                    't' -> sb.append('\t')
+                    'b' -> sb.append('\b')
+                    'f' -> sb.append('\u000C')
+                    '(', ')', '\\' -> sb.append(next)
+                    in '0'..'7' -> {
+                        var oct = (next - '0')
+                        var consumed = 1
+                        while (consumed < 3 && i + 1 + consumed < src.length && src[i + 1 + consumed] in '0'..'7') {
+                            oct = oct * 8 + (src[i + 1 + consumed] - '0')
+                            consumed += 1
+                        }
+                        sb.append(oct.toChar())
+                        i += consumed + 1
+                        continue
+                    }
+                    else -> sb.append(next)
+                }
+                i += 2
+                continue
+            }
+            if (c == '(') {
+                if (depth > 0) sb.append(c)
+                depth += 1
+            } else if (c == ')') {
+                depth -= 1
+                if (depth == 0) return sb.toString() to (i + 1)
+                sb.append(c)
+            } else {
+                sb.append(c)
+            }
+            i += 1
+        }
+        return sb.toString() to i
+    }
+
+    private fun findArrayClose(src: String, start: Int): Int {
+        var i = start + 1
+        var parenDepth = 0
+        while (i < src.length) {
+            val c = src[i]
+            if (c == '\\' && parenDepth > 0) {
+                i += 2
+                continue
+            }
+            if (c == '(') parenDepth += 1
+            else if (c == ')' && parenDepth > 0) parenDepth -= 1
+            else if (c == ']' && parenDepth == 0) return i
+            i += 1
+        }
+        return -1
+    }
+
+    private fun extractTjArray(inner: String, out: StringBuilder) {
+        var i = 0
+        while (i < inner.length) {
+            when (inner[i]) {
+                '(' -> {
+                    val (lit, next) = readPdfLiteralString(inner, i)
+                    appendPrintable(out, lit)
+                    i = next
+                }
+                '<' -> {
+                    val close = inner.indexOf('>', i + 1)
+                    if (close > i) {
+                        val decoded = decodePdfHexString(inner.substring(i + 1, close))
+                        appendPrintable(out, decoded)
+                        i = close + 1
+                    } else {
+                        i += 1
+                    }
+                }
+                else -> i += 1
+            }
+        }
+    }
+
+    private fun decodePdfHexString(rawHex: String): String {
+        val hex = rawHex.filter { !it.isWhitespace() }
+        if (hex.length < 2) return ""
+        val padded = if (hex.length % 2 == 1) "${hex}0" else hex
+        val bytes = ByteArray(padded.length / 2)
+        for (i in bytes.indices) {
+            bytes[i] = padded.substring(i * 2, i * 2 + 2).toIntOrNull(16)?.toByte() ?: 0
+        }
+        return if (bytes.size >= 2 && bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte()) {
+            String(bytes, 2, bytes.size - 2, Charsets.UTF_16BE)
+        } else {
+            String(bytes, Charsets.ISO_8859_1)
+        }
+    }
+
+    private fun appendPrintable(out: StringBuilder, text: String) {
+        for (ch in text) {
+            if (ch == '\n' || ch == '\t' || ch.code in 32..126 || ch.code >= 0x00A0) {
+                out.append(ch)
+            }
+        }
+    }
+
+    private fun renderPdfPageToBitmap(page: PdfRenderer.Page, maxEdge: Int): Bitmap {
+        val pw = page.width.coerceAtLeast(1)
+        val ph = page.height.coerceAtLeast(1)
+        val longest = maxOf(pw, ph)
+        val scale = (maxEdge.toFloat() / longest.toFloat()).coerceIn(1f, 3f)
+        val bmpW = (pw * scale).toInt().coerceAtLeast(1)
+        val bmpH = (ph * scale).toInt().coerceAtLeast(1)
+        val bmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
+        bmp.eraseColor(Color.WHITE)
+        page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+        return bmp
+    }
+
+    private fun decodeSampledBitmap(file: File, maxEdge: Int): Bitmap? {
+        if (!file.isFile || file.length() == 0L) return null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sample = 1
+        while (bounds.outWidth / (sample * 2) >= maxEdge && bounds.outHeight / (sample * 2) >= maxEdge) {
+            sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        return runCatching { BitmapFactory.decodeFile(file.absolutePath, opts) }.getOrNull()
+    }
+
+    fun createZipFromFiles(files: List<Pair<String, File>>): ByteArray {
         val out = ByteArrayOutputStream()
-        doc.writeTo(out)
-        doc.close()
+        ZipOutputStream(out).use { zos ->
+            val usedNames = HashSet<String>()
+            for ((rawEntryName, file) in files) {
+                if (!file.isFile) continue
+                var entryName = rawEntryName.replace('\\', '/').trimStart('/').ifBlank { file.name }
+                if (!usedNames.add(entryName)) {
+                    val stem = entryName.substringBeforeLast('.', entryName)
+                    val ext = entryName.substringAfterLast('.', "")
+                    var suffix = 2
+                    while (!usedNames.add(if (ext.isNotEmpty()) "${stem}_$suffix.$ext" else "${stem}_$suffix")) {
+                        suffix += 1
+                    }
+                    entryName = if (ext.isNotEmpty()) "${stem}_$suffix.$ext" else "${stem}_$suffix"
+                }
+                zos.putNextEntry(ZipEntry(entryName))
+                file.inputStream().use { input ->
+                    val buf = ByteArray(16 * 1024)
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        zos.write(buf, 0, read)
+                    }
+                }
+                zos.closeEntry()
+            }
+        }
         return out.toByteArray()
     }
 }

@@ -27,12 +27,17 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccountBalanceWallet
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DesktopWindows
+import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Login
+import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.AlertDialog
@@ -54,6 +59,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -79,6 +85,8 @@ import dev.miao.app.AppModel
 import dev.miao.app.HostClient
 import dev.miao.app.ModelChoice
 import dev.miao.app.R
+import dev.miao.core.HubDirectoryHost
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -88,14 +96,29 @@ fun AccountDialog(model: AppModel, onDismiss: () -> Unit) {
     val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
+    val scope = rememberCoroutineScope()
     var showAdvanced by rememberSaveable { mutableStateOf(false) }
     var showEnrollment by rememberSaveable { mutableStateOf(false) }
+    var showWalletModels by rememberSaveable { mutableStateOf(true) }
+    var copiedWalletModel by remember { mutableStateOf<String?>(null) }
+    var revokingHost by remember { mutableStateOf<HubDirectoryHost?>(null) }
+    var revokingBusy by remember { mutableStateOf(false) }
+    var revokeError by remember { mutableStateOf<String?>(null) }
     var manualCallback by rememberSaveable { mutableStateOf("") }
-    var selectedRegion by rememberSaveable { mutableStateOf("cn") }
+    var selectedRegion by rememberSaveable {
+        mutableStateOf(if (model.accountURL.contains("mtty.dev", ignoreCase = true)) "global" else "cn")
+    }
     var origin by rememberSaveable { mutableStateOf(if (model.accountURL == model.defaultAccountURL) "" else model.accountURL) }
     var email by rememberSaveable { mutableStateOf("") }
     var password by rememberSaveable { mutableStateOf("") }
     val resolvedPresetOrigin = if (selectedRegion == "cn") "https://hub.miao.biz" else "https://hub.mtty.dev"
+
+    LaunchedEffect(copiedWalletModel) {
+        if (copiedWalletModel != null) {
+            delay(1500L)
+            copiedWalletModel = null
+        }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -425,6 +448,83 @@ fun AccountDialog(model: AppModel, onDismiss: () -> Unit) {
                                 fontFamily = FontFamily.Monospace,
                                 color = palette.secondaryText,
                             )
+                            HorizontalDivider(color = palette.hairline)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { showWalletModels = !showWalletModels }
+                                    .padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    "可用模型清单 (${wallet.models.size})",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.primaryText,
+                                )
+                                Icon(
+                                    if (showWalletModels) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                    contentDescription = null,
+                                    tint = palette.secondaryText,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                            AnimatedVisibility(visible = showWalletModels) {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    if (wallet.models.isEmpty()) {
+                                        Text(
+                                            "当前暂无可用模型，请点击下方刷新按钮同步。",
+                                            fontSize = 12.sp,
+                                            color = palette.secondaryText,
+                                        )
+                                    } else {
+                                        for (modelID in wallet.models) {
+                                            val isCopied = copiedWalletModel == modelID
+                                            Surface(
+                                                shape = RoundedCornerShape(10.dp),
+                                                color = palette.subtleFill,
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .clickable {
+                                                        copyToClipboard(context, "miao_model_id", modelID)
+                                                        copiedWalletModel = modelID
+                                                    },
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                ) {
+                                                    Icon(
+                                                        Icons.Rounded.Memory,
+                                                        contentDescription = null,
+                                                        tint = palette.secondaryText,
+                                                        modifier = Modifier.size(15.dp),
+                                                    )
+                                                    Text(
+                                                        text = modelID,
+                                                        fontSize = 12.5.sp,
+                                                        fontFamily = FontFamily.Monospace,
+                                                        color = palette.primaryText,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        modifier = Modifier.weight(1f),
+                                                    )
+                                                    if (isCopied) {
+                                                        Icon(Icons.Rounded.Check, contentDescription = null, tint = MiaoGreen, modifier = Modifier.size(14.dp))
+                                                        Text("已复制", fontSize = 11.5.sp, color = MiaoGreen, fontWeight = FontWeight.Medium)
+                                                    } else {
+                                                        Icon(Icons.Rounded.ContentCopy, contentDescription = "复制模型 ID", tint = palette.tertiaryText, modifier = Modifier.size(14.dp))
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                                 Button(
                                     onClick = { launchOAuthTab(context, wallet.topupUrl) },
@@ -473,6 +573,7 @@ fun AccountDialog(model: AppModel, onDismiss: () -> Unit) {
                 }
 
                 // Discovered computers card
+                val activeDiscoveredHosts = model.discoveredHosts.filter { it.revokedAt == null }
                 Surface(
                     shape = RoundedCornerShape(18.dp),
                     color = palette.cardBackground,
@@ -481,13 +582,13 @@ fun AccountDialog(model: AppModel, onDismiss: () -> Unit) {
                 ) {
                     Column(Modifier.padding(vertical = 6.dp)) {
                         Text(
-                            "同账号下的电脑 (${model.discoveredHosts.size})",
+                            "同账号下的电脑 (${activeDiscoveredHosts.size})",
                             fontSize = 12.5.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = palette.secondaryText,
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                         )
-                        if (model.discoveredHosts.isEmpty()) {
+                        if (activeDiscoveredHosts.isEmpty()) {
                             Text(
                                 "暂未发现已注册的电脑。请在电脑端运行 miao remote setup 登录同一 GitHub 账号后点击刷新。",
                                 fontSize = 13.sp,
@@ -496,7 +597,7 @@ fun AccountDialog(model: AppModel, onDismiss: () -> Unit) {
                                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                             )
                         } else {
-                            model.discoveredHosts.forEachIndexed { idx, host ->
+                            activeDiscoveredHosts.forEachIndexed { idx, host ->
                                 if (idx > 0) HorizontalDivider(color = palette.hairline, modifier = Modifier.padding(horizontal = 16.dp))
                                 val connected = model.hosts.any { it.host.target.hostID == host.hostID }
                                 Row(
@@ -522,8 +623,17 @@ fun AccountDialog(model: AppModel, onDismiss: () -> Unit) {
                                             color = palette.secondaryText,
                                         )
                                     }
-                                    if (connected) {
+                                    if (connected && host.online) {
                                         Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = MiaoGreen, modifier = Modifier.size(18.dp))
+                                    } else if (!host.online) {
+                                        TextButton(
+                                            onClick = { revokingHost = host },
+                                            enabled = !revokingBusy,
+                                        ) {
+                                            Icon(Icons.Rounded.Delete, contentDescription = "删除电脑", tint = MiaoRed, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.size(2.dp))
+                                            Text("删除", color = MiaoRed, fontSize = 12.5.sp)
+                                        }
                                     }
                                 }
                             }
@@ -661,6 +771,41 @@ fun AccountDialog(model: AppModel, onDismiss: () -> Unit) {
                 }
             }
         }
+    }
+
+    revokingHost?.let { target ->
+        AlertDialog(
+            onDismissRequest = { if (!revokingBusy) revokingHost = null },
+            title = { Text("从账号中删除「${target.name}」？") },
+            text = { Text("将从当前账号的远程控制列表中永久移除这台离线电脑。如后续仍需使用，在电脑端重新登录即可。") },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = MiaoRed, contentColor = Color.White),
+                    enabled = !revokingBusy,
+                    onClick = {
+                        revokingBusy = true
+                        revokingHost = null
+                        scope.launch {
+                            val err = model.revokeAccountHost(target.hostID)
+                            revokingBusy = false
+                            if (err != null) revokeError = err
+                        }
+                    },
+                ) { Text("删除") }
+            },
+            dismissButton = {
+                TextButton(onClick = { revokingHost = null }, enabled = !revokingBusy) { Text("取消") }
+            },
+        )
+    }
+
+    revokeError?.let { err ->
+        AlertDialog(
+            onDismissRequest = { revokeError = null },
+            title = { Text("删除失败") },
+            text = { Text(err) },
+            confirmButton = { TextButton(onClick = { revokeError = null }) { Text("知道了") } },
+        )
     }
 }
 

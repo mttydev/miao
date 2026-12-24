@@ -113,11 +113,14 @@ object LocalImages {
             val edge = if (compactImage) COMPACT_EDGE else MAX_EDGE
             val quality = if (compactImage) 65 else 70
             val b64 = encode(context, uri, maxEdge = edge, quality = quality) ?: return null
+            // Persist full-resolution copy under uploads/ so create_pdf / create_zip / rename_file can use it directly.
+            val saved = copyUriToWorkspaceUpload(context, uri, workspace, name)
             return LocalDraftAttachment(
                 kind = LocalDraftAttachment.Kind.Image,
-                name = name,
+                name = saved?.third ?: name,
                 imageBase64 = b64,
-                sizeBytes = (b64.length * 3L) / 4L,
+                workspacePath = saved?.second,
+                sizeBytes = saved?.first?.length() ?: ((b64.length * 3L) / 4L),
             )
         }
         if (isVideoUri(context, uri, name)) {
@@ -134,9 +137,22 @@ object LocalImages {
         }
         val saved = copyUriToWorkspaceUpload(context, uri, workspace, name) ?: return null
         val extracted = extractDocumentText(saved.first, maxChars = 24_000)
+        val ext = saved.first.extension.lowercase(Locale.ROOT)
+        val pdfVisualPages = if (ext == "pdf") {
+            val pageCount = LocalDocumentBuilder.getPdfPageCount(saved.first)
+            val rawLen = extracted?.length ?: 0
+            if (pageCount > 0 && rawLen < maxOf(30, minOf(pageCount, 4) * 15)) {
+                LocalDocumentBuilder.renderPdfPagesToBase64Jpegs(saved.first, maxPages = minOf(pageCount, 3), maxEdge = MAX_EDGE)
+            } else {
+                emptyList()
+            }
+        } else {
+            emptyList()
+        }
         return LocalDraftAttachment(
             kind = LocalDraftAttachment.Kind.File,
             name = saved.third,
+            modelImages = pdfVisualPages,
             workspacePath = saved.second,
             extractedText = extracted,
             sizeBytes = saved.first.length(),
@@ -234,6 +250,7 @@ object LocalImages {
             "docx" -> extractDocxText(file, maxChars)
             "xlsx" -> extractXlsxText(file, maxChars)
             "pptx" -> extractPptxText(file, maxChars)
+            "pdf" -> LocalDocumentBuilder.extractPdfText(file, maxChars)
             else -> null
         }
     }

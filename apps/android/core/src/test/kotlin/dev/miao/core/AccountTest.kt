@@ -252,4 +252,13 @@ class EnrollmentTest {
         assertTrue(!weekend.isPeak)
         assertEquals("周一 09:00 切峰时", weekend.nextChangeText)
     }
+
+    @Test
+    fun revokeHostRejectsMalformedHostID() {
+        val account = HubAccount("https://hub.miao.biz", InMemoryCredentialStorage("tok"))
+        kotlinx.coroutines.runBlocking {
+            val err = assertFailsWith<HubAccountException> { account.revokeHost("../bad") }
+            assertEquals(HubAccountException.Kind.MALFORMED, err.kind)
+        }
+    }
 }

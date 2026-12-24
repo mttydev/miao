@@ -529,11 +529,18 @@ fun FilePreviewDialog(
     var saving by remember { mutableStateOf(false) }
     var copiedText by remember { mutableStateOf(false) }
 
-    val inlineTextContent = remember(file.localFile.absolutePath, file.size) {
-        if (file.size <= 1024L * 1024L && (file.isMarkdown || file.isPlainTextOrCode)) {
-            runCatching { file.localFile.readText(Charsets.UTF_8) }.getOrNull()
-        } else null
+    val isInlineTextCandidate = file.size <= 1024L * 1024L && (file.isMarkdown || file.isPlainTextOrCode)
+    var inlineTextState by remember(file.localFile.absolutePath, file.size) { mutableStateOf<String?>(null) }
+    var inlineTextLoaded by remember(file.localFile.absolutePath, file.size) { mutableStateOf(!isInlineTextCandidate) }
+    LaunchedEffect(file.localFile.absolutePath, file.size) {
+        if (isInlineTextCandidate) {
+            inlineTextState = withContext(Dispatchers.IO) {
+                runCatching { file.localFile.readText(Charsets.UTF_8) }.getOrNull()
+            }
+            inlineTextLoaded = true
+        }
     }
+    val inlineTextContent = inlineTextState
 
     var fullImage by remember(file.localFile.absolutePath) { mutableStateOf<ImageBitmap?>(null) }
     LaunchedEffect(file.localFile.absolutePath) {
@@ -602,6 +609,11 @@ fun FilePreviewDialog(
                         .background(palette.subtleFill),
                 ) {
                     when {
+                        !inlineTextLoaded -> {
+                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                CircularProgressIndicator(color = palette.accent)
+                            }
+                        }
                         inlineTextContent != null -> {
                             Column(
                                 modifier = Modifier

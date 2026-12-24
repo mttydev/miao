@@ -1,9 +1,6 @@
 package dev.miao.app.ui
 
 import android.content.Context
-import android.content.Intent
-import android.net.Uri
-import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -54,18 +51,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 internal fun openOAuthBrowser(context: Context, url: String) {
-    val uri = Uri.parse(url)
-    val launchedCustomTab = runCatching {
-        val intent = CustomTabsIntent.Builder().setShowTitle(true).build()
-        intent.intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        intent.launchUrl(context, uri)
-        true
-    }.getOrDefault(false)
-    if (!launchedCustomTab) {
-        runCatching {
-            context.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-        }
-    }
+    // Reuse the known-good Custom Tabs allowlist so OEM browsers (e.g. Huawei Browser)
+    // do not render a blank page for OAuth redirects.
+    launchOAuthTab(context, url)
 }
 
 private fun upsertOAuthProvider(

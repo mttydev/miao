@@ -703,6 +703,28 @@ class AppModel(private val context: Context) {
         }
     }
 
+    suspend fun revokeAccountHost(hostID: String): String? {
+        val current = account ?: return "尚未登录远程控制账号"
+        if (!accountSignedIn) return "尚未登录远程控制账号"
+        return try {
+            current.revokeHost(hostID)
+            val matching = hosts.filter { it.host.target.hostID == hostID }
+            val accountID = runCatching { current.authenticatedAccountID() }.getOrNull()
+            for (record in matching) {
+                registry?.forget(record.id, accountID)
+                clients.remove(record.id)?.let { client ->
+                    client.close()
+                    client.store.clear()
+                }
+            }
+            discoveredHosts = discoveredHosts.filterNot { it.hostID == hostID }
+            reload()
+            null
+        } catch (failure: Throwable) {
+            accountMessage(failure)
+        }
+    }
+
     fun forget(id: UUID) {
         scope.launch {
             try {

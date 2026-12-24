@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -25,6 +26,7 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -35,6 +37,7 @@ import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Difference
 import androidx.compose.material.icons.rounded.DriveFileRenameOutline
 import androidx.compose.material.icons.rounded.EditNote
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Search
@@ -92,8 +95,10 @@ import dev.miao.app.stripSentAttachmentTags
 import dev.miao.core.JsonValue
 import dev.miao.core.RenderedSessionMessage
 import dev.miao.core.SessionMessageDisplay
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun SessionScreen(
@@ -126,16 +131,24 @@ fun SessionScreen(
         ActivityResultContracts.PickMultipleVisualMedia(4),
     ) { uris ->
         if (uris.isEmpty()) return@rememberLauncherForActivityResult
-        val loaded = uris.mapNotNull { readUriAttachment(context, it) }
-        attachments = (attachments + loaded).take(4)
+        scope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                uris.mapNotNull { readUriAttachment(context, it) }
+            }
+            attachments = (attachments + loaded).take(4)
+        }
     }
 
     val filePicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments(),
     ) { uris ->
         if (uris.isEmpty()) return@rememberLauncherForActivityResult
-        val loaded = uris.mapNotNull { readUriAttachment(context, it) }
-        attachments = (attachments + loaded).take(4)
+        scope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                uris.mapNotNull { readUriAttachment(context, it) }
+            }
+            attachments = (attachments + loaded).take(4)
+        }
     }
 
     val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -273,15 +286,20 @@ fun SessionScreen(
             activeQuestion = first
         } else if (first == null) {
             activeQuestion = null
+            if (dismissedQuestionIDs.isNotEmpty()) dismissedQuestionIDs = emptySet()
         }
     }
+
+    val liveSummary = remote.clientAccess().lists.values.flatten()
+        .firstOrNull { it.id == remote.summary.id }
+        ?: remote.summary
 
     Scaffold(
         containerColor = palette.canvas,
         topBar = {
             Column {
                 FloatingChatTopBar(
-                    title = remote.summary.title,
+                    title = liveSummary.title,
                     onOpenDrawer = onBack,
                     applyStatusBarPadding = applyStatusBarPadding,
                 ) {
@@ -326,11 +344,14 @@ fun SessionScreen(
                                 onClick = { showMenu = false; showRename = true },
                             )
                             DropdownMenuItem(
-                                text = { Text(if (remote.summary.pinned) "取消置顶" else "置顶会话") },
+                                text = { Text(if (liveSummary.pinned) "取消置顶" else "置顶会话") },
                                 leadingIcon = { Icon(Icons.Rounded.PushPin, contentDescription = null) },
                                 onClick = {
                                     showMenu = false
-                                    scope.launch { remote.pin(!remote.summary.pinned) }
+                                    scope.launch {
+                                        val ok = remote.pin(!liveSummary.pinned)
+                                        if (ok) remote.clientAccess().refreshLists()
+                                    }
                                 },
                             )
                             HorizontalDivider(color = palette.hairline)
@@ -391,12 +412,13 @@ fun SessionScreen(
             )
         },
     ) { padding ->
-        LazyColumn(
-            state = listState,
-            modifier = Modifier.fillMaxSize().padding(padding),
-            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
+        Box(Modifier.fillMaxSize().padding(padding)) {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
             remote.error?.let { err ->
                 item("remote-error") {
                     Surface(
@@ -513,6 +535,34 @@ fun SessionScreen(
 
             item("bottom-spacer") { Spacer(Modifier.height(8.dp)) }
         }
+
+            if (!followsLatest && displayedMessages.isNotEmpty()) {
+                Surface(
+                    shape = CircleShape,
+                    color = palette.cardBackground,
+                    border = BorderStroke(0.75.dp, palette.hairline),
+                    shadowElevation = 4.dp,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 16.dp, bottom = 14.dp)
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .clickable {
+                            followsLatest = true
+                            scope.launch { listState.animateScrollToItem(bottomAnchorIndex) }
+                        },
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.KeyboardArrowDown,
+                            contentDescription = "回到底部",
+                            tint = palette.primaryText,
+                            modifier = Modifier.size(22.dp),
+                        )
+                    }
+                }
+            }
+        }
     }
 
     if (speech) SpeechCapture(remote, onDone = { speech = false })
@@ -570,12 +620,20 @@ fun SessionScreen(
     }
 
     if (showRename) {
-        var title by rememberSaveable { mutableStateOf(remote.summary.title) }
+        var title by rememberSaveable { mutableStateOf(liveSummary.title) }
         AlertDialog(
             onDismissRequest = { showRename = false },
             title = { Text(stringResource(R.string.session_rename_title)) },
             text = { OutlinedTextField(value = title, onValueChange = { title = it }, singleLine = true) },
-            confirmButton = { BlueDoneButton("保存") { showRename = false; scope.launch { remote.rename(title) } } },
+            confirmButton = {
+                BlueDoneButton("保存") {
+                    showRename = false
+                    scope.launch {
+                        val ok = remote.rename(title)
+                        if (ok) remote.clientAccess().refreshLists()
+                    }
+                }
+            },
             dismissButton = { TextButton(onClick = { showRename = false }) { Text("取消") } },
         )
     }
@@ -679,14 +737,13 @@ private fun RuntimeStatusBanner(remote: RemoteSession, onClick: () -> Unit) {
     }
     val title = sel?.statusTitle ?: if (remote.summary.isTerminal) "当前在 mtty 终端内" else "当前在 miao 中"
     val hint = sel?.statusHint
-    val canOpen = runtimeID != "terminal"
 
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(tint.copy(alpha = 0.07f))
-                .clickable(enabled = canOpen, onClick = onClick)
+                .clickable(onClick = onClick)
                 .padding(horizontal = 14.dp, vertical = 7.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -717,14 +774,12 @@ private fun RuntimeStatusBanner(remote: RemoteSession, onClick: () -> Unit) {
             } else {
                 Spacer(Modifier.weight(1f))
             }
-            if (canOpen) {
-                Icon(
-                    imageVector = Icons.Rounded.ChevronRight,
-                    contentDescription = "配置模型",
-                    tint = palette.secondaryText,
-                    modifier = Modifier.size(16.dp),
-                )
-            }
+            Icon(
+                imageVector = Icons.Rounded.ChevronRight,
+                contentDescription = "配置模型",
+                tint = palette.secondaryText,
+                modifier = Modifier.size(16.dp),
+            )
         }
         HorizontalDivider(color = palette.hairline)
     }

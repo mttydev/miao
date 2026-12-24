@@ -193,13 +193,9 @@ class HostClient(
                 throw RemoteRPCException.Disconnected()
             }
             record = AuthorizedHost(admitted.host, admitted.grant, currentRecord.accountID)
+            runtimeID = admitted.connection.target.runtimeID
+            sessions.values.forEach { it.updateRuntime(runtimeID) }
             connection = admitted.connection
-            try {
-                synchronize(admitted.connection)
-            } catch (error: Throwable) {
-                admitted.connection.close()
-                throw error
-            }
             return admitted.connection
         }
         if (currentRecord.expired || closed) throw AuthorizationBlockedException()
@@ -346,7 +342,7 @@ class HostClient(
         sendingTargets = sendingTargets + key
         try {
             val operation = PendingOperation(
-                id = UUID.randomUUID(),
+                id = operationID,
                 scope = store.scope,
                 target = target,
                 kind = kind,
@@ -810,7 +806,9 @@ class HostClient(
                     ranges += cursor to len
                     cursor += len
                 }
-                val semaphore = Semaphore(6)
+                // Keep relay download concurrency at 3 (~380 KiB peak in-flight) so concurrent
+                // chunks + session.events stay safely below mhub's 1 MiB MAX_BUFFERED_BYTES cap.
+                val semaphore = Semaphore(3)
                 val completed = AtomicLong(0L)
                 val writeLock = Any()
                 withContext(Dispatchers.IO) {

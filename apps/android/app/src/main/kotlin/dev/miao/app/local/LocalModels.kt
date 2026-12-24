@@ -298,6 +298,7 @@ object LocalPresets {
             baseURL = "https://miao.biz/v1",
             models = listOf(
                 "deepseek-v4-1-flash-261214",
+                "deepseek-v4-pro",
                 "deepseek-v4.1-flash",
                 "deepseek-v4-1-flash-261017",
             ),
@@ -307,8 +308,15 @@ object LocalPresets {
             id = "volcengine",
             name = "火山引擎",
             baseURL = "https://ark.cn-beijing.volces.com/api/v3",
-            models = listOf("deepseek-v4-1-flash-261017", "doubao-seed-2-1-pro-260915", "kimi-k3-1-pro-261024"),
-            catalogProviderID = null,
+            models = listOf(
+                "deepseek-v4-1-flash-261214",
+                "doubao-seed-2-2-turbo-261215",
+                "glm-5-4-261123",
+                "kimi-k3-1-pro-261024",
+                "deepseek-v4-1-flash-261017",
+                "doubao-seed-2-1-pro-260915",
+            ),
+            catalogProviderID = "volcengine",
         ),
         LocalPreset(
             id = "zhipu",
@@ -373,9 +381,9 @@ object LocalPresets {
         if (provider.authKind != LocalProvider.AuthKind.ApiKey) {
             all.firstOrNull { it.oauthKind == provider.authKind }?.let { return it }
         }
-        val url = provider.baseURL.trim()
+        val url = provider.baseURL.trim().trimEnd('/')
         if (url.isEmpty()) return null
-        return all.firstOrNull { it.baseURL.equals(url, ignoreCase = true) }
+        return all.firstOrNull { it.baseURL.trimEnd('/').equals(url, ignoreCase = true) }
     }
 
     fun catalogProviderID(provider: LocalProvider): String? {
@@ -421,10 +429,17 @@ object LocalPresets {
         "mai-code-2" to "MAI Code 2",
         "mai-code-2-flash" to "MAI Code 2 Flash",
         "deepseek-v4-pro" to "DeepSeek V4 Pro",
+        "deepseek-v4-pro-ga-260813" to "DeepSeek V4 Pro",
         "deepseek-v4-flash" to "DeepSeek V4 Flash",
         "deepseek-v4-1-flash-261214" to "DeepSeek V4.1 Flash 1214",
+        "deepseek-v4-1-flash-economy-261214" to "DeepSeek V4.1 Flash 1214 Economy",
         "deepseek-v4.1-flash" to "DeepSeek V4.1 Flash",
         "deepseek-v4-1-flash-261017" to "DeepSeek V4.1 Flash 1017",
+        "doubao-seed-2-2-turbo-261215" to "Seed 2.2 Turbo",
+        "coze-2-2-turbo-261215" to "Coze 2.2 Turbo",
+        "doubao-seed-2-1-pro-260915" to "Seed 2.1 Pro",
+        "glm-5-4-261123" to "GLM-5.4",
+        "kimi-k3-1-pro-261024" to "Kimi K3.1 Pro",
         "deepseek-v4-flash-vision-exp" to "DeepSeek V4 Flash Vision Exp",
         "deepseek-chat" to "DeepSeek Chat",
         "deepseek-reasoner" to "DeepSeek Reasoner",
