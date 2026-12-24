@@ -20,6 +20,7 @@ import {
 } from "./diff-review"
 import type { SessionArtifact, SessionContextUsage } from "./events"
 import { buildGitCommitCommand, extractPrUrl } from "./git-workflow"
+import { buildGoalResumePrompt, deriveSessionGoalState } from "./goal-resume"
 import { useDesktopText } from "./i18n"
 import {
   countOpenTodos,
@@ -1361,9 +1362,29 @@ export function InspectorPanel(props: InspectorProps) {
               >
                 <div class="flex items-center justify-between px-0.5 text-11-medium text-v2-text-text-muted">
                   <span>{desktop.t("inspector.stepsProgress", { done: completedTodos(), total: todos().length })}</span>
-                  <span class="font-mono text-[11px] text-v2-text-text-faint">
-                    {Math.round((completedTodos() / Math.max(1, todos().length)) * 100)}%
-                  </span>
+                  <div class="flex items-center gap-2">
+                    <Show when={props.onSendPrompt && completedTodos() < todos().length}>
+                      <button
+                        type="button"
+                        class="miao-press rounded-md miao-accent-pill px-2 py-0.5 text-[10.5px] font-medium hover:opacity-85"
+                        onClick={() => {
+                          const state = deriveSessionGoalState({
+                            sessionState: props.sessionState,
+                            events: [],
+                            todos: todos(),
+                            recoveries: [],
+                            isRunning: false,
+                          })
+                          void props.onSendPrompt?.(buildGoalResumePrompt(state, desktop.isZh()))
+                        }}
+                      >
+                        {desktop.t("inspector.resumeSteps")}
+                      </button>
+                    </Show>
+                    <span class="font-mono text-[11px] text-v2-text-text-faint">
+                      {Math.round((completedTodos() / Math.max(1, todos().length)) * 100)}%
+                    </span>
+                  </div>
                 </div>
                 <div class="h-1.5 w-full overflow-hidden rounded-full bg-v2-background-bg-layer-02">
                   <div

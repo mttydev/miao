@@ -55,6 +55,8 @@ export function SettingsModal(props: {
   workspace?: string
   mode: "build" | "plan"
   autoApprove: boolean
+  autoResume?: boolean
+  onToggleAutoResume?: () => void
   models: EngineModelRow[]
   providerCatalog: EngineProviderCatalogRow[]
   providerBridge: ProviderBridge
@@ -400,6 +402,31 @@ export function SettingsModal(props: {
                       </button>
                     </div>
                   </div>
+
+                  <Show when={props.onToggleAutoResume}>
+                    <div class="flex items-center justify-between gap-4">
+                      <div class="min-w-0">
+                        <div class="text-12-medium text-v2-text-text-base">{desktop.t("settings.autoResume")}</div>
+                        <div class="mt-0.5 text-[11px] text-v2-text-text-faint">
+                          {desktop.t("settings.autoResumeHint")}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={Boolean(props.autoResume)}
+                        class="miao-press inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-11-medium transition-colors"
+                        style={{
+                          background: props.autoResume ? "var(--miao-accent, #d4551d)" : "transparent",
+                          "border-color": props.autoResume ? "var(--miao-accent, #d4551d)" : "var(--v2-border-strong, #8886)",
+                          color: props.autoResume ? "#ffffff" : "var(--v2-text-muted, inherit)",
+                        }}
+                        onClick={() => props.onToggleAutoResume?.()}
+                      >
+                        <span>{props.autoResume ? desktop.t("sync.selected") : desktop.t("sync.unselected")}</span>
+                      </button>
+                    </div>
+                  </Show>
 
                   <div class="border-t border-v2-border-border-muted/60 pt-5">
                     <div class="flex items-center justify-between gap-3">

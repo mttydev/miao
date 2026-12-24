@@ -1,11 +1,22 @@
-export type MentionKind = "file" | "changes" | "artifacts"
+import type { EngineEvent } from "@miao/app"
+
+export type MentionKind = "file" | "changes" | "artifacts" | "session"
 
 export type ContextMention = {
   id: string
   kind: MentionKind
   label: string
   path?: string
+  sessionId?: string
+  isExternal?: boolean
   detail?: string
+}
+
+export type SessionMentionSource = {
+  id: string
+  title: string
+  detail?: string
+  isExternal?: boolean
 }
 
 export type MentionTrigger = {
@@ -80,6 +91,7 @@ export function rankMentionCandidates(
     changedFiles: string[]
     artifactFiles: string[]
     workspaceFiles: string[]
+    sessions?: SessionMentionSource[]
     selectedIds?: ReadonlySet<string>
   },
   limit = 10,
@@ -143,10 +155,118 @@ export function rankMentionCandidates(
     })
   }
 
+  const sessionQuery = trimmed.toLowerCase().startsWith("session:")
+    ? trimmed.slice("session:".length).trim()
+    : trimmed.toLowerCase() === "session" || trimmed === "会话"
+      ? ""
+      : trimmed
+  const explicitSessionQuery =
+    trimmed.toLowerCase().startsWith("session") || trimmed.startsWith("会话")
+  const sessionList = input.sessions ?? []
+  for (let i = 0; i < sessionList.length; i += 1) {
+    const sess = sessionList[i]
+    if (!sess.id || !sess.title.trim()) continue
+    const id = `session:${sess.id}`
+    if (selected.has(id)) continue
+    const hay = `${sess.title} ${sess.detail ?? ""} ${sess.isExternal ? "external 外部同步" : "session 会话"}`
+    const baseScore = sessionQuery ? fuzzyScore(sessionQuery, hay) : explicitSessionQuery ? 125 : 42
+    if (baseScore <= 0) continue
+    const recencyBoost = Math.max(0, 10 - i)
+    const explicitBoost = explicitSessionQuery ? 35 : 0
+    scored.push({
+      item: {
+        id,
+        kind: "session",
+        label: sess.title.trim(),
+        sessionId: sess.id,
+        isExternal: sess.isExternal,
+        detail: sess.detail,
+      },
+      score: baseScore + recencyBoost + explicitBoost,
+    })
+  }
+
   return scored
     .sort((a, b) => b.score - a.score || (a.item.path ?? a.item.label).localeCompare(b.item.path ?? b.item.label))
     .slice(0, limit)
     .map((entry) => entry.item)
+}
+
+function extractEventText(content: unknown): string {
+  if (typeof content === "string") return content.trim()
+  if (!Array.isArray(content)) return ""
+  const parts: string[] = []
+  for (const block of content) {
+    if (!block || typeof block !== "object") continue
+    const rec = block as Record<string, unknown>
+    if (rec.type === "text" && typeof rec.text === "string" && rec.text.trim()) {
+      parts.push(rec.text.trim())
+    }
+  }
+  return parts.join("\n").trim()
+}
+
+function truncateBounded(text: string, limit: number): string {
+  const clean = text.trim()
+  if (clean.length <= limit) return clean
+  return `${clean.slice(0, Math.max(0, limit - 1)).trimEnd()}…`
+}
+
+/**
+ * Builds a bounded, read-only snapshot from any past Session's durable events
+ * (including externally synced `ext_*` sessions) so referencing a long history
+ * via `@session` never overflows the active context window.
+ */
+export function buildSessionReferenceSnapshot(
+  events: ReadonlyArray<EngineEvent>,
+  options: { sessionId: string; title?: string; maxChars?: number },
+): string {
+  const maxChars = options.maxChars ?? 3600
+  const sorted = [...events].sort((a, b) => a.seq - b.seq)
+  const turns: Array<{ role: "user" | "assistant"; text: string }> = []
+  const touchedFiles = new Set<string>()
+
+  for (const ev of sorted) {
+    const data = (ev.data ?? {}) as Record<string, unknown>
+    if (ev.kind === "input.promoted" && typeof data.prompt === "string" && data.prompt.trim()) {
+      turns.push({ role: "user", text: data.prompt.trim() })
+      continue
+    }
+    if (ev.kind === "message.committed") {
+      const role = data.role === "user" ? "user" : data.role === "assistant" ? "assistant" : undefined
+      if (!role) continue
+      const text = extractEventText(data.content)
+      if (text) turns.push({ role, text })
+      continue
+    }
+    if (ev.kind === "tool.started" && typeof data.resource === "string" && data.resource.trim()) {
+      const res = data.resource.trim()
+      if (res.includes("/") || res.includes("\\") || /\.[a-z0-9]{1,8}$/i.test(res)) {
+        touchedFiles.add(res)
+      }
+    }
+  }
+
+  const recentTurns = turns.slice(-6)
+  const headerLines = [
+    `Title: ${(options.title || options.sessionId).trim()}`,
+    `Session ID: ${options.sessionId}`,
+  ]
+  if (options.sessionId.startsWith("ext_")) {
+    headerLines.push("Origin: Externally synced history (read-only snapshot)")
+  }
+  if (touchedFiles.size > 0) {
+    headerLines.push(`Touched files: ${Array.from(touchedFiles).slice(0, 12).join(", ")}`)
+  }
+  const bodyLines = recentTurns.map((turn) => {
+    const tag = turn.role === "user" ? "User" : "Assistant"
+    return `${tag}: ${truncateBounded(turn.text, 520)}`
+  })
+  if (bodyLines.length === 0) {
+    bodyLines.push("(No committed transcript messages found in this session.)")
+  }
+  const combined = [...headerLines, "", ...bodyLines].join("\n")
+  return truncateBounded(combined, maxChars)
 }
 
 /**
@@ -172,12 +292,17 @@ export function removeMentionTrigger(
 export function composePromptWithMentions(
   prompt: string,
   mentions: ContextMention[],
-  options?: { changedFiles?: string[]; artifactFiles?: string[] },
+  options?: {
+    changedFiles?: string[]
+    artifactFiles?: string[]
+    sessionSnapshots?: Record<string, string>
+  },
 ): string {
   const trimmed = prompt.trim()
   if (mentions.length === 0) return trimmed
 
   const lines: string[] = []
+  const sessionBlocks: string[] = []
   for (const mention of mentions) {
     if (mention.kind === "file" && mention.path) {
       lines.push(`- @${mention.path}`)
@@ -199,10 +324,21 @@ export function composePromptWithMentions(
           ? `- @artifacts (recently touched files: ${touched.map((p) => `@${p}`).join(", ")})`
           : "- @artifacts (recently touched session files)",
       )
+      continue
+    }
+    if (mention.kind === "session" && mention.sessionId) {
+      lines.push(`- @session:${mention.sessionId} (${mention.label})`)
+      const snap = options?.sessionSnapshots?.[mention.sessionId]?.trim()
+      if (snap) {
+        sessionBlocks.push(
+          `<referenced_session id="${mention.sessionId}" title="${mention.label.replaceAll('"', "'")}">\n${snap}\n</referenced_session>`,
+        )
+      }
     }
   }
 
-  const header = `Referenced context:\n${lines.join("\n")}`
-  if (!trimmed) return header
-  return `${header}\n\n${trimmed}`
+  const parts = [`Referenced context:\n${lines.join("\n")}`]
+  if (sessionBlocks.length > 0) parts.push(sessionBlocks.join("\n\n"))
+  if (trimmed) parts.push(trimmed)
+  return parts.join("\n\n")
 }

@@ -38,6 +38,7 @@ export { createDraftStore, type DraftStore } from "./utils/draft-store"
 export {
   createEngineReader,
   type EngineAccountBalance,
+  type EngineChildSession,
   type EngineEvent,
   type EngineExternalSyncRunReport,
   type EngineExternalSyncSource,
@@ -51,6 +52,7 @@ export {
   type EngineProviderCatalogRow,
   type EngineProviderSpend,
   type EngineQuotaWindow,
+  type EngineRecoveryCall,
   type EngineRevertPreview,
   progressDeltaText,
   progressReasoningDeltaText,
