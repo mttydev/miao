@@ -900,7 +900,7 @@ struct PickedMovie: Transferable, Sendable {
 }
 
 @MainActor
-private struct PairingView: View {
+struct PairingView: View {
     @Bindable var model: AppModel
     @Binding var initialURI: String
     @Environment(\.dismiss) private var dismiss
