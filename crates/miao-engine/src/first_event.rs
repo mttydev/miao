@@ -139,7 +139,16 @@ pub(crate) fn semantic_event(event: &Value) -> bool {
 pub(crate) fn lifecycle(event: &Value) -> bool {
     matches!(
         event["type"].as_str(),
-        Some("message_start" | "response.created" | "content_block_start" | "message_delta")
+        Some(
+            "message_start"
+                | "response.created"
+                | "response.in_progress"
+                | "response.output_item.done"
+                | "response.content_part.added"
+                | "response.content_part.done"
+                | "content_block_start"
+                | "message_delta"
+        )
     )
 }
 
@@ -208,6 +217,8 @@ mod tests {
             json!({"type":"message_start","message":{"usage":{"input_tokens":9}}}),
             json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
             json!({"type":"response.created"}),
+            json!({"type":"response.in_progress"}),
+            json!({"type":"response.output_item.done"}),
         ] {
             assert!(
                 super::semantic_event(&frame),

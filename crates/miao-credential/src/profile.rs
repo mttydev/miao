@@ -108,7 +108,10 @@ pub fn apply_tokens(value: &mut serde_json::Value, tokens: &TokenResponse, now_m
 pub fn http_client() -> Result<reqwest::Client, Error> {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(30))
+        .pool_idle_timeout(std::time::Duration::from_secs(20))
+        .tcp_keepalive(std::time::Duration::from_secs(20))
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .timeout(std::time::Duration::from_secs(45))
         .build()
         .map_err(|_| Error::Io)
 }

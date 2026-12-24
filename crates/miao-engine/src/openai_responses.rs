@@ -57,7 +57,7 @@ impl OpenAIResponses {
         Ok(Self {
             client: crate::provider::http_client_builder()
                 .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(Duration::from_secs(15))
+                .connect_timeout(Duration::from_secs(30))
                 .build()?,
             endpoint,
             source,
