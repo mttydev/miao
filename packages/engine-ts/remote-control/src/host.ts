@@ -45,7 +45,7 @@ export type Options = Limits & {
  * the Agent refuses a frame above its 512 KiB pending-input budget. Base64
  * inflation and the envelope leave headroom below that bound.
  */
-export const MAX_ATTACHMENT_BYTES = 256 * 1024
+export const MAX_ATTACHMENT_BYTES = 92 * 1024
 export const MAX_PROMPT_CHARACTERS = 65536
 const MAX_ATTACHMENTS = 8
 const MAX_COMMANDS = 256

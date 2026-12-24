@@ -70,7 +70,7 @@ export function listen(options: Options) {
   const server = Bun.serve<Peer>({
     hostname: options.hostname ?? "127.0.0.1",
     port: options.port ?? 4600,
-    maxRequestBodySize: 16 * 1024,
+    maxRequestBodySize: 64 * 1024,
     async fetch(request, server) {
       const url = new URL(request.url)
       if (url.pathname === "/health" && request.method === "GET")
@@ -98,11 +98,19 @@ export function listen(options: Options) {
           )
             return new Response("Unauthorized", { status: 401 })
         }
-        if (hosts.has(`${hostID}:${runtimeID}`)) return new Response("Host already connected", { status: 409 })
+        const hostKey = `${hostID}:${runtimeID}`
+        const existingHost = hosts.get(hostKey)
+        if (existingHost) {
+          if (existingHost.socket && existingHost.socket.readyState === 1) {
+            return new Response("Host already connected", { status: 409 })
+          }
+          existingHost.socket?.close(1001, "Replaced stale host socket")
+          hosts.delete(hostKey)
+        }
         const host: Host = { hostID, runtimeID, accountID: authorization?.accountID, clients: new Map() }
         if (!server.upgrade(request, { data: { role: "host", hostID, host, authorization } }))
           return new Response("WebSocket required", { status: 426 })
-        hosts.set(`${hostID}:${runtimeID}`, host)
+        hosts.set(hostKey, host)
         return
       }
       const authorization = await options.access?.client(request, hostID)

@@ -514,12 +514,25 @@ export function formatPaneTitle(rawTitle: string, paneID: string): string {
 }
 
 export function stripAnsi(input: string): string {
-  return input
+  const cleaned = input
     .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
     .replace(/\x1b\[(?:\d+;\d+[Hf]|\d*[EF])/g, "\n")
+    .replace(/\x1b\[(\d*)C/g, (_, n) => " ".repeat(Math.min(80, Math.max(1, Number(n || "1")))))
     .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
     .replace(/\x1b[@-Z\\-_]/g, "")
-    .replace(/\r/g, "")
+    .replace(/\r\n/g, "\n")
+  if (!cleaned.includes("\r")) return cleaned
+  return cleaned
+    .split("\n")
+    .map((line) => {
+      if (!line.includes("\r")) return line
+      const parts = line.split("\r")
+      for (let i = parts.length - 1; i >= 0; i -= 1) {
+        if (parts[i]!.length > 0) return parts[i]!
+      }
+      return ""
+    })
+    .join("\n")
 }
 
 const SIDEBAR_MARKERS =
@@ -831,6 +844,10 @@ export function parseAgyTranscript(jsonl: string): {
       !trimmed.includes('"RUNNING"') &&
       !trimmed.includes('"CANCELED"') &&
       !trimmed.includes('"CANCELLED"') &&
+      !trimmed.includes('"ERROR"') &&
+      !trimmed.includes('"FAILED"') &&
+      !trimmed.includes('"DONE"') &&
+      !trimmed.includes('"COMPLETED"') &&
       !trimmed.includes("A1:") &&
       !trimmed.includes("User Skipped")
     ) {
@@ -853,7 +870,7 @@ export function parseAgyTranscript(jsonl: string): {
     const status = typeof entry.status === "string" ? entry.status : undefined
     const content = typeof entry.content === "string" ? entry.content : ""
 
-    if (status === "CANCELED" || status === "CANCELLED") {
+    if (status === "CANCELED" || status === "CANCELLED" || status === "ERROR" || status === "FAILED") {
       activity = undefined
       activityStep = undefined
       pendingQuestion = undefined
@@ -1667,24 +1684,20 @@ export function make(
         transcriptCache.clear()
         return
       }
-      if (
-        screenQuestion &&
-        (input.requestID === screenQuestion.request.id ||
-          input.requestID.startsWith("term_trust_") ||
-          input.requestID.startsWith("term_perm_") ||
-          input.requestID.startsWith("term_picker_"))
-      ) {
-        markScreenQuestionAnswered(paneID, input.requestID)
-        markScreenQuestionAnswered(paneID, screenQuestion.request.id)
+      if (screenQuestion && input.requestID === screenQuestion.request.id) {
         const item = screenQuestion.request.questions[0]!
         const chosen = (input.answers?.[0] ?? []).map((v) => v.trim()).filter(Boolean)
-        let targetIdx = screenQuestion.selectedIndex
+        let targetIdx = -1
         if (chosen[0]) {
           const exact = item.options.findIndex((opt) => opt.label === chosen[0])
-          const matched =
+          targetIdx =
             exact >= 0 ? exact : item.options.findIndex((opt) => opt.label.toLowerCase() === chosen[0]!.toLowerCase())
-          if (matched >= 0) targetIdx = matched
         }
+        if (targetIdx < 0) {
+          throw new Error("conflict")
+        }
+        markScreenQuestionAnswered(paneID, input.requestID)
+        markScreenQuestionAnswered(paneID, screenQuestion.request.id)
         const delta = targetIdx - screenQuestion.selectedIndex
         if (delta > 0) {
           for (let step = 0; step < delta; step += 1) {
@@ -1700,23 +1713,21 @@ export function make(
         transcriptCache.clear()
         return
       }
+      if (
+        input.requestID.startsWith("term_trust_") ||
+        input.requestID.startsWith("term_perm_") ||
+        input.requestID.startsWith("term_picker_")
+      ) {
+        throw new Error("conflict")
+      }
       const cached = paneCache?.panes.find((entry) => entry.paneID === paneID)
       const pane = cached ?? (await listPanes().catch(() => [])).find((entry) => entry.paneID === paneID)
       const snapshot = pane ? await resolveTranscript(pane).catch(() => undefined) : undefined
       const pending = snapshot?.pendingQuestion
       const answers = input.answers ?? []
       if (!pending || pending.questions.length === 0) {
-        const fallbackText = answers
-          .flat()
-          .map((item) => item.trim())
-          .filter(Boolean)
-          .join(", ")
-        if (fallbackText) {
-          await sendKey(fallbackText, 70)
-          await sendKey("\r", 120)
-        }
         transcriptCache.clear()
-        return
+        throw new Error("conflict")
       }
       for (let qIdx = 0; qIdx < pending.questions.length; qIdx += 1) {
         const item = pending.questions[qIdx]!
@@ -2124,6 +2135,9 @@ export function make(
           await sendPaneData("\x03", 160)
           await sendPaneData("\x03", 220)
           atShell = await waitForShell(2000)
+        }
+        if (!atShell) {
+          throw new Error("switch_agent_failed")
         }
         const modeFlag =
           targetMode === "skip-permissions"

@@ -100,10 +100,7 @@ export async function start(options: Options): Promise<Runner> {
     const rows = await catalogRows()
     const row = rows.find((entry) => entry.session_id === sessionID)
     if (typeof row?.location === "string" && row.location.length > 0) return row.location
-    if (row) {
-      const firstLoc = rows.find((entry) => typeof entry.location === "string" && entry.location.length > 0)
-      return typeof firstLoc?.location === "string" ? firstLoc.location : "default"
-    }
+    if (row) return "default"
     return undefined
   }
   const state = { stopped: false }
@@ -251,7 +248,7 @@ export async function start(options: Options): Promise<Runner> {
         await rm(admin.file, { force: true })
       }
       agent.stop()
-      await Promise.all([pairing.stop(), push?.stop()])
+      await Promise.all([pairing.stop(), push?.stop(), methods.stop?.()])
     },
   }
 }
