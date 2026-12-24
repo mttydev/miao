@@ -588,7 +588,7 @@ fn model_supports_reasoning(model_id: &str, model: &serde_json::Value) -> bool {
 
 /// Derive reasoning-effort variants for a route from explicit model config or
 /// transport defaults when the model supports reasoning.
-fn route_variants(
+pub(crate) fn route_variants(
     transport: &str,
     model_id: &str,
     model: &serde_json::Value,

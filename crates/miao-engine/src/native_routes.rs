@@ -177,6 +177,10 @@ fn routes_with(
                     entry["limit"] = Value::Object(bounded);
                 }
             }
+            let variants = crate::cli::route_variants(&transport, model_id, model);
+            if !variants.is_empty() {
+                entry["variants"] = Value::Array(variants);
+            }
             if from_environment {
                 if plan_allows(plan_for(provider, "default").as_deref(), model.get("plans")) {
                     entries.push(entry);
@@ -206,6 +210,11 @@ fn routes_with(
                     base["provider"] = json!("subscription-responses");
                     if let Some(object) = base.as_object_mut() {
                         object.remove("endpoint");
+                    }
+                    let oauth_variants =
+                        crate::cli::route_variants("subscription-responses", model_id, model);
+                    if !oauth_variants.is_empty() {
+                        base["variants"] = Value::Array(oauth_variants);
                     }
                 }
                 entries.push(route_entry(
@@ -463,6 +472,10 @@ fn snapshot_key_routes(
             {
                 entry["input_modalities"] = json!(input);
             }
+            let variants = crate::cli::route_variants(&transport, model_id, model);
+            if !variants.is_empty() {
+                entry["variants"] = Value::Array(variants);
+            }
             for (position, account) in accounts.iter().enumerate() {
                 entries.push(route_entry(
                     &entry, id, model_id, account, position, &entries,
@@ -686,7 +699,7 @@ fn snapshot_oauth_routes(
         if !produces_text {
             continue;
         }
-        let base = json!({
+        let mut base = json!({
             "id": format!("openai/{model_id}"),
             "provider": "subscription-responses",
             "model": model_id,
@@ -697,6 +710,10 @@ fn snapshot_oauth_routes(
                 "integration": "openai",
             },
         });
+        let variants = crate::cli::route_variants("subscription-responses", model_id, model);
+        if !variants.is_empty() {
+            base["variants"] = Value::Array(variants);
+        }
         for (position, account) in accounts.iter().enumerate() {
             entries.push(route_entry(
                 &base, "openai", model_id, account, position, &entries,
@@ -1609,6 +1626,13 @@ mod tests {
         );
         assert_eq!(deepseek["input_modalities"], json!(["text", "image"]));
         assert_eq!(deepseek["credential"]["integration"], "tokengp");
+        let variant_ids: Vec<&str> = deepseek["variants"]
+            .as_array()
+            .expect("reasoning models in native routes should advertise variants")
+            .iter()
+            .filter_map(|v| v["id"].as_str())
+            .collect();
+        assert_eq!(variant_ids, vec!["low", "medium", "high"]);
     }
 
     /// A plan-only provider entry must keep the shipped catalog, and two keys
