@@ -1469,7 +1469,7 @@ struct SessionView: View {
     @State private var previewingFile: RemoteDownloadedFile?
     @State private var pinTask: Task<Void, Never>?
     @State private var selectingMessageText: String?
-    @State private var inlineSelectingRowID: String?
+    @State private var inlineSelectingMessageKey: String?
     @State private var copiedMessageID: String?
     private let bottomID = "session-bottom"
     /// Queueing is only meaningful while a turn is running.
@@ -1620,6 +1620,19 @@ struct SessionView: View {
             let showDivider = row.index > 0 && row.message["type"]?.string == "user"
             let animateStreaming = session.streamingIDs.contains(row.message.messageID)
             if let longAssistant = Self.flattenableAssistantText(row.message, animateStreaming: animateStreaming) {
+                if inlineSelectingMessageKey == row.id {
+                    result.append(RemoteTranscriptRow(
+                        id: row.id,
+                        messageKey: row.id,
+                        kind: .assistantChunk(chunk: longAssistant, position: .single, fullText: longAssistant)
+                    ))
+                    result.append(RemoteTranscriptRow(
+                        id: "\(row.id)#af",
+                        messageKey: row.id,
+                        kind: .assistantFooter(fullText: longAssistant, message: row.message)
+                    ))
+                    continue
+                }
                 let chunks = MarkdownChunkCache.shared.markdownChunks(for: longAssistant)
                 if chunks.count > 1 {
                     for (chunkIdx, chunk) in chunks.enumerated() {
@@ -1639,6 +1652,19 @@ struct SessionView: View {
                 }
             }
             if let longUser = Self.flattenableUserText(row.message) {
+                if inlineSelectingMessageKey == row.id {
+                    result.append(RemoteTranscriptRow(
+                        id: row.id,
+                        messageKey: row.id,
+                        kind: .userChunk(
+                            chunk: longUser,
+                            position: .single,
+                            fullText: longUser,
+                            showDivider: showDivider
+                        )
+                    ))
+                    continue
+                }
                 let chunks = MarkdownChunkCache.shared.plainTextChunks(for: longUser)
                 if chunks.count > 1 {
                     for (chunkIdx, chunk) in chunks.enumerated() {
@@ -1750,17 +1776,25 @@ struct SessionView: View {
                         sessionID: session.summary.id,
                         row: row,
                         isCopied: copiedMessageID == row.messageKey,
-                        isInlineSelecting: inlineSelectingRowID == row.id,
+                        isInlineSelecting: inlineSelectingMessageKey == row.messageKey,
                         client: client,
                         onPreviewFile: { previewingFile = $0 },
                         onSelectText: { selectingMessageText = $0 },
                         onBeginInlineSelect: {
                             composing = false
-                            inlineSelectingRowID = row.id
+                            var tx = Transaction()
+                            tx.disablesAnimations = true
+                            withTransaction(tx) {
+                                inlineSelectingMessageKey = row.messageKey
+                            }
                         },
                         onEndInlineSelect: {
-                            if inlineSelectingRowID == row.id {
-                                inlineSelectingRowID = nil
+                            if inlineSelectingMessageKey == row.messageKey {
+                                var tx = Transaction()
+                                tx.disablesAnimations = true
+                                withTransaction(tx) {
+                                    inlineSelectingMessageKey = nil
+                                }
                             }
                         },
                         onCopy: { key, text in
@@ -1913,12 +1947,12 @@ struct SessionView: View {
                 bottomAnchorVisible = true
                 userDragging = false
                 session.isUserDragging = false
-                inlineSelectingRowID = nil
+                inlineSelectingMessageKey = nil
                 schedulePin(proxy, followUp: true)
             }
             .onChange(of: composing) { _, active in
                 if active {
-                    inlineSelectingRowID = nil
+                    inlineSelectingMessageKey = nil
                     followsLatest = true
                     schedulePin(proxy, followUp: true)
                 }
