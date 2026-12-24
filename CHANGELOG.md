@@ -16,6 +16,23 @@ at `docs/releases/vX.Y.Z.md` and `docs/releases/vX.Y.Z.zh.md`; both are required
 
 ## [Unreleased]
 
+## [0.5.42] - 2026-12-24
+
+### Added
+- **android**: sync recent iOS features and fix Android-specific bugs (#3740) (`a8b1f0084`)
+- **ios**: add native image-to-PDF, PDF merge/split/export, OCR, and file tools (#3734) (`ef23cd79b`)
+
+### Fixed
+- **ios**: expose PairingView internally and split LocalView body for Swift type-checker (#3746) (`7f504df60`)
+- **engine,cli,desktop**: fix install.ps1, OAuth refresh lock, desktop security and wallet sync (#3744) (`15edd5eda`)
+- **remote-control**: harden fs/grant/roster security, direct LAN upload, mtty bridge, and hub (#3743) (`232f1e0c2`)
+- **mobile**: Android release signing, lifecycle, reconnect/security fixes, and iOS parity (#3745) (`634bdd6d5`)
+- **cli,engine**: resolve USERPROFILE config dir on Windows and include custom providers in provider_catalog (#3742) (`62ede40fb`)
+- **auth**: temporarily hide phone login in desktop, iOS, and Android apps (#3739) (`2b64b2c20`)
+- **ios**: merge chunked message in-place during double-tap text selection (#3738) (`9742749ea`)
+- **engine**: attach reasoning effort variants in native_routes (#3737) (`5ac7f5f4e`)
+- **oauth,llm**: harden ChatGPT OAuth refresh and eliminate stale-socket stream timeouts (#3736) (`7620bf3c4`)
+
 ## [0.5.41] - 2026-12-24
 
 ### Added
