@@ -2879,7 +2879,6 @@ private struct SessionDrawer: View {
     @State private var revokingHostBusy = false
     @AppStorage("miao.sidebar.collapsedGroups") private var collapsedGroupsRaw = ""
     @AppStorage("miao.sidebar.collapsedHosts") private var collapsedHostsRaw = ""
-    @AppStorage("miao.sidebar.collapsedClosedHosts") private var collapsedClosedHostsRaw = ""
     @AppStorage("miao.localSessionSortOrder") private var sessionSortOrderRaw = LocalSessionSortOrder.lastInput.rawValue
     @State private var query = ""
     @State private var searching = false
@@ -2904,7 +2903,6 @@ private struct SessionDrawer: View {
 
     private var collapsedGroups: Set<String> { Self.decodeIDSet(collapsedGroupsRaw) }
     private var collapsedHosts: Set<String> { Self.decodeIDSet(collapsedHostsRaw) }
-    private var collapsedClosedHosts: Set<String> { Self.decodeIDSet(collapsedClosedHostsRaw) }
 
     private func isGroupCollapsed(_ id: UUID) -> Bool {
         collapsedGroups.contains(id.uuidString)
@@ -2942,17 +2940,6 @@ private struct SessionDrawer: View {
         var next = collapsedHosts
         guard next.remove(hostCollapseKey(record)) != nil else { return }
         collapsedHostsRaw = Self.encodeIDSet(next)
-    }
-
-    private func isClosedGroupCollapsed(_ record: AuthorizedHost) -> Bool {
-        collapsedClosedHosts.contains(hostCollapseKey(record))
-    }
-
-    private func toggleClosedGroupCollapsed(_ record: AuthorizedHost) {
-        var next = collapsedClosedHosts
-        let key = hostCollapseKey(record)
-        if next.contains(key) { next.remove(key) } else { next.insert(key) }
-        collapsedClosedHostsRaw = Self.encodeIDSet(next)
     }
 
     private var trimmedQuery: String {
@@ -3416,7 +3403,7 @@ private struct SessionDrawer: View {
                 if target.isTerminal {
                     Text("将关闭电脑 mtty 中的「\(name)」终端标签页，页面内正在运行的进程也会停止。")
                 } else if target.closeOnly {
-                    Text("将关闭电脑 mtty 中打开的「\(name)」标签页，会话历史仍会保留在「已关闭」中。")
+                    Text("将关闭电脑 mtty 中打开的「\(name)」标签页，后续可在终端输入 /resume 恢复会话。")
                 } else {
                     Text("将从电脑永久删除会话「\(name)」并关闭对应页面，此操作无法撤销。")
                 }
@@ -3481,44 +3468,33 @@ private struct SessionDrawer: View {
 
         ForEach(remote.hosts) { record in
             if let client = remote.clients[record.id] {
-                let items = remoteSessions(for: client)
+                let openItems = remoteSessions(for: client).filter { isRemoteSessionOpen(client, summary: $0) }
                 let isExpanded = !isHostCollapsed(record) || !trimmedQuery.isEmpty
                 let matchesHost = trimmedQuery.isEmpty
-                    || !items.isEmpty
+                    || !openItems.isEmpty
                     || record.host.label.localizedCaseInsensitiveContains(trimmedQuery)
                 if matchesHost {
-                    computerHeader(record: record, client: client, count: items.count, isExpanded: isExpanded)
+                    computerHeader(record: record, client: client, count: openItems.count, isExpanded: isExpanded)
                     if isExpanded {
-                        if items.isEmpty {
-                            Text(client.ready ? "暂无会话" : client.connectionDescription)
+                        if openItems.isEmpty {
+                            Text(client.ready ? "暂无打开的页面，可在终端输入 /resume 恢复会话" : client.connectionDescription)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .padding(.leading, 32)
+                                .padding(.trailing, 12)
                                 .padding(.vertical, 6)
                         } else {
-                            let openItems = items.filter { isRemoteSessionOpen(client, summary: $0) }
-                            let closedItems = items.filter { !isRemoteSessionOpen(client, summary: $0) }
-                            if !openItems.isEmpty {
-                                remoteGroupHeader(title: "仍然打开", count: openItems.count, isOpenGroup: true, isExpanded: true)
-                                ForEach(openItems) { summary in
-                                    remoteSessionRow(hostID: record.id, summary: summary, open: true)
-                                }
+                            ForEach(openItems) { summary in
+                                remoteSessionRow(hostID: record.id, summary: summary, open: true)
                             }
-                            if !closedItems.isEmpty {
-                                let closedExpanded = !isClosedGroupCollapsed(record) || !trimmedQuery.isEmpty
-                                Button {
-                                    withAnimation(.snappy(duration: 0.2)) {
-                                        toggleClosedGroupCollapsed(record)
-                                    }
-                                } label: {
-                                    remoteGroupHeader(title: "已关闭", count: closedItems.count, isOpenGroup: false, isExpanded: closedExpanded)
-                                }
-                                .buttonStyle(.plain)
-                                if closedExpanded {
-                                    ForEach(closedItems) { summary in
-                                        remoteSessionRow(hostID: record.id, summary: summary, open: false)
-                                    }
-                                }
+                            if client.ready {
+                                Text("历史会话可在终端输入 /resume 恢复")
+                                    .font(.caption2)
+                                    .foregroundStyle(.tertiary)
+                                    .padding(.leading, 28)
+                                    .padding(.trailing, 12)
+                                    .padding(.top, 2)
+                                    .padding(.bottom, 4)
                             }
                         }
                     }
@@ -3702,30 +3678,6 @@ private struct SessionDrawer: View {
     private func isRemoteSessionOpen(_ client: HostClient, summary: SessionSummary) -> Bool {
         if summary.active { return true }
         return client.sessions[summary.id]?.pending["execution"]?["type"]?.string == "running"
-    }
-
-    private func remoteGroupHeader(title: String, count: Int, isOpenGroup: Bool, isExpanded: Bool) -> some View {
-        HStack(spacing: 6) {
-            if isOpenGroup {
-                Circle()
-                    .fill(Color.green)
-                    .frame(width: 6, height: 6)
-            } else {
-                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 10)
-            }
-            Text("\(title) · \(count)")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(isOpenGroup ? .primary : .secondary)
-            Spacer(minLength: 4)
-        }
-        .padding(.leading, 24)
-        .padding(.trailing, 12)
-        .padding(.top, 8)
-        .padding(.bottom, 2)
-        .contentShape(Rectangle())
     }
 
     private func remoteSessionRow(hostID: UUID, summary: SessionSummary, open: Bool = false) -> some View {

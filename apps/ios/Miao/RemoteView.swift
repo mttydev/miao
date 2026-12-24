@@ -482,20 +482,21 @@ struct RemoteView: View {
         }
         let allSessions = combinedSessions(client)
         let openSessions = allSessions.filter { isSessionOpen(client, session: $0) }
-        let closedSessions = allSessions.filter { !isSessionOpen(client, session: $0) }
         if !openSessions.isEmpty {
-            Section("仍然打开 · \(openSessions.count)") {
+            Section {
                 ForEach(openSessions) { session in
                     sessionRow(client, session: session, project: nil, open: true)
                 }
+            } header: {
+                Text("已打开 · \(openSessions.count)")
+            } footer: {
+                Text("历史会话可在终端输入 /resume 恢复")
             }
-        }
-        if !closedSessions.isEmpty {
-            let pageKey = client.lists[""] != nil ? "" : nil
-            Section("已关闭 · \(closedSessions.count)") {
-                ForEach(closedSessions) { session in
-                    sessionRow(client, session: session, project: pageKey, open: false)
-                }
+        } else if client.ready {
+            Section {
+                Text("暂无打开的页面，可在终端输入 /resume 恢复会话")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
     }
@@ -2137,7 +2138,7 @@ struct SessionView: View {
             if closeConfirmMode == "closeTerminal" {
                 Text("将关闭电脑 mtty 中的「\(name)」终端标签页，页面内正在运行的进程也会停止。")
             } else if closeConfirmMode == "closeOnly" {
-                Text("将关闭电脑 mtty 中打开的「\(name)」标签页，会话历史仍会保留在「已关闭」中。")
+                Text("将关闭电脑 mtty 中打开的「\(name)」标签页，后续可在终端输入 /resume 恢复会话。")
             } else {
                 Text("将从电脑永久删除会话「\(name)」并关闭对应页面，此操作无法撤销。")
             }
@@ -5420,7 +5421,6 @@ struct MiaoSettingsView: View {
     @AppStorage("miao.remoteEnabled") private var remoteEnabled = false
     @AppStorage("miao.sidebar.collapsedGroups") private var collapsedGroupsRaw = ""
     @AppStorage("miao.sidebar.collapsedHosts") private var collapsedHostsRaw = ""
-    @AppStorage("miao.sidebar.collapsedClosedHosts") private var collapsedClosedHostsRaw = ""
 
     @State private var confirmSignOut = false
     @State private var guideSheetPresented = false
@@ -5780,7 +5780,6 @@ struct MiaoSettingsView: View {
             Button {
                 collapsedGroupsRaw = ""
                 collapsedHostsRaw = ""
-                collapsedClosedHostsRaw = ""
                 expandNotice = true
             } label: {
                 HStack {
