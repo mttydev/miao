@@ -43,7 +43,7 @@ pub struct ExternalSyncConfig {
     pub version: u32,
     #[serde(default)]
     pub enabled: Vec<String>,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub auto_sync_on_startup: bool,
     #[serde(default = "default_true")]
     pub sync_memories: bool,
@@ -64,7 +64,7 @@ impl Default for ExternalSyncConfig {
         Self {
             version: 1,
             enabled: Vec::new(),
-            auto_sync_on_startup: true,
+            auto_sync_on_startup: false,
             sync_memories: true,
             synced: BTreeMap::new(),
         }
@@ -1283,7 +1283,8 @@ mod tests {
 
         let store = Store::open(tmp.path().join("engine.db")).await.unwrap();
 
-        // 1. Default: nothing enabled -> zero synced
+        // 1. Default: nothing enabled and startup auto-sync off -> zero synced
+        assert!(!ExternalSyncConfig::default().auto_sync_on_startup);
         let initial = run_sync_with_home(&store, &home, &ws, None).await.unwrap();
         assert_eq!(initial.synced_sessions, 0);
         assert_eq!(initial.synced_memories, 0);

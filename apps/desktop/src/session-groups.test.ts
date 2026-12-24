@@ -3,6 +3,7 @@ import {
   assignSessionToGroup,
   createSessionGroup,
   deleteSessionGroup,
+  isExternalSyncedSession,
   renameSessionGroup,
   toggleGroupCollapsed,
   toggleSectionCollapsed,
@@ -57,5 +58,15 @@ describe("session-groups", () => {
     expect(collapsed.collapsedSections["folder:/work/miao"]).toBe(true)
     const reopened = toggleSectionCollapsed(collapsed, "folder:/work/miao")
     expect(reopened.collapsedSections["folder:/work/miao"]).toBe(false)
+  })
+
+  test("identifies external synced sessions and expands default-collapsed sections on first click", () => {
+    expect(isExternalSyncedSession("ext_claude_a1b2c3d4e5f6")).toBe(true)
+    expect(isExternalSyncedSession("ses_a1b2c3d4e5f6")).toBe(false)
+
+    const expanded = toggleSectionCollapsed(base, "external", true)
+    expect(expanded.collapsedSections.external).toBe(false)
+    const collapsedAgain = toggleSectionCollapsed(expanded, "external", true)
+    expect(collapsedAgain.collapsedSections.external).toBe(true)
   })
 })

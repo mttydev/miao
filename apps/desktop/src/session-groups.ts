@@ -165,12 +165,21 @@ export function toggleGroupCollapsed(state: SessionGroupState, groupId: string):
   }
 }
 
-export function toggleSectionCollapsed(state: SessionGroupState, sectionKey: string): SessionGroupState {
+export function isExternalSyncedSession(sessionId: string): boolean {
+  return sessionId.startsWith("ext_")
+}
+
+export function toggleSectionCollapsed(
+  state: SessionGroupState,
+  sectionKey: string,
+  defaultCollapsed = false,
+): SessionGroupState {
+  const current = state.collapsedSections[sectionKey] ?? defaultCollapsed
   return {
     ...state,
     collapsedSections: {
       ...state.collapsedSections,
-      [sectionKey]: !state.collapsedSections[sectionKey],
+      [sectionKey]: !current,
     },
   }
 }
