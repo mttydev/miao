@@ -20,11 +20,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macOS legs run on push to main and the nightly schedule: the
-        # self-hosted runner is unreliable on pull requests, and a reusable
-        # workflow's job-level `if` cannot read the matrix context, so the
-        # choice has to live in the matrix itself.
-        include: ${{ github.event_name == 'pull_request' && fromJSON('[{"os":"ubuntu-latest","runner":"ubuntu-latest"}]') || fromJSON('[{"os":"macos-14","runner":["self-hosted","macOS","ARM64"]},{"os":"ubuntu-latest","runner":"ubuntu-latest"}]') }}
+        # macOS legs run on push to main and the nightly schedule; use GitHub-hosted
+        # macos-15-intel so wedged rustup upgrades on shared self-hosted ARM64
+        # runners cannot stall releases indefinitely.
+        include: ${{ github.event_name == 'pull_request' && fromJSON('[{"os":"ubuntu-latest","runner":"ubuntu-latest"}]') || fromJSON('[{"os":"macos-15-intel","runner":"macos-15-intel"},{"os":"ubuntu-latest","runner":"ubuntu-latest"}]') }}
     runs-on: ${{ matrix.runner }}
     env:
       # Shares one 16 GB arm64 host with the engine legs.
