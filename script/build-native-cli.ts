@@ -13,16 +13,19 @@ process.chdir(dir)
 
 import { Script } from "@miao/script"
 
-// One macOS runner builds both darwin architectures, so the release does not
-// depend on the Intel pool, whose jobs have taken ten times as long as their
-// arm64 siblings (and never finished inside their budget).
+// One macOS runner can build both darwin architectures (--darwin) or a single
+// architecture (--darwin-arch=arm64|x64) so release CI can fan darwin-arm64 and
+// darwin-x64 out across two parallel macOS runners.
 const darwinFlag = process.argv.includes("--darwin")
+const darwinArchArg = process.argv.find((arg) => arg.startsWith("--darwin-arch="))?.slice("--darwin-arch=".length)
+if (darwinArchArg && darwinArchArg !== "arm64" && darwinArchArg !== "x64")
+  throw new Error(`--darwin-arch must be "arm64" or "x64", got ${JSON.stringify(darwinArchArg)}`)
 
 // The darwin pairs cross-compile with the Apple toolchain and make no sense
 // from another host, where they would fail late inside cargo with an
 // unfamiliar linker error instead of here with the actual mistake.
-if (darwinFlag && process.platform !== "darwin")
-  throw new Error("--darwin builds the darwin archives and requires a darwin host")
+if ((darwinFlag || darwinArchArg) && process.platform !== "darwin")
+  throw new Error("--darwin / --darwin-arch builds darwin archives and requires a darwin host")
 
 // Which crate is the product is decided once, here. `docs/cli.md` names
 // `crates/miao-cli` (`miao`) as the single binary, and this pipeline has to build
@@ -87,10 +90,14 @@ function linuxMuslTarget(arch: string) {
   return arch === "arm64" ? "aarch64-unknown-linux-musl" : "x86_64-unknown-linux-musl"
 }
 
-/// The target/arch pairs a native build produces on this host. The darwin
-/// build produces both architectures on one runner, so the archive set does
-/// not wait on the Intel pool; every other platform builds its host target.
+/// The target/arch pairs a native build produces on this host. `--darwin-arch`
+/// selects one macOS architecture for parallel release runners, `--darwin`
+/// builds both on one runner, and every other platform builds its host target.
 function nativeTargets(): { target: string | undefined; arch: string }[] {
+  if (darwinArchArg === "arm64")
+    return [{ target: process.arch === "arm64" ? undefined : "aarch64-apple-darwin", arch: "arm64" }]
+  if (darwinArchArg === "x64")
+    return [{ target: process.arch === "x64" ? undefined : "x86_64-apple-darwin", arch: "x64" }]
   if (darwinFlag)
     return [
       { target: process.arch === "arm64" ? undefined : "aarch64-apple-darwin", arch: "arm64" },

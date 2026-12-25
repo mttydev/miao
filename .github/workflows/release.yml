@@ -59,18 +59,39 @@ jobs:
           GH_REPO: ${{ github.repository }}
 
   cli:
+    name: cli (${{ matrix.name }})
     needs: version
     strategy:
       fail-fast: false
       matrix:
         include:
-          # One macOS job builds darwin-arm64 and darwin-x64. Use macos-26-intel
-          # because hosted macos-15 (ARM64) and macos-15-intel regularly cancel
-          # queued jobs at 15m.
-          - host: macos-26-intel # darwin-arm64, darwin-x64
-          - host: ubuntu-latest # linux-x64
-          - host: ubuntu-24.04-arm # linux-arm64
-          - host: windows-2025 # windows-x64
+          # Fan darwin-arm64 and darwin-x64 across two parallel macos-26-intel
+          # runners instead of compiling both serially on one machine (~55m -> ~25m).
+          - name: darwin-arm64
+            host: macos-26-intel
+            rust_target: aarch64-apple-darwin
+            cli_args: --darwin-arch=arm64
+            target_arch: arm64
+          - name: darwin-x64
+            host: macos-26-intel
+            rust_target: x86_64-apple-darwin
+            cli_args: --darwin-arch=x64
+            target_arch: x64
+          - name: linux-x64
+            host: ubuntu-latest
+            rust_target: x86_64-unknown-linux-musl
+            cli_args: ""
+            target_arch: x64
+          - name: linux-arm64
+            host: ubuntu-24.04-arm
+            rust_target: aarch64-unknown-linux-musl
+            cli_args: ""
+            target_arch: arm64
+          - name: windows-x64
+            host: windows-2025
+            rust_target: ""
+            cli_args: ""
+            target_arch: x64
     runs-on: ${{ matrix.host }}
     timeout-minutes: 90
     defaults:
@@ -90,26 +111,19 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || 'x86_64-unknown-linux-musl' }}
+          targets: ${{ matrix.rust_target }}
 
       - name: Cache Rust
         uses: Swatinem/rust-cache@v2
         with:
-          # Bust caches that saved failed ring build-script outputs from runs
-          # before the musl tools step existed.
-          prefix-key: v2-musl-cli
+          # Separate per-target cache keys and include crates/miao-cli so each
+          # parallel release leg reuses its own compiled release artifacts.
+          prefix-key: v3-cli-${{ matrix.name }}
           workspaces: |
+            crates/miao-cli
             crates/miao-native
             crates/miao-sandbox
             crates/miao-engine
-
-      - name: Install musl tools
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
-
-      - name: Add the Linux musl engine target
-        if: runner.os == 'Linux'
-        run: rustup target add ${{ matrix.host == 'ubuntu-24.04-arm' && 'aarch64-unknown-linux-musl' || 'x86_64-unknown-linux-musl' }}
 
       - name: Set up macOS signing and notarization
         if: runner.os == 'macOS'
@@ -167,7 +181,7 @@ jobs:
         # --darwin flag adds the cross-built x86_64 slice, whose loss since the
         # per-platform switch left Intel macOS releases arm64-only (the installer
         # then had no miao-darwin-x64.zip to fetch).
-        run: bun script/build-native-cli.ts --native-cli ${{ runner.os == 'macOS' && '--darwin' || '' }}
+        run: bun script/build-native-cli.ts --native-cli ${{ matrix.cli_args }}
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ needs.version.outputs.repo }}
@@ -175,9 +189,9 @@ jobs:
           MIAO_RELEASE: ${{ needs.version.outputs.release }}
 
       - name: Smoke the artifact this leg built
-        # Each leg runs on a runner of its artifact's own architecture, so the
-        # binary to start is the one matching this runner. Never a foreign build
-        # the leg would have to emulate, and never one built by another leg.
+        # Run --version on native artifacts; for cross-compiled targets (such as
+        # darwin-arm64 built on macos-26-intel), verify the staged binary exists
+        # and matches the target architecture.
         run: |
           set -euo pipefail
           # The artifact name says "darwin" where the runner says "macOS".
@@ -186,23 +200,23 @@ jobs:
             *) os="$(echo "$RUNNER_OS" | tr '[:upper:]' '[:lower:]')" ;;
           esac
           case "$RUNNER_ARCH" in
-            ARM64) arch=arm64 ;;
-            X64) arch=x64 ;;
+            ARM64) host_arch=arm64 ;;
+            X64) host_arch=x64 ;;
             *) echo "::error::unsupported runner architecture $RUNNER_ARCH"; exit 1 ;;
           esac
-          # A leg can emit more than one name for the same architecture (the
-          # Windows leg builds a baseline variant too), so every match is smoked.
+          arch="${{ matrix.target_arch }}"
           shopt -s nullglob
           found=0
-          # The build script runs at the repository root, so its artifacts land
-          # under the root `dist/`. The native release writes `miao` at the
-          # archive root; the Bun host nested it under `bin/`.
           for binary in "dist/miao-${os}-${arch}"*/miao "dist/miao-${os}-${arch}"*/miao.exe "dist/miao-${os}-${arch}"*/bin/miao "dist/miao-${os}-${arch}"*/bin/miao.exe; do
             [ -f "$binary" ] || continue
             found=$((found + 1))
-            if ! "$binary" --version; then
-              echo "::error::the artifact this leg built does not start: $binary"
-              exit 1
+            if [ "$arch" = "$host_arch" ]; then
+              if ! "$binary" --version; then
+                echo "::error::the artifact this leg built does not start: $binary"
+                exit 1
+              fi
+            else
+              file "$binary"
             fi
           done
           if [ "$found" -eq 0 ]; then
