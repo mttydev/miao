@@ -142,6 +142,17 @@ extern "system" {
     #[link_name = "SetFileSecurityW"]
     fn set_file_security(path: *const u16, information: u32, descriptor: *const c_void) -> i32;
 }
+
+// Suppress modal Windows system error popups (such as missing DLL dialogs when
+// a user-profile binary runs inside an AppContainer) on spawned children so
+// commands fail cleanly with a status code instead of hanging interactively.
+#[link(name = "kernel32")]
+extern "system" {
+    #[link_name = "SetErrorMode"]
+    fn set_error_mode(mode: u32) -> u32;
+}
+
+const SILENT_CHILD_ERROR_MODE: u32 = 0x0001 | 0x0002 | 0x8000;
 fn set_discovery_acl(path: &[u16], acl: *const ACL) -> WIN32_ERROR {
     let mut descriptor = SECURITY_DESCRIPTOR::default();
     let pointer = PSECURITY_DESCRIPTOR((&mut descriptor as *mut SECURITY_DESCRIPTOR).cast());
@@ -824,7 +835,8 @@ pub fn run_in(
         .map(|value| PCWSTR(value.as_ptr()))
         .unwrap_or(PCWSTR::null());
     let create = unsafe {
-        CreateProcessW(
+        let prev_error_mode = set_error_mode(SILENT_CHILD_ERROR_MODE);
+        let result = CreateProcessW(
             PCWSTR::null(),
             Some(PWSTR(cmdline.as_mut_ptr())),
             None,
@@ -835,7 +847,9 @@ pub fn run_in(
             cwd_ptr,
             &startup.StartupInfo,
             &mut process_info,
-        )
+        );
+        set_error_mode(prev_error_mode);
+        result
     };
     unsafe {
         DeleteProcThreadAttributeList(attr_list);
