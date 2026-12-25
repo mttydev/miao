@@ -2348,18 +2348,19 @@ export function SessionSurface(props: {
       artifactFiles: artifactFilePaths(),
       sessionSnapshots,
     })
-    const sessionID = await ensureSession(trimmed || composedPrompt)
-    if (!sessionID) return
-    await applyRememberedModelIfNeeded(sessionID, state())
+    setError(undefined)
     setBusy(true)
-    const wasRunning = view().running
     try {
-      await reader.admit(
+      const sessionID = await ensureSession(trimmed || composedPrompt)
+      if (!sessionID) return
+      await applyRememberedModelIfNeeded(sessionID, state())
+      const wasRunning = view().running
+      const admitted = (await reader.admit(
         sessionID,
         composedPrompt,
         attached().map(({ data, mime }) => ({ data, mime })),
         wasRunning ? { delivery: deliveryMode() } : undefined,
-      )
+      )) as { admitted_seq?: number } | undefined
       touchSessionTimestamp(sessionID)
       setDraft("")
       setCursorPos(0)
@@ -2368,6 +2369,28 @@ export function SessionSurface(props: {
       setAttached([])
       if (wasRunning) void refreshPendingInputs(sessionID)
       void refreshSessions().catch(() => {})
+      // Safety net: if SSE was momentarily disconnected or missed the admitted frame,
+      // hydrate committed events directly so the UI immediately leaves the welcome screen.
+      const admittedSeq = typeof admitted?.admitted_seq === "number" ? admitted.admitted_seq : 0
+      window.setTimeout(() => {
+        if (selected() !== sessionID) return
+        const latestSeq = events().at(-1)?.seq ?? 0
+        if (admittedSeq > 0 && latestSeq >= admittedSeq) return
+        void reader
+          .events(sessionID, latestSeq)
+          .then((fresh) => {
+            if (selected() !== sessionID || fresh.length === 0) return
+            setEvents((current) => {
+              const seen = new Set(current.map((event) => event.seq))
+              const added = fresh.filter((event) => !seen.has(event.seq))
+              if (added.length === 0) return current
+              const next = [...current, ...added]
+              rememberSessionEvents(sessionID, next)
+              return next
+            })
+          })
+          .catch(() => {})
+      }, 250)
     } catch (cause) {
       fail(cause)
     } finally {
@@ -3639,6 +3662,23 @@ export function SessionSurface(props: {
 
                   {/* Welcome Composer */}
                   <div class="miao-hero-delay-1 mt-8 w-full">
+                    <Show when={error()}>
+                      {(message) => (
+                        <div class="miao-rust-surface mb-3 flex items-start gap-2 rounded-xl border px-3 py-2 text-11-regular">
+                          <span class="min-w-0 flex-1 break-words" role="alert">
+                            {message()}
+                          </span>
+                          <button
+                            type="button"
+                            class="shrink-0 opacity-70 hover:opacity-100"
+                            aria-label={language.t("desktop.surface.action.close")}
+                            onClick={() => setError(undefined)}
+                          >
+                            <Icon name="xmark-small" size="small" />
+                          </button>
+                        </div>
+                      )}
+                    </Show>
                     <div class="miao-composer-shell relative flex w-full flex-col rounded-2xl border border-v2-border-border-muted/90 bg-v2-background-bg-base focus-within:border-v2-border-border-strong">
                     <Show when={mentionSuggestions().length > 0}>
                       <div class="miao-menu-enter miao-modal-card absolute bottom-full left-0 right-0 z-20 mb-2 max-h-60 overflow-y-auto rounded-2xl border border-v2-border-border-muted bg-v2-background-bg-base p-1.5">

@@ -352,4 +352,40 @@ describe("engine reader events", () => {
       await reader.close()
     }
   })
+
+  test("reconnects automatically after an unexpected stream drop from the latest seen cursor", async () => {
+    const subscribed: Array<{ session: string; after: number }> = []
+    let onEvent: ((event: EngineEvent) => void) | undefined
+    let onStreamEnd: ((session: string, error: unknown) => void) | undefined
+    const fake: EngineTransport = {
+      request: async () => null,
+      subscribe: async (session, after = 0) => {
+        subscribed.push({ session, after })
+      },
+      unsubscribe: () => {},
+      onEvent: (handler) => {
+        onEvent = handler
+      },
+      onStreamEnd: (handler) => {
+        onStreamEnd = handler
+      },
+      close: async () => {},
+    }
+    const reader = createEngineReader({ url: "http://127.0.0.1:4096", token: "t", transport: fake })
+    const received: number[] = []
+    try {
+      const detach = await reader.subscribe("ses_b", (event) => received.push(event.seq), 2)
+      onEvent?.({ session_id: "ses_b", seq: 5, kind: "input.admitted", data: {} })
+      expect(received).toEqual([5])
+      onStreamEnd?.("ses_b", new Error("stream dropped"))
+      for (let i = 0; i < 40 && subscribed.length < 2; i++) await Bun.sleep(50)
+      expect(subscribed).toEqual([
+        { session: "ses_b", after: 2 },
+        { session: "ses_b", after: 5 },
+      ])
+      detach()
+    } finally {
+      await reader.close()
+    }
+  })
 })

@@ -467,11 +467,17 @@ fn list_custom_providers_in(config_dir: &Path) -> Result<Vec<CustomProviderConfi
             .and_then(|a| a.get("url"))
             .and_then(Value::as_str)
             .map(str::to_owned);
-        let mut models: Vec<String> = entry
-            .get("models")
-            .and_then(Value::as_object)
-            .map(|m| m.keys().cloned().collect())
-            .unwrap_or_default();
+        let mut models: Vec<String> = match entry.get("models") {
+            Some(Value::Object(map)) => map.keys().cloned().collect(),
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            _ => Vec::new(),
+        };
         models.sort();
         out.push(CustomProviderConfig {
             id: id.clone(),

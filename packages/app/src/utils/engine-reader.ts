@@ -307,6 +307,8 @@ export type EngineTransport = {
   onEvent(handler: (event: EngineEvent) => void): void
   /** Optional: older transports carry committed events only. */
   onProgress?(handler: (event: EngineProgress) => void): void
+  /** Optional: fired when a per-Session event stream ends unexpectedly so the reader can reconnect. */
+  onStreamEnd?(handler: (session: string, error: unknown) => void): void
   close(): Promise<void>
 }
 
@@ -331,9 +333,55 @@ export function createEngineReader(input: {
     for (const listener of progressListeners.get(sessionID) ?? []) listener(event)
   })
   const forwarded = new Set<string>()
+  const cursors = new Map<string, number>()
+  const reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  const reconnectAttempts = new Map<string, number>()
+  let closed = false
+
+  const clearReconnect = (sessionID: string) => {
+    const timer = reconnectTimers.get(sessionID)
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      reconnectTimers.delete(sessionID)
+    }
+  }
+
+  const scheduleReconnect = (sessionID: string) => {
+    if (closed || reconnectTimers.has(sessionID)) return
+    const active = listeners.get(sessionID)
+    if (!active || active.size === 0) return
+    const attempt = (reconnectAttempts.get(sessionID) ?? 0) + 1
+    reconnectAttempts.set(sessionID, attempt)
+    const delayMs = Math.min(500 * attempt, 3000)
+    const timer = setTimeout(() => {
+      reconnectTimers.delete(sessionID)
+      if (closed) return
+      const stillListening = listeners.get(sessionID)
+      if (!stillListening || stillListening.size === 0 || forwarded.has(sessionID)) return
+      forwarded.add(sessionID)
+      const after = cursors.get(sessionID) ?? 0
+      void transport
+        .subscribe(sessionID, after)
+        .then(() => {
+          reconnectAttempts.delete(sessionID)
+        })
+        .catch(() => {
+          forwarded.delete(sessionID)
+          scheduleReconnect(sessionID)
+        })
+    }, delayMs)
+    reconnectTimers.set(sessionID, timer)
+  }
 
   transport.onEvent((event) => {
+    const prev = cursors.get(event.session_id) ?? 0
+    if (event.seq > prev) cursors.set(event.session_id, event.seq)
     for (const listener of listeners.get(event.session_id) ?? []) listener(event)
+  })
+
+  transport.onStreamEnd?.((sessionID) => {
+    forwarded.delete(sessionID)
+    scheduleReconnect(sessionID)
   })
 
   const sessions = async (options?: { includeArchived?: boolean }) =>
@@ -673,10 +721,14 @@ export function createEngineReader(input: {
       // One transport stream per Session; later subscribers join the fan-out.
       // Release the underlying SSE connection when the last subscriber detaches
       // so browsers/WebView2 never exhaust their 6-connection HTTP/1.1 pool.
+      const prevCursor = cursors.get(sessionID) ?? 0
+      if (after > prevCursor) cursors.set(sessionID, after)
+      clearReconnect(sessionID)
       if (!forwarded.has(sessionID)) {
         forwarded.add(sessionID)
         try {
           await transport.subscribe(sessionID, after)
+          reconnectAttempts.delete(sessionID)
         } catch (error) {
           set.delete(handler)
           if (set.size === 0) {
@@ -690,6 +742,8 @@ export function createEngineReader(input: {
         set.delete(handler)
         if (set.size > 0) return
         listeners.delete(sessionID)
+        clearReconnect(sessionID)
+        reconnectAttempts.delete(sessionID)
         if (!forwarded.delete(sessionID)) return
         transport.unsubscribe?.(sessionID)
       }
@@ -717,6 +771,11 @@ export function createEngineReader(input: {
       }
     },
     async close() {
+      closed = true
+      for (const timer of reconnectTimers.values()) clearTimeout(timer)
+      reconnectTimers.clear()
+      reconnectAttempts.clear()
+      cursors.clear()
       listeners.clear()
       progressListeners.clear()
       forwarded.clear()

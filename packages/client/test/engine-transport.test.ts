@@ -155,4 +155,46 @@ describe("engine HTTP attachment", () => {
       fake.stop()
     }
   })
+
+  test("an unexpected SSE stream drop does not poison subsequent RPC requests or re-subscribing", async () => {
+    let streamOpens = 0
+    const fake = engine(async (request) => {
+      const url = new URL(request.url)
+      if (url.pathname === "/events") {
+        streamOpens += 1
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            const encoder = new TextEncoder()
+            const frame = { session_id: "ses_1", seq: streamOpens, kind: "message.updated", data: {} }
+            controller.enqueue(encoder.encode(`event: event\ndata: ${JSON.stringify(frame)}\n\n`))
+            // Close immediately to simulate a dropped/ended SSE connection.
+            controller.close()
+          },
+        })
+        return new Response(body, { headers })
+      }
+      const body = (await request.json()) as { id: number; method: string }
+      return Response.json({ id: body.id, result: { ok: body.method } }, { headers })
+    })
+    const client = new EngineHttpClient({ url: fake.url, token })
+    const seqs: number[] = []
+    const ended: string[] = []
+    client.onEvent((event) => seqs.push(event.seq))
+    client.onStreamEnd((session) => ended.push(session))
+    try {
+      await client.subscribe("ses_1", 0)
+      for (let i = 0; i < 50 && ended.length < 1; i++) await Bun.sleep(10)
+      expect(ended).toEqual(["ses_1"])
+      // RPC requests (initialize/admit) must keep working after an SSE drop.
+      expect(await client.request("admit", { prompt: "hi" })).toEqual({ ok: "admit" })
+      // Re-subscribing to the same session must succeed cleanly.
+      await client.subscribe("ses_1", 1)
+      for (let i = 0; i < 50 && seqs.length < 2; i++) await Bun.sleep(10)
+      expect(streamOpens).toBe(2)
+      expect(seqs).toEqual([1, 2])
+    } finally {
+      await client.close()
+      fake.stop()
+    }
+  })
 })
