@@ -1698,7 +1698,7 @@ export function SessionSurface(props: {
       const reasoning = progressReasoningDeltaText(event)
       if (reasoning) setStreamingThinking((current) => current + reasoning)
     })
-    setLive(true)
+    setLive(Boolean(unsubscribe))
     void refreshInspectorAux(session.id, { includeGlobal: false })
     void refreshVcs(session.id)
     void refreshPendingInputs(session.id)
@@ -3781,6 +3781,7 @@ export function SessionSurface(props: {
                       value={draft()}
                       rows={3}
                       onInput={(event) => {
+                        welcomeIme.onInput(event.isComposing)
                         setMentionDismissed(undefined)
                         setDraft(event.currentTarget.value)
                         setCursorPos(event.currentTarget.selectionStart ?? event.currentTarget.value.length)
@@ -4502,6 +4503,7 @@ export function SessionSurface(props: {
                   value={draft()}
                   rows={1}
                   onInput={(event) => {
+                    composerIme.onInput(event.isComposing)
                     setMentionDismissed(undefined)
                     setDraft(event.currentTarget.value)
                     setCursorPos(event.currentTarget.selectionStart ?? event.currentTarget.value.length)

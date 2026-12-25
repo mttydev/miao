@@ -26,4 +26,12 @@ describe("createImeGuard", () => {
     await Bun.sleep(35)
     expect(guard.isImeComposing({ isComposing: false, keyCode: 13 })).toBe(false)
   })
+
+  test("self-heals stuck composing state when a non-composing input event arrives", () => {
+    const guard = createImeGuard({ postCompositionWindowMs: 0 })
+    guard.onCompositionStart()
+    expect(guard.isImeComposing({ isComposing: false, keyCode: 13 })).toBe(true)
+    guard.onInput(false)
+    expect(guard.isImeComposing({ isComposing: false, keyCode: 13 })).toBe(false)
+  })
 })
