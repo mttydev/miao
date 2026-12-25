@@ -238,9 +238,14 @@ pub fn sync_cli(app: tauri::AppHandle) -> Result<(), String> {
         return Err("Failed to get CLI version".to_string());
     }
 
-    let cli_version_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let cli_version = semver::Version::parse(&cli_version_str)
-        .map_err(|e| format!("Failed to parse CLI version '{}': {}", cli_version_str, e))?;
+    let cli_version_raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let cli_version_str = cli_version_raw
+        .split_whitespace()
+        .last()
+        .unwrap_or(&cli_version_raw)
+        .trim_start_matches(['v', 'V']);
+    let cli_version = semver::Version::parse(cli_version_str)
+        .map_err(|e| format!("Failed to parse CLI version '{}': {}", cli_version_raw, e))?;
 
     let app_version = app.package_info().version.clone();
 

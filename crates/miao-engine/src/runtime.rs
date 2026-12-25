@@ -385,6 +385,7 @@ struct Inner {
     /// it the same way, including the operator's `--mode` and `--auto-approve`
     /// overrides.
     policy_origin: Mutex<Option<(crate::config_derive::PolicyOrigin, Option<Mode>, bool)>>,
+    sandbox_override: Mutex<Option<bool>>,
     /// Number of reloads that changed at least one section. Replaying the same
     /// configuration does not advance it.
     config_generation: Mutex<u64>,
@@ -1261,6 +1262,7 @@ impl Runtime {
                 model_origin: Mutex::new(None),
                 model_digest: Mutex::new(None),
                 policy_origin: Mutex::new(None),
+                sandbox_override: Mutex::new(None),
                 config_generation: Mutex::new(1),
                 verification: Mutex::new(None),
                 breakers: Mutex::new(std::collections::HashMap::new()),
@@ -2222,7 +2224,12 @@ impl Runtime {
     pub async fn set_sandbox(&self, enabled: Option<bool>) -> Result<Value, Error> {
         let mut policy = (*self.inner.policy()).clone();
         let next = enabled.unwrap_or(!policy.sandbox());
+        *self.inner.sandbox_override.lock().await = Some(next);
         policy.set_sandbox(next);
+        self.inner.tools.set_gates(crate::tools::Gates::derive(
+            &policy,
+            self.inner.tools.process_runner().is_some(),
+        ));
         self.inner.set_policy(policy);
         Ok(serde_json::json!({ "sandbox": next }))
     }
@@ -2282,13 +2289,16 @@ impl Runtime {
         }
         // Derive every section before touching any of them, then validate, then
         // apply: a derivation or boundary error leaves every section as it was.
+        let sandbox_override = *self.inner.sandbox_override.lock().await;
         let policy = match &policy_origin {
             Some((origin, mode, auto_approve)) => {
-                let derived = Policy::new(
-                    origin
-                        .derive(*mode, *auto_approve)
-                        .map_err(Error::Invalid)?,
-                )?;
+                let mut config = origin
+                    .derive(*mode, *auto_approve)
+                    .map_err(Error::Invalid)?;
+                if let Some(forced) = sandbox_override {
+                    config.sandbox = forced;
+                }
+                let derived = Policy::new(config)?;
                 (self.inner.policy().revision() != derived.revision()).then_some(derived)
             }
             None => None,

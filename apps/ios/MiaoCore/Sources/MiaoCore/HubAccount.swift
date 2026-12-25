@@ -345,6 +345,7 @@ private final class HubAccountRedirects: NSObject, URLSessionTaskDelegate {
 public actor HubAccount {
     public let origin: URL
     private let session: URLSession
+    private let fileSession: URLSession
     private let relaySession: URLSession
     private let keychainService: String
     private var login: String?
@@ -381,6 +382,13 @@ public actor HubAccount {
         configuration.timeoutIntervalForRequest = 30
         configuration.timeoutIntervalForResource = 45
         self.session = URLSession(configuration: configuration, delegate: HubAccountRedirects(), delegateQueue: nil)
+        let fileConfiguration = URLSessionConfiguration.ephemeral
+        fileConfiguration.httpShouldSetCookies = false
+        fileConfiguration.httpCookieStorage = nil
+        fileConfiguration.urlCache = nil
+        fileConfiguration.timeoutIntervalForRequest = 60
+        fileConfiguration.timeoutIntervalForResource = 300
+        self.fileSession = URLSession(configuration: fileConfiguration, delegate: HubAccountRedirects(), delegateQueue: nil)
         let relayConfiguration = URLSessionConfiguration.ephemeral
         relayConfiguration.httpShouldSetCookies = false
         relayConfiguration.httpCookieStorage = nil
@@ -645,7 +653,8 @@ public actor HubAccount {
                 method: "PUT",
                 retryable: true,
                 maxResponseBytes: 64 * 1024,
-                contentType: safeMime
+                contentType: safeMime,
+                useFileSession: true
             )
             return true
         } catch HubAccountError.rejected(let code) where code == 404 || code == 413 || code == 429 {
@@ -666,7 +675,8 @@ public actor HubAccount {
                 method: "GET",
                 retryable: true,
                 maxResponseBytes: 26 * 1024 * 1024,
-                accept: "*/*"
+                accept: "*/*",
+                useFileSession: true
             )
             guard generation == expected else { throw HubAccountError.superseded }
             return data.isEmpty ? nil : data
@@ -874,6 +884,7 @@ public actor HubAccount {
         relaySockets.forEach { $0.cancel(with: .policyViolation, reason: nil) }
         relaySockets.removeAll()
         session.invalidateAndCancel()
+        fileSession.invalidateAndCancel()
         relaySession.invalidateAndCancel()
     }
 
@@ -996,7 +1007,8 @@ public actor HubAccount {
                       retryable: Bool = false, retryTransportOnly: Bool = false,
                       maxResponseBytes: Int = 128 * 1024,
                       contentType: String = "application/json",
-                      accept: String = "application/json") async throws -> (Data, HTTPURLResponse) {
+                      accept: String = "application/json",
+                      useFileSession: Bool = false) async throws -> (Data, HTTPURLResponse) {
         var components = URLComponents(url: origin.appendingPathComponent(String(path.dropFirst())), resolvingAgainstBaseURL: false)!
         if !query.isEmpty { components.queryItems = query }
         guard let url = components.url else { throw HubAccountError.invalidEndpoint }
@@ -1012,9 +1024,10 @@ public actor HubAccount {
         let canRetryHTTP = retryable || resolvedMethod == "GET"
         let canRetryTransport = canRetryHTTP || retryTransportOnly
         let maxAttempts = canRetryTransport ? 3 : 1
+        let activeSession = useFileSession ? fileSession : session
         for attempt in 0..<maxAttempts {
             do {
-                let (data, response) = try await session.data(for: request)
+                let (data, response) = try await activeSession.data(for: request)
                 guard let response = response as? HTTPURLResponse else { throw HubAccountError.malformed }
                 guard (200..<300).contains(response.statusCode) else {
                     if response.statusCode == 401 { throw HubAccountError.authenticationRequired }

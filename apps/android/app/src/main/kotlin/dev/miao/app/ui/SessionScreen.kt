@@ -240,7 +240,7 @@ fun SessionScreen(
             if (lastType == "assistant" && !running) {
                 remote.awaitingReply = false
             }
-        } else if (remote.summary.isTerminal && !running && remote.outbox.none { it.status == OutboxStatus.SENDING || it.status == OutboxStatus.ACCEPTED }) {
+        } else if (!running && remote.outbox.none { it.status == OutboxStatus.SENDING || it.status == OutboxStatus.ACCEPTED }) {
             remote.awaitingReply = false
         }
     }

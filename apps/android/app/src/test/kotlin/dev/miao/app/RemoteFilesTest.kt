@@ -60,5 +60,8 @@ class RemoteFilesTest {
         val winRefs = extractRemoteFileReferences(winMsg)
         assertEquals(1, winRefs.size)
         assertEquals("C:/Users/demo/report (final).pdf", winRefs[0].path)
+
+        val plusPath = parseFileUrlToRemotePath("file:///tmp/C++ 笔记.pdf")
+        assertEquals("/tmp/C++ 笔记.pdf", plusPath)
     }
 }

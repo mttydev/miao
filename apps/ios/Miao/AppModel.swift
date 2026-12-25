@@ -403,6 +403,7 @@ final class AppModel {
     func signIn(origin: String, email: String, password: String) async {
         guard !accountBusy else { return }
         accountBusy = true; accountError = nil
+        walletBusy = false
         accountEpoch += 1
         let generation = accountEpoch
         defer { if generation == accountEpoch { accountBusy = false } }
@@ -447,6 +448,7 @@ final class AppModel {
     func signInWithPhone(origin: String = "https://hub.miao.biz", phone: String, password: String) async {
         guard !accountBusy else { return }
         accountBusy = true; accountError = nil
+        walletBusy = false
         accountEpoch += 1
         let generation = accountEpoch
         defer { if generation == accountEpoch { accountBusy = false } }
@@ -557,6 +559,7 @@ final class AppModel {
     func signInWithOAuth(provider: String) async {
         guard !accountBusy else { return }
         accountBusy = true; accountError = nil
+        walletBusy = false
         accountEpoch += 1
         let generation = accountEpoch
         defer { if generation == accountEpoch { accountBusy = false } }
@@ -633,7 +636,7 @@ final class AppModel {
 
     func signOut() async {
         guard !accountBusy else { return }
-        accountBusy = true; accountEpoch += 1
+        accountBusy = true; walletBusy = false; accountEpoch += 1
         notificationOpenTask?.cancel()
         notificationHostID = nil; notificationDestination = nil; notificationOpening = false
         persistAccountProfile(nil)
@@ -1794,7 +1797,12 @@ final class HostClient {
                                 "length": .number(Double(slice.length)),
                             ]))
                             let b64 = chunkRes["data"]?.string ?? ""
-                            let bytes = Data(base64Encoded: b64) ?? Data()
+                            guard let bytes = Data(base64Encoded: b64) else {
+                                throw RemoteRPCError.malformed
+                            }
+                            if bytes.isEmpty && slice.length > 0 {
+                                throw RemoteRPCError.malformed
+                            }
                             return (slice.offset, bytes)
                         }
                     }
@@ -1809,8 +1817,14 @@ final class HostClient {
                     }
                 }
             }
+            if completedBytes != size {
+                throw RemoteRPCError.malformed
+            }
         }
         try handle.close()
+        if expectedSize > 0 && received != expectedSize {
+            throw RemoteRPCError.malformed
+        }
         if FileManager.default.fileExists(atPath: destination.path) {
             try FileManager.default.removeItem(at: destination)
         }
@@ -1928,6 +1942,9 @@ final class HostClient {
             received += Int64(buffer.count)
         }
         try handle.close()
+        if expectedSize > 0 && received != expectedSize {
+            throw RemoteRPCError.malformed
+        }
         if FileManager.default.fileExists(atPath: destination.path) {
             try FileManager.default.removeItem(at: destination)
         }

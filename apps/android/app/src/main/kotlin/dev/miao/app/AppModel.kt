@@ -262,6 +262,7 @@ class AppModel(private val context: Context) {
         if (accountBusy) return
         accountBusy = true
         accountError = null
+        walletBusy = false
         accountEpoch += 1
         val generation = accountEpoch
         scope.launch {
@@ -307,6 +308,7 @@ class AppModel(private val context: Context) {
         if (accountBusy) return
         accountBusy = true
         accountError = null
+        walletBusy = false
         accountEpoch += 1
         val generation = accountEpoch
         scope.launch {
@@ -384,6 +386,7 @@ class AppModel(private val context: Context) {
     fun signOut() {
         if (accountBusy) return
         accountBusy = true
+        walletBusy = false
         accountEpoch += 1
         accountIdentityID = null
         accountSignedIn = false
@@ -868,6 +871,7 @@ class AppModel(private val context: Context) {
         val trimmedCode = code.trim()
         if (trimmedCode.isEmpty()) return
         pendingOAuthActive = false
+        walletBusy = false
         accountEpoch += 1
         val generation = accountEpoch
         accountBusy = true

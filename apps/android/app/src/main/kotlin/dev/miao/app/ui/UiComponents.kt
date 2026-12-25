@@ -69,9 +69,14 @@ import androidx.compose.ui.unit.sp
 import dev.miao.app.InteractiveQuestion
 import dev.miao.app.R
 
-fun copyToClipboard(context: Context, label: String, text: String) {
-    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
-    cm.setPrimaryClip(ClipData.newPlainText(label, text))
+fun copyToClipboard(context: Context, label: String, text: String): Boolean {
+    // Android Binder IPC enforces a ~1 MB transaction limit (UTF-16 = 2 bytes/char).
+    if (text.length > 200_000) return false
+    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return false
+    return runCatching {
+        cm.setPrimaryClip(ClipData.newPlainText(label, text))
+        true
+    }.getOrDefault(false)
 }
 
 @Composable

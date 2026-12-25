@@ -5840,6 +5840,7 @@ struct LocalChatSyncMeta: Codable, Sendable, Equatable {
     var dirtySessionIDs: Set<String> = []
     var dirtyGroupIDs: Set<String> = []
     var fileSyncVersion: Int = 0
+    var pendingFileRefs: [String: String] = [:]
 
     init(
         accountKey: String = "",
@@ -5849,7 +5850,8 @@ struct LocalChatSyncMeta: Codable, Sendable, Equatable {
         groupUpdatedAt: [String: Int64] = [:],
         dirtySessionIDs: Set<String> = [],
         dirtyGroupIDs: Set<String> = [],
-        fileSyncVersion: Int = 0
+        fileSyncVersion: Int = 0,
+        pendingFileRefs: [String: String] = [:]
     ) {
         self.accountKey = accountKey
         self.lastSyncedAt = lastSyncedAt
@@ -5859,6 +5861,7 @@ struct LocalChatSyncMeta: Codable, Sendable, Equatable {
         self.dirtySessionIDs = dirtySessionIDs
         self.dirtyGroupIDs = dirtyGroupIDs
         self.fileSyncVersion = fileSyncVersion
+        self.pendingFileRefs = pendingFileRefs
     }
 
     init(from decoder: Decoder) throws {
@@ -5871,6 +5874,7 @@ struct LocalChatSyncMeta: Codable, Sendable, Equatable {
         dirtySessionIDs = try container.decodeIfPresent(Set<String>.self, forKey: .dirtySessionIDs) ?? []
         dirtyGroupIDs = try container.decodeIfPresent(Set<String>.self, forKey: .dirtyGroupIDs) ?? []
         fileSyncVersion = try container.decodeIfPresent(Int.self, forKey: .fileSyncVersion) ?? 0
+        pendingFileRefs = try container.decodeIfPresent([String: String].self, forKey: .pendingFileRefs) ?? [:]
     }
 }
 
@@ -6337,7 +6341,8 @@ enum LocalChatSyncEngine {
             groupUpdatedAt: groupUpdatedAt.filter { validGroupKeys.contains($0.key) },
             dirtySessionIDs: dirtySessions,
             dirtyGroupIDs: dirtyGroups,
-            fileSyncVersion: meta.fileSyncVersion
+            fileSyncVersion: meta.fileSyncVersion,
+            pendingFileRefs: meta.pendingFileRefs
         )
 
         return MergeResult(
@@ -6432,7 +6437,7 @@ extension LocalAgent {
                     sessionsEligibleToPush.append(session)
                 }
             }
-            let uploadedFileRefs = await uploadMissingWorkspaceFiles(for: sessionsEligibleToPush)
+            let (uploadedFileRefs, failedUploadPaths) = await uploadMissingWorkspaceFiles(for: sessionsEligibleToPush)
 
             var sessionsToPush: [HubChatSessionSync] = []
             for session in sessionsEligibleToPush {
@@ -6461,7 +6466,7 @@ extension LocalAgent {
             let since: Int64 = initialForAccount ? 0 : max(0, syncMeta.lastSyncedAt - 2000)
             let batches = Self.buildSyncBatches(sessionsToPush)
             var mergedAny = false
-            var allPendingFileRefs: [String: String] = [:]
+            var allPendingFileRefs: [String: String] = syncMeta.pendingFileRefs
             for (index, batch) in batches.enumerated() {
                 let isFirst = index == 0
                 let isLast = index == batches.count - 1
@@ -6505,17 +6510,27 @@ extension LocalAgent {
                 persistGroups()
                 persist()
             }
+            var remainingPendingFileRefs = allPendingFileRefs
             if !allPendingFileRefs.isEmpty {
-                let downloadedAny = await downloadMissingWorkspaceFiles(allPendingFileRefs)
+                let (downloadedAny, unfulfilled) = await downloadMissingWorkspaceFiles(allPendingFileRefs)
+                remainingPendingFileRefs = unfulfilled
                 if downloadedAny {
                     workspaceFileRevision &+= 1
                 }
             }
+            let failedSessionKeys = Set(
+                sessionsEligibleToPush.compactMap { session -> String? in
+                    let hasFailed = LocalChatSyncEngine.referencedFiles(in: session).contains { failedUploadPaths.contains($0) }
+                    return hasFailed ? LocalChatSyncEngine.normalizeID(session.id.uuidString) : nil
+                }
+            )
             let uploadedGroups = Set(groupsToPush.map(\.id))
-            let uploadedSessions = Set(sessionsToPush.map(\.id))
+            let uploadedSessions = Set(sessionsToPush.map(\.id)).subtracting(failedSessionKeys)
             syncMeta.dirtyGroupIDs.subtract(uploadedGroups)
             syncMeta.dirtySessionIDs.subtract(uploadedSessions)
+            syncMeta.dirtySessionIDs.formUnion(failedSessionKeys)
             syncMeta.fileSyncVersion = LocalChatSyncEngine.currentFileSyncVersion
+            syncMeta.pendingFileRefs = remainingPendingFileRefs
             saveSyncMeta()
             chatSyncLastAt = Date()
         } catch is CancellationError {
@@ -6534,63 +6549,100 @@ extension LocalAgent {
         return try? Data(contentsOf: url)
     }
 
-    private func uploadMissingWorkspaceFiles(for sessionsToPush: [LocalSession]) async -> [String: String] {
-        guard let fileTransport = syncFileTransport else { return [:] }
-        var relPaths: [String] = []
+    private func uploadMissingWorkspaceFiles(for sessionsToPush: [LocalSession]) async -> (refs: [String: String], failedPaths: Set<String>) {
+        guard let fileTransport = syncFileTransport else { return ([:], []) }
+        var resolvedItems: [(rel: String, url: URL, mime: String)] = []
         var seen = Set<String>()
         for session in sessionsToPush {
             for rel in LocalChatSyncEngine.referencedFiles(in: session) where seen.insert(rel).inserted {
-                relPaths.append(rel)
+                if let url = try? resolve(rel) {
+                    resolvedItems.append((rel: rel, url: url, mime: Self.inferLocalMimeType(for: url.pathExtension)))
+                }
             }
         }
-        guard !relPaths.isEmpty else { return [:] }
+        guard !resolvedItems.isEmpty else { return ([:], []) }
 
-        struct Candidate { let rel: String; let url: URL; let sha256: String; let mime: String }
-        var candidates: [Candidate] = []
-        for rel in relPaths {
-            guard let url = try? resolve(rel),
-                  let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-                  let size = attrs[.size] as? Int,
-                  size > 0, size <= LocalChatSyncEngine.maxSyncFileBytes,
-                  let data = try? Data(contentsOf: url) else { continue }
-            let sha = LocalChatSyncEngine.sha256Hex(data)
-            let ext = url.pathExtension
-            candidates.append(Candidate(rel: rel, url: url, sha256: sha, mime: Self.inferLocalMimeType(for: ext)))
-        }
-        guard !candidates.isEmpty else { return [:] }
+        struct Candidate: Sendable { let rel: String; let url: URL; let sha256: String; let mime: String }
+        let maxBytes = LocalChatSyncEngine.maxSyncFileBytes
+        let candidates: [Candidate] = await Task.detached(priority: .utility) {
+            var out: [Candidate] = []
+            for item in resolvedItems {
+                guard let attrs = try? FileManager.default.attributesOfItem(atPath: item.url.path),
+                      let size = attrs[.size] as? Int,
+                      size > 0, size <= maxBytes,
+                      let data = try? Data(contentsOf: item.url) else { continue }
+                let sha = LocalChatSyncEngine.sha256Hex(data)
+                out.append(Candidate(rel: item.rel, url: item.url, sha256: sha, mime: item.mime))
+            }
+            return out
+        }.value
+        guard !candidates.isEmpty else { return ([:], []) }
 
         let uniqueHashes = Array(Set(candidates.map(\.sha256)))
         var uploadedHashes = (try? await fileTransport.existingFiles(uniqueHashes)) ?? []
         for item in candidates where !uploadedHashes.contains(item.sha256) {
-            guard let data = try? Data(contentsOf: item.url) else { continue }
+            let itemURL = item.url
+            guard let data = await Task.detached(priority: .utility, operation: { try? Data(contentsOf: itemURL) }).value else { continue }
             let ok = (try? await fileTransport.uploadFile(item.sha256, item.url.lastPathComponent, item.mime, data)) ?? false
             if ok { uploadedHashes.insert(item.sha256) }
         }
         var refs: [String: String] = [:]
-        for item in candidates where uploadedHashes.contains(item.sha256) {
-            refs[item.rel] = item.sha256
+        var failedPaths = Set<String>()
+        for item in candidates {
+            if uploadedHashes.contains(item.sha256) {
+                refs[item.rel] = item.sha256
+            } else {
+                failedPaths.insert(item.rel)
+            }
         }
-        return refs
+        return (refs, failedPaths)
     }
 
-    private func downloadMissingWorkspaceFiles(_ refs: [String: String]) async -> Bool {
-        guard let fileTransport = syncFileTransport else { return false }
-        var anyWritten = false
+    private func downloadMissingWorkspaceFiles(_ refs: [String: String]) async -> (anyWritten: Bool, unfulfilled: [String: String]) {
+        guard let fileTransport = syncFileTransport else { return (false, refs) }
+        var resolvedTargets: [(rel: String, url: URL, expectedSha: String)] = []
         for (rel, expectedSha) in refs {
-            guard let url = try? resolve(rel) else { continue }
-            if let existing = try? Data(contentsOf: url),
-               !existing.isEmpty,
-               LocalChatSyncEngine.sha256Hex(existing) == expectedSha {
-                continue
-            }
-            guard let data = try? await fileTransport.downloadFile(expectedSha),
-                  !data.isEmpty, data.count <= LocalChatSyncEngine.maxSyncFileBytes else { continue }
-            guard LocalChatSyncEngine.sha256Hex(data) == expectedSha else { continue }
-            if materializeSyncWorkspaceFile(rel: rel, data: data) {
-                anyWritten = true
+            if let url = try? resolve(rel) {
+                resolvedTargets.append((rel: rel, url: url, expectedSha: expectedSha))
             }
         }
-        return anyWritten
+        let missing: [(rel: String, url: URL, expectedSha: String)] = await Task.detached(priority: .utility) {
+            resolvedTargets.filter { item in
+                guard let existing = try? Data(contentsOf: item.url), !existing.isEmpty else { return true }
+                return LocalChatSyncEngine.sha256Hex(existing) != item.expectedSha
+            }
+        }.value
+        guard !missing.isEmpty else { return (false, [:]) }
+
+        var anyWritten = false
+        var remaining: [String: String] = [:]
+        let maxBytes = LocalChatSyncEngine.maxSyncFileBytes
+        let writeOpts = Self.writeOptions
+        for item in missing {
+            guard let data = try? await fileTransport.downloadFile(item.expectedSha),
+                  !data.isEmpty, data.count <= maxBytes else {
+                remaining[item.rel] = item.expectedSha
+                continue
+            }
+            let targetURL = item.url
+            let expectedSha = item.expectedSha
+            let writeOutcome: (verified: Bool, written: Bool) = await Task.detached(priority: .utility) {
+                guard LocalChatSyncEngine.sha256Hex(data) == expectedSha else { return (false, false) }
+                if let existing = try? Data(contentsOf: targetURL), existing == data {
+                    return (true, false)
+                }
+                do {
+                    try FileManager.default.createDirectory(at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try data.write(to: targetURL, options: writeOpts)
+                    return (true, true)
+                } catch {
+                    return (false, false)
+                }
+            }.value
+            if writeOutcome.written { anyWritten = true }
+            if !writeOutcome.verified { remaining[item.rel] = item.expectedSha }
+        }
+        return (anyWritten, remaining)
     }
 
     private func materializeSyncWorkspaceFile(rel: String, data: Data) -> Bool {
@@ -6673,6 +6725,7 @@ extension LocalAgent {
 private final class OffscreenWebImageRenderer: NSObject, WKNavigationDelegate {
     private let webView: WKWebView
     private var continuation: CheckedContinuation<Void, Error>?
+    private var timeoutTask: Task<Void, Never>?
 
     private init(width: Int, height: Int, opaque: Bool) {
         let config = WKWebViewConfiguration()
@@ -6687,33 +6740,72 @@ private final class OffscreenWebImageRenderer: NSObject, WKNavigationDelegate {
 
     static func render(html: String, width: Int, height: Int, opaque: Bool) async throws -> UIImage {
         let renderer = OffscreenWebImageRenderer(width: width, height: height, opaque: opaque)
+        defer { renderer.cleanup() }
         try await renderer.load(html: html)
+        try Task.checkCancellation()
         try? await Task.sleep(for: .milliseconds(180))
+        try Task.checkCancellation()
         let snapConfig = WKSnapshotConfiguration()
         snapConfig.rect = CGRect(x: 0, y: 0, width: width, height: height)
         snapConfig.snapshotWidth = NSNumber(value: width)
         return try await renderer.webView.takeSnapshot(configuration: snapConfig)
     }
 
+    private func finish(with result: Result<Void, Error>) {
+        timeoutTask?.cancel()
+        timeoutTask = nil
+        guard let cont = continuation else { return }
+        continuation = nil
+        webView.stopLoading()
+        switch result {
+        case .success:
+            cont.resume()
+        case .failure(let error):
+            cont.resume(throwing: error)
+        }
+    }
+
+    private func cleanup() {
+        timeoutTask?.cancel()
+        timeoutTask = nil
+        webView.stopLoading()
+        webView.navigationDelegate = nil
+    }
+
     private func load(html: String) async throws {
-        try await withCheckedThrowingContinuation { cont in
-            self.continuation = cont
-            webView.loadHTMLString(html, baseURL: nil)
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                if Task.isCancelled {
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
+                self.continuation = cont
+                self.timeoutTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(15))
+                    self?.finish(with: .failure(LocalAgentError.toolFailed("图片渲染超时")))
+                }
+                self.webView.loadHTMLString(html, baseURL: nil)
+            }
+        } onCancel: {
+            Task { @MainActor in
+                self.finish(with: .failure(CancellationError()))
+            }
         }
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        continuation?.resume()
-        continuation = nil
+        finish(with: .success(()))
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        continuation?.resume(throwing: error)
-        continuation = nil
+        finish(with: .failure(error))
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        continuation?.resume(throwing: error)
-        continuation = nil
+        finish(with: .failure(error))
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        finish(with: .failure(LocalAgentError.toolFailed("图片渲染进程异常终止")))
     }
 }

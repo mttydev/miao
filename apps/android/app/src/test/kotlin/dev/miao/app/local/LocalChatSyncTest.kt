@@ -278,4 +278,16 @@ class LocalChatSyncTest {
         )
         assertEquals(mapOf("cloud_sync_test.png" to newerSha), merged.pendingFileRefs)
     }
+
+    @Test
+    fun syncMetaPersistsPendingFileRefsAcrossRestarts() {
+        val sha = LocalChatSyncEngine.sha256Hex("big-file".toByteArray())
+        val meta = LocalChatSyncMeta(
+            accountKey = "https://hub.miao.biz|acc1",
+            lastSyncedAt = 12_000L,
+            pendingFileRefs = mapOf("report.pdf" to sha),
+        )
+        val roundTripped = LocalChatSyncMeta.fromJson(meta.toJson())
+        assertEquals(mapOf("report.pdf" to sha), roundTripped.pendingFileRefs)
+    }
 }

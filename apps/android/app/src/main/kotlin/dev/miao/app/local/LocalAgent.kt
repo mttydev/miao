@@ -2372,7 +2372,9 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                         }
                     }
                 }
-                val uploadedFileRefs = uploadMissingWorkspaceFiles(sessionsEligibleToPush)
+                val uploadResult = uploadMissingWorkspaceFiles(sessionsEligibleToPush)
+                val uploadedFileRefs = uploadResult.first
+                val failedUploadPaths = uploadResult.second
 
                 val sessionsToPush = buildList {
                     val existingKeys = LinkedHashSet<String>()
@@ -2410,7 +2412,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                 val since = if (initialForAccount) 0L else maxOf(0L, syncMeta.lastSyncedAt - 2000L)
                 val batches = buildSessionBatches(sessionsToPush)
                 var mergedAny = false
-                val allPendingFileRefs = LinkedHashMap<String, String>()
+                val allPendingFileRefs = LinkedHashMap<String, String>(syncMeta.pendingFileRefs)
                 for ((idx, batch) in batches.withIndex()) {
                     val isFirst = idx == 0
                     val isLast = idx == batches.lastIndex
@@ -2446,19 +2448,28 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                     saveGroups()
                     persist()
                 }
+                var remainingPendingFileRefs: Map<String, String> = allPendingFileRefs
                 if (allPendingFileRefs.isNotEmpty()) {
-                    val downloadedAny = downloadMissingWorkspaceFiles(allPendingFileRefs)
+                    val (downloadedAny, unfulfilled) = downloadMissingWorkspaceFiles(allPendingFileRefs)
+                    remainingPendingFileRefs = unfulfilled
                     if (downloadedAny) {
                         fileSyncRevision += 1
                     }
                 }
-                // Clear dirty flags for items we just uploaded cleanly.
+                // Clear dirty flags only for sessions whose files uploaded cleanly.
+                val failedSessionKeys = sessionsEligibleToPush
+                    .filter { session ->
+                        LocalChatSyncEngine.referencedFiles(session).any { it in failedUploadPaths }
+                    }
+                    .map { LocalChatSyncEngine.normalizeID(it.id) }
+                    .toSet()
                 val uploadedGroupKeys = groupsToPush.map { it.id }.toSet()
-                val uploadedSessionKeys = sessionsToPush.map { it.id }.toSet()
+                val uploadedSessionKeys = sessionsToPush.map { it.id }.toSet() - failedSessionKeys
                 syncMeta = syncMeta.copy(
                     dirtyGroupIDs = syncMeta.dirtyGroupIDs - uploadedGroupKeys,
-                    dirtySessionIDs = syncMeta.dirtySessionIDs - uploadedSessionKeys,
+                    dirtySessionIDs = (syncMeta.dirtySessionIDs - uploadedSessionKeys) + failedSessionKeys,
                     fileSyncVersion = LocalChatSyncEngine.CURRENT_FILE_SYNC_VERSION,
+                    pendingFileRefs = remainingPendingFileRefs,
                 )
                 saveSyncMeta()
                 chatSyncLastAt = System.currentTimeMillis()
@@ -2481,13 +2492,15 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         return runCatching { file.readBytes() }.getOrNull()
     }
 
-    private suspend fun uploadMissingWorkspaceFiles(sessionsToPush: List<LocalSession>): Map<String, String> {
-        val fileTransport = syncFileTransport ?: return emptyMap()
+    private suspend fun uploadMissingWorkspaceFiles(
+        sessionsToPush: List<LocalSession>,
+    ): Pair<Map<String, String>, Set<String>> {
+        val fileTransport = syncFileTransport ?: return emptyMap<String, String>() to emptySet()
         val relPaths = LinkedHashSet<String>()
         for (s in sessionsToPush) {
             relPaths.addAll(LocalChatSyncEngine.referencedFiles(s))
         }
-        if (relPaths.isEmpty()) return emptyMap()
+        if (relPaths.isEmpty()) return emptyMap<String, String>() to emptySet()
 
         data class LocalCandidate(val rel: String, val file: File, val sha256: String, val mime: String)
         val candidates = withContext(Dispatchers.IO) {
@@ -2501,7 +2514,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                 LocalCandidate(rel, file, sha, guessMimeType(file.name))
             }
         }
-        if (candidates.isEmpty()) return emptyMap()
+        if (candidates.isEmpty()) return emptyMap<String, String>() to emptySet()
 
         val uniqueHashes = candidates.map { it.sha256 }.distinct()
         val alreadyPresent = runCatching { fileTransport.existingFiles(uniqueHashes) }.getOrDefault(emptySet())
@@ -2514,15 +2527,22 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
             }.getOrDefault(false)
             if (ok) uploadedHashes += item.sha256
         }
-        return buildMap {
-            for (item in candidates) {
-                if (item.sha256 in uploadedHashes) put(item.rel, item.sha256)
+        val refs = LinkedHashMap<String, String>()
+        val failedPaths = LinkedHashSet<String>()
+        for (item in candidates) {
+            if (item.sha256 in uploadedHashes) {
+                refs[item.rel] = item.sha256
+            } else {
+                failedPaths += item.rel
             }
         }
+        return refs to failedPaths
     }
 
-    private suspend fun downloadMissingWorkspaceFiles(refs: Map<String, String>): Boolean {
-        val fileTransport = syncFileTransport ?: return false
+    private suspend fun downloadMissingWorkspaceFiles(
+        refs: Map<String, String>,
+    ): Pair<Boolean, Map<String, String>> {
+        val fileTransport = syncFileTransport ?: return false to refs
         val missing = withContext(Dispatchers.IO) {
             refs.entries.filter { (rel, expectedSha) ->
                 val target = runCatching { resolve(rel) }.getOrNull() ?: return@filter false
@@ -2531,17 +2551,33 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                 LocalChatSyncEngine.sha256Hex(existingBytes) != expectedSha
             }
         }
-        if (missing.isEmpty()) return false
+        if (missing.isEmpty()) return false to emptyMap()
         var anyWritten = false
+        val remaining = LinkedHashMap<String, String>()
         for ((rel, expectedSha) in missing) {
-            val bytes = runCatching { fileTransport.downloadFile(expectedSha) }.getOrNull() ?: continue
-            if (bytes.isEmpty() || bytes.size > LocalChatSyncEngine.MAX_SYNC_FILE_BYTES) continue
+            val bytes = runCatching { fileTransport.downloadFile(expectedSha) }.getOrNull()
+            if (bytes == null || bytes.isEmpty() || bytes.size > LocalChatSyncEngine.MAX_SYNC_FILE_BYTES) {
+                remaining[rel] = expectedSha
+                continue
+            }
             val actualSha = withContext(Dispatchers.IO) { LocalChatSyncEngine.sha256Hex(bytes) }
-            if (actualSha != expectedSha) continue
+            if (actualSha != expectedSha) {
+                remaining[rel] = expectedSha
+                continue
+            }
             val written = withContext(Dispatchers.IO) { materializeSyncWorkspaceFile(rel, bytes) }
-            if (written) anyWritten = true
+            if (written) {
+                anyWritten = true
+            } else {
+                val verified = withContext(Dispatchers.IO) {
+                    val target = runCatching { resolve(rel) }.getOrNull()
+                    target != null && target.isFile &&
+                        runCatching { LocalChatSyncEngine.sha256Hex(target.readBytes()) == expectedSha }.getOrDefault(false)
+                }
+                if (!verified) remaining[rel] = expectedSha
+            }
         }
-        return anyWritten
+        return anyWritten to remaining
     }
 
     private fun materializeSyncWorkspaceFile(rel: String, bytes: ByteArray): Boolean {

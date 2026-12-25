@@ -152,4 +152,19 @@ describe("deriveSessionView", () => {
       expect(failure.reason).toBe("provider returned 402: insufficient wallet balance")
     }
   })
+
+  test("clears retryNotice once provider recovers and starts tools", () => {
+    const duringRetry = deriveSessionView([
+      ev(1, "run.started"),
+      ev(2, "provider.retry", { attempt: 1, reason: "upstream 502" }),
+    ])
+    expect(duringRetry.retryNotice).toEqual({ attempt: 1, reason: "upstream 502" })
+
+    const afterToolStart = deriveSessionView([
+      ev(1, "run.started"),
+      ev(2, "provider.retry", { attempt: 1, reason: "upstream 502" }),
+      ev(3, "tool.started", { call_id: "c1", tool: "read", input: { file_path: "README.md" } }),
+    ])
+    expect(afterToolStart.retryNotice).toBeUndefined()
+  })
 })

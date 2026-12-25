@@ -543,6 +543,9 @@ class RemoteSession(
 
     fun dismissOutbox(id: UUID) {
         outbox = outbox.filterNot { it.id == id }
+        if (awaitingReply && outbox.none { it.status == OutboxStatus.SENDING || it.status == OutboxStatus.ACCEPTED }) {
+            awaitingReply = false
+        }
     }
 
     private fun updateOutbox(id: UUID, transform: (OutboxPrompt) -> OutboxPrompt) {
@@ -732,6 +735,9 @@ class RemoteSession(
                     detail = userMessage(failure),
                 )
             }
+            if (awaitingReply && outbox.none { it.status == OutboxStatus.SENDING || it.status == OutboxStatus.ACCEPTED }) {
+                awaitingReply = false
+            }
             error = userMessage(failure)
         }
     }
@@ -785,7 +791,7 @@ class RemoteSession(
                 item.status == OutboxStatus.ACCEPTED && (inTerminalScreen || isTerminalCommand(item.text))
             }
         }
-        if (summary.isTerminal && !isRunning && awaitingReply && outbox.none { it.status == OutboxStatus.SENDING || it.status == OutboxStatus.ACCEPTED }) {
+        if (!isRunning && awaitingReply && outbox.none { it.status == OutboxStatus.SENDING || it.status == OutboxStatus.ACCEPTED }) {
             awaitingReply = false
         }
     }

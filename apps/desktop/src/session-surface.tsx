@@ -1424,14 +1424,29 @@ export function SessionSurface(props: {
     if (miaoWalletBusy()) return
     setMiaoWalletBusy(true)
     try {
+      let pendingForcePick = forcePick
+      try {
+        if (sessionStorage.getItem("miao.desktop.autoPickWalletModel") === "1") {
+          sessionStorage.removeItem("miao.desktop.autoPickWalletModel")
+          pendingForcePick = true
+        }
+      } catch {
+        // Ignore restricted storage.
+      }
       const res = await props.providerBridge.syncMiaoAccountWallet()
       setMiaoWallet(res)
       if (res.connected) {
         if (res.newly_synced && !view().running) {
+          try {
+            sessionStorage.setItem("miao.desktop.autoPickWalletModel", "1")
+          } catch {
+            // Ignore restricted storage.
+          }
           await effectiveProviderBridge().reloadEngine()
+          return
         }
         await refreshProviderAndModelCatalog()
-        const picked = pickAutoSyncedWalletModel(res, catalog(), modelValue(), rowValue, forcePick)
+        const picked = pickAutoSyncedWalletModel(res, catalog(), modelValue(), rowValue, pendingForcePick)
         if (picked) {
           await pickModelValue(picked)
         }
@@ -1450,12 +1465,13 @@ export function SessionSurface(props: {
       const res = await props.providerBridge.loginMiaoAccountGithub()
       setMiaoWallet(res)
       if (res.connected) {
-        await effectiveProviderBridge().reloadEngine()
-        await refreshProviderAndModelCatalog()
-        const picked = pickAutoSyncedWalletModel(res, catalog(), modelValue(), rowValue, true)
-        if (picked) {
-          await pickModelValue(picked)
+        try {
+          sessionStorage.setItem("miao.desktop.autoPickWalletModel", "1")
+        } catch {
+          // Ignore restricted storage.
         }
+        await effectiveProviderBridge().reloadEngine()
+        return
       }
     } catch {
       setProvidersOpen(true)
@@ -2252,7 +2268,9 @@ export function SessionSurface(props: {
         setAutoApprove(target.autoApprove)
       }
       // Apply sandbox after setAutoApprove because set_auto_approve reloads policy from disk.
-      await reader.setSandbox(target.sandbox).catch(() => {})
+      // On Windows, AppContainer cannot access \Device\Null (breaking MSYS/git-bash), so keep OS sandbox off on Windows.
+      const isWindows = props.appInfo?.platform === "windows"
+      await reader.setSandbox(isWindows ? false : target.sandbox).catch(() => {})
       setSandboxEnabled(target.sandbox)
       try {
         localStorage.setItem("miao.desktop.accessTier", tier)
@@ -2663,14 +2681,6 @@ export function SessionSurface(props: {
       props.onConsumeInitialProvidersOpen?.()
     }
     setRecentWorkspaces(rememberWorkspace(props.workspace))
-    try {
-      const savedTier = localStorage.getItem("miao.desktop.accessTier")
-      if (savedTier === "ask" || savedTier === "assist" || savedTier === "full" || savedTier === "plan") {
-        void selectGuardrailTier(savedTier)
-      }
-    } catch {
-      // Ignore storage read errors in restricted webviews.
-    }
     const list = await refreshSessions().catch((cause: unknown) => {
       fail(cause)
       return [] as EngineSessionSummary[]
@@ -2690,6 +2700,14 @@ export function SessionSurface(props: {
       ? list.find((item) => item.id === props.initialSessionId)
       : undefined
     if (initial) await open(initial, { skipWorkspaceSync: true })
+    try {
+      const savedTier = localStorage.getItem("miao.desktop.accessTier")
+      if (savedTier === "ask" || savedTier === "assist" || savedTier === "full" || savedTier === "plan") {
+        void selectGuardrailTier(savedTier)
+      }
+    } catch {
+      // Ignore storage read errors in restricted webviews.
+    }
   })
 
   const activityTimer = window.setInterval(() => {
@@ -4257,7 +4275,7 @@ export function SessionSurface(props: {
                                         type="button"
                                         title={file.localPath}
                                         class="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-v2-border-border-muted bg-v2-background-bg-layer-01 px-2.5 py-1 text-11-regular text-v2-text-text-muted transition-colors hover:border-v2-border-border-strong hover:text-v2-text-text-base"
-                                        onClick={() => handleInspectPath(file.localPath)}
+                                        onClick={() => void handlePreviewPath(file.localPath)}
                                       >
                                         <FileCodeIcon class="size-3.5 shrink-0" />
                                         <span class="truncate">{file.name}</span>

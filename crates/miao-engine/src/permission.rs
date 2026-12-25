@@ -237,6 +237,9 @@ impl Policy {
     /// value.
     pub(crate) fn set_sandbox(&mut self, enabled: bool) {
         self.config.sandbox = enabled;
+        if let Ok(bytes) = serde_json::to_vec(&self.config) {
+            self.revision = digest(&bytes);
+        }
     }
 
     /// Derive an immutable policy for one agent turn. Capability limits and all

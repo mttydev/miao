@@ -6734,12 +6734,20 @@ private func extractRemoteFileReferences(from text: String) -> [RemoteFileRefere
                 let raw = String(cleaned.dropFirst("file://".count))
                 cleaned = raw.removingPercentEncoding ?? raw
             }
+            // Normalize Windows drive URI like /C:/Users/... -> C:/Users/...
+            if cleaned.count >= 3, cleaned.first == "/" {
+                let idx1 = cleaned.index(after: cleaned.startIndex)
+                let idx2 = cleaned.index(after: idx1)
+                if cleaned[idx1].isLetter && cleaned[idx2] == ":" {
+                    cleaned = String(cleaned[idx1...])
+                }
+            }
         }
         if let hashRange = cleaned.range(of: #"#L\d+(?:-L?\d+)?$"#, options: .regularExpression) {
             cleaned.removeSubrange(hashRange)
         }
         guard !cleaned.isEmpty,
-              cleaned.hasPrefix("/") || cleaned.hasPrefix("~/") || cleaned.range(of: #"^[A-Za-z]:\\"#, options: .regularExpression) != nil else {
+              cleaned.hasPrefix("/") || cleaned.hasPrefix("~/") || cleaned.range(of: #"^[A-Za-z]:[/\\]"#, options: .regularExpression) != nil else {
             return
         }
         let fileName = (cleaned as NSString).lastPathComponent
@@ -6758,13 +6766,55 @@ private func extractRemoteFileReferences(from text: String) -> [RemoteFileRefere
     let nsText = text as NSString
     let fullRange = NSRange(location: 0, length: nsText.length)
 
-    // 1. Markdown file:// links: [report.pdf](file:///path/to/report.pdf)
-    if let regex = try? NSRegularExpression(pattern: #"\[([^\]]{1,120})\]\((file://[^)\n]+)\)"#) {
-        for match in regex.matches(in: text, range: fullRange) {
+    // 1. Markdown file:// links: supports both [a.pdf](file:///path(1)/a.pdf) and [a.pdf](<file:///path (1)/a.pdf>)
+    if let openRegex = try? NSRegularExpression(pattern: #"\[([^\]]{1,120})\]\("#) {
+        let len = nsText.length
+        for match in openRegex.matches(in: text, range: fullRange) {
             let label = nsText.substring(with: match.range(at: 1))
-            let urlStr = nsText.substring(with: match.range(at: 2))
-            let standalone = isStandaloneMatch(match.range, in: nsText)
-            appendIfValid(rawPath: urlStr, label: label, explicit: true, standaloneLine: standalone, allowSourceCode: false)
+            let destStart = match.range.location + match.range.length
+            guard destStart < len else { continue }
+            var destEnd = destStart
+            var extractedDest: String? = nil
+            let firstChar = nsText.character(at: destStart)
+            if firstChar == 0x3C { // '<'
+                var cursor = destStart + 1
+                while cursor < len {
+                    let c = nsText.character(at: cursor)
+                    if c == 0x0A || c == 0x0D { break }
+                    if c == 0x3E { // '>'
+                        if cursor + 1 < len && nsText.character(at: cursor + 1) == 0x29 { // ')'
+                            extractedDest = nsText.substring(with: NSRange(location: destStart + 1, length: cursor - (destStart + 1)))
+                            destEnd = cursor + 2
+                        }
+                        break
+                    }
+                    cursor += 1
+                }
+            } else {
+                var depth = 0
+                var cursor = destStart
+                while cursor < len {
+                    let c = nsText.character(at: cursor)
+                    if c == 0x0A || c == 0x0D { break }
+                    if c == 0x28 { // '('
+                        depth += 1
+                    } else if c == 0x29 { // ')'
+                        if depth == 0 {
+                            extractedDest = nsText.substring(with: NSRange(location: destStart, length: cursor - destStart))
+                            destEnd = cursor + 1
+                            break
+                        }
+                        depth -= 1
+                    }
+                    cursor += 1
+                }
+            }
+            if let urlStr = extractedDest?.trimmingCharacters(in: .whitespacesAndNewlines),
+               urlStr.lowercased().hasPrefix("file://") {
+                let linkRange = NSRange(location: match.range.location, length: max(0, destEnd - match.range.location))
+                let standalone = isStandaloneMatch(linkRange, in: nsText)
+                appendIfValid(rawPath: urlStr, label: label, explicit: true, standaloneLine: standalone, allowSourceCode: false)
+            }
         }
     }
 
@@ -7302,6 +7352,11 @@ struct RemoteFilePreviewSheet: View {
     @State private var statusBanner: (text: String, isError: Bool)?
     @State private var showRawMarkdown = false
     @State private var copiedText = false
+    @State private var loadedTextContent: String?
+    @State private var loadedImage: UIImage?
+    @State private var loadedMarkdownChunks: [String] = []
+    @State private var loadedPlainChunks: [String] = []
+    @State private var contentLoaded = false
 
     private var fileExtension: String {
         (file.name as NSString).pathExtension.lowercased()
@@ -7324,16 +7379,47 @@ struct RemoteFilePreviewSheet: View {
         return exts.contains(fileExtension) || file.mimeType.lowercased().hasPrefix("text/")
     }
 
-    private var inlineTextContent: String? {
-        let maxBytes: Int64 = isSvgFile ? 2 * 1024 * 1024 : 1024 * 1024
-        guard file.size <= maxBytes, (isMarkdownFile || isSvgFile || isPlainTextOrCodeFile) else { return nil }
-        guard let data = try? Data(contentsOf: file.localURL) else { return nil }
-        return String(data: data, encoding: .utf8)
+    private var isInlineTextCandidate: Bool {
+        let maxBytes: Int64 = isSvgFile ? 2 * 1024 * 1024 : 4 * 1024 * 1024
+        return file.size <= maxBytes && (isMarkdownFile || isSvgFile || isPlainTextOrCodeFile)
     }
 
-    private var inlineImage: UIImage? {
-        guard file.isImage, file.size <= 25 * 1024 * 1024 else { return nil }
-        return UIImage(contentsOfFile: file.localURL.path)
+    private var inlineTextContent: String? { loadedTextContent }
+
+    private var inlineImage: UIImage? { loadedImage }
+
+    nonisolated private static func splitPlainTextChunks(_ text: String) -> [String] {
+        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
+        let lines = normalized.components(separatedBy: "\n")
+        var out: [String] = []
+        var buf = ""
+        var count = 0
+        for rawLine in lines {
+            if rawLine.count > 1800 {
+                if !buf.isEmpty {
+                    out.append(buf)
+                    buf = ""
+                    count = 0
+                }
+                var idx = rawLine.startIndex
+                while idx < rawLine.endIndex {
+                    let end = rawLine.index(idx, offsetBy: 1800, limitedBy: rawLine.endIndex) ?? rawLine.endIndex
+                    out.append(String(rawLine[idx..<end]))
+                    idx = end
+                }
+                continue
+            }
+            if count >= 30 || (!buf.isEmpty && buf.count + rawLine.count > 1800) {
+                out.append(buf)
+                buf = ""
+                count = 0
+            }
+            if !buf.isEmpty { buf.append("\n") }
+            buf.append(rawLine)
+            count += 1
+        }
+        if !buf.isEmpty || out.isEmpty { out.append(buf) }
+        return out
     }
 
     private var sizeLabel: String {
@@ -7449,31 +7535,69 @@ struct RemoteFilePreviewSheet: View {
                     }
                 }
             }
+            .task(id: file.localURL) {
+                contentLoaded = false
+                loadedTextContent = nil
+                loadedImage = nil
+                loadedMarkdownChunks = []
+                loadedPlainChunks = []
+                let targetURL = file.localURL
+                let wantText = isInlineTextCandidate
+                let wantMarkdown = isMarkdownFile
+                let wantImage = file.isImage && file.size <= 25 * 1024 * 1024
+                if wantText {
+                    let result: (text: String?, mdChunks: [String], plainChunks: [String]) = await Task.detached(priority: .userInitiated) {
+                        guard let data = try? Data(contentsOf: targetURL),
+                              let text = String(data: data, encoding: .utf8) else {
+                            return (nil, [], [])
+                        }
+                        let mdChunks = wantMarkdown ? LocalMarkdown.splitMarkdownChunks(text) : []
+                        let plainChunks = Self.splitPlainTextChunks(text)
+                        return (text, mdChunks, plainChunks)
+                    }.value
+                    loadedTextContent = result.text
+                    loadedMarkdownChunks = result.mdChunks
+                    loadedPlainChunks = result.plainChunks
+                } else if wantImage {
+                    let path = targetURL.path
+                    loadedImage = await Task.detached(priority: .userInitiated) {
+                        UIImage(contentsOfFile: path)
+                    }.value
+                }
+                contentLoaded = true
+            }
         }
     }
 
     @ViewBuilder
     private var previewBody: some View {
-        if isSvgFile, let svgContent = inlineTextContent, !showRawMarkdown {
+        if !contentLoaded && (isInlineTextCandidate || (file.isImage && file.size <= 25 * 1024 * 1024)) {
+            ProgressView()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if isSvgFile, let svgContent = inlineTextContent, !showRawMarkdown {
             SvgPreviewWebView(svgContent: svgContent)
-        } else if let textContent = inlineTextContent {
+        } else if inlineTextContent != nil {
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
+                LazyVStack(alignment: .leading, spacing: 8) {
                     if isMarkdownFile && !showRawMarkdown {
-                        LocalMarkdown(text: textContent)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        ForEach(Array(loadedMarkdownChunks.enumerated()), id: \.offset) { _, chunk in
+                            LocalMarkdown(text: chunk)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
                     } else {
-                        Text(textContent)
-                            .font(.system(.footnote, design: .monospaced))
-                            .foregroundStyle(.primary)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        ForEach(Array(loadedPlainChunks.enumerated()), id: \.offset) { _, chunk in
+                            Text(chunk)
+                                .font(.system(.footnote, design: .monospaced))
+                                .foregroundStyle(.primary)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
                     }
                 }
-                .padding(18)
-                .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .padding(14)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 16)
             }
+            .background(Color(uiColor: .secondarySystemGroupedBackground))
         } else if let image = inlineImage {
             ZoomableImagePreview(image: image)
         } else {
