@@ -1037,6 +1037,7 @@ export function methods(engine: Engine, options: Options = {}) {
           const panes = await options.mtty.listPanes()
           const pane = panes.find((entry) => entry.paneID === paneID)
           const fallbackTitle = pane?.title ?? `[终端] ${paneID}`
+          let exitedTranscript = false
           if (pane && options.mtty.readTranscript) {
             const buildTranscript = async () => {
               const snapshot = await options.mtty!.readTranscript!(pane)
@@ -1339,7 +1340,10 @@ export function methods(engine: Engine, options: Options = {}) {
                 }
                 await sleep(Math.min(150, Math.max(0, deadline - Date.now())))
                 const refreshed = await buildTranscript()
-                if (!refreshed) break
+                if (!refreshed) {
+                  exitedTranscript = true
+                  break
+                }
                 current = refreshed
               }
             }
@@ -1429,7 +1433,7 @@ export function methods(engine: Engine, options: Options = {}) {
           }
           for (;;) {
             const { changed, live } = await readLive()
-            if (changed || Date.now() >= deadline) {
+            if (exitedTranscript || changed || Date.now() >= deadline) {
               return { data: [], cursor: initial.length, hasMore: false, live }
             }
             await sleep(Math.min(150, Math.max(0, deadline - Date.now())))

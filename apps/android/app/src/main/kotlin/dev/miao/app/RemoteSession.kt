@@ -82,6 +82,9 @@ class RemoteSession(
     private var poll: Job? = null
     private var backfill: Job? = null
     private var draftTail: Job? = null
+    private var lastLiveRevision: Long? = null
+    private var lastLiveMessageID: String? = null
+    private var lastSelectionRefreshAtMs: Long = 0L
 
     val visibleMessages: List<Map<String, JsonValue>>
         get() = live?.displaying(displayedTimeline.messages) ?: displayedTimeline.messages
@@ -261,11 +264,57 @@ class RemoteSession(
                             loading = true
                             continue
                         }
+                        val liveObj = page["live"]
+                        val liveMsgID = liveObj?.get("messageID")?.string
+                        val liveRev = liveObj?.get("revision")?.long
+                        val pageCursor = page["cursor"]?.long
+
+                        // When a terminal pane transitions between an AI transcript (agy/claude)
+                        // and raw terminal screen (`mtty_screen_<paneID>`), reset the timeline
+                        // and immediately refetch from cursor 0 so `exit` or launching an AI
+                        // updates without waiting for a manual session switch.
+                        val switchedToTerminalScreen = summary.isTerminal && base.cursor > 0L && (
+                            (liveMsgID?.startsWith("mtty_screen_") == true &&
+                                next.messages.none { it["id"]?.string == liveMsgID }) ||
+                                (pageCursor != null && pageCursor < base.cursor && next.cursor == base.cursor)
+                        )
+                        val switchedFromTerminalScreen = summary.isTerminal &&
+                            base.messages.any { it["id"]?.string?.startsWith("mtty_screen_") == true } &&
+                            (next.messages.any { it["id"]?.string?.startsWith("mtty_screen_") != true } ||
+                                (liveMsgID != null && !liveMsgID.startsWith("mtty_screen_")))
+                        if (switchedToTerminalScreen || switchedFromTerminalScreen) {
+                            timeline = SessionTimeline()
+                            earliestSeq = null
+                            hasEarlierHistory = false
+                            lastLiveRevision = null
+                            lastLiveMessageID = liveMsgID
+                            awaitingReply = false
+                            outbox = outbox.filterNot { it.status == OutboxStatus.ACCEPTED }
+                            loading = true
+                            client.scope.launch { refreshSelection() }
+                            continue
+                        }
+
                         val cursorAdvanced = next.cursor != base.cursor
+                        val liveChanged = liveRev != null && liveRev != lastLiveRevision
+                        val liveMessageSwitched = liveMsgID != lastLiveMessageID
+                        lastLiveRevision = liveRev
+                        lastLiveMessageID = liveMsgID
+                        val inTerminalScreen = isTerminalScreenTimeline(next.messages, liveMsgID)
                         install(next, projection)
-                        if (cursorAdvanced) {
+                        if (cursorAdvanced || (inTerminalScreen && liveChanged)) {
                             reconcileQueued()
-                            reconcileAcceptedOutbox()
+                            reconcileAcceptedOutbox(terminalScreenUpdated = inTerminalScreen && liveChanged)
+                        }
+                        if (inTerminalScreen && liveChanged && awaitingReply) {
+                            awaitingReply = false
+                        }
+                        if (summary.isTerminal && (cursorAdvanced || liveChanged || liveMessageSwitched)) {
+                            val nowMs = System.currentTimeMillis()
+                            if (liveMessageSwitched || nowMs - lastSelectionRefreshAtMs >= 1_500L) {
+                                lastSelectionRefreshAtMs = nowMs
+                                client.scope.launch { refreshSelection() }
+                            }
                         }
                         loading = moreForward
                         if (!loading) initialHistoryLoaded = true
@@ -393,6 +442,7 @@ class RemoteSession(
 
     suspend fun refreshSelection() {
         if (!client.ready) return
+        lastSelectionRefreshAtMs = System.currentTimeMillis()
         try {
             selection = client.loadSelection(summary.id, summary.isTerminal)
         } catch (_: Throwable) {
@@ -660,8 +710,8 @@ class RemoteSession(
             } else {
                 updateOutbox(item.id) { it.copy(status = OutboxStatus.ACCEPTED, retryOnReconnect = false, detail = null, uploadPercent = null) }
                 reconcileAcceptedOutbox()
-                if (item.text.trim().startsWith("/")) {
-                    probePendingAfterSlashCommand()
+                if (isTerminalCommand(item.text) || summary.isTerminal) {
+                    probePendingAfterSlashCommand(refreshRuntime = summary.isTerminal)
                 }
             }
             error = null
@@ -694,27 +744,53 @@ class RemoteSession(
         queuedPrompts = queuedPrompts.filterNot { promoted.contains(it.text) }
     }
 
-    private fun reconcileAcceptedOutbox() {
+    private fun isTerminalCommand(raw: String): Boolean {
+        val trimmed = raw.trim().lowercase()
+        if (trimmed.startsWith("/")) return true
+        if (!summary.isTerminal) return false
+        val firstWord = trimmed.split(Regex("\\s+")).firstOrNull().orEmpty()
+        return firstWord in setOf("exit", "quit", "logout", "miao", "agy", "claude", "codex", "gemini")
+    }
+
+    private fun isTerminalScreenTimeline(
+        messages: List<Map<String, JsonValue>> = timeline.messages,
+        liveMessageID: String? = lastLiveMessageID,
+    ): Boolean =
+        summary.isTerminal && (
+            liveMessageID?.startsWith("mtty_screen_") == true ||
+                messages.any { it["id"]?.string?.startsWith("mtty_screen_") == true }
+        )
+
+    private fun reconcileAcceptedOutbox(terminalScreenUpdated: Boolean = false) {
         if (outbox.isEmpty()) return
         val promoted = timeline.messages.mapNotNull { message ->
             if (message["type"]?.string == "user") message["text"]?.string else null
         }.toSet()
         outbox = outbox.filterNot { item ->
-            item.status == OutboxStatus.ACCEPTED && (promoted.contains(item.text) || item.uploadedPaths.any { p -> promoted.any { it.contains(p) } })
+            item.status == OutboxStatus.ACCEPTED && (
+                terminalScreenUpdated ||
+                    promoted.contains(item.text) ||
+                    item.uploadedPaths.any { p -> promoted.any { it.contains(p) } }
+            )
         }
     }
 
     private fun reconcileSlashOutbox(pendingValue: JsonValue) {
-        if (outbox.none { it.status == OutboxStatus.ACCEPTED && it.text.trim().startsWith("/") }) return
+        val inTerminalScreen = isTerminalScreenTimeline()
         val hasQuestion = (pendingValue["questions"]?.array ?: emptyList()).isNotEmpty()
         val isRunning = pendingValue["execution"]?.get("type")?.string == "running"
         if (!hasQuestion && isRunning) return
-        outbox = outbox.filterNot { item ->
-            item.status == OutboxStatus.ACCEPTED && item.text.trim().startsWith("/")
+        if (outbox.any { it.status == OutboxStatus.ACCEPTED && (inTerminalScreen || isTerminalCommand(it.text)) }) {
+            outbox = outbox.filterNot { item ->
+                item.status == OutboxStatus.ACCEPTED && (inTerminalScreen || isTerminalCommand(item.text))
+            }
+        }
+        if (summary.isTerminal && !isRunning && awaitingReply && outbox.none { it.status == OutboxStatus.SENDING || it.status == OutboxStatus.ACCEPTED }) {
+            awaitingReply = false
         }
     }
 
-    private fun probePendingAfterSlashCommand() {
+    private fun probePendingAfterSlashCommand(refreshRuntime: Boolean = false) {
         val generation = epoch
         val sessionID = summary.id
         client.scope.launch {
@@ -722,10 +798,17 @@ class RemoteSession(
             if (generation != epoch || !client.ready) return@launch
             val value = runCatching {
                 client.request(RemoteMethod.SessionPending, sessionID = sessionID)
-            }.getOrNull() ?: return@launch
-            if (generation != epoch) return@launch
-            pending = filteringAnsweredQuestions(value)
-            reconcileSlashOutbox(pending)
+            }.getOrNull()
+            if (value != null && generation == epoch) {
+                pending = filteringAnsweredQuestions(value)
+                reconcileSlashOutbox(pending)
+            }
+            if (refreshRuntime && generation == epoch && client.ready) {
+                delay(550L)
+                if (generation == epoch && client.ready) refreshSelection()
+                delay(1_200L)
+                if (generation == epoch && client.ready) refreshSelection()
+            }
         }
     }
 

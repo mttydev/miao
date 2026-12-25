@@ -347,7 +347,7 @@ const SHELL_PROMPT_LINE_RE =
   /^(?:(?:\([^)]+\)\s*)?[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+:[^\n]*[$#%]\s*$|\[[^\]]+@[^\]]+\][^\n]*[$#%]\s*$|(?:PS\s+)?[A-Za-z]:\\[^>]*>\s*$)/
 
 const MIAO_TUI_FOOTER_RE =
-  /ctrl\+x\s+[bmf]|隐藏侧栏|模式\s+auto-approve|!\s*auto-approve|给\s*miao\s*的消息|24H\s*·\s*工作区|工作区\s*·/i
+  /ctrl\+x\s+[bmf]|ctrl\+t\s+variants|tab\s+agents|ctrl\+p\s+commands|隐藏侧栏|模式\s+auto-approve|!\s*auto-approve|给\s*miao\s*的消息|24H\s*·\s*工作区|工作区\s*·|miao-hub/i
 
 export function isAtBareShellPrompt(plainScreen: string): boolean {
   const lines = plainScreen
@@ -402,7 +402,7 @@ export function detectTerminalRuntime(input: {
   ) {
     return runtimeForID("agy")
   }
-  if (MIAO_TUI_FOOTER_RE.test(bottomChunk)) {
+  if (MIAO_TUI_FOOTER_RE.test(bottomChunk) || /\bmiao\s+v\d+\.\d+/i.test(recentChunk)) {
     return runtimeForID("miao")
   }
   if (/\bcodex\b|openai codex|gpt-5\.\d+-codex/i.test(bottomChunk)) {
