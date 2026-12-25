@@ -51,7 +51,11 @@ permissions:
 jobs:
   build-macos:
     name: Build macOS Desktop Installer (${{ matrix.arch }})
-    runs-on: macos-15-intel
+    # Route trusted runs (releases, main pushes, same-repo PRs) onto dedicated
+    # idle self-hosted Apple Silicon runners (macmini for arm64, macbook for
+    # x64) so builds never queue-timeout on hosted macos-15-intel and never
+    # contend on the same host's ~/.rustup. Fork PRs stay on hosted runners.
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && matrix.self_hosted_runner || 'macos-15-intel' }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -60,14 +64,23 @@ jobs:
           - arch: arm64
             target: aarch64-apple-darwin
             sidecar_asset: miao-darwin-arm64.zip
+            self_hosted_runner: [self-hosted, macOS, ARM64, macmini]
           - arch: x64
             target: x86_64-apple-darwin
             sidecar_asset: miao-darwin-x64.zip
+            self_hosted_runner: [self-hosted, macOS, ARM64, macbook]
     steps:
       - name: Checkout repository
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           ref: ${{ inputs.ref || '' }}
+
+      - name: Ensure self-hosted macOS tool paths
+        if: runner.environment == 'self-hosted'
+        run: |
+          for p in "$HOME/.cargo/bin" "/opt/homebrew/bin" "/usr/local/bin"; do
+            [ -d "$p" ] && echo "$p" >> "$GITHUB_PATH"
+          done
 
       - name: Setup Node
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
@@ -77,10 +90,24 @@ jobs:
       - name: Setup Bun
         uses: ./.github/actions/setup-bun
 
-      - name: Install Rust toolchain
+      - name: Install Rust toolchain (hosted)
+        if: runner.environment != 'self-hosted'
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+
+      - name: Ensure Rust toolchain and target (self-hosted)
+        if: runner.environment == 'self-hosted'
+        run: |
+          set -euo pipefail
+          cargo_bin="$(dirname "$(rustup which --toolchain stable cargo)")"
+          echo "$cargo_bin" >> "$GITHUB_PATH"
+          export PATH="$cargo_bin:$PATH"
+          if ! rustup target list --installed --toolchain stable | grep -qx "${{ matrix.target }}"; then
+            rustup target add --toolchain stable "${{ matrix.target }}"
+          fi
+          rustc --version
+          cargo --version
 
       - name: Cache Rust (desktop shell)
         uses: Swatinem/rust-cache@v2
@@ -160,7 +187,15 @@ jobs:
           OUT="dist-desktop"
           mkdir -p "$OUT"
           DMG_NAME="miao-desktop-macos-${{ matrix.arch }}.dmg"
-          hdiutil create -volname "MiaoDesktop" -srcfolder "$DMG_STAGE" -ov -format UDZO "$OUT/$DMG_NAME"
+          for attempt in 1 2 3; do
+            if hdiutil create -volname "MiaoDesktop" -srcfolder "$DMG_STAGE" -ov -format UDZO "$OUT/$DMG_NAME"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            sleep 5
+          done
           (cd "$OUT" && shasum -a 256 "$DMG_NAME" > "${DMG_NAME}.sha256")
           ls -lh "$OUT"
 
