@@ -19,6 +19,7 @@ data class LocalChatSyncMeta(
     val dirtySessionIDs: Set<String> = emptySet(),
     val dirtyGroupIDs: Set<String> = emptySet(),
     val fileSyncVersion: Int = 0,
+    val pendingFileRefs: Map<String, String> = emptyMap(),
 ) {
     fun toJson(): JsonValue = JsonValue.obj(
         "accountKey" to JsonValue.of(accountKey),
@@ -29,6 +30,7 @@ data class LocalChatSyncMeta(
         "dirtySessionIDs" to JsonValue.Arr(dirtySessionIDs.sorted().map { JsonValue.of(it) }),
         "dirtyGroupIDs" to JsonValue.Arr(dirtyGroupIDs.sorted().map { JsonValue.of(it) }),
         "fileSyncVersion" to JsonValue.of(fileSyncVersion.toLong()),
+        "pendingFileRefs" to JsonValue.Obj(pendingFileRefs.mapValues { JsonValue.of(it.value) }),
     )
 
     companion object {
@@ -49,6 +51,17 @@ data class LocalChatSyncMeta(
                     .mapNotNull { it.string?.trim()?.lowercase(Locale.ROOT)?.takeIf(String::isNotEmpty) }
                     .toSet()
 
+            fun readStringMap(node: JsonValue?): Map<String, String> {
+                val obj = node as? JsonValue.Obj ?: return emptyMap()
+                return buildMap {
+                    for ((k, v) in obj.entries) {
+                        val key = LocalChatSyncEngine.normalizeSyncRelativePath(k) ?: continue
+                        val sha = LocalChatSyncEngine.normalizeSha256(v.string ?: continue) ?: continue
+                        put(key, sha)
+                    }
+                }
+            }
+
             return LocalChatSyncMeta(
                 accountKey = value["accountKey"]?.string.orEmpty(),
                 lastSyncedAt = value["lastSyncedAt"]?.long ?: 0L,
@@ -58,6 +71,7 @@ data class LocalChatSyncMeta(
                 dirtySessionIDs = readIdSet(value["dirtySessionIDs"]),
                 dirtyGroupIDs = readIdSet(value["dirtyGroupIDs"]),
                 fileSyncVersion = (value["fileSyncVersion"]?.long ?: 0L).toInt(),
+                pendingFileRefs = readStringMap(value["pendingFileRefs"]),
             )
         }
     }
@@ -484,6 +498,7 @@ object LocalChatSyncEngine {
             dirtySessionIDs = dirtySessions,
             dirtyGroupIDs = dirtyGroups,
             fileSyncVersion = meta.fileSyncVersion,
+            pendingFileRefs = meta.pendingFileRefs,
         )
 
         return MergeResult(

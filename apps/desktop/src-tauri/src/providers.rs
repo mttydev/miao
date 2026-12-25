@@ -430,7 +430,15 @@ fn merge_custom_provider_in(
         let models = entry_obj
             .entry("models")
             .or_insert_with(|| Value::Object(Map::new()));
-        if !models.is_object() {
+        if let Some(arr) = models.as_array() {
+            let mut converted = Map::new();
+            for item in arr {
+                if let Some(id) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    converted.insert(id.to_string(), Value::Object(Map::new()));
+                }
+            }
+            *models = Value::Object(converted);
+        } else if !models.is_object() {
             *models = Value::Object(Map::new());
         }
         if let Some(models_obj) = models.as_object_mut() {
@@ -1703,7 +1711,14 @@ pub async fn login_miao_account_phone(
 
 #[tauri::command]
 #[specta::specta]
-pub fn logout_miao_account_wallet() -> Result<(), String> {
+pub fn logout_miao_account_wallet(app: tauri::AppHandle) -> Result<(), String> {
+    crate::stop_remote_host_process(&app);
+    let _ = crate::server::save_remote_control_enabled(&app, false);
+    if let Ok(remote_cfg) = desktop_remote_host_json_path()
+        && remote_cfg.is_file()
+    {
+        let _ = std::fs::remove_file(remote_cfg);
+    }
     if let Ok(path) = miao_account_token_path()
         && path.is_file()
     {
@@ -1840,7 +1855,31 @@ pub async fn set_remote_control_enabled(
             .to_string()
     })?;
 
-    if active_remote_host_config_path().is_none() {
+    let active_account_hub = miao_account_token_path()
+        .ok()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|parsed| {
+            parsed
+                .get("hubURL")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.trim_end_matches('/').to_ascii_lowercase())
+        });
+    let config_hub_mismatch = active_remote_host_config_path()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|parsed| {
+            parsed
+                .get("hubURL")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().trim_end_matches('/').to_ascii_lowercase())
+        })
+        .zip(active_account_hub)
+        .is_some_and(|(cfg_hub, acct_hub)| cfg_hub != acct_hub);
+
+    if active_remote_host_config_path().is_none() || config_hub_mismatch {
         let config_path = desktop_remote_host_json_path()?;
         let (hub_url, bearer_token) = miao_account_token_path()
             .ok()

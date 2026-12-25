@@ -188,7 +188,7 @@ fun parseFileUrlToRemotePath(rawUrl: String): String {
     }.getOrNull()
     if (!parsed.isNullOrEmpty()) return parsed
     val raw = noAnchor.drop("file://".length)
-    val decoded = runCatching { URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw)
+    val decoded = runCatching { URLDecoder.decode(raw.replace("+", "%2B"), "UTF-8") }.getOrDefault(raw)
     return if (decoded.length >= 3 && decoded[0] == '/' && decoded[1].isLetter() && decoded[2] == ':') {
         decoded.substring(1)
     } else {

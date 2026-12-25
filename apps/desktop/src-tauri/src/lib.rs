@@ -15,21 +15,19 @@ mod windows;
 use crate::cli::CommandChild;
 use futures::{FutureExt, TryFutureExt};
 use std::{
-    env,
-    future::Future,
+    collections::HashSet,
     net::TcpListener,
     path::PathBuf,
     process::Command,
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tauri::{AppHandle, Listener, Manager, RunEvent, State, ipc::Channel};
+use tauri::{AppHandle, Manager, RunEvent, State, ipc::Channel};
 #[cfg(any(target_os = "linux", all(debug_assertions, windows)))]
 use tauri_plugin_deep_link::DeepLinkExt;
-use tauri_specta::Event;
 use tokio::{
     sync::{oneshot, watch},
-    time::{sleep, timeout},
+    time::timeout,
 };
 
 use crate::cli::{sqlite_migration::SqliteMigrationProgress, sync_cli};
@@ -98,6 +96,12 @@ struct RemoteHostRuntime {
 struct RemoteHostState {
     runtime: Mutex<Option<RemoteHostRuntime>>,
     child: Mutex<Option<std::process::Child>>,
+    registration_file: Mutex<Option<PathBuf>>,
+}
+
+#[derive(Default)]
+struct PickedFilesState {
+    paths: Mutex<HashSet<PathBuf>>,
 }
 
 pub(crate) fn set_remote_host_runtime(app: &AppHandle, url: String, token: String, db_path: PathBuf) {
@@ -108,17 +112,29 @@ pub(crate) fn set_remote_host_runtime(app: &AppHandle, url: String, token: Strin
 }
 
 pub(crate) fn stop_remote_host_process(app: &AppHandle) {
-    let child = app.try_state::<RemoteHostState>().and_then(|state| {
-        state
-            .child
-            .lock()
-            .expect("Failed to acquire remote child lock")
-            .take()
-    });
+    let (child, reg_file) = app
+        .try_state::<RemoteHostState>()
+        .map(|state| {
+            let c = state
+                .child
+                .lock()
+                .expect("Failed to acquire remote child lock")
+                .take();
+            let f = state
+                .registration_file
+                .lock()
+                .expect("Failed to acquire remote registration lock")
+                .take();
+            (c, f)
+        })
+        .unwrap_or((None, None));
     if let Some(mut child) = child {
         let _ = child.kill();
         let _ = child.wait();
         tracing::info!("Stopped remote host sidecar");
+    }
+    if let Some(path) = reg_file {
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -147,7 +163,8 @@ pub(crate) fn sync_remote_host_process(app: &AppHandle) {
     };
 
     let runtime_id = uuid::Uuid::new_v4().to_string();
-    let storage = PathBuf::from(format!(
+    // host-runner appends `.remote-host-${runtimeID}.json` to MIAO_REMOTE_STORAGE itself.
+    let reg_file = PathBuf::from(format!(
         "{}.remote-host-{}.json",
         runtime.db_path.display(),
         runtime_id
@@ -157,7 +174,7 @@ pub(crate) fn sync_remote_host_process(app: &AppHandle) {
         .env("MIAO_ENGINE_HTTP_TOKEN", &runtime.token)
         .env("MIAO_RUNTIME_ID", &runtime_id)
         .env("MIAO_REMOTE_CONTROL_CONFIG", &config)
-        .env("MIAO_REMOTE_STORAGE", &storage)
+        .env("MIAO_REMOTE_STORAGE", &runtime.db_path)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -176,6 +193,10 @@ pub(crate) fn sync_remote_host_process(app: &AppHandle) {
             );
             if let Some(state) = app.try_state::<RemoteHostState>() {
                 *state.child.lock().expect("Failed to acquire remote child lock") = Some(child);
+                *state
+                    .registration_file
+                    .lock()
+                    .expect("Failed to acquire remote registration lock") = Some(reg_file);
             }
         }
         Err(err) => {
@@ -761,7 +782,7 @@ fn infer_local_file_mime(path: &std::path::Path) -> &'static str {
 
 #[tauri::command]
 #[specta::specta]
-fn inspect_local_file(path: String) -> Result<LocalFileInspection, String> {
+fn inspect_local_file(app: AppHandle, path: String) -> Result<LocalFileInspection, String> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return Err("File path is empty".to_string());
@@ -771,6 +792,12 @@ fn inspect_local_file(path: String) -> Result<LocalFileInspection, String> {
         std::fs::metadata(&file_path).map_err(|e| format!("Failed to read file metadata: {e}"))?;
     if !metadata.is_file() {
         return Err(format!("Path is not a file: {trimmed}"));
+    }
+    if let Ok(canonical) = file_path.canonicalize()
+        && let Some(picked) = app.try_state::<PickedFilesState>()
+        && let Ok(mut guard) = picked.paths.lock()
+    {
+        guard.insert(canonical);
     }
     let name = file_path
         .file_name()
@@ -853,7 +880,11 @@ fn read_workspace_file_base64(app: AppHandle, path: String) -> Result<String, St
             allowed_roots.push(c);
         }
     }
-    if !allowed_roots.iter().any(|root| canonical.starts_with(root)) {
+    let is_picked = app
+        .try_state::<PickedFilesState>()
+        .and_then(|picked| picked.paths.lock().ok().map(|guard| guard.contains(&canonical)))
+        .unwrap_or(false);
+    if !is_picked && !allowed_roots.iter().any(|root| canonical.starts_with(root)) {
         return Err("Access denied: file is outside the active workspace".to_string());
     }
     let meta = std::fs::metadata(&canonical)
@@ -1058,6 +1089,7 @@ pub fn run() {
             handle.manage(logging::init(&log_dir));
             handle.manage(providers::OAuthFlowStore::default());
             handle.manage(RemoteHostState::default());
+            handle.manage(PickedFilesState::default());
 
             builder.mount_events(&handle);
             tauri::async_runtime::spawn(initialize(handle));
@@ -1194,48 +1226,13 @@ async fn initialize(app: AppHandle) {
         child: Arc::new(Mutex::new(Some(child))),
     });
 
-    let loading_window_complete = event_once_fut::<LoadingWindowComplete>(&app);
-
-    // SQLite migration handling:
-    // We only do this if the sqlite db doesn't exist, and we're expecting the sidecar to create it.
-    // A separate loading window is shown for long migrations.
-    let needs_migration = !sqlite_file_exists();
-    let sqlite_done = needs_migration.then(|| {
-        tracing::info!(
-            path = %miao_db_path().expect("failed to get db path").display(),
-            "Sqlite file not found, waiting for it to be generated"
-        );
-
-        let (done_tx, done_rx) = oneshot::channel::<()>();
-        let done_tx = Arc::new(Mutex::new(Some(done_tx)));
-
-        let init_tx = init_tx.clone();
-        let id = SqliteMigrationProgress::listen(&app, move |e| {
-            let _ = init_tx.send(InitStep::SqliteWaiting);
-
-            if matches!(e.payload, SqliteMigrationProgress::Done)
-                && let Some(done_tx) = done_tx.lock().unwrap().take()
-            {
-                let _ = done_tx.send(());
-            }
-        });
-
-        let app = app.clone();
-        tokio::spawn(done_rx.map(async move |_| {
-            app.unlisten(id);
-        }))
-    });
-
-    // The loading task waits for SQLite migration (if needed) then for the sidecar health check.
-    // This is only used to drive the loading window progress - the main window is shown immediately.
+    // The Rust engine initializes its own SQLite database directly under app_local_data_dir()/engine/miao.db
+    // and does not emit legacy `sqlite-migration:done` markers. Waiting on the old migration channel
+    // caused fresh installs to hang indefinitely on the loading window.
     let loading_task = tokio::spawn({
         let app = app.clone();
         async move {
-            if let Some(sqlite_done_rx) = sqlite_done {
-                let _ = sqlite_done_rx.await;
-            }
-
-            // Wait for sidecar to become healthy (for loading window progress)
+            // Wait for sidecar to become healthy
             let res = timeout(Duration::from_secs(30), health_check.0).await;
             match res {
                 Ok(Ok(Ok(()))) => {
@@ -1253,20 +1250,6 @@ async fn initialize(app: AppHandle) {
     .map_err(|_| ())
     .shared();
 
-    // Show loading window for SQLite migrations if they take >1s
-    let loading_window = if needs_migration
-        && timeout(Duration::from_secs(1), loading_task.clone())
-            .await
-            .is_err()
-    {
-        tracing::debug!("Loading task timed out, showing loading window");
-        let loading_window = LoadingWindow::create(&app).expect("Failed to create loading window");
-        sleep(Duration::from_secs(1)).await;
-        Some(loading_window)
-    } else {
-        None
-    };
-
     // Create main window immediately - the web app handles its own loading/health gate
     MainWindow::create(&app).expect("Failed to create main window");
 
@@ -1274,15 +1257,6 @@ async fn initialize(app: AppHandle) {
 
     tracing::info!("Loading done, completing initialisation");
     let _ = init_tx.send(InitStep::Done);
-
-    if loading_window.is_some() {
-        loading_window_complete.await;
-        tracing::info!("Loading window completed");
-    }
-
-    if let Some(loading_window) = loading_window {
-        let _ = loading_window.close();
-    }
 }
 
 fn setup_app(app: &tauri::AppHandle, init_rx: watch::Receiver<InitStep>) {
@@ -1313,42 +1287,4 @@ fn get_sidecar_port() -> u32 {
                 .expect("Failed to get local address")
                 .port()
         }) as u32
-}
-
-fn sqlite_file_exists() -> bool {
-    let Ok(path) = miao_db_path() else {
-        return true;
-    };
-
-    path.exists()
-}
-
-fn miao_db_path() -> Result<PathBuf, &'static str> {
-    let xdg_data_home = env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty());
-
-    let data_home = match xdg_data_home {
-        Some(v) => PathBuf::from(v),
-        None => {
-            let home = dirs::home_dir().ok_or("cannot determine home directory")?;
-            home.join(".local").join("share")
-        }
-    };
-
-    Ok(data_home.join("miao").join("miao.db"))
-}
-
-// Creates a `once` listener for the specified event and returns a future that resolves
-// when the listener is fired.
-// Since the future creation and awaiting can be done separately, it's possible to create the listener
-// synchronously before doing something, then awaiting afterwards.
-fn event_once_fut<T: tauri_specta::Event + serde::de::DeserializeOwned>(
-    app: &AppHandle,
-) -> impl Future<Output = ()> {
-    let (tx, rx) = oneshot::channel();
-    T::once(app, |_| {
-        let _ = tx.send(());
-    });
-    async {
-        let _ = rx.await;
-    }
 }

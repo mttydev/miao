@@ -252,6 +252,11 @@ export function deriveSessionView(events: EngineEvent[]): DerivedSessionView {
       continue
     }
 
+    if (event.kind === "provider.started") {
+      retryNotice = undefined
+      continue
+    }
+
     if (event.kind === "run.finished" || event.kind === "stop") {
       isRunning = false
       retryNotice = undefined
@@ -422,6 +427,7 @@ export function deriveSessionView(events: EngineEvent[]): DerivedSessionView {
     }
 
     if (event.kind === "tool.started" || event.kind === "tool.planned" || event.kind === "tool.dispatched") {
+      retryNotice = undefined
       const callId = String(data.call_id ?? data.tool_use_id ?? `call_${event.seq}`)
       const toolName = String(data.tool ?? data.name ?? "tool")
       const resource = extractResource(toolName, data.input, String(data.resource ?? ""))

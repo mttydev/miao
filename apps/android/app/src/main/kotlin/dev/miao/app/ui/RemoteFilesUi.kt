@@ -585,12 +585,17 @@ fun FilePreviewDialog(
     val inlineTextContent = inlineTextState
 
     var fullImage by remember(file.localFile.absolutePath) { mutableStateOf<ImageBitmap?>(null) }
+    var imageLoadFinished by remember(file.localFile.absolutePath) { mutableStateOf(false) }
     LaunchedEffect(file.localFile.absolutePath) {
+        imageLoadFinished = false
         if (file.isImage && file.size <= 25L * 1024L * 1024L) {
             fullImage = withContext(Dispatchers.IO) {
                 decodeSampledBitmap(file.localFile, 2400)?.asImageBitmap()
             }
+        } else {
+            fullImage = null
         }
+        imageLoadFinished = true
     }
 
     LaunchedEffect(copiedText) {
@@ -681,6 +686,18 @@ fun FilePreviewDialog(
                             val bmp = fullImage
                             if (bmp != null) {
                                 ZoomableImageViewer(bitmap = bmp, contentDescription = file.name)
+                            } else if (imageLoadFinished) {
+                                Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                                    Text(
+                                        text = if (file.size > 25L * 1024L * 1024L) {
+                                            "图片体积较大，请点击下方「保存到相册」或「用其他应用打开」查看"
+                                        } else {
+                                            "图片解码失败，请点击下方「保存到下载」或「分享」查看"
+                                        },
+                                        color = palette.secondaryText,
+                                        fontSize = 13.5.sp,
+                                    )
+                                }
                             } else {
                                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                                     CircularProgressIndicator(color = palette.accent)
@@ -838,9 +855,12 @@ fun FilePreviewDialog(
                                         .height(44.dp)
                                         .clip(CircleShape)
                                         .clickable {
-                                            copyToClipboard(context, file.name, inlineTextContent)
-                                            copiedText = true
-                                            statusBanner = "已复制全文到剪贴板" to false
+                                            if (copyToClipboard(context, file.name, inlineTextContent)) {
+                                                copiedText = true
+                                                statusBanner = "已复制全文到剪贴板" to false
+                                            } else {
+                                                statusBanner = "文件过大，超出系统剪贴板限制，请改用「保存到下载」或「分享」" to true
+                                            }
                                         },
                                 ) {
                                     Row(
@@ -916,14 +936,28 @@ private fun LazyPlainTextDocument(
             val out = ArrayList<String>((lines.size / 30) + 1)
             val buf = StringBuilder()
             var count = 0
-            for (line in lines) {
-                if (count >= 30 || (buf.isNotEmpty() && buf.length + line.length > 1800)) {
+            for (rawLine in lines) {
+                if (rawLine.length > 1800) {
+                    if (buf.isNotEmpty()) {
+                        out.add(buf.toString())
+                        buf.clear()
+                        count = 0
+                    }
+                    var start = 0
+                    while (start < rawLine.length) {
+                        val end = (start + 1800).coerceAtMost(rawLine.length)
+                        out.add(rawLine.substring(start, end))
+                        start = end
+                    }
+                    continue
+                }
+                if (count >= 30 || (buf.isNotEmpty() && buf.length + rawLine.length > 1800)) {
                     out.add(buf.toString())
                     buf.clear()
                     count = 0
                 }
                 if (buf.isNotEmpty()) buf.append('\n')
-                buf.append(line)
+                buf.append(rawLine)
                 count += 1
             }
             if (buf.isNotEmpty() || out.isEmpty()) out.add(buf.toString())
@@ -1107,36 +1141,43 @@ private fun PdfPreviewBody(file: File) {
     LaunchedEffect(file.absolutePath) {
         loading = true
         failed = false
-        val opened = withContext(Dispatchers.IO) {
-            runCatching {
-                val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
-                try {
-                    val renderer = PdfRenderer(pfd)
-                    val count = renderer.pageCount
-                    if (count <= 0) {
-                        renderer.close()
-                        pfd.close()
-                        null
-                    } else {
-                        val ratio = renderer.openPage(0).use { p0 ->
-                            (p0.width.toFloat() / p0.height.coerceAtLeast(1).toFloat()).coerceIn(0.45f, 2.2f)
+        var opened: LazyPdfDocument? = null
+        try {
+            opened = withContext(Dispatchers.IO) {
+                runCatching {
+                    val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+                    try {
+                        val renderer = PdfRenderer(pfd)
+                        val count = renderer.pageCount
+                        if (count <= 0) {
+                            renderer.close()
+                            pfd.close()
+                            null
+                        } else {
+                            val ratio = renderer.openPage(0).use { p0 ->
+                                (p0.width.toFloat() / p0.height.coerceAtLeast(1).toFloat()).coerceIn(0.45f, 2.2f)
+                            }
+                            val doc = LazyPdfDocument(pfd, renderer, count, ratio)
+                            // Eagerly render page 0 so first paint shows content immediately without blank flash.
+                            doc.renderPage(0)
+                            doc
                         }
-                        val doc = LazyPdfDocument(pfd, renderer, count, ratio)
-                        // Eagerly render page 0 so first paint shows content immediately without blank flash.
-                        doc.renderPage(0)
-                        doc
+                    } catch (t: Throwable) {
+                        runCatching { pfd.close() }
+                        throw t
                     }
-                } catch (t: Throwable) {
-                    runCatching { pfd.close() }
-                    throw t
-                }
-            }.getOrNull()
-        }
-        loading = false
-        if (opened == null) {
-            failed = true
-        } else {
-            document = opened
+                }.getOrNull()
+            }
+            loading = false
+            if (opened == null) {
+                failed = true
+            } else {
+                document = opened
+                opened = null
+            }
+        } finally {
+            // If cancelled while opening or before assigning to `document`, release native handles immediately.
+            opened?.close()
         }
     }
 
