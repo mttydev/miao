@@ -17,10 +17,9 @@ permissions:
 jobs:
   native:
     name: native
-    # GitHub's hosted `macos-15` (ARM64) pool regularly hits 15-minute queue
-    # cancellations; `macos-15-intel` picks up within seconds while still
-    # exercising macOS Seatbelt and native addon tests on a clean hosted runner.
-    runs-on: macos-15-intel
+    # Run on the dedicated self-hosted Intel iMac runner (M02 / imac-engine-1)
+    # to avoid GitHub-hosted macOS queue delays (observed up to ~15 min).
+    runs-on: [self-hosted, macOS, X64, imac]
     timeout-minutes: 60
     defaults:
       run:
@@ -34,6 +33,13 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Ensure cargo is on PATH (self-hosted runner)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo_bin="$(dirname "$(rustup which --toolchain stable cargo)")"
+          echo "$cargo_bin" >> "$GITHUB_PATH"
+          "$cargo_bin/cargo" --version
 
       - name: Cache Rust
         uses: Swatinem/rust-cache@v2

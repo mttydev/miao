@@ -20,10 +20,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macOS legs run on push to main and the nightly schedule; use GitHub-hosted
-        # macos-15-intel so wedged rustup upgrades on shared self-hosted ARM64
-        # runners cannot stall releases indefinitely.
-        include: ${{ github.event_name == 'pull_request' && fromJSON('[{"os":"ubuntu-latest","runner":"ubuntu-latest"}]') || fromJSON('[{"os":"macos-15-intel","runner":"macos-15-intel"},{"os":"ubuntu-latest","runner":"ubuntu-latest"}]') }}
+        # macOS legs run on push to main and the nightly schedule; route the
+        # Intel macOS leg to the dedicated self-hosted iMac runner (M02 / imac).
+        include: ${{ github.event_name == 'pull_request' && fromJSON('[{"os":"ubuntu-latest","runner":"ubuntu-latest"}]') || fromJSON('[{"os":"macos-15-intel","runner":["self-hosted","macOS","X64","imac"]},{"os":"ubuntu-latest","runner":"ubuntu-latest"}]') }}
     runs-on: ${{ matrix.runner }}
     env:
       # Shares one 16 GB arm64 host with the engine legs.
@@ -56,8 +55,9 @@ jobs:
       # binaries there are real files, and the step proves cargo runs before
       # any later step depends on it.
       - name: Ensure cargo is on PATH (self-hosted runner)
-        if: matrix.os == 'macos-14'
+        if: runner.os == 'macOS'
         run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
           cargo_bin="$(dirname "$(rustup which --toolchain stable cargo)")"
           echo "$cargo_bin" >> "$GITHUB_PATH"
           "$cargo_bin/cargo" --version

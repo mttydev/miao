@@ -162,10 +162,9 @@ jobs:
   engine-macos-x64-check:
     name: engine (macOS x64 compile)
     # Compile-only, mirroring engine-windows-check: it proves every target still
-    # builds for x86_64-darwin without paying for a sharded test run on Intel
-    # hardware. GitHub-hosted Intel macOS avoids the self-hosted runner's
-    # rustup/network flakiness and PR security exposure.
-    runs-on: macos-15-intel
+    # builds for x86_64-darwin on the dedicated self-hosted Intel iMac runner
+    # (M02 / imac-engine-1), avoiding GitHub-hosted macos-15-intel queue waits.
+    runs-on: [self-hosted, macOS, X64, imac]
     # Reports but does not gate while the x64 compile leg is being stabilized.
     # Once it has a clean run history, drop this line.
     continue-on-error: true
@@ -183,6 +182,13 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Ensure cargo is on PATH (self-hosted runner)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo_bin="$(dirname "$(rustup which --toolchain stable cargo)")"
+          echo "$cargo_bin" >> "$GITHUB_PATH"
+          "$cargo_bin/cargo" --version
 
       - name: Cache Rust
         uses: Swatinem/rust-cache@v2
