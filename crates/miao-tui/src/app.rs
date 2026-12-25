@@ -14017,7 +14017,11 @@ mod tests {
             app.handle(key(KeyCode::Char(ch), KeyModifiers::NONE));
         }
         assert!(
-            app.shell.composer.completion.items.contains(&"resume".to_string()),
+            app.shell
+                .composer
+                .completion
+                .items
+                .contains(&"resume".to_string()),
             "expected resume in completion items: {:?}",
             app.shell.composer.completion.items
         );
@@ -14028,7 +14032,9 @@ mod tests {
         app.submit("/resume".into(), vec![]);
         assert!(matches!(app.dialog, Some(Dialog::Sessions(_))));
         let asked = std::iter::from_fn(|| requests.try_recv().ok()).collect::<Vec<_>>();
-        assert!(asked.iter().any(|req| matches!(req, engine::Request::RefreshSessions)));
+        assert!(asked
+            .iter()
+            .any(|req| matches!(req, engine::Request::RefreshSessions)));
 
         // `/resume <unique-prefix>` opens that session directly.
         app.dialog = None;
