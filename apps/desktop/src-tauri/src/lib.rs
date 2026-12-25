@@ -933,7 +933,9 @@ fn make_specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             providers::sync_miao_account_wallet,
             providers::login_miao_account_github,
             providers::login_miao_account_phone,
-            providers::logout_miao_account_wallet
+            providers::logout_miao_account_wallet,
+            providers::get_remote_control_status,
+            providers::set_remote_control_enabled
         ])
         .events(tauri_specta::collect_events![
             LoadingWindowComplete,

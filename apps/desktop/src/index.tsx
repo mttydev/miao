@@ -18,7 +18,7 @@ import type {
   ProviderBridge,
   StoredCredentialSummary,
 } from "./providers-modal"
-import type { DesktopAppInfo, DesktopUpdateCheck } from "./settings-modal"
+import type { DesktopAppInfo, DesktopRemoteControlStatus, DesktopUpdateCheck } from "./settings-modal"
 
 // The shell hands the renderer one sidecar and nothing else: the loopback URL,
 // the per-launch bearer token, and the active workspace directory. Every other
@@ -167,6 +167,25 @@ function Desktop() {
     return invoke<string[]>("list_workspace_widgets", { workspace })
   }
 
+  const getRemoteControlStatus = async (): Promise<DesktopRemoteControlStatus> => {
+    if (!isTauri) {
+      return {
+        enabled: false,
+        signed_in: false,
+        hub_url: "https://hub.miao.biz",
+        host_name: null,
+        account_name: null,
+        sidecar_available: false,
+      }
+    }
+    return invoke<DesktopRemoteControlStatus>("get_remote_control_status")
+  }
+
+  const setRemoteControlEnabled = async (enabled: boolean): Promise<DesktopRemoteControlStatus> => {
+    if (!isTauri) throw new Error("Remote Control requires MiaoDesktop native shell")
+    return invoke<DesktopRemoteControlStatus>("set_remote_control_enabled", { enabled })
+  }
+
   const makeProviderBridge = (workspace?: string | null): ProviderBridge => ({
     listStoredCredentials: async () => {
       if (!isTauri) return []
@@ -300,6 +319,8 @@ function Desktop() {
                 onCheckUpdate={checkUpdate}
                 onInstallUpdate={installUpdate}
                 onOpenExternal={openExternal}
+                onGetRemoteControlStatus={getRemoteControlStatus}
+                onSetRemoteControlEnabled={setRemoteControlEnabled}
                 onNotify={(title, body) => void platform.notify?.(title, body)}
               />
             </ErrorBoundary>

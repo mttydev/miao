@@ -303,3 +303,48 @@ test("registration cannot silently replace authenticated account identity", asyn
   ).rejects.toThrow("could not be confirmed")
   expect(configured).toBe(false)
 })
+
+test("bearer token setup registers host silently without signing out caller session", async () => {
+  const identity = await SecureChannel.createIdentity()
+  let configured: unknown
+  let profileSeen: unknown
+  const paths: string[] = []
+  await HubSetup.connectWithBearerToken({
+    hubURL: "https://relay.example.invalid",
+    token: "desktop-session-bearer",
+    name: "DesktopPC",
+    onAccountProfile: (profile) => {
+      profileSeen = profile
+    },
+    runtime: {
+      get: async () => ({
+        enabled: false,
+        connected: false,
+        hostID: "host_desktop_bearer_001",
+        hostPublicKey: identity.publicKey,
+      }),
+      configure: async (input) => {
+        configured = input
+        return { enabled: true, connected: false, accountID: input.accountID }
+      },
+    },
+    fetch: async (url) => {
+      const path = new URL(url).pathname
+      paths.push(path)
+      if (path === "/api/auth/get-session") {
+        return json({ user: { id: "account_desktop_bearer_001", name: "dingzhigang", email: "d@example.com" } })
+      }
+      if (path === "/api/hub/hosts") {
+        return json({ token: "h".repeat(43), accountID: "account_desktop_bearer_001" })
+      }
+      throw new Error(`Unexpected path: ${path}`)
+    },
+  })
+  expect(paths).toEqual(["/api/auth/get-session", "/api/hub/hosts"])
+  expect(profileSeen).toEqual({ name: "dingzhigang", email: "d@example.com" })
+  expect(configured).toEqual({
+    hubURL: "https://relay.example.invalid",
+    hostToken: "h".repeat(43),
+    accountID: "account_desktop_bearer_001",
+  })
+})

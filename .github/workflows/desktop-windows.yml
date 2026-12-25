@@ -106,6 +106,10 @@ jobs:
             SIDE=$(find "$RUNNER_TEMP/sidecar/unpacked" -name "miao.exe" | head -n 1)
             test -n "$SIDE"
             cp "$SIDE" "$RUNNER_TEMP/sidecar/miao.exe"
+            REMOTE_SIDE=$(find "$RUNNER_TEMP/sidecar/unpacked" -name "miao-remote.exe" | head -n 1)
+            if [ -n "$REMOTE_SIDE" ]; then
+              cp "$REMOTE_SIDE" "$RUNNER_TEMP/sidecar/miao-remote.exe"
+            fi
           fi
           "$RUNNER_TEMP/sidecar/miao.exe" --version
           TAURI_ENV_TARGET_TRIPLE=x86_64-pc-windows-msvc \

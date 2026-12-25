@@ -7,7 +7,10 @@ use tokio::task::JoinHandle;
 use crate::{
     cli,
     cli::CommandChild,
-    constants::{DEFAULT_SERVER_URL_KEY, SETTINGS_STORE, WORKSPACE_DIR_KEY, WSL_ENABLED_KEY},
+    constants::{
+        DEFAULT_SERVER_URL_KEY, REMOTE_CONTROL_ENABLED_KEY, SETTINGS_STORE, WORKSPACE_DIR_KEY,
+        WSL_ENABLED_KEY,
+    },
 };
 
 #[derive(Clone, serde::Serialize, serde::Deserialize, specta::Type, Debug, Default)]
@@ -114,6 +117,31 @@ pub fn save_workspace_dir(app: &AppHandle, path: Option<&str>) -> Result<(), Str
         .save()
         .map_err(|e| format!("Failed to save settings: {}", e))?;
 
+    Ok(())
+}
+
+pub fn get_remote_control_enabled(app: &AppHandle) -> bool {
+    let Ok(store) = app.store(SETTINGS_STORE) else {
+        return false;
+    };
+    store
+        .get(REMOTE_CONTROL_ENABLED_KEY)
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+pub fn save_remote_control_enabled(app: &AppHandle, enabled: bool) -> Result<(), String> {
+    let store = app
+        .store(SETTINGS_STORE)
+        .map_err(|e| format!("Failed to open settings store: {}", e))?;
+
+    store.set(
+        REMOTE_CONTROL_ENABLED_KEY,
+        serde_json::Value::Bool(enabled),
+    );
+    store
+        .save()
+        .map_err(|e| format!("Failed to save settings: {}", e))?;
     Ok(())
 }
 

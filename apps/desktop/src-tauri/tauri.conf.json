@@ -34,7 +34,7 @@
     "active": true,
     "category": "DeveloperTool",
     "targets": ["deb", "rpm", "dmg", "nsis", "app"],
-    "externalBin": ["sidecars/miao-cli"],
+    "externalBin": ["sidecars/miao-cli", "sidecars/miao-remote"],
     "linux": {
       "rpm": {
         "compression": {

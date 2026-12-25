@@ -849,7 +849,7 @@ pub fn serve(
     let (workspace, database) = resolve_workspace_and_db(app, workspace_override);
     backfill_session_timestamps(&database);
 
-    let args = vec![
+    let mut args = vec![
         "serve".to_string(),
         "--port".to_string(),
         port.to_string(),
@@ -858,6 +858,17 @@ pub fn serve(
         "--db".to_string(),
         database.display().to_string(),
     ];
+
+    if !is_wsl_enabled(app)
+        && crate::server::get_remote_control_enabled(app)
+        && let Some(remote_config) = crate::providers::active_remote_host_config_path()
+    {
+        if let Some(remote_bin) = crate::providers::resolve_remote_sidecar_path() {
+            envs.push(("MIAO_REMOTE_HOST_BIN", remote_bin.display().to_string()));
+        }
+        args.push("--remote-host".to_string());
+        args.push(remote_config.display().to_string());
+    }
 
     let (events, child) = spawn_command(app, &args, &envs).expect("Failed to spawn miao");
 

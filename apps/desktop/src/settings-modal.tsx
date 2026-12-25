@@ -46,6 +46,15 @@ export type DesktopUpdateCheck = {
   published_at?: string | null
 }
 
+export type DesktopRemoteControlStatus = {
+  enabled: boolean
+  signed_in: boolean
+  hub_url: string
+  host_name?: string | null
+  account_name?: string | null
+  sidecar_available: boolean
+}
+
 export type SettingsTab = "general" | "providers" | "models" | "sync" | "updates" | "shortcuts"
 
 export function SettingsModal(props: {
@@ -57,6 +66,9 @@ export function SettingsModal(props: {
   autoApprove: boolean
   autoResume?: boolean
   onToggleAutoResume?: () => void
+  remoteControl?: DesktopRemoteControlStatus
+  remoteControlBusy?: boolean
+  onToggleRemoteControl?: () => void
   models: EngineModelRow[]
   providerCatalog: EngineProviderCatalogRow[]
   providerBridge: ProviderBridge
@@ -402,6 +414,45 @@ export function SettingsModal(props: {
                       </button>
                     </div>
                   </div>
+
+                  <Show when={props.onToggleRemoteControl}>
+                    <div class="flex items-center justify-between gap-4">
+                      <div class="min-w-0">
+                        <div class="text-12-medium text-v2-text-text-base">{desktop.t("remote.settingsTitle")}</div>
+                        <div class="mt-0.5 text-[11px] text-v2-text-text-faint">
+                          {props.remoteControl?.enabled && props.remoteControl.host_name
+                            ? `${props.remoteControl.host_name} · ${props.remoteControl.hub_url.replace(/^https?:\/\//, "")}`
+                            : desktop.t("remote.settingsHint")}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={props.remoteControlBusy}
+                        class="miao-press shrink-0 inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-11-medium disabled:opacity-50"
+                        classList={{
+                          "miao-accent-pill border-transparent": Boolean(props.remoteControl?.enabled),
+                          "border-v2-border-border-muted/80 bg-v2-background-bg-layer-01 text-v2-text-text-muted hover:text-v2-text-text-base":
+                            !props.remoteControl?.enabled,
+                        }}
+                        onClick={() => props.onToggleRemoteControl?.()}
+                      >
+                        <span
+                          class="size-1.5 rounded-full"
+                          classList={{
+                            "bg-emerald-500": Boolean(props.remoteControl?.enabled),
+                            "bg-v2-text-text-faint/50": !props.remoteControl?.enabled,
+                          }}
+                        />
+                        <span>
+                          {props.remoteControlBusy
+                            ? desktop.t("remote.toggling")
+                            : props.remoteControl?.enabled
+                              ? desktop.t("remote.on")
+                              : desktop.t("remote.off")}
+                        </span>
+                      </button>
+                    </div>
+                  </Show>
 
                   <Show when={props.onToggleAutoResume}>
                     <div class="flex items-center justify-between gap-4">

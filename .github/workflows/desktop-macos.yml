@@ -114,6 +114,11 @@ jobs:
             SIDE=$(find "$RUNNER_TEMP/sidecar/unpacked" -type f -name "miao" | head -n 1)
             test -n "$SIDE"
             cp "$SIDE" "$RUNNER_TEMP/sidecar/miao"
+            REMOTE_SIDE=$(find "$RUNNER_TEMP/sidecar/unpacked" -type f -name "miao-remote" | head -n 1)
+            if [ -n "$REMOTE_SIDE" ]; then
+              cp "$REMOTE_SIDE" "$RUNNER_TEMP/sidecar/miao-remote"
+              chmod +x "$RUNNER_TEMP/sidecar/miao-remote"
+            fi
           fi
           chmod +x "$RUNNER_TEMP/sidecar/miao"
           file "$RUNNER_TEMP/sidecar/miao"

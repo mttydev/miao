@@ -155,7 +155,13 @@ import {
   resolveSessionDisplayTitle,
 } from "./session-list"
 import { ProvidersModal, type MiaoAccountStatus, type ProviderBridge } from "./providers-modal"
-import { SettingsModal, type DesktopAppInfo, type DesktopUpdateCheck, type SettingsTab } from "./settings-modal"
+import {
+  SettingsModal,
+  type DesktopAppInfo,
+  type DesktopRemoteControlStatus,
+  type DesktopUpdateCheck,
+  type SettingsTab,
+} from "./settings-modal"
 import { getMiaoPricingWindow, pickAutoSyncedWalletModel, summarizeMiaoWallet } from "./wallet"
 
 const isMac = navigator.userAgent.includes("Macintosh")
@@ -483,6 +489,8 @@ export function SessionSurface(props: {
   onCheckUpdate: () => Promise<DesktopUpdateCheck>
   onInstallUpdate: (downloadUrl: string) => Promise<void>
   onOpenExternal: (url: string) => void
+  onGetRemoteControlStatus?: () => Promise<DesktopRemoteControlStatus>
+  onSetRemoteControlEnabled?: (enabled: boolean) => Promise<DesktopRemoteControlStatus>
   onNotify?: (title: string, body?: string) => void
 }) {
   const reader = createEngineReader({ url: props.url, token: props.token })
@@ -522,6 +530,8 @@ export function SessionSurface(props: {
   const [providerCatalog, setProviderCatalog] = createSignal<EngineProviderCatalogRow[]>([])
   const [miaoWallet, setMiaoWallet] = createSignal<MiaoAccountStatus>()
   const [miaoWalletBusy, setMiaoWalletBusy] = createSignal(false)
+  const [remoteControl, setRemoteControl] = createSignal<DesktopRemoteControlStatus>()
+  const [remoteControlBusy, setRemoteControlBusy] = createSignal(false)
   const [pricingNow, setPricingNow] = createSignal(new Date())
   const pricingWindow = createMemo(() => getMiaoPricingWindow(pricingNow(), desktop.isZh()))
   const pricingTimer = window.setInterval(() => setPricingNow(new Date()), 30_000)
@@ -1454,7 +1464,28 @@ export function SessionSurface(props: {
     if (miaoWalletInitialSyncDone) return
     miaoWalletInitialSyncDone = true
     void refreshMiaoWallet(false)
+    if (props.onGetRemoteControlStatus) {
+      void props.onGetRemoteControlStatus().then(setRemoteControl).catch(() => {})
+    }
   })
+
+  const toggleRemoteControl = async () => {
+    if (!props.onSetRemoteControlEnabled || remoteControlBusy()) return
+    const next = !remoteControl()?.enabled
+    setRemoteControlBusy(true)
+    setError(undefined)
+    try {
+      const updated = await props.onSetRemoteControlEnabled(next)
+      setRemoteControl(updated)
+      if (props.onReloadEngine) {
+        await props.onReloadEngine(view().running ? undefined : selected(), false)
+      }
+    } catch (cause) {
+      fail(cause)
+    } finally {
+      setRemoteControlBusy(false)
+    }
+  }
 
   createEffect(() => {
     const wallet = miaoWallet()
@@ -2997,6 +3028,39 @@ export function SessionSurface(props: {
             <span>{desktop.isZh() ? "EN" : "中"}</span>
           </button>
 
+          <Show when={props.onSetRemoteControlEnabled}>
+            <button
+              type="button"
+              disabled={remoteControlBusy()}
+              class="miao-press inline-flex h-8 items-center justify-center gap-1.5 rounded-lg px-2 text-11-medium transition-colors disabled:opacity-50"
+              classList={{
+                "miao-accent-pill": Boolean(remoteControl()?.enabled),
+                "text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base":
+                  !remoteControl()?.enabled,
+              }}
+              title={
+                remoteControl()?.enabled
+                  ? desktop.t("remote.tooltipOn", {
+                      host: remoteControl()?.host_name ?? "desktop",
+                      hub: (remoteControl()?.hub_url ?? "https://hub.miao.biz").replace(/^https?:\/\//, ""),
+                    })
+                  : desktop.t("remote.tooltipOff")
+              }
+              onClick={() => void toggleRemoteControl()}
+            >
+              <span
+                class="size-1.5 shrink-0 rounded-full"
+                classList={{
+                  "bg-emerald-500 animate-pulse": Boolean(remoteControl()?.enabled),
+                  "bg-v2-text-text-faint/50": !remoteControl()?.enabled,
+                }}
+              />
+              <span class="hidden lg:inline">
+                {remoteControlBusy() ? desktop.t("remote.toggling") : desktop.t("remote.button")}
+              </span>
+            </button>
+          </Show>
+
           <div ref={ecosystemMenuRef} class="relative">
             <button
               type="button"
@@ -3055,15 +3119,38 @@ export function SessionSurface(props: {
                 <button
                   type="button"
                   role="menuitem"
-                  class="flex w-full items-start gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-v2-background-bg-layer-01"
+                  disabled={remoteControlBusy()}
+                  class="flex w-full items-start gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-v2-background-bg-layer-01 disabled:opacity-50"
                   onClick={() => {
                     setEcosystemMenuOpen(false)
-                    props.onOpenExternal("https://miao.biz/zh/remote/")
+                    if (props.onSetRemoteControlEnabled) {
+                      void toggleRemoteControl()
+                    } else {
+                      props.onOpenExternal("https://miao.biz/zh/remote/")
+                    }
                   }}
                 >
                   <GlobeIcon class="mt-0.5 size-3.5 shrink-0 text-v2-text-text-muted" />
                   <span class="min-w-0 flex-1">
-                    <span class="block text-12-medium text-v2-text-text-base">{desktop.t("ecosystem.remoteTitle")}</span>
+                    <span class="flex items-center justify-between gap-2 text-12-medium text-v2-text-text-base">
+                      <span>{desktop.t("ecosystem.remoteTitle")}</span>
+                      <span
+                        class="inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium"
+                        classList={{
+                          "miao-accent-pill": Boolean(remoteControl()?.enabled),
+                          "bg-v2-background-bg-layer-02 text-v2-text-text-faint": !remoteControl()?.enabled,
+                        }}
+                      >
+                        <span
+                          class="size-1.5 rounded-full"
+                          classList={{
+                            "bg-emerald-500": Boolean(remoteControl()?.enabled),
+                            "bg-v2-text-text-faint/60": !remoteControl()?.enabled,
+                          }}
+                        />
+                        {remoteControl()?.enabled ? desktop.t("remote.on") : desktop.t("remote.off")}
+                      </span>
+                    </span>
                     <span class="block text-[10.5px] text-v2-text-text-faint">{desktop.t("ecosystem.remoteDesc")}</span>
                   </span>
                 </button>
@@ -5023,6 +5110,9 @@ export function SessionSurface(props: {
         autoApprove={autoApprove()}
         autoResume={autoResume()}
         onToggleAutoResume={() => setAutoResume(!autoResume())}
+        remoteControl={remoteControl()}
+        remoteControlBusy={remoteControlBusy()}
+        onToggleRemoteControl={props.onSetRemoteControlEnabled ? () => void toggleRemoteControl() : undefined}
         models={catalog()}
         providerCatalog={providerCatalog()}
         providerBridge={effectiveProviderBridge()}

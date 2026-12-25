@@ -39,3 +39,27 @@ await mkdir(dirname(target), { recursive: true })
 await copyFile(source, target)
 await chmod(target, 0o755)
 console.log(`prepared sidecar ${target}`)
+
+const remoteName = windows ? "miao-remote.exe" : "miao-remote"
+const remoteTarget = join(tauri, "sidecars", `miao-remote-${triple}${windows ? ".exe" : ""}`)
+const siblingRemote = join(dirname(source), remoteName)
+const remoteSource = Bun.env.MIAO_REMOTE_BINARY ?? (await Bun.file(siblingRemote).exists() ? siblingRemote : undefined)
+
+if (remoteSource && (await Bun.file(remoteSource).exists())) {
+  await copyFile(remoteSource, remoteTarget)
+  await chmod(remoteTarget, 0o755)
+  console.log(`prepared remote sidecar ${remoteTarget}`)
+} else {
+  const bunTarget = windows
+    ? "bun-windows-x64"
+    : triple.includes("aarch64") && triple.includes("darwin")
+      ? "bun-darwin-arm64"
+      : triple.includes("x86_64") && triple.includes("darwin")
+        ? "bun-darwin-x64"
+        : triple.includes("aarch64")
+          ? "bun-linux-arm64"
+          : "bun-linux-x64"
+  await $`bun build --compile --minify --target ${bunTarget} --outfile ${remoteTarget} ${join(root, "packages/engine-ts/remote-control/script/host.ts")}`
+  await chmod(remoteTarget, 0o755)
+  console.log(`compiled remote sidecar ${remoteTarget}`)
+}
