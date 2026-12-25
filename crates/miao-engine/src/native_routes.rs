@@ -1756,7 +1756,10 @@ mod tests {
             .collect();
         assert_eq!(
             ids,
-            vec!["miao-cn/deepseek-v4-1-flash-261214", "miao-cn/deepseek-v4-pro"]
+            vec![
+                "miao-cn/deepseek-v4-1-flash-261214",
+                "miao-cn/deepseek-v4-pro"
+            ]
         );
         assert_eq!(entries[0]["primary"], json!(true));
     }
