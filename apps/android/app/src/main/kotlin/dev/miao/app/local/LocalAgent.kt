@@ -1988,7 +1988,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                 }
             }
         }
-        val current = currentSession
+        val current = currentID?.let { id -> sessions.firstOrNull { it.id == id } }
         if (current != null) {
             for (other in sessions) {
                 if (other.id != current.id && other.updated > current.updated) {
