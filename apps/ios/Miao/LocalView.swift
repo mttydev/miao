@@ -353,7 +353,14 @@ struct LocalView: View {
                         accountKeyProvider: { await remote.currentAccountSyncKey() },
                         transport: { since, groups, sessions in
                             try await remote.syncChatHistory(since: since, groups: groups, sessions: sessions)
-                        }
+                        },
+                        fileTransport: LocalAgent.ChatFileSyncTransport(
+                            existingFiles: { hashes in try await remote.existingChatFiles(hashes: hashes) },
+                            uploadFile: { sha, name, mime, data in
+                                try await remote.uploadChatFile(sha256: sha, name: name, mimeType: mime, data: data)
+                            },
+                            downloadFile: { sha in try await remote.downloadChatFile(sha256: sha) }
+                        )
                     )
                     Task { await agent.syncAccountChats(forceFull: false) }
                     if remoteEnabled {
@@ -383,7 +390,14 @@ struct LocalView: View {
                         accountKeyProvider: { await remote.currentAccountSyncKey() },
                         transport: { since, groups, sessions in
                             try await remote.syncChatHistory(since: since, groups: groups, sessions: sessions)
-                        }
+                        },
+                        fileTransport: LocalAgent.ChatFileSyncTransport(
+                            existingFiles: { hashes in try await remote.existingChatFiles(hashes: hashes) },
+                            uploadFile: { sha, name, mime, data in
+                                try await remote.uploadChatFile(sha256: sha, name: name, mimeType: mime, data: data)
+                            },
+                            downloadFile: { sha in try await remote.downloadChatFile(sha256: sha) }
+                        )
                     )
                     await agent.syncAccountChats(forceFull: false)
                 }

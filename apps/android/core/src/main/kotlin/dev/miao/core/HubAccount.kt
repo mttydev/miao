@@ -226,6 +226,7 @@ data class HubChatMessageSync(
     val images: List<String> = emptyList(),
     val files: List<String> = emptyList(),
     val fileBlobs: Map<String, String> = emptyMap(),
+    val fileRefs: Map<String, String> = emptyMap(),
     val attachmentContext: String? = null,
 ) {
     fun toJson(): JsonValue {
@@ -241,6 +242,9 @@ data class HubChatMessageSync(
         if (fileBlobs.isNotEmpty()) {
             entries += "fileBlobs" to JsonValue.Obj(fileBlobs.mapValues { JsonValue.of(it.value) })
         }
+        if (fileRefs.isNotEmpty()) {
+            entries += "fileRefs" to JsonValue.Obj(fileRefs.mapValues { JsonValue.of(it.value) })
+        }
         return JsonValue.obj(*entries.toTypedArray())
     }
 
@@ -255,6 +259,9 @@ data class HubChatMessageSync(
             val fileBlobs = (value["fileBlobs"]?.objectMap ?: emptyMap())
                 .mapNotNull { (k, v) -> v.string?.takeIf(String::isNotEmpty)?.let { k to it } }
                 .toMap()
+            val fileRefs = (value["fileRefs"]?.objectMap ?: emptyMap())
+                .mapNotNull { (k, v) -> v.string?.trim()?.lowercase()?.takeIf(String::isNotEmpty)?.let { k to it } }
+                .toMap()
             val attachmentContext = value["attachmentContext"]?.takeUnless { it == JsonValue.Null }?.string
             return HubChatMessageSync(
                 id = id,
@@ -264,6 +271,7 @@ data class HubChatMessageSync(
                 images = images,
                 files = files,
                 fileBlobs = fileBlobs,
+                fileRefs = fileRefs,
                 attachmentContext = attachmentContext,
             )
         }
@@ -536,6 +544,89 @@ class HubAccount(
         return HubChatSyncResult.fromJson(response.json())
     }
 
+    suspend fun existingChatFiles(hashes: List<String>): Set<String> {
+        val clean = hashes.map { it.trim().lowercase() }.filter { it.length == 64 }.distinct().take(200)
+        if (clean.isEmpty()) return emptySet()
+        val expected = mutex.withLock { generation }
+        val token = bearer()
+        if (mutex.withLock { generation } != expected) throw HubAccountException(HubAccountException.Kind.SUPERSEDED)
+        val body = CanonicalJson.encodeBytes(
+            JsonValue.obj("hashes" to JsonValue.Arr(clean.map { JsonValue.of(it) })),
+        )
+        val response = try {
+            send(
+                "/api/hub/chat/files/exists",
+                credential = token,
+                body = body,
+                retryable = true,
+                maxResponseBytes = 128 * 1024,
+            )
+        } catch (error: HubAccountException) {
+            if (error.kind == HubAccountException.Kind.REJECTED && error.status == 404) return emptySet()
+            throw error
+        }
+        if (mutex.withLock { generation } != expected) throw HubAccountException(HubAccountException.Kind.SUPERSEDED)
+        val parsed = runCatching { response.json() }.getOrNull() ?: return emptySet()
+        return (parsed["present"]?.array ?: emptyList())
+            .mapNotNull { it.string?.trim()?.lowercase()?.takeIf { s -> s.length == 64 } }
+            .toSet()
+    }
+
+    suspend fun uploadChatFile(
+        sha256: String,
+        name: String,
+        mimeType: String,
+        data: ByteArray,
+    ): Boolean {
+        val cleanSha = sha256.trim().lowercase()
+        if (cleanSha.length != 64 || data.isEmpty() || data.size > 25 * 1024 * 1024) return false
+        val expected = mutex.withLock { generation }
+        val token = bearer()
+        if (mutex.withLock { generation } != expected) throw HubAccountException(HubAccountException.Kind.SUPERSEDED)
+        val safeMime = mimeType.trim().ifEmpty { "application/octet-stream" }
+        return try {
+            send(
+                "/api/hub/chat/files/$cleanSha",
+                credential = token,
+                body = data,
+                query = listOf("name" to name.take(200), "mime" to safeMime),
+                method = "PUT",
+                retryable = true,
+                maxResponseBytes = 64 * 1024,
+                contentType = safeMime,
+            )
+            true
+        } catch (error: HubAccountException) {
+            if (error.kind == HubAccountException.Kind.REJECTED && error.status in setOf(404, 413, 429)) {
+                false
+            } else {
+                throw error
+            }
+        }
+    }
+
+    suspend fun downloadChatFile(sha256: String): ByteArray? {
+        val cleanSha = sha256.trim().lowercase()
+        if (cleanSha.length != 64) return null
+        val expected = mutex.withLock { generation }
+        val token = bearer()
+        if (mutex.withLock { generation } != expected) throw HubAccountException(HubAccountException.Kind.SUPERSEDED)
+        return try {
+            val response = send(
+                "/api/hub/chat/files/$cleanSha",
+                credential = token,
+                method = "GET",
+                retryable = true,
+                maxResponseBytes = 26 * 1024 * 1024,
+                accept = "*/*",
+            )
+            if (mutex.withLock { generation } != expected) throw HubAccountException(HubAccountException.Kind.SUPERSEDED)
+            response.body.takeIf { it.isNotEmpty() }
+        } catch (error: HubAccountException) {
+            if (error.kind == HubAccountException.Kind.REJECTED && error.status == 404) null else throw error
+        }
+    }
+
     suspend fun hosts(): List<HubDirectoryHost> {
         val expected = mutex.withLock { generation }
         val token = bearer()
@@ -780,6 +871,8 @@ class HubAccount(
         retryable: Boolean = false,
         retryTransportOnly: Boolean = false,
         maxResponseBytes: Int = 128 * 1024,
+        contentType: String = "application/json",
+        accept: String = "application/json",
     ): HttpResponse {
         val url = buildString {
             append(origin)
@@ -796,9 +889,9 @@ class HubAccount(
         }
         val resolvedMethod = method ?: if (body == null) "GET" else "POST"
         val request = Request.Builder().url(url).apply {
-            method(resolvedMethod, body?.toRequestBody("application/json".toMediaType()))
+            method(resolvedMethod, body?.toRequestBody(contentType.toMediaType()))
             header("Origin", origin)
-            header("Accept", "application/json")
+            header("Accept", accept)
             credential?.let { header("Authorization", "Bearer $it") }
         }.build()
         val canRetryHTTP = retryable || resolvedMethod == "GET"

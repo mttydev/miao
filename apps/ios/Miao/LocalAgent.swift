@@ -244,8 +244,15 @@ final class LocalAgent {
     private(set) var chatSyncError: String?
     private(set) var workspaceFileRevision: Int = 0
     private var syncMeta = LocalChatSyncMeta()
+    struct ChatFileSyncTransport {
+        let existingFiles: @MainActor ([String]) async throws -> Set<String>
+        let uploadFile: @MainActor (String, String, String, Data) async throws -> Bool
+        let downloadFile: @MainActor (String) async throws -> Data?
+    }
+
     private var syncAccountKeyProvider: (@MainActor () async -> String?)?
     private var syncTransport: (@MainActor (Int64, [HubChatGroupSync], [HubChatSessionSync]) async throws -> HubChatSyncResult?)?
+    private var syncFileTransport: ChatFileSyncTransport?
     private var syncDebounceTask: Task<Void, Never>?
 
     var currentSession: LocalSession? {
@@ -5792,8 +5799,35 @@ enum LocalChatSyncEngine {
     static let maxBatchSessions = 40
     static let maxBatchBytes = 3_000_000
     static let tombstoneRetentionMs: Int64 = 30 * 24 * 60 * 60 * 1000
-    static let maxSyncFileBytes = 512 * 1024
-    static let currentFileSyncVersion = 1
+    static let maxSyncFileBytes = 25 * 1024 * 1024
+    static let maxInlineBlobBytes = 64 * 1024
+    static let currentFileSyncVersion = 2
+
+    static func normalizeSha256(_ raw: String) -> String? {
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard clean.count == 64 else { return nil }
+        return clean.allSatisfy { ($0 >= "0" && $0 <= "9") || ($0 >= "a" && $0 <= "f") } ? clean : nil
+    }
+
+    static func sha256Hex(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func referencedFiles(in session: LocalSession) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for (idx, msg) in session.messages.enumerated() {
+            let paths = (!msg.files.isEmpty || msg.role != .assistant)
+                ? msg.files
+                : extractLegacyToolFiles(messages: session.messages, assistantIndex: idx)
+            for raw in paths {
+                if let rel = normalizeSyncRelativePath(raw), seen.insert(rel).inserted {
+                    result.append(rel)
+                }
+            }
+        }
+        return result
+    }
 
     static let syncableToolNames: Set<String> = [
         "write_file",
@@ -5893,7 +5927,8 @@ enum LocalChatSyncEngine {
     static func toWireSession(
         _ session: LocalSession,
         maxBytes: Int = maxSessionWireBytes,
-        fileLoader: ((String) -> Data?)? = nil
+        fileLoader: ((String) -> Data?)? = nil,
+        fileRefResolver: ((String) -> String?)? = nil
     ) -> HubChatSessionSync {
         let updated = dateToMs(session.updated)
         let created = session.created.map(dateToMs) ?? updated
@@ -5908,8 +5943,16 @@ enum LocalChatSyncEngine {
             if let fileLoader, !resolvedFiles.isEmpty {
                 for rawPath in resolvedFiles {
                     guard let rel = normalizeSyncRelativePath(rawPath), blobs[rel] == nil else { continue }
-                    guard let data = fileLoader(rel), !data.isEmpty, data.count <= maxSyncFileBytes else { continue }
+                    guard let data = fileLoader(rel), !data.isEmpty, data.count <= maxInlineBlobBytes else { continue }
                     blobs[rel] = data.base64EncodedString()
+                }
+            }
+            var refs: [String: String] = [:]
+            if let fileRefResolver, !resolvedFiles.isEmpty {
+                for rawPath in resolvedFiles {
+                    guard let rel = normalizeSyncRelativePath(rawPath), refs[rel] == nil else { continue }
+                    guard let rawSha = fileRefResolver(rel), let sha = normalizeSha256(rawSha) else { continue }
+                    refs[rel] = sha
                 }
             }
             return HubChatMessageSync(
@@ -5920,6 +5963,7 @@ enum LocalChatSyncEngine {
                 images: msg.images,
                 files: resolvedFiles,
                 fileBlobs: blobs,
+                fileRefs: refs,
                 attachmentContext: msg.attachmentContext
             )
         }
@@ -5946,6 +5990,7 @@ enum LocalChatSyncEngine {
                 id: $0.id, role: $0.role, text: $0.text, toolName: $0.toolName,
                 images: $0.images, files: $0.files,
                 fileBlobs: $0.fileBlobs.filter { $0.value.count <= 175_000 },
+                fileRefs: $0.fileRefs,
                 attachmentContext: $0.attachmentContext
             )
         })
@@ -5955,7 +6000,7 @@ enum LocalChatSyncEngine {
         let withoutBlobs = makeCandidate(baseMessages.map {
             HubChatMessageSync(
                 id: $0.id, role: $0.role, text: $0.text, toolName: $0.toolName,
-                images: $0.images, files: $0.files, fileBlobs: [:],
+                images: $0.images, files: $0.files, fileBlobs: [:], fileRefs: $0.fileRefs,
                 attachmentContext: $0.attachmentContext
             )
         })
@@ -5965,7 +6010,7 @@ enum LocalChatSyncEngine {
         return makeCandidate(baseMessages.map {
             HubChatMessageSync(
                 id: $0.id, role: $0.role, text: $0.text, toolName: $0.toolName,
-                images: [], files: $0.files, fileBlobs: [:],
+                images: [], files: $0.files, fileBlobs: [:], fileRefs: $0.fileRefs,
                 attachmentContext: $0.attachmentContext
             )
         })
@@ -5977,6 +6022,7 @@ enum LocalChatSyncEngine {
         let meta: LocalChatSyncMeta
         let changed: Bool
         let materializedFiles: Bool
+        let pendingFileRefs: [String: String]
     }
 
     static func merge(
@@ -5990,6 +6036,7 @@ enum LocalChatSyncEngine {
         let streamingKeys = Set(activeStreamingIDs.map { normalizeID($0.uuidString) })
         var changed = false
         var materializedAny = false
+        var pendingFileRefs: [String: String] = [:]
 
         var groupsByKey: [String: LocalSessionGroup] = [:]
         var groupOrder: [String] = []
@@ -6081,8 +6128,8 @@ enum LocalChatSyncEngine {
             } else {
                 if localDeletedAt > rs.updatedAt { continue }
                 guard !rs.messages.isEmpty else { continue }
-                if let fileWriter {
-                    for msg in rs.messages {
+                for msg in rs.messages {
+                    if let fileWriter {
                         for (rawPath, b64) in msg.fileBlobs {
                             guard let rel = normalizeSyncRelativePath(rawPath),
                                   let data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters),
@@ -6091,6 +6138,11 @@ enum LocalChatSyncEngine {
                                 materializedAny = true
                             }
                         }
+                    }
+                    for (rawPath, rawSha) in msg.fileRefs {
+                        guard let rel = normalizeSyncRelativePath(rawPath),
+                              let sha = normalizeSha256(rawSha) else { continue }
+                        pendingFileRefs[rel] = sha
                     }
                 }
                 let remoteWins = existing == nil
@@ -6195,7 +6247,8 @@ enum LocalChatSyncEngine {
             sessions: cleanedSessions,
             meta: nextMeta,
             changed: changed,
-            materializedFiles: materializedAny
+            materializedFiles: materializedAny,
+            pendingFileRefs: pendingFileRefs
         )
     }
 }
@@ -6203,10 +6256,12 @@ enum LocalChatSyncEngine {
 extension LocalAgent {
     func bindAccountSync(
         accountKeyProvider: (@MainActor () async -> String?)?,
-        transport: (@MainActor (Int64, [HubChatGroupSync], [HubChatSessionSync]) async throws -> HubChatSyncResult?)?
+        transport: (@MainActor (Int64, [HubChatGroupSync], [HubChatSessionSync]) async throws -> HubChatSyncResult?)?,
+        fileTransport: ChatFileSyncTransport? = nil
     ) {
         syncAccountKeyProvider = accountKeyProvider
         syncTransport = transport
+        syncFileTransport = fileTransport
         if accountKeyProvider == nil || transport == nil {
             syncDebounceTask?.cancel()
             syncDebounceTask = nil
@@ -6269,20 +6324,27 @@ extension LocalAgent {
                 }
             }
 
-            var sessionsToPush: [HubChatSessionSync] = []
+            var sessionsEligibleToPush: [LocalSession] = []
             var existingSessionKeys: Set<String> = []
             for session in sessions where !session.messages.isEmpty {
                 let key = LocalChatSyncEngine.normalizeID(session.id.uuidString)
                 existingSessionKeys.insert(key)
                 if runningSessionIDs.contains(session.id) { continue }
                 if initialForAccount || syncMeta.dirtySessionIDs.contains(key) {
-                    sessionsToPush.append(
-                        LocalChatSyncEngine.toWireSession(
-                            session,
-                            fileLoader: { [weak self] rel in self?.loadSyncWorkspaceFile(rel) }
-                        )
-                    )
+                    sessionsEligibleToPush.append(session)
                 }
+            }
+            let uploadedFileRefs = await uploadMissingWorkspaceFiles(for: sessionsEligibleToPush)
+
+            var sessionsToPush: [HubChatSessionSync] = []
+            for session in sessionsEligibleToPush {
+                sessionsToPush.append(
+                    LocalChatSyncEngine.toWireSession(
+                        session,
+                        fileLoader: { [weak self] rel in self?.loadInlineSyncWorkspaceFile(rel) },
+                        fileRefResolver: { rel in uploadedFileRefs[rel] }
+                    )
+                )
             }
             for (key, deletedAt) in syncMeta.deletedSessions where !existingSessionKeys.contains(key) {
                 if initialForAccount || syncMeta.dirtySessionIDs.contains(key) {
@@ -6301,6 +6363,7 @@ extension LocalAgent {
             let since: Int64 = initialForAccount ? 0 : max(0, syncMeta.lastSyncedAt - 2000)
             let batches = Self.buildSyncBatches(sessionsToPush)
             var mergedAny = false
+            var allPendingFileRefs: [String: String] = [:]
             for (index, batch) in batches.enumerated() {
                 let isFirst = index == 0
                 let isLast = index == batches.count - 1
@@ -6326,6 +6389,9 @@ extension LocalAgent {
                 if merged.materializedFiles {
                     workspaceFileRevision &+= 1
                 }
+                for (rel, sha) in merged.pendingFileRefs {
+                    allPendingFileRefs[rel] = sha
+                }
                 if merged.changed {
                     mergedAny = true
                     groups = merged.groups
@@ -6341,6 +6407,12 @@ extension LocalAgent {
                 persistGroups()
                 persist()
             }
+            if !allPendingFileRefs.isEmpty {
+                let downloadedAny = await downloadMissingWorkspaceFiles(allPendingFileRefs)
+                if downloadedAny {
+                    workspaceFileRevision &+= 1
+                }
+            }
             let uploadedGroups = Set(groupsToPush.map(\.id))
             let uploadedSessions = Set(sessionsToPush.map(\.id))
             syncMeta.dirtyGroupIDs.subtract(uploadedGroups)
@@ -6355,13 +6427,71 @@ extension LocalAgent {
         }
     }
 
-    private func loadSyncWorkspaceFile(_ rel: String) -> Data? {
+    private func loadInlineSyncWorkspaceFile(_ rel: String) -> Data? {
         guard let safe = LocalChatSyncEngine.normalizeSyncRelativePath(rel),
               let url = try? resolve(safe) else { return nil }
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
               let size = attrs[.size] as? Int,
-              size > 0, size <= LocalChatSyncEngine.maxSyncFileBytes else { return nil }
+              size > 0, size <= LocalChatSyncEngine.maxInlineBlobBytes else { return nil }
         return try? Data(contentsOf: url)
+    }
+
+    private func uploadMissingWorkspaceFiles(for sessionsToPush: [LocalSession]) async -> [String: String] {
+        guard let fileTransport = syncFileTransport else { return [:] }
+        var relPaths: [String] = []
+        var seen = Set<String>()
+        for session in sessionsToPush {
+            for rel in LocalChatSyncEngine.referencedFiles(in: session) where seen.insert(rel).inserted {
+                relPaths.append(rel)
+            }
+        }
+        guard !relPaths.isEmpty else { return [:] }
+
+        struct Candidate { let rel: String; let url: URL; let sha256: String; let mime: String }
+        var candidates: [Candidate] = []
+        for rel in relPaths {
+            guard let url = try? resolve(rel),
+                  let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+                  let size = attrs[.size] as? Int,
+                  size > 0, size <= LocalChatSyncEngine.maxSyncFileBytes,
+                  let data = try? Data(contentsOf: url) else { continue }
+            let sha = LocalChatSyncEngine.sha256Hex(data)
+            let ext = url.pathExtension
+            candidates.append(Candidate(rel: rel, url: url, sha256: sha, mime: Self.inferLocalMimeType(for: ext)))
+        }
+        guard !candidates.isEmpty else { return [:] }
+
+        let uniqueHashes = Array(Set(candidates.map(\.sha256)))
+        var uploadedHashes = (try? await fileTransport.existingFiles(uniqueHashes)) ?? []
+        for item in candidates where !uploadedHashes.contains(item.sha256) {
+            guard let data = try? Data(contentsOf: item.url) else { continue }
+            let ok = (try? await fileTransport.uploadFile(item.sha256, item.url.lastPathComponent, item.mime, data)) ?? false
+            if ok { uploadedHashes.insert(item.sha256) }
+        }
+        var refs: [String: String] = [:]
+        for item in candidates where uploadedHashes.contains(item.sha256) {
+            refs[item.rel] = item.sha256
+        }
+        return refs
+    }
+
+    private func downloadMissingWorkspaceFiles(_ refs: [String: String]) async -> Bool {
+        guard let fileTransport = syncFileTransport else { return false }
+        var anyWritten = false
+        for (rel, expectedSha) in refs {
+            guard let url = try? resolve(rel) else { continue }
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+               let size = attrs[.size] as? Int, size > 0 {
+                continue
+            }
+            guard let data = try? await fileTransport.downloadFile(expectedSha),
+                  !data.isEmpty, data.count <= LocalChatSyncEngine.maxSyncFileBytes else { continue }
+            guard LocalChatSyncEngine.sha256Hex(data) == expectedSha else { continue }
+            if materializeSyncWorkspaceFile(rel: rel, data: data) {
+                anyWritten = true
+            }
+        }
+        return anyWritten
     }
 
     private func materializeSyncWorkspaceFile(rel: String, data: Data) -> Bool {

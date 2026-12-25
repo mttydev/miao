@@ -195,4 +195,38 @@ class LocalChatSyncTest {
         assertEquals("# 上海速览\n\n欢迎来到上海", written.getValue("上海速览.md").toString(Charsets.UTF_8))
         assertEquals(listOf("上海速览.md"), merged.sessions.first().messages.last().files)
     }
+
+    @Test
+    fun largeFilesSyncViaSha256FileRefs() {
+        val pdfBytes = ByteArray(900_000) { (it % 251).toByte() }
+        val sha = LocalChatSyncEngine.sha256Hex(pdfBytes)
+        val session = LocalSession(
+            id = "sess-pdf-1",
+            title = "PDF export",
+            messages = listOf(
+                LocalMessage(id = "u1", role = LocalMessage.Role.User, text = "merge pdf"),
+                LocalMessage(id = "a1", role = LocalMessage.Role.Assistant, text = "done", files = listOf("merged.pdf")),
+            ),
+            updated = 7000L,
+        )
+        val wire = LocalChatSyncEngine.toWireSession(
+            session = session,
+            fileLoader = { null },
+            fileRefResolver = { rel -> if (rel == "merged.pdf") sha else null },
+        )
+        assertEquals(mapOf("merged.pdf" to sha), wire.messages.last().fileRefs)
+        assertTrue(wire.messages.last().fileBlobs.isEmpty())
+
+        val merged = LocalChatSyncEngine.merge(
+            localGroups = emptyList(),
+            localSessions = emptyList(),
+            meta = LocalChatSyncMeta(),
+            remote = dev.miao.core.HubChatSyncResult(
+                serverTime = 8000L,
+                groups = emptyList(),
+                sessions = listOf(wire),
+            ),
+        )
+        assertEquals(mapOf("merged.pdf" to sha), merged.pendingFileRefs)
+    }
 }

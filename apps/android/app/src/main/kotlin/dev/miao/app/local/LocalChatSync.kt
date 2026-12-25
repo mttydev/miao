@@ -6,6 +6,7 @@ import dev.miao.core.HubChatMessageSync
 import dev.miao.core.HubChatSessionSync
 import dev.miao.core.HubChatSyncResult
 import dev.miao.core.JsonValue
+import java.security.MessageDigest
 import java.util.Base64
 import java.util.Locale
 
@@ -67,8 +68,41 @@ object LocalChatSyncEngine {
     const val MAX_BATCH_SESSIONS: Int = 40
     const val MAX_BATCH_BYTES: Int = 3_000_000
     const val TOMBSTONE_RETENTION_MS: Long = 30L * 24L * 60L * 60L * 1000L
-    const val MAX_SYNC_FILE_BYTES: Int = 512 * 1024
-    const val CURRENT_FILE_SYNC_VERSION: Int = 1
+    const val MAX_SYNC_FILE_BYTES: Int = 25 * 1024 * 1024
+    const val MAX_INLINE_BLOB_BYTES: Int = 64 * 1024
+    const val CURRENT_FILE_SYNC_VERSION: Int = 2
+
+    fun normalizeSha256(raw: String): String? {
+        val clean = raw.trim().lowercase(Locale.ROOT)
+        if (clean.length != 64) return null
+        return if (clean.all { it in '0'..'9' || it in 'a'..'f' }) clean else null
+    }
+
+    fun sha256Hex(bytes: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        val out = StringBuilder(64)
+        for (b in digest) {
+            val v = b.toInt() and 0xFF
+            out.append("0123456789abcdef"[v ushr 4])
+            out.append("0123456789abcdef"[v and 0x0F])
+        }
+        return out.toString()
+    }
+
+    fun referencedFiles(session: LocalSession): List<String> {
+        val seen = LinkedHashSet<String>()
+        session.messages.forEachIndexed { idx, msg ->
+            val paths = if (msg.files.isNotEmpty() || msg.role != LocalMessage.Role.Assistant) {
+                msg.files
+            } else {
+                extractLegacyToolFiles(session.messages, idx)
+            }
+            for (raw in paths) {
+                normalizeSyncRelativePath(raw)?.let { seen.add(it) }
+            }
+        }
+        return seen.toList()
+    }
 
     val SYNCABLE_TOOL_NAMES: Set<String> = setOf(
         "write_file",
@@ -135,6 +169,7 @@ object LocalChatSyncEngine {
         session: LocalSession,
         maxBytes: Int = MAX_SESSION_WIRE_BYTES,
         fileLoader: ((String) -> ByteArray?)? = null,
+        fileRefResolver: ((String) -> String?)? = null,
     ): HubChatSessionSync {
         val updated = maxOf(1L, session.updated)
         val created = session.created?.takeIf { it > 0L } ?: updated
@@ -150,8 +185,20 @@ object LocalChatSyncEngine {
                         val rel = normalizeSyncRelativePath(rawPath) ?: continue
                         if (containsKey(rel)) continue
                         val bytes = runCatching { fileLoader(rel) }.getOrNull() ?: continue
-                        if (bytes.isEmpty() || bytes.size > MAX_SYNC_FILE_BYTES) continue
+                        if (bytes.isEmpty() || bytes.size > MAX_INLINE_BLOB_BYTES) continue
                         put(rel, Base64.getEncoder().encodeToString(bytes))
+                    }
+                }
+            } else {
+                emptyMap()
+            }
+            val refs = if (fileRefResolver != null && resolvedFiles.isNotEmpty()) {
+                buildMap {
+                    for (rawPath in resolvedFiles) {
+                        val rel = normalizeSyncRelativePath(rawPath) ?: continue
+                        if (containsKey(rel)) continue
+                        val sha = runCatching { fileRefResolver(rel) }.getOrNull()?.let(::normalizeSha256) ?: continue
+                        put(rel, sha)
                     }
                 }
             } else {
@@ -165,6 +212,7 @@ object LocalChatSyncEngine {
                 images = msg.images,
                 files = resolvedFiles,
                 fileBlobs = blobs,
+                fileRefs = refs,
                 attachmentContext = msg.attachmentContext,
             )
         }
@@ -206,6 +254,7 @@ object LocalChatSyncEngine {
         val meta: LocalChatSyncMeta,
         val changed: Boolean,
         val materializedFiles: Boolean = false,
+        val pendingFileRefs: Map<String, String> = emptyMap(),
     )
 
     private fun decodeBlobBytes(raw: String): ByteArray? {
@@ -226,6 +275,7 @@ object LocalChatSyncEngine {
         val streamingNormalized = activeStreamingIDs.map(::normalizeID).toSet()
         var changed = false
         var materializedAny = false
+        val pendingFileRefs = LinkedHashMap<String, String>()
 
         val groupsByKey = LinkedHashMap<String, LocalSessionGroup>()
         for (g in localGroups) {
@@ -311,10 +361,9 @@ object LocalChatSyncEngine {
                 }
                 if (rs.messages.isEmpty()) continue
 
-                // Always materialize any synced workspace file blobs for non-deleted sessions,
-                // even if message metadata was already synced in an earlier version.
-                if (fileWriter != null) {
-                    for (m in rs.messages) {
+                // Always materialize any inline file blobs and record cloud fileRefs for download.
+                for (m in rs.messages) {
+                    if (fileWriter != null) {
                         for ((rawPath, b64) in m.fileBlobs) {
                             val rel = normalizeSyncRelativePath(rawPath) ?: continue
                             val bytes = decodeBlobBytes(b64) ?: continue
@@ -323,6 +372,11 @@ object LocalChatSyncEngine {
                                 materializedAny = true
                             }
                         }
+                    }
+                    for ((rawPath, rawSha) in m.fileRefs) {
+                        val rel = normalizeSyncRelativePath(rawPath) ?: continue
+                        val sha = normalizeSha256(rawSha) ?: continue
+                        pendingFileRefs[rel] = sha
                     }
                 }
 
@@ -418,6 +472,7 @@ object LocalChatSyncEngine {
             meta = nextMeta,
             changed = changed,
             materializedFiles = materializedAny,
+            pendingFileRefs = pendingFileRefs,
         )
     }
 }

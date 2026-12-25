@@ -709,6 +709,24 @@ class AppModel(private val context: Context) {
         return current.syncChatHistory(since = since, groups = groups, sessions = sessions)
     }
 
+    suspend fun existingChatFiles(hashes: List<String>): Set<String> {
+        val current = account ?: return emptySet()
+        if (!accountSignedIn) return emptySet()
+        return current.existingChatFiles(hashes)
+    }
+
+    suspend fun uploadChatFile(sha256: String, name: String, mimeType: String, data: ByteArray): Boolean {
+        val current = account ?: return false
+        if (!accountSignedIn) return false
+        return current.uploadChatFile(sha256 = sha256, name = name, mimeType = mimeType, data = data)
+    }
+
+    suspend fun downloadChatFile(sha256: String): ByteArray? {
+        val current = account ?: return null
+        if (!accountSignedIn) return null
+        return current.downloadChatFile(sha256)
+    }
+
     /** Proactively slide mhub's 30-day session forward daily when active (matching iOS). */
     private fun scheduleSessionSlide(delayMs: Long) {
         val current = account ?: return

@@ -509,6 +509,21 @@ final class AppModel {
         return try await account.syncChatHistory(since: since, groups: groups, sessions: sessions)
     }
 
+    func existingChatFiles(hashes: [String]) async throws -> Set<String> {
+        guard accountSignedIn, let account else { return [] }
+        return try await account.existingChatFiles(hashes: hashes)
+    }
+
+    func uploadChatFile(sha256: String, name: String, mimeType: String, data: Data) async throws -> Bool {
+        guard accountSignedIn, let account else { return false }
+        return try await account.uploadChatFile(sha256: sha256, name: name, mimeType: mimeType, data: data)
+    }
+
+    func downloadChatFile(sha256: String) async throws -> Data? {
+        guard accountSignedIn, let account else { return nil }
+        return try await account.downloadChatFile(sha256: sha256)
+    }
+
     func syncMiaoWallet() async {
         guard !walletBusy else { return }
         guard accountSignedIn, let account else {
