@@ -64,18 +64,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # One macOS job builds darwin-arm64 and darwin-x64 on the dedicated
-          # self-hosted Apple Silicon MacBook runner so releases do not spend
-          # 50+ minutes on hosted macos-15-intel or hit 15m queue timeouts.
-          - host: darwin-self-hosted
-            runner: [self-hosted, macOS, ARM64, macbook]
+          # One macOS job builds darwin-arm64 and darwin-x64. Use macos-26-intel
+          # because hosted macos-15 (ARM64) and macos-15-intel regularly cancel
+          # queued jobs at 15m.
+          - host: macos-26-intel # darwin-arm64, darwin-x64
           - host: ubuntu-latest # linux-x64
-            runner: ubuntu-latest
           - host: ubuntu-24.04-arm # linux-arm64
-            runner: ubuntu-24.04-arm
           - host: windows-2025 # windows-x64
-            runner: windows-2025
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ matrix.host }}
     timeout-minutes: 90
     defaults:
       run:
@@ -85,52 +81,16 @@ jobs:
         with:
           ref: ${{ needs.version.outputs.commit }}
 
-      - name: Ensure self-hosted macOS tool paths
-        if: runner.os == 'macOS' && runner.environment == 'self-hosted'
-        run: |
-          set -euo pipefail
-          for p in "$HOME/.cargo/bin" "/opt/homebrew/bin" "/usr/local/bin"; do
-            if [ -d "$p" ]; then
-              echo "$p" >> "$GITHUB_PATH"
-              export PATH="$p:$PATH"
-            fi
-          done
-          if ! command -v gh >/dev/null 2>&1; then
-            gh_arch=$([ "$(uname -m)" = "arm64" ] && echo "arm64" || echo "amd64")
-            gh_ver="2.108.0"
-            mkdir -p "$RUNNER_TEMP/gh-cli"
-            curl -fsSL "https://github.com/cli/cli/releases/download/v${gh_ver}/gh_${gh_ver}_macOS_${gh_arch}.zip" -o "$RUNNER_TEMP/gh.zip"
-            unzip -q "$RUNNER_TEMP/gh.zip" -d "$RUNNER_TEMP/gh-cli"
-            gh_bin="$(dirname "$(find "$RUNNER_TEMP/gh-cli" -type f -name gh | head -n 1)")"
-            echo "$gh_bin" >> "$GITHUB_PATH"
-          fi
-
       - uses: ./.github/actions/setup-bun
 
       - name: Install musl tools
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
-      - name: Install Rust toolchain (hosted)
-        if: runner.environment != 'self-hosted'
+      - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || 'x86_64-unknown-linux-musl' }}
-
-      - name: Ensure Rust toolchain and targets (self-hosted macOS)
-        if: runner.os == 'macOS' && runner.environment == 'self-hosted'
-        run: |
-          set -euo pipefail
-          cargo_bin="$(dirname "$(rustup which --toolchain stable cargo)")"
-          echo "$cargo_bin" >> "$GITHUB_PATH"
-          export PATH="$cargo_bin:$PATH"
-          for target in aarch64-apple-darwin x86_64-apple-darwin; do
-            if ! rustup target list --installed --toolchain stable | grep -qx "$target"; then
-              rustup target add --toolchain stable "$target"
-            fi
-          done
-          rustc --version
-          cargo --version
 
       - name: Cache Rust
         uses: Swatinem/rust-cache@v2

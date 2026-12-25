@@ -51,11 +51,9 @@ permissions:
 jobs:
   build-macos:
     name: Build macOS Desktop Installer (${{ matrix.arch }})
-    # Route trusted runs (releases, main pushes, same-repo PRs) onto dedicated
-    # idle self-hosted Apple Silicon runners (macmini for arm64, macbook for
-    # x64) so builds never queue-timeout on hosted macos-15-intel and never
-    # contend on the same host's ~/.rustup. Fork PRs stay on hosted runners.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && matrix.self_hosted_runner || 'macos-15-intel' }}
+    # Use macos-26-intel (same idle pool used by ios-testflight.yml) because
+    # macos-15-intel regularly hits 15-minute runner acquisition timeouts.
+    runs-on: macos-26-intel
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -64,36 +62,14 @@ jobs:
           - arch: arm64
             target: aarch64-apple-darwin
             sidecar_asset: miao-darwin-arm64.zip
-            self_hosted_runner: [self-hosted, macOS, ARM64, macmini]
           - arch: x64
             target: x86_64-apple-darwin
             sidecar_asset: miao-darwin-x64.zip
-            self_hosted_runner: [self-hosted, macOS, ARM64, macbook]
     steps:
       - name: Checkout repository
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           ref: ${{ inputs.ref || '' }}
-
-      - name: Ensure self-hosted macOS tool paths
-        if: runner.environment == 'self-hosted'
-        run: |
-          set -euo pipefail
-          for p in "$HOME/.cargo/bin" "/opt/homebrew/bin" "/usr/local/bin"; do
-            if [ -d "$p" ]; then
-              echo "$p" >> "$GITHUB_PATH"
-              export PATH="$p:$PATH"
-            fi
-          done
-          if ! command -v gh >/dev/null 2>&1; then
-            gh_arch=$([ "$(uname -m)" = "arm64" ] && echo "arm64" || echo "amd64")
-            gh_ver="2.108.0"
-            mkdir -p "$RUNNER_TEMP/gh-cli"
-            curl -fsSL "https://github.com/cli/cli/releases/download/v${gh_ver}/gh_${gh_ver}_macOS_${gh_arch}.zip" -o "$RUNNER_TEMP/gh.zip"
-            unzip -q "$RUNNER_TEMP/gh.zip" -d "$RUNNER_TEMP/gh-cli"
-            gh_bin="$(dirname "$(find "$RUNNER_TEMP/gh-cli" -type f -name gh | head -n 1)")"
-            echo "$gh_bin" >> "$GITHUB_PATH"
-          fi
 
       - name: Setup Node
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
@@ -103,24 +79,10 @@ jobs:
       - name: Setup Bun
         uses: ./.github/actions/setup-bun
 
-      - name: Install Rust toolchain (hosted)
-        if: runner.environment != 'self-hosted'
+      - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-
-      - name: Ensure Rust toolchain and target (self-hosted)
-        if: runner.environment == 'self-hosted'
-        run: |
-          set -euo pipefail
-          cargo_bin="$(dirname "$(rustup which --toolchain stable cargo)")"
-          echo "$cargo_bin" >> "$GITHUB_PATH"
-          export PATH="$cargo_bin:$PATH"
-          if ! rustup target list --installed --toolchain stable | grep -qx "${{ matrix.target }}"; then
-            rustup target add --toolchain stable "${{ matrix.target }}"
-          fi
-          rustc --version
-          cargo --version
 
       - name: Cache Rust (desktop shell)
         uses: Swatinem/rust-cache@v2
