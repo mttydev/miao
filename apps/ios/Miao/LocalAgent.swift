@@ -3898,7 +3898,7 @@ final class LocalAgent {
         } else if let html, !html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             bodyMarkup = html.trimmingCharacters(in: .whitespacesAndNewlines)
         } else {
-            throw LocalAgentError.provider("请提供 svg 或 html 内容用于渲染图片")
+            throw LocalAgentError.toolFailed("请提供 svg 或 html 内容用于渲染图片")
         }
 
         let lower = bodyMarkup.lowercased()
@@ -3917,7 +3917,7 @@ final class LocalAgent {
 
         let image = try await OffscreenWebImageRenderer.render(html: document, width: width, height: height, opaque: background.lowercased() != "transparent")
         guard let pngData = image.pngData() else {
-            throw LocalAgentError.provider("PNG 编码失败")
+            throw LocalAgentError.toolFailed("PNG 编码失败")
         }
         let url = try resolve(targetName)
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -3930,7 +3930,7 @@ final class LocalAgent {
     private func generateImage(_ arguments: [String: Any]) async throws -> (summary: String, relativePath: String?, previewBase64: String?) {
         let prompt = (arguments["prompt"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !prompt.isEmpty else {
-            throw LocalAgentError.provider("请提供要生成的图片描述（prompt）")
+            throw LocalAgentError.toolFailed("请提供要生成的图片描述（prompt）")
         }
         let rawPath = (arguments["path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let size = ((arguments["size"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "1024x1024"
@@ -3995,7 +3995,7 @@ final class LocalAgent {
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let list = obj["data"] as? [[String: Any]],
               let first = list.first else {
-            throw LocalAgentError.provider("生图接口返回格式异常")
+            throw LocalAgentError.toolFailed("生图接口返回格式异常")
         }
 
         let imageData: Data
@@ -4006,11 +4006,11 @@ final class LocalAgent {
             let (dlData, dlResp) = try await URLSession.shared.data(from: imgURL)
             let dlCode = (dlResp as? HTTPURLResponse)?.statusCode ?? 0
             guard (200..<300).contains(dlCode), !dlData.isEmpty else {
-                throw LocalAgentError.provider("下载生成图片失败（HTTP \(dlCode)）")
+                throw LocalAgentError.toolFailed("下载生成图片失败（HTTP \(dlCode)）")
             }
             imageData = dlData
         } else {
-            throw LocalAgentError.provider("生图接口未返回图片数据")
+            throw LocalAgentError.toolFailed("生图接口未返回图片数据")
         }
 
         let isJpeg = imageData.count >= 2 && imageData[0] == 0xFF && imageData[1] == 0xD8
