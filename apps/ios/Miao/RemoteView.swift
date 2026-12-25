@@ -7440,40 +7440,120 @@ struct RemoteFilePreviewSheet: View {
 }
 
 @MainActor
-private struct ZoomableImagePreview: View {
+private struct ZoomableImagePreview: UIViewRepresentable {
     let image: UIImage
-    @State private var scale: CGFloat = 1
-    @State private var steadyScale: CGFloat = 1
 
-    var body: some View {
-        ScrollView([.horizontal, .vertical], showsIndicators: false) {
-            Image(uiImage: image)
-                .resizable()
-                .scaledToFit()
-                .scaleEffect(scale)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .padding(12)
-                .gesture(
-                    MagnificationGesture()
-                        .onChanged { value in
-                            scale = max(1, min(5, steadyScale * value))
-                        }
-                        .onEnded { _ in
-                            steadyScale = scale
-                        }
-                )
-                .onTapGesture(count: 2) {
-                    withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-                        if scale > 1.05 {
-                            scale = 1
-                            steadyScale = 1
-                        } else {
-                            scale = 2.2
-                            steadyScale = 2.2
-                        }
-                    }
-                }
+    func makeUIView(context: Context) -> ZoomableImageScrollView {
+        let scrollView = ZoomableImageScrollView()
+        scrollView.setImage(image)
+        return scrollView
+    }
+
+    func updateUIView(_ uiView: ZoomableImageScrollView, context: Context) {
+        uiView.setImage(image)
+    }
+}
+
+private final class ZoomableImageScrollView: UIScrollView, UIScrollViewDelegate {
+    private let imageView = UIImageView()
+    private var lastBoundsSize: CGSize = .zero
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        delegate = self
+        minimumZoomScale = 1
+        maximumZoomScale = 6
+        bouncesZoom = true
+        showsHorizontalScrollIndicator = false
+        showsVerticalScrollIndicator = false
+        backgroundColor = .clear
+        contentInsetAdjustmentBehavior = .never
+
+        imageView.contentMode = .scaleAspectFit
+        imageView.clipsToBounds = true
+        addSubview(imageView)
+
+        let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
+        doubleTap.numberOfTapsRequired = 2
+        addGestureRecognizer(doubleTap)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func setImage(_ image: UIImage) {
+        guard imageView.image !== image else { return }
+        imageView.image = image
+        lastBoundsSize = .zero
+        setNeedsLayout()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        if bounds.size != lastBoundsSize {
+            lastBoundsSize = bounds.size
+            resetZoomAndFit()
+        } else {
+            centerImageView()
         }
+    }
+
+    private func resetZoomAndFit() {
+        let padding: CGFloat = 12
+        let availableWidth = max(bounds.width - padding * 2, 1)
+        let availableHeight = max(bounds.height - padding * 2, 1)
+        let fittedSize: CGSize
+        if let image = imageView.image, image.size.width > 0, image.size.height > 0 {
+            let scale = min(availableWidth / image.size.width, availableHeight / image.size.height)
+            fittedSize = CGSize(width: image.size.width * scale, height: image.size.height * scale)
+        } else {
+            fittedSize = CGSize(width: availableWidth, height: availableHeight)
+        }
+
+        zoomScale = 1
+        imageView.transform = .identity
+        imageView.frame = CGRect(origin: .zero, size: fittedSize)
+        contentSize = fittedSize
+        contentOffset = .zero
+        centerImageView()
+    }
+
+    private func centerImageView() {
+        let offsetX = max((bounds.width - contentSize.width) * 0.5, 0)
+        let offsetY = max((bounds.height - contentSize.height) * 0.5, 0)
+        imageView.center = CGPoint(
+            x: contentSize.width * 0.5 + offsetX,
+            y: contentSize.height * 0.5 + offsetY
+        )
+    }
+
+    func viewForZooming(in scrollView: UIScrollView) -> UIView? {
+        imageView
+    }
+
+    func scrollViewDidZoom(_ scrollView: UIScrollView) {
+        centerImageView()
+    }
+
+    @objc private func handleDoubleTap(_ recognizer: UITapGestureRecognizer) {
+        if zoomScale > minimumZoomScale + 0.05 {
+            setZoomScale(minimumZoomScale, animated: true)
+            return
+        }
+        let targetScale: CGFloat = 2.5
+        let location = recognizer.location(in: imageView)
+        let width = bounds.width / targetScale
+        let height = bounds.height / targetScale
+        let rect = CGRect(
+            x: location.x - width * 0.5,
+            y: location.y - height * 0.5,
+            width: width,
+            height: height
+        )
+        zoom(to: rect, animated: true)
     }
 }
 
