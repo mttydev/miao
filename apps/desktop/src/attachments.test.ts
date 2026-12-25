@@ -66,18 +66,21 @@ describe("desktop attachments", () => {
         { name: "a.xlsx", localPath: "C:\\uploads\\a.xlsx" },
         { name: "b.pptx", localPath: "C:\\uploads\\b.pptx" },
       ]),
-    ).toBe("[附件已保存到本地: C:\\uploads\\a.xlsx]\n[附件已保存到本地: C:\\uploads\\b.pptx]\n\n读一下 sheet2")
+    ).toBe("[文件: C:\\uploads\\a.xlsx]\n[文件: C:\\uploads\\b.pptx]\n\n读一下 sheet2")
   })
 
-  test("splits saved local attachment markers back into display chips and prompt body", () => {
+  test("splits direct and saved local attachment markers back into display chips and prompt body", () => {
     const raw =
-      "[附件已保存到本地: C:\\Users\\dingz\\AppData\\Local\\ai.miao.desktop\\workspace\\.miao\\uploads\\desktop_f7803351\\喵游画境·CAT ART JOURNEY 合作提案.pptx]\n\n测试文件发送"
+      "[文件: D:\\Projects\\喵游画境·CAT ART JOURNEY 合作提案.pptx]\n[附件已保存到本地: C:\\uploads\\legacy.xlsx]\n\n测试文件发送"
     expect(splitLocalAttachmentsFromPrompt(raw)).toEqual({
       files: [
         {
           name: "喵游画境·CAT ART JOURNEY 合作提案.pptx",
-          localPath:
-            "C:\\Users\\dingz\\AppData\\Local\\ai.miao.desktop\\workspace\\.miao\\uploads\\desktop_f7803351\\喵游画境·CAT ART JOURNEY 合作提案.pptx",
+          localPath: "D:\\Projects\\喵游画境·CAT ART JOURNEY 合作提案.pptx",
+        },
+        {
+          name: "legacy.xlsx",
+          localPath: "C:\\uploads\\legacy.xlsx",
         },
       ],
       body: "测试文件发送",

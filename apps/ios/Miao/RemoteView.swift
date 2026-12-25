@@ -440,16 +440,28 @@ struct RemoteView: View {
         }
     }
 
+    private func displayHostLabel(_ client: HostClient) -> String {
+        let raw = client.record.host.label
+        let lower = raw.lowercased()
+        let alreadyTagged = lower.contains("(mtty)") || lower.contains("（mtty）")
+            || lower.contains("(desktop)") || lower.contains("（desktop）")
+        if alreadyTagged { return raw }
+        let isMtty = client.projects.contains { $0["id"]?.string == "mtty" }
+            || client.lists.values.contains { $0.contains { $0.projectID == "mtty" } }
+        return isMtty ? "\(raw) (mtty)" : raw
+    }
+
     @ViewBuilder private func sidebarHeader(_ client: HostClient) -> some View {
+        let hostTitle = displayHostLabel(client)
         HStack {
-            Text(client.record.host.label).font(.headline)
+            Text(hostTitle).font(.headline)
             Spacer()
             Button {
                 hostToForget = client.record
                 forgetConfirmation = true
             } label: {
                 Image(systemName: "xmark")
-            }.accessibilityLabel("移除电脑：\(client.record.host.label)")
+            }.accessibilityLabel("移除电脑：\(hostTitle)")
                 .accessibilityIdentifier("removeHost-\(client.record.id.uuidString)").buttonStyle(.plain)
         }
         Label(client.connectionDescription, systemImage: client.ready ? "checkmark.circle.fill" : "network")

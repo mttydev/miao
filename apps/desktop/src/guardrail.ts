@@ -1,26 +1,33 @@
-export type GuardrailTier = "plan" | "ask" | "auto"
+export type GuardrailTier = "ask" | "assist" | "full" | "plan"
 
 export type GuardrailConfig = {
   mode: "build" | "plan"
   autoApprove: boolean
+  sandbox: boolean
 }
 
 /**
- * Resolves the unified 3-tier permission guardrail from session mode + auto-approve flag.
+ * Resolves the unified permission tier from session mode, auto-approve flag, and OS sandbox state.
  */
-export function resolveGuardrailTier(mode: "build" | "plan", autoApprove: boolean): GuardrailTier {
+export function resolveGuardrailTier(
+  mode: "build" | "plan",
+  autoApprove: boolean,
+  sandbox = true,
+): GuardrailTier {
   if (mode === "plan") return "plan"
-  if (autoApprove) return "auto"
-  return "ask"
+  if (!autoApprove) return "ask"
+  if (sandbox) return "assist"
+  return "full"
 }
 
 /**
- * Maps a selected 3-tier guardrail back into engine `(mode, autoApprove)` writes.
+ * Maps a selected permission tier back into engine `(mode, autoApprove, sandbox)` writes.
  */
 export function guardrailToEngineSettings(tier: GuardrailTier): GuardrailConfig {
-  if (tier === "plan") return { mode: "plan", autoApprove: false }
-  if (tier === "auto") return { mode: "build", autoApprove: true }
-  return { mode: "build", autoApprove: false }
+  if (tier === "plan") return { mode: "plan", autoApprove: false, sandbox: true }
+  if (tier === "assist") return { mode: "build", autoApprove: true, sandbox: true }
+  if (tier === "full") return { mode: "build", autoApprove: true, sandbox: false }
+  return { mode: "build", autoApprove: false, sandbox: true }
 }
 
 /**
