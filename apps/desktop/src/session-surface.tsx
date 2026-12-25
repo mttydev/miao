@@ -82,6 +82,11 @@ import {
   WrenchIcon,
   XIcon,
 } from "./icons"
+import {
+  classifyDesktopAttachment,
+  composePromptWithLocalAttachments,
+  type DesktopAttachment,
+} from "./attachments"
 import { createImeGuard } from "./ime"
 import { InspectorPanel, type InspectorTab, type ShellExecutionResult } from "./inspector"
 import { countOpenTodos, extractSessionTodos } from "./inspector-usage"
@@ -471,6 +476,7 @@ export function SessionSurface(props: {
   onActivateSessionWorkspace: (path: string, sessionId: string) => void
   onReloadEngine?: (sessionId?: string, keepProviders?: boolean) => Promise<void>
   onOpenPath: (path: string) => void
+  onSaveAttachment?: (name: string, dataBase64: string) => Promise<string>
   onReadFileBase64?: (path: string) => Promise<string>
   onLoadWorkspaceWidgets?: (workspace: string) => Promise<string[]>
   onOpenConfigDir: () => void
@@ -506,7 +512,7 @@ export function SessionSurface(props: {
   const [mentionDismissed, setMentionDismissed] = createSignal<string | undefined>()
   const [workspaceFiles, setWorkspaceFiles] = createSignal<string[]>([])
   const [workspaceFilesLoaded, setWorkspaceFilesLoaded] = createSignal(false)
-  const [attached, setAttached] = createSignal<Array<{ name: string; data: string; mime: string }>>([])
+  const [attached, setAttached] = createSignal<DesktopAttachment[]>([])
   const [busy, setBusy] = createSignal(false)
   const [actionBusy, setActionBusy] = createSignal(false)
   const [query, setQuery] = createSignal("")
@@ -1839,19 +1845,34 @@ export function SessionSurface(props: {
   }
 
   const attach = async (files: FileList) => {
-    const next: Array<{ name: string; data: string; mime: string }> = []
-    for (const file of Array.from(files)) {
-      const mime = file.type || (file.name.endsWith(".md") || file.name.endsWith(".txt") ? "text/plain" : "")
-      if (!mime) continue
-      const data = await new Promise<string>((resolve, reject) => {
-        const fr = new FileReader()
-        fr.onload = () => resolve(String(fr.result).split(",")[1] ?? "")
-        fr.onerror = () => reject(fr.error)
-        fr.readAsDataURL(file)
-      })
-      next.push({ name: file.name, data, mime })
+    const next: DesktopAttachment[] = []
+    try {
+      for (const file of Array.from(files)) {
+        const classified = classifyDesktopAttachment({
+          name: file.name,
+          type: file.type,
+          size: file.size,
+        })
+        const data = await new Promise<string>((resolve, reject) => {
+          const fr = new FileReader()
+          fr.onload = () => resolve(String(fr.result).split(",")[1] ?? "")
+          fr.onerror = () => reject(fr.error ?? new Error(`Failed to read ${file.name}`))
+          fr.readAsDataURL(file)
+        })
+        if (classified.mode === "local_file") {
+          if (!props.onSaveAttachment) {
+            throw new Error(`Unsupported attachment in browser preview: ${file.name}`)
+          }
+          const localPath = await props.onSaveAttachment(file.name, data)
+          next.push({ name: file.name, mime: classified.mime, localPath })
+          continue
+        }
+        next.push({ name: file.name, data, mime: classified.mime })
+      }
+      if (next.length > 0) setAttached((current) => [...current, ...next])
+    } catch (cause) {
+      fail(cause)
     }
-    if (next.length > 0) setAttached((current) => [...current, ...next])
   }
 
   const togglePin = async (session: EngineSessionSummary) => {
@@ -2343,22 +2364,32 @@ export function SessionSurface(props: {
       )
     }
 
-    const composedPrompt = composePromptWithMentions(trimmed, currentMentions, {
-      changedFiles: changedFilePaths(),
-      artifactFiles: artifactFilePaths(),
-      sessionSnapshots,
-    })
+    const currentAttached = attached()
+    const localFiles = currentAttached.filter(
+      (item): item is DesktopAttachment & { localPath: string } => typeof item.localPath === "string" && item.localPath.length > 0,
+    )
+    const inlineAttachments = currentAttached
+      .filter((item): item is DesktopAttachment & { data: string } => typeof item.data === "string" && !item.localPath)
+      .map(({ name, data, mime }) => ({ data, mime, metadata: { name } }))
+    const composedPrompt = composePromptWithLocalAttachments(
+      composePromptWithMentions(trimmed, currentMentions, {
+        changedFiles: changedFilePaths(),
+        artifactFiles: artifactFilePaths(),
+        sessionSnapshots,
+      }),
+      localFiles,
+    )
     setError(undefined)
     setBusy(true)
     try {
-      const sessionID = await ensureSession(trimmed || composedPrompt)
+      const sessionID = await ensureSession(trimmed || localFiles[0]?.name || composedPrompt)
       if (!sessionID) return
       await applyRememberedModelIfNeeded(sessionID, state())
       const wasRunning = view().running
       const admitted = (await reader.admit(
         sessionID,
         composedPrompt,
-        attached().map(({ data, mime }) => ({ data, mime })),
+        inlineAttachments,
         wasRunning ? { delivery: deliveryMode() } : undefined,
       )) as { admitted_seq?: number } | undefined
       touchSessionTimestamp(sessionID)
@@ -3622,7 +3653,6 @@ export function SessionSurface(props: {
             ref={fileInput}
             type="file"
             multiple
-            accept="image/*,.pdf,.txt,.md,.json,.ts,.tsx,.js,.py,.rs,.go,.css,.html,.yaml,.yml,.toml"
             class="hidden"
             onChange={(event) => {
               if (event.currentTarget.files?.length) void attach(event.currentTarget.files)
@@ -3754,7 +3784,7 @@ export function SessionSurface(props: {
                         <For each={attached()}>
                           {(item, idx) => (
                             <div class="flex items-center gap-1.5 rounded-lg border border-v2-border-border-muted bg-v2-background-bg-layer-01 px-2 py-1 text-11-regular">
-                              <Show when={item.mime.startsWith("image/")}>
+                              <Show when={item.mime.startsWith("image/") && item.data}>
                                 <img
                                   src={`data:${item.mime};base64,${item.data}`}
                                   alt={item.name}
@@ -4475,7 +4505,7 @@ export function SessionSurface(props: {
                     <For each={attached()}>
                       {(item, idx) => (
                         <div class="flex items-center gap-1.5 rounded-lg border border-v2-border-border-muted bg-v2-background-bg-base px-2 py-1 text-11-regular">
-                          <Show when={item.mime.startsWith("image/")}>
+                          <Show when={item.mime.startsWith("image/") && item.data}>
                             <img
                               src={`data:${item.mime};base64,${item.data}`}
                               alt={item.name}

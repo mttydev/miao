@@ -692,7 +692,7 @@ export function createEngineReader(input: {
     async admit(
       sessionID: string,
       prompt: string,
-      attachments: Array<{ data: string; mime: string }> = [],
+      attachments: Array<{ data: string; mime: string; metadata?: Record<string, unknown> }> = [],
       options?: { delivery?: "steer" | "queue" },
     ) {
       return transport.request("admit", {

@@ -157,6 +157,11 @@ function Desktop() {
     return invoke<string>("read_workspace_file_base64", { path })
   }
 
+  const saveAttachment = async (name: string, dataBase64: string): Promise<string> => {
+    if (!isTauri) throw new Error("Local file attachments require MiaoDesktop native shell")
+    return invoke<string>("save_desktop_attachment", { name, dataBase64 })
+  }
+
   const loadWorkspaceWidgets = async (workspace: string): Promise<string[]> => {
     if (!isTauri) return []
     return invoke<string[]>("list_workspace_widgets", { workspace })
@@ -288,6 +293,7 @@ function Desktop() {
                   switchWorkspace(current.workspace ?? undefined, sessionId, false, keepProviders)
                 }
                 onOpenPath={openPath}
+                onSaveAttachment={saveAttachment}
                 onReadFileBase64={readFileBase64}
                 onLoadWorkspaceWidgets={loadWorkspaceWidgets}
                 onOpenConfigDir={openConfigDir}

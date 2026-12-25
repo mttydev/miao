@@ -568,6 +568,82 @@ fn encode_base64(bytes: &[u8]) -> String {
     out
 }
 
+fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(input.len() / 4 * 3);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for byte in input.bytes() {
+        let val = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            b' ' | b'\n' | b'\r' | b'\t' => continue,
+            _ => return Err("Invalid base64 character in attachment".to_string()),
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn sanitize_upload_filename(name: &str) -> String {
+    let base = std::path::Path::new(name)
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("attachment");
+    let cleaned: String = base
+        .chars()
+        .map(|ch| {
+            if matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || ch.is_control()
+            {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "attachment".to_string()
+    } else {
+        trimmed.chars().take(180).collect()
+    }
+}
+
+#[tauri::command]
+#[specta::specta]
+fn save_desktop_attachment(name: String, data_base64: String) -> Result<String, String> {
+    const MAX_UPLOAD_BYTES: usize = 100 * 1024 * 1024;
+    let bytes = decode_base64(&data_base64)?;
+    if bytes.len() > MAX_UPLOAD_BYTES {
+        return Err(format!(
+            "Attachment exceeds 100 MB limit ({} bytes)",
+            bytes.len()
+        ));
+    }
+    let home = dirs::home_dir().ok_or_else(|| "Failed to resolve home directory".to_string())?;
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let dir = home
+        .join(".local")
+        .join("share")
+        .join("miao")
+        .join("uploads")
+        .join(format!("desktop_{}", &id[..16]));
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("Failed to create upload directory {}: {e}", dir.display()))?;
+    let file_path = dir.join(sanitize_upload_filename(&name));
+    std::fs::write(&file_path, &bytes)
+        .map_err(|e| format!("Failed to save attachment {}: {e}", file_path.display()))?;
+    Ok(file_path.to_string_lossy().to_string())
+}
+
 #[tauri::command]
 #[specta::specta]
 fn read_workspace_file_base64(app: AppHandle, path: String) -> Result<String, String> {
@@ -843,6 +919,7 @@ fn make_specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             check_desktop_update,
             install_desktop_update,
             open_path,
+            save_desktop_attachment,
             read_workspace_file_base64,
             list_workspace_widgets,
             providers::list_stored_credentials,
