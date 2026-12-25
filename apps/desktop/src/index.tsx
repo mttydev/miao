@@ -10,6 +10,7 @@ import { relaunch } from "@tauri-apps/plugin-process"
 import { createEffect, createResource, createSignal, ErrorBoundary, Show } from "solid-js"
 import { render } from "solid-js/web"
 import { SessionSurface } from "./session-surface"
+import type { DesktopAttachment } from "./attachments"
 import type {
   CustomProviderConfig,
   MiaoAccountStatus,
@@ -162,6 +163,31 @@ function Desktop() {
     return invoke<string>("save_desktop_attachment", { name, dataBase64 })
   }
 
+  const pickAttachments = async (): Promise<DesktopAttachment[]> => {
+    if (!isTauri) return []
+    const picked = await open({ directory: false, multiple: true })
+    const paths = Array.isArray(picked) ? picked : typeof picked === "string" ? [picked] : []
+    const items: DesktopAttachment[] = []
+    for (const rawPath of paths) {
+      const path = rawPath.trim()
+      if (!path) continue
+      const inspected = await invoke<{
+        name: string
+        mime: string
+        local_path: string
+        size: number
+        data_base64: string | null
+      }>("inspect_local_file", { path })
+      items.push({
+        name: inspected.name,
+        mime: inspected.mime,
+        localPath: inspected.local_path,
+        ...(inspected.data_base64 ? { data: inspected.data_base64 } : {}),
+      })
+    }
+    return items
+  }
+
   const loadWorkspaceWidgets = async (workspace: string): Promise<string[]> => {
     if (!isTauri) return []
     return invoke<string[]>("list_workspace_widgets", { workspace })
@@ -312,6 +338,7 @@ function Desktop() {
                   switchWorkspace(current.workspace ?? undefined, sessionId, false, keepProviders)
                 }
                 onOpenPath={openPath}
+                onPickAttachments={isTauri ? pickAttachments : undefined}
                 onSaveAttachment={saveAttachment}
                 onReadFileBase64={readFileBase64}
                 onLoadWorkspaceWidgets={loadWorkspaceWidgets}

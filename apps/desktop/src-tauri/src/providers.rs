@@ -1149,6 +1149,10 @@ fn remote_host_json_path() -> Result<PathBuf, String> {
     Ok(data_dir_path()?.join("remote-host.json"))
 }
 
+fn desktop_remote_host_json_path() -> Result<PathBuf, String> {
+    Ok(data_dir_path()?.join("desktop-remote-host.json"))
+}
+
 fn wallet_origin_for_hub(hub_url: &str) -> Option<&'static str> {
     let parsed = reqwest::Url::parse(hub_url.trim()).ok()?;
     let host = parsed.host_str()?.to_ascii_lowercase();
@@ -1756,7 +1760,7 @@ pub fn resolve_remote_sidecar_path() -> Option<PathBuf> {
 }
 
 pub fn active_remote_host_config_path() -> Option<PathBuf> {
-    let path = remote_host_json_path().ok()?;
+    let path = desktop_remote_host_json_path().ok()?;
     let text = std::fs::read_to_string(&path).ok()?;
     let parsed: Value = serde_json::from_str(&text).ok()?;
     let has_token = parsed
@@ -1777,7 +1781,7 @@ pub fn active_remote_host_config_path() -> Option<PathBuf> {
 fn read_remote_control_status_for(app: &tauri::AppHandle) -> RemoteControlStatus {
     let enabled = crate::server::get_remote_control_enabled(app);
     let sidecar_available = resolve_remote_sidecar_path().is_some();
-    let parsed = remote_host_json_path()
+    let parsed = desktop_remote_host_json_path()
         .ok()
         .and_then(|path| std::fs::read_to_string(path).ok())
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
@@ -1796,7 +1800,7 @@ fn read_remote_control_status_for(app: &tauri::AppHandle) -> RemoteControlStatus
         .get("name")
         .and_then(Value::as_str)
         .map(str::to_string)
-        .or_else(|| Some(default_device_name()));
+        .or_else(|| Some(format!("{} (Desktop)", default_device_name())));
     let account_name = parsed
         .get("accountName")
         .and_then(Value::as_str)
@@ -1837,7 +1841,7 @@ pub async fn set_remote_control_enabled(
     })?;
 
     if active_remote_host_config_path().is_none() {
-        let config_path = remote_host_json_path()?;
+        let config_path = desktop_remote_host_json_path()?;
         let (hub_url, bearer_token) = miao_account_token_path()
             .ok()
             .and_then(|path| std::fs::read_to_string(path).ok())
@@ -1859,11 +1863,12 @@ pub async fn set_remote_control_enabled(
             })
             .unwrap_or_else(|| (MIAO_CN_HUB_ORIGIN.to_string(), None));
 
-        let host_name = default_device_name();
+        let host_name = format!("{} (Desktop)", default_device_name());
         let output = tokio::task::spawn_blocking(move || {
             let mut cmd = std::process::Command::new(&sidecar);
             cmd.arg("register")
                 .env("MIAO_REMOTE_CONTROL_CONFIG", &config_path)
+                .env("MIAO_REMOTE_GRANT_FILE", "desktop-devices.json")
                 .env("MIAO_HUB_URL", &hub_url)
                 .env("MIAO_HUB_HOST_NAME", &host_name);
             if let Some(tok) = bearer_token {

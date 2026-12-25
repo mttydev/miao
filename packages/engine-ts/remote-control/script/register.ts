@@ -22,7 +22,8 @@ export async function register() {
   const password = process.env.MIAO_HUB_PASSWORD
   const bearerToken = process.env.MIAO_HUB_BEARER_TOKEN?.trim()
   const provider = process.env.MIAO_HUB_PROVIDER?.trim() || "github"
-  const name = process.env.MIAO_HUB_HOST_NAME?.trim() || os.hostname().trim() || "miao"
+  const hostBase = os.hostname().trim() || "miao"
+  const name = process.env.MIAO_HUB_HOST_NAME?.trim() || `${hostBase} (mtty)`
   const grantFile = path.resolve(
     path.dirname(filename),
     process.env.MIAO_REMOTE_GRANT_FILE ?? "devices.json",

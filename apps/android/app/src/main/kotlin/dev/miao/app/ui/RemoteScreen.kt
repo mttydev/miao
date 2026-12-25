@@ -662,6 +662,16 @@ private fun IosAlignedSessionDrawer(
                         .filter { !it.archived && (trimmedQuery.isEmpty() || it.title.contains(trimmedQuery, ignoreCase = true)) }
                         .sortedWith(compareByDescending<SessionSummary> { it.pinned }.thenByDescending { it.updatedMs ?: it.createdMs ?: 0L })
                     val openTerminals = allSessions.filter { it.isTerminal || it.active }
+                    val isMttyHost = allSessions.any { it.isTerminal } ||
+                        client.projects.any { it["id"]?.string == "mtty" }
+                    val hostDisplayLabel = record.host.label.let { raw ->
+                        val lower = raw.lowercase()
+                        if (isMttyHost && !lower.contains("(mtty)") && !lower.contains("（mtty）") && !lower.contains("(desktop)") && !lower.contains("（desktop）")) {
+                            "$raw (mtty)"
+                        } else {
+                            raw
+                        }
+                    }
                     val isOfflineAccountHost = record.accountID != null && !client.ready
 
                     item(hostKey) {
@@ -686,7 +696,7 @@ private fun IosAlignedSessionDrawer(
                                     .background(if (client.ready) MiaoGreen else MiaoOrange, CircleShape),
                             )
                             Text(
-                                text = record.host.label,
+                                text = hostDisplayLabel,
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = palette.primaryText,

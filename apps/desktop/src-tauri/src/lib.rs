@@ -725,6 +725,77 @@ fn sanitize_upload_filename(name: &str) -> String {
     }
 }
 
+#[derive(Clone, serde::Serialize, specta::Type)]
+pub struct LocalFileInspection {
+    pub name: String,
+    pub mime: String,
+    pub local_path: String,
+    pub size: u64,
+    pub data_base64: Option<String>,
+}
+
+fn infer_local_file_mime(path: &std::path::Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|v| v.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "pdf" => "application/pdf",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "xls" => "application/vnd.ms-excel",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "doc" => "application/msword",
+        "txt" | "md" | "markdown" | "json" | "yaml" | "yml" | "toml" | "xml" | "log" | "csv" => {
+            "text/plain"
+        }
+        _ => "application/octet-stream",
+    }
+}
+
+#[tauri::command]
+#[specta::specta]
+fn inspect_local_file(path: String) -> Result<LocalFileInspection, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("File path is empty".to_string());
+    }
+    let file_path = PathBuf::from(trimmed);
+    let metadata =
+        std::fs::metadata(&file_path).map_err(|e| format!("Failed to read file metadata: {e}"))?;
+    if !metadata.is_file() {
+        return Err(format!("Path is not a file: {trimmed}"));
+    }
+    let name = file_path
+        .file_name()
+        .and_then(|v| v.to_str())
+        .unwrap_or(trimmed)
+        .to_string();
+    let mime = infer_local_file_mime(&file_path);
+    let size = metadata.len();
+    // Only read small inline images for vision/thumbnail preview; never copy documents to workspace.
+    let data_base64 = if matches!(mime, "image/png" | "image/jpeg" | "image/gif" | "image/webp")
+        && size <= 4 * 1024 * 1024
+    {
+        std::fs::read(&file_path).ok().map(|bytes| encode_base64(&bytes))
+    } else {
+        None
+    };
+    Ok(LocalFileInspection {
+        name,
+        mime: mime.to_string(),
+        local_path: file_path.display().to_string(),
+        size,
+        data_base64,
+    })
+}
+
 #[tauri::command]
 #[specta::specta]
 fn save_desktop_attachment(
@@ -1034,6 +1105,7 @@ fn make_specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             check_desktop_update,
             install_desktop_update,
             open_path,
+            inspect_local_file,
             save_desktop_attachment,
             read_workspace_file_base64,
             list_workspace_widgets,

@@ -7,17 +7,20 @@ import {
 } from "./guardrail"
 
 describe("guardrail tier mapping", () => {
-  test("maps engine mode and autoApprove into 3 explicit guardrail tiers", () => {
-    expect(resolveGuardrailTier("plan", false)).toBe("plan")
-    expect(resolveGuardrailTier("plan", true)).toBe("plan")
-    expect(resolveGuardrailTier("build", false)).toBe("ask")
-    expect(resolveGuardrailTier("build", true)).toBe("auto")
+  test("maps engine mode, autoApprove, and sandbox into explicit access tiers", () => {
+    expect(resolveGuardrailTier("plan", false, true)).toBe("plan")
+    expect(resolveGuardrailTier("plan", true, false)).toBe("plan")
+    expect(resolveGuardrailTier("build", false, true)).toBe("ask")
+    expect(resolveGuardrailTier("build", false, false)).toBe("ask")
+    expect(resolveGuardrailTier("build", true, true)).toBe("assist")
+    expect(resolveGuardrailTier("build", true, false)).toBe("full")
   })
 
-  test("converts guardrail tiers back into engine mode and autoApprove settings", () => {
-    expect(guardrailToEngineSettings("plan")).toEqual({ mode: "plan", autoApprove: false })
-    expect(guardrailToEngineSettings("ask")).toEqual({ mode: "build", autoApprove: false })
-    expect(guardrailToEngineSettings("auto")).toEqual({ mode: "build", autoApprove: true })
+  test("converts access tiers back into engine mode, autoApprove, and sandbox settings", () => {
+    expect(guardrailToEngineSettings("plan")).toEqual({ mode: "plan", autoApprove: false, sandbox: true })
+    expect(guardrailToEngineSettings("ask")).toEqual({ mode: "build", autoApprove: false, sandbox: true })
+    expect(guardrailToEngineSettings("assist")).toEqual({ mode: "build", autoApprove: true, sandbox: true })
+    expect(guardrailToEngineSettings("full")).toEqual({ mode: "build", autoApprove: true, sandbox: false })
   })
 })
 

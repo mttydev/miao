@@ -427,6 +427,10 @@ export function createEngineReader(input: {
     async setAutoApprove(autoApprove: boolean) {
       return transport.request("auto_approve", { auto_approve: autoApprove })
     },
+    /** Toggle OS process sandbox on the running engine process. */
+    async setSandbox(enabled: boolean) {
+      return transport.request("set_sandbox", { enabled })
+    },
     /** Fork an idle Session's history into a new Session id. */
     async fork(sessionID: string, targetSessionID: string) {
       return transport.request("fork_session", { session_id: sessionID, target_session_id: targetSessionID })

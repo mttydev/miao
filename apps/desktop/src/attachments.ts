@@ -41,12 +41,13 @@ export function composePromptWithLocalAttachments(
   localFiles: Array<{ name: string; localPath: string }>,
 ): string {
   if (localFiles.length === 0) return prompt
-  const lines = localFiles.map((file) => `[附件已保存到本地: ${file.localPath}]`)
+  const lines = localFiles.map((file) => `[文件: ${file.localPath}]`)
   const body = prompt.trim()
   return body ? `${lines.join("\n")}\n\n${body}` : lines.join("\n")
 }
 
-const LOCAL_ATTACHMENT_LINE_RE = /^\[(?:附件已保存到本地|附件已保存到电脑|attachment)[:：]\s*(.+?)\]$/i
+const LOCAL_ATTACHMENT_LINE_RE =
+  /^\[(?:文件|file|附件已保存到本地|附件已保存到电脑|attachment)[:：]\s*(.+?)\]$/i
 
 function basenameFromPath(rawPath: string): string {
   const normalized = rawPath.replace(/\\/g, "/").replace(/\/+$/, "")

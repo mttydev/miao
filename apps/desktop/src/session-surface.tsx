@@ -483,6 +483,7 @@ export function SessionSurface(props: {
   onActivateSessionWorkspace: (path: string, sessionId: string) => void
   onReloadEngine?: (sessionId?: string, keepProviders?: boolean) => Promise<void>
   onOpenPath: (path: string) => void
+  onPickAttachments?: () => Promise<DesktopAttachment[]>
   onSaveAttachment?: (name: string, dataBase64: string) => Promise<string>
   onReadFileBase64?: (path: string) => Promise<string>
   onLoadWorkspaceWidgets?: (workspace: string) => Promise<string[]>
@@ -541,6 +542,7 @@ export function SessionSurface(props: {
   const [modelHistory, setModelHistory] = createSignal<StoredModelBinding[]>(loadModelHistory())
   const [mode, setMode] = createSignal<"build" | "plan">("build")
   const [autoApprove, setAutoApprove] = createSignal(false)
+  const [sandboxEnabled, setSandboxEnabled] = createSignal(true)
   const [guardrailMenuOpen, setGuardrailMenuOpen] = createSignal(false)
   const [ecosystemMenuOpen, setEcosystemMenuOpen] = createSignal(false)
   const [copiedCliCmd, setCopiedCliCmd] = createSignal(false)
@@ -557,7 +559,9 @@ export function SessionSurface(props: {
   const [recoveries, setRecoveries] = createSignal<EngineRecoveryCall[]>([])
   const [dismissedRecoveryKey, setDismissedRecoveryKey] = createSignal<string>()
   const autoResumedKeys = new Set<string>()
-  const activeGuardrail = createMemo<GuardrailTier>(() => resolveGuardrailTier(mode(), autoApprove()))
+  const activeGuardrail = createMemo<GuardrailTier>(() =>
+    resolveGuardrailTier(mode(), autoApprove(), sandboxEnabled()),
+  )
   let ecosystemMenuRef: HTMLDivElement | undefined
   const [sidebarOpen, setSidebarOpenRaw] = createSignal(readStoredBool(SIDEBAR_OPEN_KEY, true))
   const [inspectorOpen, setInspectorOpenRaw] = createSignal(readStoredBool(INSPECTOR_OPEN_KEY, true))
@@ -1873,6 +1877,19 @@ export function SessionSurface(props: {
     }
   }
 
+  const openAttachmentPicker = async () => {
+    if (props.onPickAttachments) {
+      try {
+        const picked = await props.onPickAttachments()
+        if (picked.length > 0) setAttached((current) => [...current, ...picked])
+      } catch (cause) {
+        fail(cause)
+      }
+      return
+    }
+    fileInput?.click()
+  }
+
   const attach = async (files: FileList) => {
     const next: DesktopAttachment[] = []
     try {
@@ -2234,6 +2251,14 @@ export function SessionSurface(props: {
         await reader.setAutoApprove(target.autoApprove)
         setAutoApprove(target.autoApprove)
       }
+      // Apply sandbox after setAutoApprove because set_auto_approve reloads policy from disk.
+      await reader.setSandbox(target.sandbox).catch(() => {})
+      setSandboxEnabled(target.sandbox)
+      try {
+        localStorage.setItem("miao.desktop.accessTier", tier)
+      } catch {
+        // Ignore storage write errors in restricted webviews.
+      }
     } catch (cause) {
       fail(cause)
     }
@@ -2241,8 +2266,16 @@ export function SessionSurface(props: {
 
   const guardrailLabel = (tier: GuardrailTier) => {
     if (tier === "plan") return desktop.t("guardrail.plan")
-    if (tier === "auto") return desktop.t("guardrail.auto")
+    if (tier === "assist") return desktop.t("guardrail.assist")
+    if (tier === "full") return desktop.t("guardrail.full")
     return desktop.t("guardrail.ask")
+  }
+
+  const guardrailDescription = (tier: GuardrailTier) => {
+    if (tier === "plan") return desktop.t("guardrail.planDesc")
+    if (tier === "assist") return desktop.t("guardrail.assistDesc")
+    if (tier === "full") return desktop.t("guardrail.fullDesc")
+    return desktop.t("guardrail.askDesc")
   }
 
   const decideApproval = async (approval: PendingApproval, decision: "allow" | "allow_always" | "deny") => {
@@ -2394,12 +2427,13 @@ export function SessionSurface(props: {
     }
 
     const currentAttached = attached()
-    const localFiles = currentAttached.filter(
-      (item): item is DesktopAttachment & { localPath: string } => typeof item.localPath === "string" && item.localPath.length > 0,
-    )
     const inlineAttachments = currentAttached
-      .filter((item): item is DesktopAttachment & { data: string } => typeof item.data === "string" && !item.localPath)
+      .filter((item): item is DesktopAttachment & { data: string } => typeof item.data === "string")
       .map(({ name, data, mime }) => ({ data, mime, metadata: { name } }))
+    const localFiles = currentAttached.filter(
+      (item): item is DesktopAttachment & { localPath: string } =>
+        typeof item.localPath === "string" && item.localPath.length > 0 && typeof item.data !== "string",
+    )
     const composedPrompt = composePromptWithLocalAttachments(
       composePromptWithMentions(trimmed, currentMentions, {
         changedFiles: changedFilePaths(),
@@ -2571,9 +2605,9 @@ export function SessionSurface(props: {
     {
       id: "perm-toggle",
       label: `${desktop.t("guardrail.title")}: ${guardrailLabel(activeGuardrail())}`,
-      hint: `${desktop.t("guardrail.plan")} / ${desktop.t("guardrail.ask")} / ${desktop.t("guardrail.auto")}`,
+      hint: `${desktop.t("guardrail.ask")} / ${desktop.t("guardrail.assist")} / ${desktop.t("guardrail.full")}`,
       run: () => {
-        const order: GuardrailTier[] = ["ask", "auto", "plan"]
+        const order: GuardrailTier[] = ["ask", "assist", "full", "plan"]
         const next = order[(order.indexOf(activeGuardrail()) + 1) % order.length]
         void selectGuardrailTier(next)
       },
@@ -2629,6 +2663,14 @@ export function SessionSurface(props: {
       props.onConsumeInitialProvidersOpen?.()
     }
     setRecentWorkspaces(rememberWorkspace(props.workspace))
+    try {
+      const savedTier = localStorage.getItem("miao.desktop.accessTier")
+      if (savedTier === "ask" || savedTier === "assist" || savedTier === "full" || savedTier === "plan") {
+        void selectGuardrailTier(savedTier)
+      }
+    } catch {
+      // Ignore storage read errors in restricted webviews.
+    }
     const list = await refreshSessions().catch((cause: unknown) => {
       fail(cause)
       return [] as EngineSessionSummary[]
@@ -3947,7 +3989,7 @@ export function SessionSurface(props: {
                           type="button"
                           class="miao-press inline-flex size-7 items-center justify-center rounded-lg text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
                           title={desktop.t("composer.attach")}
-                          onClick={() => fileInput?.click()}
+                          onClick={() => void openAttachmentPicker()}
                         >
                           <PaperclipIcon class="size-3.5" />
                         </button>
@@ -4045,8 +4087,8 @@ export function SessionSurface(props: {
                             type="button"
                             class="miao-press inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-11-medium transition-colors"
                             classList={{
-                              "miao-accent-border miao-accent-pill": activeGuardrail() === "auto",
-                              "border-v2-border-border-muted/70 bg-v2-background-bg-deep/60 text-v2-text-text-muted hover:border-v2-border-border-strong hover:text-v2-text-text-base": activeGuardrail() !== "auto",
+                              "miao-accent-border miao-accent-pill": activeGuardrail() === "full",
+                              "border-v2-border-border-muted/70 bg-v2-background-bg-deep/60 text-v2-text-text-muted hover:border-v2-border-border-strong hover:text-v2-text-text-base": activeGuardrail() !== "full",
                             }}
                             title={desktop.t("guardrail.title")}
                             onClick={() => setGuardrailMenuOpen((v) => !v)}
@@ -4054,10 +4096,10 @@ export function SessionSurface(props: {
                             <Show when={activeGuardrail() === "plan"}>
                               <CompassIcon class="size-3 shrink-0 opacity-85" />
                             </Show>
-                            <Show when={activeGuardrail() === "ask"}>
+                            <Show when={activeGuardrail() === "ask" || activeGuardrail() === "assist"}>
                               <ShieldIcon class="size-3 shrink-0 opacity-85" />
                             </Show>
-                            <Show when={activeGuardrail() === "auto"}>
+                            <Show when={activeGuardrail() === "full"}>
                               <WrenchIcon class="size-3 shrink-0 opacity-90" />
                             </Show>
                             <span>{guardrailLabel(activeGuardrail())}</span>
@@ -4065,11 +4107,11 @@ export function SessionSurface(props: {
                           </button>
                           <Show when={guardrailMenuOpen()}>
                             <div class="fixed inset-0 z-30" onClick={() => setGuardrailMenuOpen(false)} />
-                            <div class="miao-popover-enter absolute bottom-full left-0 z-40 mb-1.5 w-56 rounded-xl border border-v2-border-border-muted bg-v2-background-bg-base p-1 shadow-xl">
+                            <div class="miao-popover-enter absolute bottom-full left-0 z-40 mb-1.5 w-64 rounded-xl border border-v2-border-border-muted bg-v2-background-bg-base p-1 shadow-xl">
                               <div class="px-2 py-1 text-[10px] font-medium text-v2-text-text-faint">
                                 {desktop.t("guardrail.title")}
                               </div>
-                              {(["plan", "ask", "auto"] as const).map((tier) => (
+                              {(["ask", "assist", "full", "plan"] as const).map((tier) => (
                                 <button
                                   type="button"
                                   class="flex w-full items-start justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-v2-background-bg-layer-01"
@@ -4088,14 +4130,8 @@ export function SessionSurface(props: {
                                     >
                                       {guardrailLabel(tier)}
                                     </span>
-                                    <span class="block text-[10px] text-v2-text-text-faint">
-                                      {desktop.t(
-                                        tier === "plan"
-                                          ? "guardrail.planDesc"
-                                          : tier === "auto"
-                                            ? "guardrail.autoDesc"
-                                            : "guardrail.askDesc",
-                                      )}
+                                    <span class="block text-[10px] leading-snug text-v2-text-text-faint">
+                                      {guardrailDescription(tier)}
                                     </span>
                                   </span>
                                   <Show when={activeGuardrail() === tier}>
@@ -4697,7 +4733,7 @@ export function SessionSurface(props: {
                       type="button"
                       class="inline-flex size-7 items-center justify-center rounded-md text-v2-text-text-muted transition-colors hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
                       title={desktop.t("composer.attach")}
-                      onClick={() => fileInput?.click()}
+                      onClick={() => void openAttachmentPicker()}
                     >
                       <PaperclipIcon class="size-3.5" />
                     </button>
@@ -4825,8 +4861,8 @@ export function SessionSurface(props: {
                         type="button"
                         class="miao-press inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-11-medium transition-colors"
                         classList={{
-                          "miao-accent-border miao-accent-pill": activeGuardrail() === "auto",
-                          "border-v2-border-border-muted/70 bg-v2-background-bg-deep/60 text-v2-text-text-muted hover:border-v2-border-border-strong hover:text-v2-text-text-base": activeGuardrail() !== "auto",
+                          "miao-accent-border miao-accent-pill": activeGuardrail() === "full",
+                          "border-v2-border-border-muted/70 bg-v2-background-bg-deep/60 text-v2-text-text-muted hover:border-v2-border-border-strong hover:text-v2-text-text-base": activeGuardrail() !== "full",
                         }}
                         title={desktop.t("guardrail.title")}
                         onClick={() => setGuardrailMenuOpen((v) => !v)}
@@ -4834,10 +4870,10 @@ export function SessionSurface(props: {
                         <Show when={activeGuardrail() === "plan"}>
                           <CompassIcon class="size-3 shrink-0 opacity-85" />
                         </Show>
-                        <Show when={activeGuardrail() === "ask"}>
+                        <Show when={activeGuardrail() === "ask" || activeGuardrail() === "assist"}>
                           <ShieldIcon class="size-3 shrink-0 opacity-85" />
                         </Show>
-                        <Show when={activeGuardrail() === "auto"}>
+                        <Show when={activeGuardrail() === "full"}>
                           <WrenchIcon class="size-3 shrink-0 opacity-90" />
                         </Show>
                         <span>{guardrailLabel(activeGuardrail())}</span>
@@ -4845,11 +4881,11 @@ export function SessionSurface(props: {
                       </button>
                       <Show when={guardrailMenuOpen()}>
                         <div class="fixed inset-0 z-30" onClick={() => setGuardrailMenuOpen(false)} />
-                        <div class="miao-popover-enter absolute bottom-full left-0 z-40 mb-1.5 w-56 rounded-xl border border-v2-border-border-muted bg-v2-background-bg-base p-1 shadow-xl">
+                        <div class="miao-popover-enter absolute bottom-full left-0 z-40 mb-1.5 w-64 rounded-xl border border-v2-border-border-muted bg-v2-background-bg-base p-1 shadow-xl">
                           <div class="px-2 py-1 text-[10px] font-medium text-v2-text-text-faint">
                             {desktop.t("guardrail.title")}
                           </div>
-                          {(["plan", "ask", "auto"] as const).map((tier) => (
+                          {(["ask", "assist", "full", "plan"] as const).map((tier) => (
                             <button
                               type="button"
                               class="flex w-full items-start justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-v2-background-bg-layer-01"
@@ -4868,14 +4904,8 @@ export function SessionSurface(props: {
                                 >
                                   {guardrailLabel(tier)}
                                 </span>
-                                <span class="block text-[10px] text-v2-text-text-faint">
-                                  {desktop.t(
-                                    tier === "plan"
-                                      ? "guardrail.planDesc"
-                                      : tier === "auto"
-                                        ? "guardrail.autoDesc"
-                                        : "guardrail.askDesc",
-                                  )}
+                                <span class="block text-[10px] leading-snug text-v2-text-text-faint">
+                                  {guardrailDescription(tier)}
                                 </span>
                               </span>
                               <Show when={activeGuardrail() === tier}>
