@@ -4,7 +4,6 @@ import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import dev.miao.core.BinaryEncoding
 import dev.miao.core.CommandInspectionResult
 import dev.miao.core.CanonicalJson
 import dev.miao.core.Draft
@@ -580,7 +579,7 @@ class RemoteSession(
                     "offset" to JsonValue.of(offset.toLong()),
                     "total" to JsonValue.of(total),
                     "done" to JsonValue.of(done),
-                    "data" to JsonValue.of(BinaryEncoding.encode(slice)),
+                    "data" to JsonValue.of(encodeStandardBase64(slice)),
                 ),
                 timeoutMs = 25_000L,
             )
@@ -614,7 +613,7 @@ class RemoteSession(
                         inlineAttachments += JsonValue.obj(
                             "name" to JsonValue.of(att.name),
                             "mime" to JsonValue.of(att.mimeType),
-                            "data" to JsonValue.of(BinaryEncoding.encode(att.bytes)),
+                            "data" to JsonValue.of(encodeStandardBase64(att.bytes)),
                         )
                     } else {
                         val savedPath = uploadAttachment(att, item.id)

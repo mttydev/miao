@@ -1,6 +1,6 @@
 package dev.miao.app.local
 
-import dev.miao.core.BinaryEncoding
+import dev.miao.app.decodeStandardBase64OrNull
 import dev.miao.core.CanonicalJson
 import dev.miao.core.JsonValue
 import java.io.IOException
@@ -465,11 +465,7 @@ object LocalOAuthClient {
     private fun extractOpenAIAccountID(jwt: String): String? {
         val parts = jwt.split('.')
         if (parts.size < 2) return null
-        val b64 = parts[1].replace('-', '+').replace('_', '/').let { s ->
-            val pad = (4 - s.length % 4) % 4
-            s + "=".repeat(pad)
-        }
-        val bytes = BinaryEncoding.decodeOrNull(b64, null) ?: return null
+        val bytes = decodeStandardBase64OrNull(parts[1]) ?: return null
         val claims = runCatching { CanonicalJson.parse(bytes) }.getOrNull() ?: return null
         claims["chatgpt_account_id"]?.string?.takeIf { it.isNotEmpty() }?.let { return it }
         claims["https://api.openai.com/auth"]?.get("chatgpt_account_id")?.string?.takeIf { it.isNotEmpty() }?.let { return it }
