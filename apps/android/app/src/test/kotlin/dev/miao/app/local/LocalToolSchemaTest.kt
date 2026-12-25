@@ -79,4 +79,15 @@ class LocalToolSchemaTest {
         assertEquals(null, decodedActive.archivedAt)
         assertTrue(!decodedActive.isArchived)
     }
+
+    @Test
+    fun longNovelMarkdownTextSplitsIntoBoundedLazyChunks() {
+        val chapter = (1..200).joinToString("\n") { idx ->
+            "第${idx}段：曼哈顿冬夜的街灯洒在湿润的柏油路面上，两个人在咖啡馆门口聊起接下来的安排与工作细节。"
+        }
+        val chunks = dev.miao.app.ui.splitLongTextForLazyList(chapter, maxChars = 700)
+        assertTrue(chunks.size >= 10, "expected chapter to split into many lazy chunks, got ${chunks.size}")
+        assertTrue(chunks.all { it.length <= 700 })
+        assertEquals(chapter, chunks.joinToString("\n"))
+    }
 }

@@ -29,12 +29,14 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -559,7 +561,7 @@ fun FilePreviewDialog(
     var saving by remember { mutableStateOf(false) }
     var copiedText by remember { mutableStateOf(false) }
 
-    val isInlineTextCandidate = file.size <= 1024L * 1024L && (file.isMarkdown || file.isPlainTextOrCode)
+    val isInlineTextCandidate = file.size <= 4L * 1024L * 1024L && (file.isMarkdown || file.isPlainTextOrCode)
     val isSvgCandidate = file.isSvg && file.size <= 2L * 1024L * 1024L
     var inlineTextState by remember(file.localFile.absolutePath, file.size) { mutableStateOf<String?>(null) }
     var inlineTextLoaded by remember(file.localFile.absolutePath, file.size) { mutableStateOf(!isInlineTextCandidate && !isSvgCandidate) }
@@ -652,34 +654,18 @@ fun FilePreviewDialog(
                             )
                         }
                         inlineTextContent != null -> {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .verticalScroll(rememberScrollState())
-                                    .padding(14.dp),
-                            ) {
-                                Surface(
-                                    shape = RoundedCornerShape(16.dp),
-                                    color = palette.cardBackground,
-                                    border = BorderStroke(0.75.dp, palette.hairline),
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    Box(modifier = Modifier.padding(16.dp)) {
-                                        if (file.isMarkdown && !showRawSource) {
-                                            MarkdownContent(text = inlineTextContent, textColor = palette.primaryText)
-                                        } else {
-                                            SelectionContainer {
-                                                Text(
-                                                    text = inlineTextContent,
-                                                    fontFamily = FontFamily.Monospace,
-                                                    fontSize = 12.5.sp,
-                                                    lineHeight = 19.sp,
-                                                    color = palette.primaryText,
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
+                            if (file.isMarkdown && !showRawSource) {
+                                LazyMarkdownDocument(
+                                    text = inlineTextContent,
+                                    textColor = palette.primaryText,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            } else {
+                                LazyPlainTextDocument(
+                                    text = inlineTextContent,
+                                    textColor = palette.primaryText,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
                             }
                         }
                         file.isImage -> {
@@ -902,6 +888,61 @@ fun FilePreviewDialog(
                         color = palette.tertiaryText,
                     )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LazyPlainTextDocument(
+    text: String,
+    textColor: Color,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalMiaoPalette.current
+    var chunks by remember(text) { mutableStateOf<List<String>?>(null) }
+    LaunchedEffect(text) {
+        chunks = withContext(Dispatchers.Default) {
+            val lines = text.replace("\r\n", "\n").split('\n')
+            val out = ArrayList<String>((lines.size / 30) + 1)
+            val buf = StringBuilder()
+            var count = 0
+            for (line in lines) {
+                if (count >= 30 || (buf.isNotEmpty() && buf.length + line.length > 1800)) {
+                    out.add(buf.toString())
+                    buf.clear()
+                    count = 0
+                }
+                if (buf.isNotEmpty()) buf.append('\n')
+                buf.append(line)
+                count += 1
+            }
+            if (buf.isNotEmpty() || out.isEmpty()) out.add(buf.toString())
+            out
+        }
+    }
+    val items = chunks
+    if (items == null) {
+        Box(modifier = modifier.background(palette.cardBackground), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(color = palette.accent)
+        }
+        return
+    }
+    LazyColumn(
+        modifier = modifier.background(palette.cardBackground),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        itemsIndexed(items) { _, chunk ->
+            SelectionContainer {
+                Text(
+                    text = chunk,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 12.5.sp,
+                    lineHeight = 19.sp,
+                    color = textColor,
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
         }
     }

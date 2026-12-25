@@ -21,7 +21,10 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -49,6 +52,7 @@ import androidx.compose.material.icons.rounded.FormatListBulleted
 import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -88,7 +92,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
 
 @Composable
@@ -1278,147 +1284,290 @@ private fun MarkdownContentInternal(
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         for (block in blocks) {
-            when (block) {
-                is RichMdBlock.Heading -> {
-                    val size = when (block.level) {
-                        1 -> 18.sp
-                        2 -> 16.5.sp
-                        3 -> 15.5.sp
-                        else -> 15.sp
-                    }
-                    Text(
-                        text = parseInlineMarkdown(block.text, textColor, size, inlineCodeBg, palette.accent, handleLink),
-                        color = textColor,
-                        fontSize = size,
-                        fontWeight = FontWeight.Bold,
-                        lineHeight = (size.value + 6f).sp,
-                    )
-                }
-                is RichMdBlock.DisplayMath -> {
-                    DisplayMathBlock(
-                        latex = block.latex,
-                        textColor = textColor,
-                    )
-                }
-                is RichMdBlock.Table -> {
-                    MarkdownTableBlock(
-                        table = block,
-                        textColor = textColor,
-                        inlineCodeBg = inlineCodeBg,
-                        accent = palette.accent,
-                        onLinkClick = handleLink,
-                    )
-                }
-                is RichMdBlock.Code -> {
-                    var copied by remember(block.code) { mutableStateOf(false) }
-                    LaunchedEffect(copied) {
-                        if (copied) {
-                            delay(1500)
-                            copied = false
-                        }
-                    }
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = palette.codeBackground,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(palette.codeHeaderBackground)
-                                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
-                                    text = block.lang.ifBlank { "code" },
-                                    fontSize = 11.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    color = Color(0xFFAEAEB2),
-                                )
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .clickable {
-                                            copyToClipboard(context, "code", block.code)
-                                            copied = true
-                                        }
-                                        .padding(horizontal = 4.dp, vertical = 2.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
-                                        contentDescription = "复制代码",
-                                        tint = if (copied) MiaoGreen else Color(0xFFD1D1D6),
-                                        modifier = Modifier.size(13.dp),
-                                    )
-                                    Text(
-                                        text = if (copied) "已复制" else "复制",
-                                        fontSize = 11.sp,
-                                        color = if (copied) MiaoGreen else Color(0xFFD1D1D6),
-                                    )
-                                }
-                            }
-                            Text(
-                                text = block.code,
-                                color = Color(0xFFF2F2F7),
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 12.5.sp,
-                                lineHeight = 18.sp,
-                                modifier = Modifier
-                                    .horizontalScroll(rememberScrollState())
-                                    .padding(10.dp),
-                            )
-                        }
+            RenderRichMdBlock(
+                block = block,
+                textColor = textColor,
+                inlineCodeBg = inlineCodeBg,
+                handleLink = handleLink,
+            )
+        }
+    }
+}
+
+/**
+ * Virtualized Markdown viewer for full-file preview dialogs.
+ *
+ * Avoids wrapping long documents (such as 50 KB+ novels or reports) in a single
+ * clipped `Surface` inside `Column.verticalScroll`, which exceeds Android HWUI's
+ * GPU max-texture height and renders completely blank white on devices like Kirin/Mali.
+ */
+@Composable
+fun LazyMarkdownDocument(
+    text: String,
+    textColor: Color,
+    modifier: Modifier = Modifier,
+    onOpenFileLink: ((String) -> Unit)? = null,
+) {
+    val palette = LocalMiaoPalette.current
+    val context = LocalContext.current
+    val inlineCodeBg = if (palette.isDark) Color(0x28FFFFFF) else Color(0x14000000)
+    val handleLink: (String) -> Unit = { url ->
+        if (url.startsWith("file://", ignoreCase = true)) {
+            onOpenFileLink?.invoke(dev.miao.app.parseFileUrlToRemotePath(url))
+        } else if (url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)) {
+            runCatching {
+                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }
+        }
+    }
+
+    var blocks by remember(text) { mutableStateOf<List<RichMdBlock>?>(null) }
+    LaunchedEffect(text) {
+        blocks = withContext(Dispatchers.Default) {
+            splitOversizedMarkdownBlocks(parseMarkdownBlocksWithMath(text))
+        }
+    }
+
+    val rendered = blocks
+    if (rendered == null) {
+        Box(modifier = modifier.background(palette.cardBackground), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(color = palette.accent)
+        }
+        return
+    }
+
+    LazyColumn(
+        modifier = modifier.background(palette.cardBackground),
+        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 18.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        itemsIndexed(rendered) { _, block ->
+            RenderRichMdBlock(
+                block = block,
+                textColor = textColor,
+                inlineCodeBg = inlineCodeBg,
+                handleLink = handleLink,
+            )
+        }
+    }
+}
+
+private fun splitOversizedMarkdownBlocks(
+    blocks: List<RichMdBlock>,
+    maxParagraphChars: Int = 700,
+    maxCodeLines: Int = 45,
+): List<RichMdBlock> {
+    val result = ArrayList<RichMdBlock>(blocks.size)
+    for (block in blocks) {
+        when (block) {
+            is RichMdBlock.Paragraph -> {
+                if (block.text.length <= maxParagraphChars) {
+                    result.add(block)
+                } else {
+                    for (chunk in splitLongTextForLazyList(block.text, maxChars = maxParagraphChars)) {
+                        result.add(RichMdBlock.Paragraph(chunk))
                     }
                 }
-                is RichMdBlock.Quote -> {
+            }
+            is RichMdBlock.Code -> {
+                val lines = block.code.split('\n')
+                if (lines.size <= maxCodeLines) {
+                    result.add(block)
+                } else {
+                    lines.chunked(maxCodeLines).forEachIndexed { idx, part ->
+                        val label = if (idx == 0) block.lang else "${block.lang.ifBlank { "code" }} (cont.)"
+                        result.add(RichMdBlock.Code(label, part.joinToString("\n")))
+                    }
+                }
+            }
+            else -> result.add(block)
+        }
+    }
+    return result
+}
+
+internal fun splitLongTextForLazyList(
+    raw: String,
+    maxChars: Int = 700,
+): List<String> {
+    if (raw.length <= maxChars) return listOf(raw)
+    val chunks = mutableListOf<String>()
+    val buf = StringBuilder()
+    fun flush() {
+        if (buf.isNotEmpty()) {
+            chunks.add(buf.toString())
+            buf.clear()
+        }
+    }
+    for (line in raw.split('\n')) {
+        if (buf.isNotEmpty() && buf.length + 1 + line.length > maxChars) {
+            flush()
+        }
+        if (line.length <= maxChars) {
+            if (buf.isNotEmpty()) buf.append('\n')
+            buf.append(line)
+        } else {
+            flush()
+            var start = 0
+            while (start < line.length) {
+                val end = minOf(line.length, start + maxChars)
+                chunks.add(line.substring(start, end))
+                start = end
+            }
+        }
+    }
+    flush()
+    return chunks
+}
+
+@Composable
+private fun RenderRichMdBlock(
+    block: RichMdBlock,
+    textColor: Color,
+    inlineCodeBg: Color,
+    handleLink: (String) -> Unit,
+) {
+    val palette = LocalMiaoPalette.current
+    val context = LocalContext.current
+    when (block) {
+        is RichMdBlock.Heading -> {
+            val size = when (block.level) {
+                1 -> 18.sp
+                2 -> 16.5.sp
+                3 -> 15.5.sp
+                else -> 15.sp
+            }
+            Text(
+                text = parseInlineMarkdown(block.text, textColor, size, inlineCodeBg, palette.accent, handleLink),
+                color = textColor,
+                fontSize = size,
+                fontWeight = FontWeight.Bold,
+                lineHeight = (size.value + 6f).sp,
+            )
+        }
+        is RichMdBlock.DisplayMath -> {
+            DisplayMathBlock(
+                latex = block.latex,
+                textColor = textColor,
+            )
+        }
+        is RichMdBlock.Table -> {
+            MarkdownTableBlock(
+                table = block,
+                textColor = textColor,
+                inlineCodeBg = inlineCodeBg,
+                accent = palette.accent,
+                onLinkClick = handleLink,
+            )
+        }
+        is RichMdBlock.Code -> {
+            var copied by remember(block.code) { mutableStateOf(false) }
+            LaunchedEffect(copied) {
+                if (copied) {
+                    delay(1500)
+                    copied = false
+                }
+            }
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = palette.codeBackground,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(palette.subtleFill, RoundedCornerShape(8.dp))
+                            .background(palette.codeHeaderBackground)
                             .padding(horizontal = 10.dp, vertical = 6.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Box(Modifier.width(3.dp).height(18.dp).background(palette.accent, CircleShape))
                         Text(
-                            text = parseInlineMarkdown(block.text, palette.secondaryText, 14.5.sp, inlineCodeBg, palette.accent, handleLink),
-                            color = palette.secondaryText,
-                            fontSize = 14.5.sp,
-                            lineHeight = 20.sp,
+                            text = block.lang.ifBlank { "code" },
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = Color(0xFFAEAEB2),
                         )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable {
+                                    copyToClipboard(context, "code", block.code)
+                                    copied = true
+                                }
+                                .padding(horizontal = 4.dp, vertical = 2.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                                contentDescription = "复制代码",
+                                tint = if (copied) MiaoGreen else Color(0xFFD1D1D6),
+                                modifier = Modifier.size(13.dp),
+                            )
+                            Text(
+                                text = if (copied) "已复制" else "复制",
+                                fontSize = 11.sp,
+                                color = if (copied) MiaoGreen else Color(0xFFD1D1D6),
+                            )
+                        }
                     }
-                }
-                is RichMdBlock.Bullet -> {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.Top) {
-                        Text(
-                            text = block.marker,
-                            color = palette.secondaryText,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            lineHeight = 22.sp,
-                        )
-                        Text(
-                            text = parseInlineMarkdown(block.text, textColor, 15.sp, inlineCodeBg, palette.accent, handleLink),
-                            color = textColor,
-                            fontSize = 15.sp,
-                            lineHeight = 22.sp,
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                }
-                RichMdBlock.Divider -> HorizontalDivider(color = palette.hairline, modifier = Modifier.padding(vertical = 2.dp))
-                is RichMdBlock.Paragraph -> {
                     Text(
-                        text = parseInlineMarkdown(block.text, textColor, 15.5.sp, inlineCodeBg, palette.accent, handleLink),
-                        color = textColor,
-                        fontSize = 15.5.sp,
-                        lineHeight = 22.5.sp,
+                        text = block.code,
+                        color = Color(0xFFF2F2F7),
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.5.sp,
+                        lineHeight = 18.sp,
+                        modifier = Modifier
+                            .horizontalScroll(rememberScrollState())
+                            .padding(10.dp),
                     )
                 }
             }
+        }
+        is RichMdBlock.Quote -> {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(palette.subtleFill, RoundedCornerShape(8.dp))
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(Modifier.width(3.dp).height(18.dp).background(palette.accent, CircleShape))
+                Text(
+                    text = parseInlineMarkdown(block.text, palette.secondaryText, 14.5.sp, inlineCodeBg, palette.accent, handleLink),
+                    color = palette.secondaryText,
+                    fontSize = 14.5.sp,
+                    lineHeight = 20.sp,
+                )
+            }
+        }
+        is RichMdBlock.Bullet -> {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.Top) {
+                Text(
+                    text = block.marker,
+                    color = palette.secondaryText,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    lineHeight = 22.sp,
+                )
+                Text(
+                    text = parseInlineMarkdown(block.text, textColor, 15.sp, inlineCodeBg, palette.accent, handleLink),
+                    color = textColor,
+                    fontSize = 15.sp,
+                    lineHeight = 22.sp,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+        RichMdBlock.Divider -> HorizontalDivider(color = palette.hairline, modifier = Modifier.padding(vertical = 2.dp))
+        is RichMdBlock.Paragraph -> {
+            Text(
+                text = parseInlineMarkdown(block.text, textColor, 15.5.sp, inlineCodeBg, palette.accent, handleLink),
+                color = textColor,
+                fontSize = 15.5.sp,
+                lineHeight = 22.5.sp,
+            )
         }
     }
 }
