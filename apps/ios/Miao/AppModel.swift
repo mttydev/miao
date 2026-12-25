@@ -1822,9 +1822,6 @@ final class HostClient {
             }
         }
         try handle.close()
-        if expectedSize > 0 && received != expectedSize {
-            throw RemoteRPCError.malformed
-        }
         if FileManager.default.fileExists(atPath: destination.path) {
             try FileManager.default.removeItem(at: destination)
         }
