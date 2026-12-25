@@ -84,6 +84,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import dev.miao.app.ComposerAttachment
 import dev.miao.app.HostClient
+import dev.miao.app.OutboxStatus
 import dev.miao.app.InteractiveQuestion
 import dev.miao.app.R
 import dev.miao.app.RemoteDownloadedFile
@@ -231,13 +232,16 @@ fun SessionScreen(
         }
     }
 
-    // Clear awaitingReply once a new assistant response arrives or execution completes
-    LaunchedEffect(messages.size, running) {
-        if (remote.awaitingReply && (messages.size > remote.awaitingBaselineCount || running)) {
-            val lastType = messages.lastOrNull()?.let { SessionMessageDisplay.messageType(it) }
+    // Clear awaitingReply once a new assistant response arrives, terminal screen updates, or execution settles
+    LaunchedEffect(messages.size, remote.historyRevision, running, remote.outbox) {
+        if (!remote.awaitingReply) return@LaunchedEffect
+        val lastType = messages.lastOrNull()?.let { SessionMessageDisplay.messageType(it) }
+        if (messages.size > remote.awaitingBaselineCount || running) {
             if (lastType == "assistant" && !running) {
                 remote.awaitingReply = false
             }
+        } else if (remote.summary.isTerminal && !running && remote.outbox.none { it.status == OutboxStatus.SENDING || it.status == OutboxStatus.ACCEPTED }) {
+            remote.awaitingReply = false
         }
     }
 
@@ -283,9 +287,9 @@ fun SessionScreen(
         wasLoading = remote.loading
     }
 
-    // Immediate runtime banner sync when messages update (matching iOS PR #3616)
-    LaunchedEffect(messages.size) {
-        delay(300)
+    // Immediate runtime banner sync when messages or terminal screen update (matching iOS PR #3616)
+    LaunchedEffect(messages.size, if (remote.summary.isTerminal) remote.historyRevision else 0, running) {
+        delay(350)
         remote.refreshSelection()
     }
 

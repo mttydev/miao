@@ -209,4 +209,18 @@ describe("terminal-selection", () => {
     expect(selection.current?.modelName).toBe("Gemini Neon")
     expect(selection.current?.variant).toBe("high")
   })
+
+  test("detects Rust miao TUI footer and version banner as miao runtime", () => {
+    const screen = [
+      "miao v0.5.42",
+      'Ask anything... "Fix a TODO in the codebase"',
+      "Build  DeepSeek-V4.1-Flash · miao-hub",
+      "ctrl+t variants  tab agents  ctrl+p commands",
+      "~/workspace/github/miao",
+    ].join("\n")
+    expect(detectTerminalRuntime({ title: "shell 4", plainScreen: screen })).toEqual({
+      id: "miao",
+      name: "miao",
+    })
+  })
 })

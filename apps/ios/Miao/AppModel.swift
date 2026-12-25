@@ -2104,7 +2104,35 @@ final class RemoteSession {
         streamingIDs.remove(messageID)
     }
 
-    private func install(_ value: SessionTimeline, live projection: LiveSessionProjection?, bumpRevision: Bool = true) {
+    private var lastLiveRevision: Int64?
+    private var lastLiveMessageID: String?
+
+    private var isTerminalSession: Bool {
+        summary.projectID == "mtty"
+    }
+
+    private func isTerminalCommand(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if trimmed.hasPrefix("/") { return true }
+        guard isTerminalSession else { return false }
+        let firstWord = trimmed.split(whereSeparator: \.isWhitespace).first.map(String.init) ?? ""
+        return ["exit", "quit", "logout", "miao", "agy", "claude", "codex", "gemini"].contains(firstWord)
+    }
+
+    private func isTerminalScreenTimeline(messages: [JSONValue]? = nil, liveMessageID: String? = nil) -> Bool {
+        guard isTerminalSession else { return false }
+        let activeLiveID = liveMessageID ?? lastLiveMessageID
+        if activeLiveID?.hasPrefix("mtty_screen_") == true { return true }
+        let list = messages ?? timeline.messages
+        return list.contains(where: { $0["id"]?.string?.hasPrefix("mtty_screen_") == true })
+    }
+
+    private func install(
+        _ value: SessionTimeline,
+        live projection: LiveSessionProjection?,
+        bumpRevision: Bool = true,
+        terminalScreenUpdated: Bool = false
+    ) {
         let nextDisplayed = projection?.displaying(value.messages) ?? value.messages
         for message in nextDisplayed where message["type"]?.string == "assistant" {
             if let id = message["id"]?.string, !id.isEmpty, knownAssistantIDs.insert(id).inserted, initialHistoryLoaded {
@@ -2114,7 +2142,7 @@ final class RemoteSession {
         let changed = value != timeline || nextDisplayed != displayed
         timeline = value
         live = projection
-        reconcileAcceptedOutbox(in: value.messages)
+        reconcileAcceptedOutbox(in: value.messages, terminalScreenUpdated: terminalScreenUpdated)
         reconcileQueued()
         guard changed else { return }
         displayed = nextDisplayed
@@ -2129,12 +2157,15 @@ final class RemoteSession {
         }
     }
 
-    private func reconcileAcceptedOutbox(in messages: [JSONValue]) {
+    private func reconcileAcceptedOutbox(in messages: [JSONValue], terminalScreenUpdated: Bool = false) {
         guard outbox.contains(where: { $0.status == .accepted }) else { return }
         let currentUsers = totalUserCount(in: messages)
         let latestUserID = messages.last(where: { $0["type"]?.string == "user" })?["id"]?.string
         outbox.removeAll { item in
             guard item.status == .accepted else { return false }
+            if terminalScreenUpdated {
+                return true
+            }
             if currentUsers > item.baselineUserCount {
                 if let latestUserID { settledOutboxIDs.insert(latestUserID) }
                 return true
@@ -2143,20 +2174,21 @@ final class RemoteSession {
         }
     }
 
-    /// TUI slash commands (such as `/resume`, `/model`, `/clear`) are handled
-    /// directly by the terminal UI and do not append a `USER_INPUT` turn to
-    /// the transcript. Clear accepted slash outbox items once `session.pending`
-    /// surfaces an interactive picker/question or settles back to idle so they
-    /// never get stuck showing permanent typing dots.
+    /// TUI slash commands and raw terminal commands (such as `/resume`, `exit`,
+    /// `miao`, or shell commands in `mtty_screen_` mode) do not append a
+    /// `USER_INPUT` turn to the transcript. Clear accepted items once
+    /// `session.pending` surfaces an interactive picker/question or settles back
+    /// to idle so they never get stuck showing permanent typing dots.
     private func reconcileSlashOutbox(with pendingValue: JSONValue) {
-        guard outbox.contains(where: { $0.status == .accepted && $0.text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/") }) else {
+        let inTerminalScreen = isTerminalScreenTimeline()
+        guard outbox.contains(where: { $0.status == .accepted && (inTerminalScreen || isTerminalCommand($0.text)) }) else {
             return
         }
         let hasQuestion = !(pendingValue["questions"]?.array ?? []).isEmpty
         let isRunning = pendingValue["execution"]?["type"]?.string == "running"
         guard hasQuestion || !isRunning else { return }
         outbox.removeAll { item in
-            item.status == .accepted && item.text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/")
+            item.status == .accepted && (inTerminalScreen || isTerminalCommand(item.text))
         }
     }
 
@@ -2280,7 +2312,39 @@ final class RemoteSession {
                             loading = true
                             continue
                         }
-                        install(merged, live: projection)
+                        let liveMsgID = page["live"]?["messageID"]?.string
+                        let liveRev = page["live"]?["revision"]?.number.map { Int64($0) }
+                        let pageCursor = page["cursor"]?.number.map { Int64($0) }
+
+                        // When a terminal pane transitions between an AI transcript (agy/claude)
+                        // and raw terminal screen (`mtty_screen_<paneID>`), reset the timeline
+                        // and immediately refetch from cursor 0 so `exit` or launching an AI
+                        // updates without waiting for a manual session switch.
+                        let switchedToTerminalScreen = isTerminalSession && base.cursor > 0 && (
+                            (liveMsgID?.hasPrefix("mtty_screen_") == true &&
+                                !merged.messages.contains(where: { $0["id"]?.string == liveMsgID }))
+                            || (pageCursor != nil && pageCursor! < base.cursor && merged.cursor == base.cursor)
+                        )
+                        let switchedFromTerminalScreen = isTerminalSession &&
+                            base.messages.contains(where: { $0["id"]?.string?.hasPrefix("mtty_screen_") == true }) &&
+                            (merged.messages.contains(where: { ($0["id"]?.string?.hasPrefix("mtty_screen_") ?? false) == false })
+                             || (liveMsgID != nil && !(liveMsgID?.hasPrefix("mtty_screen_") ?? false)))
+                        if switchedToTerminalScreen || switchedFromTerminalScreen {
+                            timeline = SessionTimeline()
+                            earliestSeq = nil
+                            hasEarlierHistory = false
+                            lastLiveRevision = nil
+                            lastLiveMessageID = liveMsgID
+                            outbox.removeAll { $0.status == .accepted }
+                            loading = true
+                            continue
+                        }
+
+                        let liveChanged = liveRev != nil && liveRev != lastLiveRevision
+                        lastLiveRevision = liveRev
+                        lastLiveMessageID = liveMsgID
+                        let inTerminalScreen = isTerminalScreenTimeline(messages: merged.messages, liveMessageID: liveMsgID)
+                        install(merged, live: projection, terminalScreenUpdated: inTerminalScreen && liveChanged)
                         loading = moreForward
                         if !loading { initialHistoryLoaded = true }
                         if requestingTail,
@@ -2457,7 +2521,10 @@ final class RemoteSession {
         guard let client else { return }
         do {
             let state = try await offMain { try JSONEncoder().encode(value) }
-            try await client.store.save(SessionCheckpoint(address: address, state: state, cursor: value.cursor))
+            try await client.store.save(
+                SessionCheckpoint(address: address, state: state, cursor: value.cursor),
+                allowReset: isTerminalSession
+            )
         } catch ClientStateError.staleCursor {
             // Terminal panes can reset seq when switching between transcript and live screen modes.
         } catch { self.error = userMessage(error) }
@@ -3031,7 +3098,7 @@ final class RemoteSession {
                 outbox[index].retryOnReconnect = false
                 outbox[index].detail = nil
                 reconcileAcceptedOutbox(in: timeline.messages)
-                if item.text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/") {
+                if isTerminalCommand(item.text) || isTerminalSession {
                     probePendingAfterSlashCommand()
                 }
             }

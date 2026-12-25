@@ -81,13 +81,13 @@ public actor CheckpointStore {
         try load().operations.filter { [.prepared, .awaitingConfirmation, .outcomeUnknown].contains($0.status) }
     }
 
-    public func save(_ session: SessionCheckpoint) throws {
+    public func save(_ session: SessionCheckpoint, allowReset: Bool = false) throws {
         guard session.address.hostID == scope.hostID, session.cursor >= 0 else {
             throw ClientStateError.scopeMismatch
         }
         var next = try load()
         if let index = next.sessions.firstIndex(where: { $0.address == session.address }) {
-            guard session.cursor >= next.sessions[index].cursor else { throw ClientStateError.staleCursor }
+            guard allowReset || session.cursor >= next.sessions[index].cursor else { throw ClientStateError.staleCursor }
             next.sessions[index] = session
         } else {
             next.sessions.append(session)
