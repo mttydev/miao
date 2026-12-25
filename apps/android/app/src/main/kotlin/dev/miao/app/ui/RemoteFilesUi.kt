@@ -107,6 +107,7 @@ import dev.miao.app.RemoteFileProbeResult
 import dev.miao.app.RemoteFileReference
 import dev.miao.app.formatFileSize
 import dev.miao.app.pathLastComponent
+import dev.miao.core.RemoteRPCException
 import java.io.File
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
@@ -372,9 +373,10 @@ private fun RemoteFileCard(
         probeResult = client.probeRemoteFile(reference.path)
     }
 
+    val isMissing = effectiveProbe == RemoteFileProbeResult.Missing
     val shouldShow = when (effectiveProbe) {
         is RemoteFileProbeResult.Found -> true
-        RemoteFileProbeResult.Missing -> false
+        RemoteFileProbeResult.Missing -> reference.explicit
         null, RemoteFileProbeResult.Unavailable -> reference.explicit
     }
     if (!shouldShow) return
@@ -390,10 +392,11 @@ private fun RemoteFileCard(
         extension = ext,
         sizeText = sizeText,
         icon = icon,
-        tint = tint,
+        tint = if (isMissing) palette.secondaryText else tint,
         downloading = downloading,
         progress = progress,
         enabled = !downloading && client.ready,
+        statusHint = if (isMissing) "电脑上未找到该文件，点击重试" else null,
         errorText = errorText,
         onClick = {
             if (downloading) return@FileActionCard
@@ -412,14 +415,30 @@ private fun RemoteFileCard(
                     client.cachedRemoteFileProbe(targetPath)?.let { probeResult = it }
                     downloading = false
                     onPreview(downloaded)
-                } catch (_: Throwable) {
+                } catch (err: Throwable) {
                     downloading = false
-                    errorText = "预览加载失败，请重试"
+                    errorText = formatRemoteFilePreviewError(err)
                 }
             }
         },
         modifier = Modifier.widthIn(max = 320.dp),
     )
+}
+
+private fun formatRemoteFilePreviewError(err: Throwable): String {
+    return when (err) {
+        is RemoteRPCException.Rejected -> when (err.code) {
+            "not_found" -> "电脑上找不到该文件（可能已移动或删除）"
+            "forbidden" -> "电脑端无权限读取该路径"
+            "unsupported", "unknown_method" -> "电脑端 miao-remote 版本过旧，请升级后重试"
+            "invalid_request" -> "文件路径无效或超过预览大小限制"
+            else -> "预览失败（${err.code}），请重试"
+        }
+        is RemoteRPCException.Disconnected -> "与电脑连接已断开，请重连后重试"
+        is RemoteRPCException.Timeout -> "读取超时，请稍后重试"
+        is RemoteRPCException.Overloaded -> "电脑端通道繁忙，请稍后重试"
+        else -> "预览加载失败，请重试"
+    }
 }
 
 @Composable
@@ -432,6 +451,7 @@ fun FileActionCard(
     downloading: Boolean = false,
     progress: Float = 0f,
     enabled: Boolean = true,
+    statusHint: String? = null,
     errorText: String? = null,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
@@ -484,6 +504,8 @@ fun FileActionCard(
                         }
                         if (downloading) {
                             Text("· ${(progress * 100).toInt()}%", fontSize = 11.5.sp, color = MiaoBlue)
+                        } else if (!statusHint.isNullOrBlank()) {
+                            Text("· $statusHint", fontSize = 11.5.sp, color = palette.secondaryText)
                         } else {
                             Text("· 点击预览", fontSize = 11.5.sp, color = palette.secondaryText)
                         }
