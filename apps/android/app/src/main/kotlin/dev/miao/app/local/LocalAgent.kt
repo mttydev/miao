@@ -1563,10 +1563,37 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         if (bucket.size < 4 && base64 !in bucket) bucket += base64
     }
 
-    private fun writeBinaryFile(sessionID: String, rawPath: String, requiredExt: String, bytes: ByteArray): Pair<File, String> {
+    private fun writeBinaryFile(
+        sessionID: String,
+        rawPath: String,
+        requiredExt: String,
+        bytes: ByteArray,
+        avoidOverwrite: Boolean = false,
+    ): Pair<File, String> {
         val cleaned = rawPath.trim().ifEmpty { "output.$requiredExt" }
-        val finalPath = if (cleaned.lowercase(Locale.ROOT).endsWith(".$requiredExt")) cleaned else "$cleaned.$requiredExt"
-        val file = resolve(finalPath)
+        val extLower = requiredExt.lowercase(Locale.ROOT)
+        val basePath = if (cleaned.lowercase(Locale.ROOT).endsWith(".$extLower")) cleaned else "$cleaned.$extLower"
+        var file = resolve(basePath)
+        if (avoidOverwrite && file.exists()) {
+            val parentRel = basePath.substringBeforeLast('/', missingDelimiterValue = "")
+            val fileName = basePath.substringAfterLast('/')
+            val stem = fileName.substringBeforeLast('.', missingDelimiterValue = fileName)
+            var allocated: File? = null
+            for (suffix in 2..999) {
+                val candidateName = "${stem}_$suffix.$extLower"
+                val candidateRel = if (parentRel.isEmpty()) candidateName else "$parentRel/$candidateName"
+                val candidate = resolve(candidateRel)
+                if (!candidate.exists()) {
+                    allocated = candidate
+                    break
+                }
+            }
+            file = allocated ?: run {
+                val fallbackName = "${stem}_${System.currentTimeMillis().toString(36)}.$extLower"
+                val fallbackRel = if (parentRel.isEmpty()) fallbackName else "$parentRel/$fallbackName"
+                resolve(fallbackRel)
+            }
+        }
         file.parentFile?.mkdirs()
         writeAtomic(file, bytes)
         val rel = relativePathOf(file)
@@ -1589,7 +1616,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
             height = height,
             background = background,
         )
-        val (file, rel) = writeBinaryFile(sessionID, rawPath, "png", pngBytes)
+        val (file, rel) = writeBinaryFile(sessionID, rawPath, "png", pngBytes, avoidOverwrite = true)
         val previewB64 = withContext(Dispatchers.IO) {
             LocalImageRenderer.encodeInlinePreviewBase64(pngBytes, maxEdge = 1024, quality = 85)
         }
@@ -1685,7 +1712,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         }
 
         val ext = if (imageBytes.size >= 3 && imageBytes[0] == 0xFF.toByte() && imageBytes[1] == 0xD8.toByte()) "jpg" else "png"
-        val (file, rel) = writeBinaryFile(sessionID, rawPath, ext, imageBytes)
+        val (file, rel) = writeBinaryFile(sessionID, rawPath, ext, imageBytes, avoidOverwrite = true)
         val previewB64 = withContext(Dispatchers.IO) {
             LocalImageRenderer.encodeInlinePreviewBase64(imageBytes, maxEdge = 1024, quality = 85)
         }
@@ -1944,6 +1971,40 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         }
     }
 
+    private fun normalizeRelPath(raw: String): String =
+        raw.trim().replace('\\', '/').trimStart('/')
+
+    private fun isGeneratedFileOverwritten(normalizedRel: String, message: LocalMessage): Boolean {
+        if (normalizedRel.isEmpty()) return false
+        val all = messages
+        val msgIndex = all.indexOfFirst { it.id == message.id }
+        if (msgIndex >= 0 && msgIndex + 1 < all.size) {
+            for (idx in (msgIndex + 1) until all.size) {
+                val later = all[idx]
+                if (later.role == LocalMessage.Role.Assistant &&
+                    later.files.any { normalizeRelPath(it) == normalizedRel }
+                ) {
+                    return true
+                }
+            }
+        }
+        val current = currentSession
+        if (current != null) {
+            for (other in sessions) {
+                if (other.id != current.id && other.updated > current.updated) {
+                    if (other.messages.any { m ->
+                            m.role == LocalMessage.Role.Assistant &&
+                                m.files.any { normalizeRelPath(it) == normalizedRel }
+                        }
+                    ) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
     fun generatedFiles(message: LocalMessage): List<RemoteDownloadedFile> {
         if (message.role != LocalMessage.Role.Assistant) return emptyList()
         var candidatePaths = message.files
@@ -1956,6 +2017,8 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         }
         val seen = LinkedHashSet<String>()
         return candidatePaths.mapNotNull { rel ->
+            val norm = normalizeRelPath(rel)
+            if (isGeneratedFileOverwritten(norm, message)) return@mapNotNull null
             val f = localDownloadedFile(rel) ?: return@mapNotNull null
             if (!seen.add(f.localFile.absolutePath)) null else f
         }
@@ -2461,9 +2524,11 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
     private suspend fun downloadMissingWorkspaceFiles(refs: Map<String, String>): Boolean {
         val fileTransport = syncFileTransport ?: return false
         val missing = withContext(Dispatchers.IO) {
-            refs.entries.filter { (rel, _) ->
-                val target = runCatching { resolve(rel) }.getOrNull()
-                target != null && (!target.isFile || target.length() <= 0L)
+            refs.entries.filter { (rel, expectedSha) ->
+                val target = runCatching { resolve(rel) }.getOrNull() ?: return@filter false
+                if (!target.isFile || target.length() <= 0L) return@filter true
+                val existingBytes = runCatching { target.readBytes() }.getOrNull() ?: return@filter true
+                LocalChatSyncEngine.sha256Hex(existingBytes) != expectedSha
             }
         }
         if (missing.isEmpty()) return false

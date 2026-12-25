@@ -831,9 +831,12 @@ private fun LocalMessageRow(
         LocalMessage.Role.Tool -> CollapsibleToolCard(title = msg.toolName ?: "工具调用", detail = msg.text)
         else -> {
             val scope = rememberCoroutineScope()
-            val generated = remember(msg.id, msg.files, msg.text, agent.fileSyncRevision) { agent.generatedFiles(msg) }
+            val generated = remember(msg.id, msg.files, msg.text, agent.fileSyncRevision, agent.messages.size) {
+                agent.generatedFiles(msg)
+            }
             val assistantBitmaps = rememberLocalDecodedImages(msg.id, msg.images)
             val generatedImages = remember(generated) { generated.filter { it.isImage } }
+            val hasDirectImageMatch = generatedImages.size == msg.images.size && generatedImages.isNotEmpty()
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalAlignment = Alignment.Start,
@@ -855,13 +858,18 @@ private fun LocalMessageRow(
                         alignment = Alignment.Start,
                         modifier = Modifier.padding(start = 4.dp),
                         onTapIndex = { idx ->
-                            val directFile = generatedImages.getOrNull(idx)
+                            val directFile = if (hasDirectImageMatch) generatedImages.getOrNull(idx) else null
                             if (directFile != null) {
                                 onPreviewFile(directFile)
                             } else {
                                 val b64 = msg.images.getOrNull(idx) ?: return@LocalInlineImageStrip
+                                val imagePathHints = msg.files.filter { p ->
+                                    val ext = p.substringAfterLast('.', "").lowercase(Locale.ROOT)
+                                    ext in setOf("png", "jpg", "jpeg", "webp", "gif", "heic")
+                                }
+                                val preferredName = imagePathHints.getOrNull(idx)
                                 scope.launch {
-                                    val file = materializeInlinePreviewFile(context, "${msg.id}_$idx", b64)
+                                    val file = materializeInlinePreviewFile(context, "${msg.id}_$idx", b64, preferredName)
                                     if (file != null) onPreviewFile(file)
                                 }
                             }
@@ -938,6 +946,7 @@ private suspend fun materializeInlinePreviewFile(
     context: android.content.Context,
     key: String,
     b64: String,
+    preferredName: String? = null,
 ): RemoteDownloadedFile? = withContext(Dispatchers.IO) {
     val bytes = LocalImageRenderer.decodeBase64OrNull(b64) ?: return@withContext null
     val isPng = bytes.size >= 4 &&
@@ -951,10 +960,11 @@ private suspend fun materializeInlinePreviewFile(
     val safeName = "image_${key.replace(Regex("[^A-Za-z0-9_-]"), "_").take(40)}.$ext"
     val out = File(dir, safeName)
     runCatching { out.writeBytes(bytes) }.onFailure { return@withContext null }
+    val displayName = preferredName?.trim()?.substringAfterLast('/')?.takeIf { it.isNotEmpty() } ?: safeName
     RemoteDownloadedFile(
         remotePath = out.absolutePath,
         localFile = out,
-        name = safeName,
+        name = displayName,
         size = bytes.size.toLong(),
         mimeType = mime,
     )

@@ -6907,9 +6907,13 @@ private struct RemoteSentImageThumbnail: View {
     @State private var failed = false
     @State private var previewTask: Task<Void, Never>?
 
+    private var thumbnailCacheKey: String {
+        "\(client.record.host.target.hostID)|\(reference.path)"
+    }
+
     private var cachedImage: UIImage? {
         if let thumbnail { return thumbnail }
-        if let mem = RemoteSentThumbnailCache.shared.image(for: reference.path) { return mem }
+        if let mem = RemoteSentThumbnailCache.shared.image(for: thumbnailCacheKey) { return mem }
         if let cached = client.cachedDownloadedFile(path: reference.path),
            let img = UIImage(contentsOfFile: cached.localURL.path) {
             return img
@@ -6969,23 +6973,24 @@ private struct RemoteSentImageThumbnail: View {
             previewTask?.cancel()
             previewTask = nil
         }
-        .task(id: "\(reference.path):\(client.ready)") {
+        .task(id: "\(client.record.host.target.hostID):\(reference.path):\(client.ready)") {
             await loadThumbnailIfNeeded()
         }
     }
 
     private func loadThumbnailIfNeeded() async {
+        let key = thumbnailCacheKey
         if let cached = client.cachedDownloadedFile(path: reference.path) {
             downloadedFile = cached
             if thumbnail == nil {
-                if let mem = RemoteSentThumbnailCache.shared.image(for: reference.path) {
+                if let mem = RemoteSentThumbnailCache.shared.image(for: key) {
                     thumbnail = mem
                 } else {
                     let localPath = cached.localURL.path
                     if let decoded = await Task.detached(priority: .userInitiated, operation: {
                         UIImage(contentsOfFile: localPath)
                     }).value {
-                        RemoteSentThumbnailCache.shared.store(decoded, for: reference.path)
+                        RemoteSentThumbnailCache.shared.store(decoded, for: key)
                         thumbnail = decoded
                     }
                 }
@@ -7003,7 +7008,7 @@ private struct RemoteSentImageThumbnail: View {
             if let decoded = await Task.detached(priority: .userInitiated, operation: {
                 UIImage(contentsOfFile: localPath)
             }).value {
-                RemoteSentThumbnailCache.shared.store(decoded, for: reference.path)
+                RemoteSentThumbnailCache.shared.store(decoded, for: key)
                 thumbnail = decoded
             }
         } catch {
@@ -7012,11 +7017,18 @@ private struct RemoteSentImageThumbnail: View {
     }
 
     private func openPreview() {
-        if let existing = downloadedFile ?? client.cachedDownloadedFile(path: reference.path) {
+        let key = thumbnailCacheKey
+        if client.isImmutableUploadPath(reference.path),
+           let existing = downloadedFile ?? client.cachedDownloadedFile(path: reference.path) {
             onPreview(existing)
             return
         }
-        guard client.ready else { return }
+        guard client.ready else {
+            if let existing = downloadedFile ?? client.cachedDownloadedFile(path: reference.path) {
+                onPreview(existing)
+            }
+            return
+        }
         loading = true
         failed = false
         previewTask?.cancel()
@@ -7033,7 +7045,7 @@ private struct RemoteSentImageThumbnail: View {
                 if let decoded = await Task.detached(priority: .userInitiated, operation: {
                     UIImage(contentsOfFile: localPath)
                 }).value {
-                    RemoteSentThumbnailCache.shared.store(decoded, for: reference.path)
+                    RemoteSentThumbnailCache.shared.store(decoded, for: key)
                     thumbnail = decoded
                 }
                 guard !Task.isCancelled else { return }

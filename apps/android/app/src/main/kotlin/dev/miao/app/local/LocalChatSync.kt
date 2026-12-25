@@ -276,6 +276,15 @@ object LocalChatSyncEngine {
         var changed = false
         var materializedAny = false
         val pendingFileRefs = LinkedHashMap<String, String>()
+        val pendingFileRefUpdatedAt = HashMap<String, Long>()
+        val materializedBlobUpdatedAt = HashMap<String, Long>()
+        val localLatestUpdatedByFile = HashMap<String, Long>()
+        for (session in localSessions) {
+            for (rel in referencedFiles(session)) {
+                val prev = localLatestUpdatedByFile[rel] ?: 0L
+                if (session.updated > prev) localLatestUpdatedByFile[rel] = session.updated
+            }
+        }
 
         val groupsByKey = LinkedHashMap<String, LocalSessionGroup>()
         for (g in localGroups) {
@@ -361,13 +370,19 @@ object LocalChatSyncEngine {
                 }
                 if (rs.messages.isEmpty()) continue
 
-                // Always materialize any inline file blobs and record cloud fileRefs for download.
+                // Materialize inline file blobs and record cloud fileRefs for download,
+                // letting only the newest session own each workspace path so older sessions
+                // never clobber a newer image/file sharing the same filename.
                 for (m in rs.messages) {
                     if (fileWriter != null) {
                         for ((rawPath, b64) in m.fileBlobs) {
                             val rel = normalizeSyncRelativePath(rawPath) ?: continue
+                            val localNewest = localLatestUpdatedByFile[rel] ?: 0L
+                            val prevBlobUpdated = materializedBlobUpdatedAt[rel] ?: 0L
+                            if (rs.updatedAt < localNewest || rs.updatedAt < prevBlobUpdated) continue
                             val bytes = decodeBlobBytes(b64) ?: continue
                             if (bytes.isEmpty() || bytes.size > MAX_SYNC_FILE_BYTES) continue
+                            materializedBlobUpdatedAt[rel] = rs.updatedAt
                             if (runCatching { fileWriter(rel, bytes) }.getOrDefault(false)) {
                                 materializedAny = true
                             }
@@ -376,7 +391,12 @@ object LocalChatSyncEngine {
                     for ((rawPath, rawSha) in m.fileRefs) {
                         val rel = normalizeSyncRelativePath(rawPath) ?: continue
                         val sha = normalizeSha256(rawSha) ?: continue
-                        pendingFileRefs[rel] = sha
+                        val localNewest = localLatestUpdatedByFile[rel] ?: 0L
+                        val prevRefUpdated = pendingFileRefUpdatedAt[rel] ?: 0L
+                        if (rs.updatedAt >= localNewest && rs.updatedAt >= prevRefUpdated) {
+                            pendingFileRefs[rel] = sha
+                            pendingFileRefUpdatedAt[rel] = rs.updatedAt
+                        }
                     }
                 }
 

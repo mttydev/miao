@@ -215,12 +215,13 @@ private fun RemoteSentImageThumbnail(
 ) {
     val palette = LocalMiaoPalette.current
     val scope = rememberCoroutineScope()
-    var thumbnail by remember(reference.path) { mutableStateOf(RemoteSentThumbnailCache.get(reference.path)) }
-    var downloadedFile by remember(reference.path) { mutableStateOf(client.cachedDownloadedFile(reference.path)) }
-    var loading by remember(reference.path) { mutableStateOf(false) }
-    var failed by remember(reference.path) { mutableStateOf(false) }
+    val cacheKey = "${client.record.host.target.hostID}|${reference.path}"
+    var thumbnail by remember(cacheKey) { mutableStateOf(RemoteSentThumbnailCache.get(cacheKey)) }
+    var downloadedFile by remember(cacheKey) { mutableStateOf(client.cachedDownloadedFile(reference.path)) }
+    var loading by remember(cacheKey) { mutableStateOf(false) }
+    var failed by remember(cacheKey) { mutableStateOf(false) }
 
-    LaunchedEffect(reference.path, client.ready) {
+    LaunchedEffect(cacheKey, client.ready) {
         val cached = client.cachedDownloadedFile(reference.path)
         if (cached != null) {
             downloadedFile = cached
@@ -229,7 +230,7 @@ private fun RemoteSentImageThumbnail(
                     decodeSampledBitmap(cached.localFile, if (single) 800 else 440)?.asImageBitmap()
                 }
                 if (decoded != null) {
-                    RemoteSentThumbnailCache.put(reference.path, decoded)
+                    RemoteSentThumbnailCache.put(cacheKey, decoded)
                     thumbnail = decoded
                 }
             }
@@ -247,7 +248,7 @@ private fun RemoteSentImageThumbnail(
                 decodeSampledBitmap(file.localFile, if (single) 800 else 440)?.asImageBitmap()
             }
             if (decoded != null) {
-                RemoteSentThumbnailCache.put(reference.path, decoded)
+                RemoteSentThumbnailCache.put(cacheKey, decoded)
                 thumbnail = decoded
             }
         } catch (_: Throwable) {
@@ -266,11 +267,15 @@ private fun RemoteSentImageThumbnail(
             .clip(shape)
             .clickable {
                 val existing = downloadedFile ?: client.cachedDownloadedFile(reference.path)
-                if (existing != null) {
+                if (existing != null && client.isImmutableUploadPath(reference.path)) {
                     onPreview(existing)
                     return@clickable
                 }
-                if (!client.ready || loading) return@clickable
+                if (!client.ready) {
+                    if (existing != null) onPreview(existing)
+                    return@clickable
+                }
+                if (loading) return@clickable
                 loading = true
                 failed = false
                 scope.launch {
@@ -281,12 +286,16 @@ private fun RemoteSentImageThumbnail(
                             decodeSampledBitmap(file.localFile, if (single) 800 else 440)?.asImageBitmap()
                         }
                         if (decoded != null) {
-                            RemoteSentThumbnailCache.put(reference.path, decoded)
+                            RemoteSentThumbnailCache.put(cacheKey, decoded)
                             thumbnail = decoded
                         }
                         onPreview(file)
                     } catch (_: Throwable) {
-                        failed = true
+                        if (existing != null) {
+                            onPreview(existing)
+                        } else {
+                            failed = true
+                        }
                     } finally {
                         loading = false
                     }

@@ -3883,9 +3883,35 @@ final class LocalAgent {
         }
     }
 
+    /// Allocates a unique non-clobbering path inside the workspace so regenerating an image
+    /// with the same filename never overwrites a previous turn's or session's artifact.
+    private func uniqueNonClobberingPath(_ rawPath: String, defaultName: String, requiredExtension: String) throws -> (url: URL, relativePath: String) {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let extLower = requiredExtension.lowercased()
+        let initial = trimmed.isEmpty ? defaultName : (trimmed.lowercased().hasSuffix(".\(extLower)") ? trimmed : "\(trimmed).\(extLower)")
+        let initialURL = try resolve(initial)
+        if !FileManager.default.fileExists(atPath: initialURL.path) {
+            return (initialURL, normalizedRelativePath(initial))
+        }
+        let ns = initial as NSString
+        let dir = ns.deletingLastPathComponent
+        let stem = (ns.lastPathComponent as NSString).deletingPathExtension
+        for suffix in 2...999 {
+            let candidateName = "\(stem)_\(suffix).\(extLower)"
+            let candidateRel = dir.isEmpty || dir == "." ? candidateName : "\(dir)/\(candidateName)"
+            let candidateURL = try resolve(candidateRel)
+            if !FileManager.default.fileExists(atPath: candidateURL.path) {
+                return (candidateURL, normalizedRelativePath(candidateRel))
+            }
+        }
+        let fallbackName = "\(stem)_\(UUID().uuidString.prefix(6)).\(extLower)"
+        let fallbackRel = dir.isEmpty || dir == "." ? fallbackName : "\(dir)/\(fallbackName)"
+        let fallbackURL = try resolve(fallbackRel)
+        return (fallbackURL, normalizedRelativePath(fallbackRel))
+    }
+
     private func renderImage(_ arguments: [String: Any]) async throws -> (summary: String, relativePath: String, previewBase64: String?) {
         let rawPath = (arguments["path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let targetName = rawPath.isEmpty ? "image.png" : (rawPath.lowercased().hasSuffix(".png") ? rawPath : "\(rawPath).png")
         let svg = arguments["svg"] as? String
         let html = arguments["html"] as? String
         let width = max(256, min(2048, (arguments["width"] as? Int) ?? Int((arguments["width"] as? Double) ?? 1024)))
@@ -3919,10 +3945,9 @@ final class LocalAgent {
         guard let pngData = image.pngData() else {
             throw LocalAgentError.toolFailed("PNG 编码失败")
         }
-        let url = try resolve(targetName)
+        let (url, rel) = try uniqueNonClobberingPath(rawPath, defaultName: "image.png", requiredExtension: "png")
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try pngData.write(to: url, options: Self.writeOptions)
-        let rel = normalizedRelativePath(targetName)
         let preview = Self.jpeg(image, maxEdge: 1024, quality: 0.85)
         return ("已生成 \(rel)（\(pngData.count) 字节，\(width)×\(height) PNG）", rel, preview)
     }
@@ -4015,13 +4040,64 @@ final class LocalAgent {
 
         let isJpeg = imageData.count >= 2 && imageData[0] == 0xFF && imageData[1] == 0xD8
         let ext = isJpeg ? "jpg" : "png"
-        let baseName = rawPath.isEmpty ? "generated_image.\(ext)" : (rawPath.lowercased().hasSuffix(".\(ext)") ? rawPath : "\(rawPath).\(ext)")
-        let fileURL = try resolve(baseName)
+        let (fileURL, rel) = try uniqueNonClobberingPath(rawPath, defaultName: "generated_image.\(ext)", requiredExtension: ext)
         try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try imageData.write(to: fileURL, options: Self.writeOptions)
-        let rel = normalizedRelativePath(baseName)
         let preview = UIImage(data: imageData).flatMap { Self.jpeg($0, maxEdge: 1024, quality: 0.85) }
         return ("已生成 \(rel)（\(imageData.count) 字节）", rel, preview)
+    }
+
+    private func isGeneratedFileOverwritten(_ normalizedRel: String, for message: LocalMessage) -> Bool {
+        guard !normalizedRel.isEmpty else { return false }
+        if let msgIndex = messages.firstIndex(where: { $0.id == message.id }) {
+            if msgIndex + 1 < messages.count {
+                for later in messages[(msgIndex + 1)...] where later.role == .assistant {
+                    if later.files.contains(where: { normalizedRelativePath($0) == normalizedRel }) {
+                        return true
+                    }
+                }
+            }
+        }
+        if let current = currentSession {
+            for other in sessions where other.id != current.id && other.updated > current.updated {
+                if other.messages.contains(where: { m in
+                    m.role == .assistant && m.files.contains(where: { normalizedRelativePath($0) == normalizedRel })
+                }) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /// Materializes a message's embedded inline preview image into a temp file so tapping
+    /// an earlier message whose workspace path was overwritten still opens its exact image.
+    func materializeInlineImageFile(messageID: UUID, index: Int, base64: String, preferredName: String? = nil) -> RemoteDownloadedFile? {
+        guard let data = Data(base64Encoded: base64), !data.isEmpty else { return nil }
+        let isPng = data.count >= 4 && data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47
+        let ext = isPng ? "png" : "jpg"
+        let mime = isPng ? "image/png" : "image/jpeg"
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first ?? FileManager.default.temporaryDirectory
+        let dir = caches.appendingPathComponent("miao-inline-images", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let fileName = "inline_\(messageID.uuidString)_\(index).\(ext)"
+        let outURL = dir.appendingPathComponent(fileName)
+        if !FileManager.default.fileExists(atPath: outURL.path) {
+            try? data.write(to: outURL, options: .atomic)
+        }
+        let displayName: String
+        if let preferred = preferredName?.trimmingCharacters(in: .whitespacesAndNewlines), !preferred.isEmpty {
+            displayName = (preferred as NSString).lastPathComponent
+        } else {
+            displayName = "image_\(index + 1).\(ext)"
+        }
+        return RemoteDownloadedFile(
+            remotePath: outURL.path,
+            localURL: outURL,
+            name: displayName,
+            size: Int64(data.count),
+            mimeType: mime
+        )
     }
 
     /// Resolves files written during the assistant message's turn, including legacy
@@ -4034,6 +4110,10 @@ final class LocalAgent {
         }
         var seen = Set<String>()
         return candidatePaths.compactMap { rel in
+            let norm = normalizedRelativePath(rel)
+            if isGeneratedFileOverwritten(norm, for: message) {
+                return nil
+            }
             guard let file = localDownloadedFile(for: rel), seen.insert(file.localURL.path).inserted else {
                 return nil
             }
@@ -6103,9 +6183,18 @@ enum LocalChatSyncEngine {
         let validGroupKeys = Set(groupsByKey.keys)
 
         var sessionsByKey: [String: LocalSession] = [:]
+        var localLatestUpdatedByFile: [String: Int64] = [:]
         for session in localSessions {
             sessionsByKey[normalizeID(session.id.uuidString)] = session
+            let sessionMs = dateToMs(session.updated)
+            for rel in referencedFiles(in: session) {
+                if sessionMs > (localLatestUpdatedByFile[rel] ?? 0) {
+                    localLatestUpdatedByFile[rel] = sessionMs
+                }
+            }
         }
+        var pendingFileRefUpdatedAt: [String: Int64] = [:]
+        var materializedBlobUpdatedAt: [String: Int64] = [:]
         var deletedSessions = meta.deletedSessions
         var dirtySessions = meta.dirtySessionIDs
 
@@ -6131,9 +6220,13 @@ enum LocalChatSyncEngine {
                 for msg in rs.messages {
                     if let fileWriter {
                         for (rawPath, b64) in msg.fileBlobs {
-                            guard let rel = normalizeSyncRelativePath(rawPath),
-                                  let data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters),
+                            guard let rel = normalizeSyncRelativePath(rawPath) else { continue }
+                            let localNewest = localLatestUpdatedByFile[rel] ?? 0
+                            let prevBlobUpdated = materializedBlobUpdatedAt[rel] ?? 0
+                            guard rs.updatedAt >= localNewest, rs.updatedAt >= prevBlobUpdated else { continue }
+                            guard let data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters),
                                   !data.isEmpty, data.count <= maxSyncFileBytes else { continue }
+                            materializedBlobUpdatedAt[rel] = rs.updatedAt
                             if fileWriter(rel, data) {
                                 materializedAny = true
                             }
@@ -6142,7 +6235,12 @@ enum LocalChatSyncEngine {
                     for (rawPath, rawSha) in msg.fileRefs {
                         guard let rel = normalizeSyncRelativePath(rawPath),
                               let sha = normalizeSha256(rawSha) else { continue }
-                        pendingFileRefs[rel] = sha
+                        let localNewest = localLatestUpdatedByFile[rel] ?? 0
+                        let prevRefUpdated = pendingFileRefUpdatedAt[rel] ?? 0
+                        if rs.updatedAt >= localNewest && rs.updatedAt >= prevRefUpdated {
+                            pendingFileRefs[rel] = sha
+                            pendingFileRefUpdatedAt[rel] = rs.updatedAt
+                        }
                     }
                 }
                 let remoteWins = existing == nil
@@ -6480,8 +6578,9 @@ extension LocalAgent {
         var anyWritten = false
         for (rel, expectedSha) in refs {
             guard let url = try? resolve(rel) else { continue }
-            if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-               let size = attrs[.size] as? Int, size > 0 {
+            if let existing = try? Data(contentsOf: url),
+               !existing.isEmpty,
+               LocalChatSyncEngine.sha256Hex(existing) == expectedSha {
                 continue
             }
             guard let data = try? await fileTransport.downloadFile(expectedSha),

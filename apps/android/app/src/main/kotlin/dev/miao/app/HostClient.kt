@@ -558,7 +558,7 @@ class HostClient(
         return fileStatCache[trimmed]?.result
     }
 
-    private fun isImmutableUploadPath(path: String): Boolean {
+    fun isImmutableUploadPath(path: String): Boolean {
         val normalized = path.replace('\\', '/').lowercase()
         return normalized.contains("/uploads/up_") || normalized.contains("/uploads/msg_remote_")
     }

@@ -1480,6 +1480,11 @@ private struct LocalTranscriptRowView: View, Equatable {
     @ViewBuilder
     private func assistantImagesView(_ images: [String], generatedFiles: [RemoteDownloadedFile]) -> some View {
         let imageFiles = generatedFiles.filter(\.isImage)
+        let hasDirectMatch = imageFiles.count == images.count && !imageFiles.isEmpty
+        let imagePathHints = row.message.files.filter { path in
+            let ext = (path as NSString).pathExtension.lowercased()
+            return ["png", "jpg", "jpeg", "webp", "gif", "heic"].contains(ext)
+        }
         if images.count == 1, let encoded = images.first,
            let data = Data(base64Encoded: encoded), let image = UIImage(data: data) {
             let ratio = max(0.6, min(1.8, image.size.width / max(1, image.size.height)))
@@ -1494,8 +1499,15 @@ private struct LocalTranscriptRowView: View, Equatable {
                         .stroke(Color.primary.opacity(0.08), lineWidth: 0.75)
                 )
                 .onTapGesture {
-                    if let file = imageFiles.first {
+                    if hasDirectMatch, let file = imageFiles.first {
                         onPreviewFile(file)
+                    } else if let materialized = agent.materializeInlineImageFile(
+                        messageID: row.message.id,
+                        index: 0,
+                        base64: encoded,
+                        preferredName: imagePathHints.first
+                    ) {
+                        onPreviewFile(materialized)
                     } else {
                         onViewImage(encoded)
                     }
@@ -1515,8 +1527,15 @@ private struct LocalTranscriptRowView: View, Equatable {
                                     .stroke(Color.primary.opacity(0.08), lineWidth: 0.75)
                             )
                             .onTapGesture {
-                                if idx < imageFiles.count {
+                                if hasDirectMatch, idx < imageFiles.count {
                                     onPreviewFile(imageFiles[idx])
+                                } else if let materialized = agent.materializeInlineImageFile(
+                                    messageID: row.message.id,
+                                    index: idx,
+                                    base64: encoded,
+                                    preferredName: idx < imagePathHints.count ? imagePathHints[idx] : nil
+                                ) {
+                                    onPreviewFile(materialized)
                                 } else {
                                     onViewImage(encoded)
                                 }
