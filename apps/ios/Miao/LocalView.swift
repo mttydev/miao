@@ -869,8 +869,9 @@ struct LocalView: View {
                         ))
                     }
                 }
+                _ = agent.workspaceFileRevision
                 let generatedFiles = agent.generatedFiles(for: message)
-                if !generatedFiles.isEmpty || !message.text.isEmpty {
+                if !generatedFiles.isEmpty || !message.images.isEmpty || !message.text.isEmpty {
                     rows.append(LocalTranscriptRow(
                         id: "\(message.id.uuidString):af",
                         message: message,
@@ -1422,6 +1423,13 @@ private struct LocalTranscriptRowView: View, Equatable {
             }
         case .assistantFooter(let generatedFiles):
             VStack(alignment: .leading, spacing: 6) {
+                if !row.message.images.isEmpty {
+                    HStack(alignment: .top, spacing: 0) {
+                        assistantImagesView(row.message.images, generatedFiles: generatedFiles)
+                            .padding(.leading, 8)
+                        Spacer(minLength: 40)
+                    }
+                }
                 if !generatedFiles.isEmpty {
                     HStack(alignment: .top, spacing: 0) {
                         LocalFileCardList(files: generatedFiles, onPreview: onPreviewFile)
@@ -1452,6 +1460,57 @@ private struct LocalTranscriptRowView: View, Equatable {
                     .padding(.leading, 14)
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func assistantImagesView(_ images: [String], generatedFiles: [RemoteDownloadedFile]) -> some View {
+        let imageFiles = generatedFiles.filter(\.isImage)
+        if images.count == 1, let encoded = images.first,
+           let data = Data(base64Encoded: encoded), let image = UIImage(data: data) {
+            let ratio = max(0.6, min(1.8, image.size.width / max(1, image.size.height)))
+            Image(uiImage: image)
+                .resizable()
+                .scaledToFill()
+                .frame(maxWidth: 240)
+                .aspectRatio(ratio, contentMode: .fit)
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(Color.primary.opacity(0.08), lineWidth: 0.75)
+                )
+                .onTapGesture {
+                    if let file = imageFiles.first {
+                        onPreviewFile(file)
+                    } else {
+                        onViewImage(encoded)
+                    }
+                }
+        } else {
+            let columns = Array(repeating: GridItem(.fixed(112), spacing: 6), count: 2)
+            LazyVGrid(columns: columns, alignment: .leading, spacing: 6) {
+                ForEach(Array(images.enumerated()), id: \.offset) { idx, encoded in
+                    if let data = Data(base64Encoded: encoded), let image = UIImage(data: data) {
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 112, height: 112)
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .stroke(Color.primary.opacity(0.08), lineWidth: 0.75)
+                            )
+                            .onTapGesture {
+                                if idx < imageFiles.count {
+                                    onPreviewFile(imageFiles[idx])
+                                } else {
+                                    onViewImage(encoded)
+                                }
+                            }
+                    }
+                }
+            }
+            .frame(maxWidth: 236, alignment: .leading)
         }
     }
 

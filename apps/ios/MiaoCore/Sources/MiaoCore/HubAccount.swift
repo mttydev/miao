@@ -52,6 +52,7 @@ public struct HubChatMessageSync: Codable, Sendable, Equatable {
     public let toolName: String?
     public let images: [String]
     public let files: [String]
+    public let fileBlobs: [String: String]
     public let attachmentContext: String?
 
     public init(
@@ -61,6 +62,7 @@ public struct HubChatMessageSync: Codable, Sendable, Equatable {
         toolName: String? = nil,
         images: [String] = [],
         files: [String] = [],
+        fileBlobs: [String: String] = [:],
         attachmentContext: String? = nil
     ) {
         self.id = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -69,11 +71,12 @@ public struct HubChatMessageSync: Codable, Sendable, Equatable {
         self.toolName = toolName
         self.images = images
         self.files = files
+        self.fileBlobs = fileBlobs
         self.attachmentContext = attachmentContext
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, role, text, toolName, images, files, attachmentContext
+        case id, role, text, toolName, images, files, fileBlobs, attachmentContext
     }
 
     public init(from decoder: Decoder) throws {
@@ -84,7 +87,22 @@ public struct HubChatMessageSync: Codable, Sendable, Equatable {
         toolName = try container.decodeIfPresent(String.self, forKey: .toolName)
         images = try container.decodeIfPresent([String].self, forKey: .images) ?? []
         files = try container.decodeIfPresent([String].self, forKey: .files) ?? []
+        fileBlobs = try container.decodeIfPresent([String: String].self, forKey: .fileBlobs) ?? [:]
         attachmentContext = try container.decodeIfPresent(String.self, forKey: .attachmentContext)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(role, forKey: .role)
+        try container.encode(text, forKey: .text)
+        try container.encodeIfPresent(toolName, forKey: .toolName)
+        try container.encode(images, forKey: .images)
+        try container.encode(files, forKey: .files)
+        if !fileBlobs.isEmpty {
+            try container.encode(fileBlobs, forKey: .fileBlobs)
+        }
+        try container.encodeIfPresent(attachmentContext, forKey: .attachmentContext)
     }
 }
 

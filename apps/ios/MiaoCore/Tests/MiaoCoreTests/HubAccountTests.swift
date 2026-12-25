@@ -192,4 +192,25 @@ final class HubAccountTests: XCTestCase {
         XCTAssertEqual(result.sessions.first?.id, "550e8400-e29b-41d4-a716-446655440000")
         XCTAssertEqual(result.sessions.first?.groupId, "11111111-2222-3333-4444-555555555555")
     }
+
+    func testChatMessageFileBlobsRoundTripAndBackwardCompatibility() throws {
+        let withBlobs = HubChatMessageSync(
+            id: "M-BLOB",
+            role: "assistant",
+            text: "已生成文件",
+            files: ["上海速览.md"],
+            fileBlobs: ["上海速览.md": "IyDkuIrmtbc="]
+        )
+        let encoded = try JSONEncoder().encode(withBlobs)
+        let decoded = try JSONDecoder().decode(HubChatMessageSync.self, from: encoded)
+        XCTAssertEqual(decoded.fileBlobs, ["上海速览.md": "IyDkuIrmtbc="])
+        XCTAssertEqual(decoded.files, ["上海速览.md"])
+
+        let plain = HubChatMessageSync(id: "m-plain", role: "user", text: "hi")
+        let plainData = try JSONEncoder().encode(plain)
+        let plainObj = try XCTUnwrap(JSONSerialization.jsonObject(with: plainData) as? [String: Any])
+        XCTAssertNil(plainObj["fileBlobs"])
+        let decodedPlain = try JSONDecoder().decode(HubChatMessageSync.self, from: plainData)
+        XCTAssertTrue(decodedPlain.fileBlobs.isEmpty)
+    }
 }

@@ -8,6 +8,7 @@ import PDFKit
 import UIKit
 import UniformTypeIdentifiers
 import Vision
+import WebKit
 import Observation
 
 /// On-device assistant: it talks to a provider the owner configured on the phone
@@ -241,6 +242,7 @@ final class LocalAgent {
     private(set) var chatSyncBusy = false
     private(set) var chatSyncLastAt: Date?
     private(set) var chatSyncError: String?
+    private(set) var workspaceFileRevision: Int = 0
     private var syncMeta = LocalChatSyncMeta()
     private var syncAccountKeyProvider: (@MainActor () async -> String?)?
     private var syncTransport: (@MainActor (Int64, [HubChatGroupSync], [HubChatSessionSync]) async throws -> HubChatSyncResult?)?
@@ -1350,13 +1352,17 @@ final class LocalAgent {
     }
 
     @discardableResult
-    private func commitStreamingDraftIfNeeded(for sessionID: UUID, files: [String] = []) -> Bool {
-        guard let draftText = streamingTexts.removeValue(forKey: sessionID) else { return false }
-        guard !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !files.isEmpty,
+    private func commitStreamingDraftIfNeeded(
+        for sessionID: UUID,
+        files: [String] = [],
+        images: [String] = []
+    ) -> Bool {
+        let draftText = streamingTexts.removeValue(forKey: sessionID) ?? ""
+        guard !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !files.isEmpty || !images.isEmpty,
               let sIdx = sessions.firstIndex(where: { $0.id == sessionID }) else {
             return false
         }
-        sessions[sIdx].messages.append(LocalMessage(role: .assistant, text: draftText, files: files))
+        sessions[sIdx].messages.append(LocalMessage(role: .assistant, text: draftText, images: images, files: files))
         sessions[sIdx].updated = Date()
         return true
     }
@@ -1430,6 +1436,7 @@ final class LocalAgent {
     ) async {
         beginBackgroundRun()
         var turnWrittenFiles: [String] = initialWrittenFiles
+        var turnGeneratedImages: [String] = []
         var lastToolSignature: String?
         var consecutiveRepeatCount = 0
         // The loop is bounded so a model that keeps asking for tools cannot spin forever.
@@ -1474,15 +1481,18 @@ final class LocalAgent {
                             persist()
                             continue
                         }
-                        let writtenPaths = try await perform(call, sessionID: sessionID)
-                        for written in writtenPaths where !turnWrittenFiles.contains(written) {
+                        let outcome = try await perform(call, sessionID: sessionID)
+                        for written in outcome.writtenPaths where !turnWrittenFiles.contains(written) {
                             turnWrittenFiles.append(written)
+                        }
+                        for img in outcome.generatedImages where turnGeneratedImages.count < 4 && !turnGeneratedImages.contains(img) {
+                            turnGeneratedImages.append(img)
                         }
                     }
                 } else {
                     clearStreamingDraft(for: sessionID)
                     if let sIdx = sessions.firstIndex(where: { $0.id == sessionID }) {
-                        sessions[sIdx].messages.append(LocalMessage(role: .assistant, text: reply.text, files: turnWrittenFiles))
+                        sessions[sIdx].messages.append(LocalMessage(role: .assistant, text: reply.text, images: turnGeneratedImages, files: turnWrittenFiles))
                         sessions[sIdx].updated = Date()
                     }
                     persist()
@@ -1494,12 +1504,12 @@ final class LocalAgent {
                 // or leaves a stale error banner behind.
                 if !isActiveRun(generation: generation, sessionID: sessionID) || Task.isCancelled || Self.isCancellationError(error) {
                     if isActiveRun(generation: generation, sessionID: sessionID) {
-                        commitStreamingDraftIfNeeded(for: sessionID, files: turnWrittenFiles)
+                        commitStreamingDraftIfNeeded(for: sessionID, files: turnWrittenFiles, images: turnGeneratedImages)
                     }
                     persist()
                     return
                 }
-                let preservedPartial = commitStreamingDraftIfNeeded(for: sessionID, files: turnWrittenFiles)
+                let preservedPartial = commitStreamingDraftIfNeeded(for: sessionID, files: turnWrittenFiles, images: turnGeneratedImages)
                 persist()
                 sessionErrors[sessionID] = message(error, hasPartialReply: preservedPartial)
                 return
@@ -1507,7 +1517,7 @@ final class LocalAgent {
         }
         if isActiveRun(generation: generation, sessionID: sessionID),
            let sIdx = sessions.firstIndex(where: { $0.id == sessionID }) {
-            sessions[sIdx].messages.append(LocalMessage(role: .assistant, text: "（工具调用次数达到上限，先停在这里）", files: turnWrittenFiles))
+            sessions[sIdx].messages.append(LocalMessage(role: .assistant, text: "（工具调用次数达到上限，先停在这里）", images: turnGeneratedImages, files: turnWrittenFiles))
             sessions[sIdx].updated = Date()
             persist()
         }
@@ -2115,6 +2125,15 @@ final class LocalAgent {
         keyframes extracted; scanned PDFs automatically run on-device OCR and page rendering). \
         When the user asks to put images into a PDF, call create_pdf with `path` and `images` \
         (the `uploads/...` paths, or `use_attached_images: true`). \
+        You can also create visual images with two native tools: `generate_image` (calls the active \
+        provider's `/images/generations` AI image model when supported) and `render_image` (renders rich \
+        SVG or HTML/CSS markup natively on the phone into a crisp PNG image that appears inline in the \
+        chat and syncs across devices). Whenever the user asks you to draw or generate an image, \
+        illustration, icon, poster, card, diagram, or chart: prefer `render_image` directly for vector \
+        art, diagrams, cards, posters, charts, and stylized illustrations (or fall back to `render_image` \
+        if `generate_image` reports the provider does not support `/images/generations`). NEVER just \
+        write raw `.svg` text without rendering when the user asks for an image — use `render_image` so \
+        they see a real PNG picture inline! \
         Paths are relative to the workspace (for example `slides.pptx`, `report.docx`, `budget.xlsx`, \
         `summary.pdf`, or `bundle.zip`). Whenever the user asks for a PPT / PowerPoint, Word, Excel, \
         PDF, ZIP, or any downloadable file, ALWAYS call the corresponding creation tool directly \
@@ -3017,6 +3036,42 @@ final class LocalAgent {
         [
             "type": "function",
             "function": [
+                "name": "render_image",
+                "description": "Render rich self-contained SVG or HTML/CSS markup natively into a crisp PNG image in the workspace and display it inline in the chat. Works with any text model for illustrations, diagrams, charts, posters, icons, and cards.",
+                "parameters": [
+                    "type": "object",
+                    "properties": [
+                        "path": ["type": "string", "description": "Output filename ending in .png, e.g. 'cat.png' or 'poster.png'"],
+                        "svg": ["type": "string", "description": "Complete <svg ...>...</svg> markup with explicit viewBox"],
+                        "html": ["type": "string", "description": "Self-contained HTML/CSS snippet (alternative to svg)"],
+                        "width": ["type": "integer", "description": "Output PNG width in pixels (256-2048, default 1024)"],
+                        "height": ["type": "integer", "description": "Output PNG height in pixels (256-2048, default 1024)"],
+                        "background": ["type": "string", "description": "CSS background color, e.g. '#FFFFFF' or 'transparent'"],
+                    ],
+                    "required": ["path"],
+                ],
+            ],
+        ],
+        [
+            "type": "function",
+            "function": [
+                "name": "generate_image",
+                "description": "Generate an image via the active provider's OpenAI-compatible /images/generations endpoint, save it to the workspace, and display it inline. If the provider does not support /images/generations, fall back to render_image.",
+                "parameters": [
+                    "type": "object",
+                    "properties": [
+                        "prompt": ["type": "string", "description": "Detailed description of the image to generate"],
+                        "path": ["type": "string", "description": "Optional output filename ending in .png or .jpg"],
+                        "size": ["type": "string", "description": "Image size, e.g. '1024x1024', '1024x1536', or '1536x1024'"],
+                        "model": ["type": "string", "description": "Optional explicit image generation model ID"],
+                    ],
+                    "required": ["prompt"],
+                ],
+            ],
+        ],
+        [
+            "type": "function",
+            "function": [
                 "name": "ask_question",
                 "description": "Ask the user one or more structured questions with selectable options in a native popup card when clarifying preferences or choices.",
                 "parameters": [
@@ -3095,7 +3150,7 @@ final class LocalAgent {
     }
 
     @discardableResult
-    private func perform(_ call: ToolCall, sessionID: UUID) async throws -> [String] {
+    private func perform(_ call: ToolCall, sessionID: UUID) async throws -> (writtenPaths: [String], generatedImages: [String]) {
         let arguments = (try? JSONSerialization.jsonObject(with: Data(call.arguments.utf8))) as? [String: Any] ?? [:]
         let summary: String
         if call.name == "web_search", let query = arguments["query"] as? String, !query.isEmpty {
@@ -3107,6 +3162,9 @@ final class LocalAgent {
         } else if ["create_pptx", "create_docx", "create_xlsx", "create_pdf", "merge_pdf", "split_pdf", "create_zip"].contains(call.name),
                   let path = arguments["path"] as? String, !path.isEmpty {
             summary = "生成文档：\(path)"
+        } else if call.name == "render_image" || call.name == "generate_image" {
+            let path = (arguments["path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            summary = path.isEmpty ? "生成图片" : "生成图片：\(path)"
         } else if call.name == "pdf_to_images", let input = arguments["input"] as? String, !input.isEmpty {
             summary = "导出 PDF 页面图片：\(input)"
         } else if call.name == "rename_file", let to = arguments["to"] as? String, !to.isEmpty {
@@ -3122,12 +3180,13 @@ final class LocalAgent {
         persist()
         let result: String
         var writtenPaths: [String] = []
+        var generatedImages: [String] = []
         do {
             if !(await allowed(call, sessionID: sessionID)) {
                 result = "用户拒绝了这次操作。"
                 appendToolMessage(LocalMessage(role: .tool, text: result, toolName: call.name), to: sessionID)
                 persist()
-                return []
+                return ([], [])
             }
             if mcpTools.contains(where: { $0.name == call.name }) {
                 result = try await callMCP(call)
@@ -3180,6 +3239,16 @@ final class LocalAgent {
                     let outcome = try createZip(arguments)
                     result = outcome.summary
                     writtenPaths = [outcome.relativePath]
+                case "render_image":
+                    let outcome = try await renderImage(arguments)
+                    result = outcome.summary
+                    writtenPaths = [outcome.relativePath]
+                    if let preview = outcome.previewBase64 { generatedImages = [preview] }
+                case "generate_image":
+                    let outcome = try await generateImage(arguments)
+                    result = outcome.summary
+                    if let rel = outcome.relativePath { writtenPaths = [rel] }
+                    if let preview = outcome.previewBase64 { generatedImages = [preview] }
                 case "fetch_url": result = try await fetch(arguments["url"] as? String ?? "")
                 case "ask_question": result = await askUserQuestion(arguments, sessionID: sessionID)
                 default: result = "未知工具：\(call.name)"
@@ -3188,9 +3257,12 @@ final class LocalAgent {
         } catch {
             result = "失败：\(message(error))"
         }
+        if !writtenPaths.isEmpty {
+            workspaceFileRevision &+= 1
+        }
         appendToolMessage(LocalMessage(role: .tool, text: result, toolName: call.name), to: sessionID)
         persist()
-        return writtenPaths
+        return (writtenPaths, generatedImages)
     }
 
     private func askUserQuestion(_ arguments: [String: Any], sessionID: UUID) async -> String {
@@ -3804,32 +3876,154 @@ final class LocalAgent {
         }
     }
 
+    private func renderImage(_ arguments: [String: Any]) async throws -> (summary: String, relativePath: String, previewBase64: String?) {
+        let rawPath = (arguments["path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let targetName = rawPath.isEmpty ? "image.png" : (rawPath.lowercased().hasSuffix(".png") ? rawPath : "\(rawPath).png")
+        let svg = arguments["svg"] as? String
+        let html = arguments["html"] as? String
+        let width = max(256, min(2048, (arguments["width"] as? Int) ?? Int((arguments["width"] as? Double) ?? 1024)))
+        let height = max(256, min(2048, (arguments["height"] as? Int) ?? Int((arguments["height"] as? Double) ?? 1024)))
+        let background = ((arguments["background"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "#FFFFFF"
+
+        let bodyMarkup: String
+        if let svg, !svg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            bodyMarkup = svg.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if let html, !html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            bodyMarkup = html.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            throw LocalAgentError.provider("请提供 svg 或 html 内容用于渲染图片")
+        }
+
+        let lower = bodyMarkup.lowercased()
+        let document: String
+        if lower.hasPrefix("<!doctype") || lower.hasPrefix("<html") {
+            document = bodyMarkup
+        } else {
+            document = """
+            <!DOCTYPE html><html><head><meta charset="utf-8"><style>
+            *{box-sizing:border-box;}
+            html,body{margin:0;padding:0;width:\(width)px;height:\(height)px;overflow:hidden;background:\(background);display:flex;align-items:center;justify-content:center;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;}
+            svg{max-width:100%;max-height:100%;width:100%;height:100%;display:block;}
+            </style></head><body>\(bodyMarkup)</body></html>
+            """
+        }
+
+        let image = try await OffscreenWebImageRenderer.render(html: document, width: width, height: height, opaque: background.lowercased() != "transparent")
+        guard let pngData = image.pngData() else {
+            throw LocalAgentError.provider("PNG 编码失败")
+        }
+        let url = try resolve(targetName)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try pngData.write(to: url, options: Self.writeOptions)
+        let rel = normalizedRelativePath(targetName)
+        let preview = Self.jpeg(image, maxEdge: 1024, quality: 0.85)
+        return ("已生成 \(rel)（\(pngData.count) 字节，\(width)×\(height) PNG）", rel, preview)
+    }
+
+    private func generateImage(_ arguments: [String: Any]) async throws -> (summary: String, relativePath: String?, previewBase64: String?) {
+        let prompt = (arguments["prompt"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !prompt.isEmpty else {
+            throw LocalAgentError.provider("请提供要生成的图片描述（prompt）")
+        }
+        let rawPath = (arguments["path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let size = ((arguments["size"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "1024x1024"
+        let explicitModel = (arguments["model"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        let active = provider
+        let apiKey = active.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !apiKey.isEmpty else {
+            return ("当前未配置模型 API Key，无法调用生图接口。如果是插画、图标、流程图或海报，请改用 render_image 工具生成 PNG 图片。", nil, nil)
+        }
+        var base = active.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        while base.hasSuffix("/") { base.removeLast() }
+        for suffix in ["/chat/completions", "/responses", "/messages"] {
+            if base.hasSuffix(suffix) {
+                base.removeLast(suffix.count)
+            }
+        }
+        guard let endpoint = URL(string: "\(base)/images/generations") else {
+            return ("当前模型服务商未配置有效的接口地址，请改用 render_image 工具绘制 SVG/HTML 并渲染为 PNG 图片。", nil, nil)
+        }
+
+        var payload: [String: Any] = [
+            "prompt": prompt,
+            "size": size,
+            "n": 1,
+            "response_format": "b64_json",
+        ]
+        let chosenModel: String
+        if !explicitModel.isEmpty {
+            chosenModel = explicitModel
+        } else {
+            let lower = active.model.lowercased()
+            let keywords = ["image", "dall-e", "seedream", "flux", "imagen", "cogview", "wanx", "kolors"]
+            chosenModel = keywords.contains(where: { lower.contains($0) }) ? active.model : ""
+        }
+        if !chosenModel.isEmpty {
+            payload["model"] = chosenModel
+        }
+
+        var req = URLRequest(url: endpoint)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 90
+        req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        let (data, response) = try await URLSession.shared.data(for: req)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status) else {
+            let snippet = String(data: data.prefix(240), encoding: .utf8)?.replacingOccurrences(of: "\n", with: " ") ?? ""
+            let suffix = snippet.isEmpty ? "" : ": \(snippet)"
+            return (
+                "当前模型服务商暂不支持 /images/generations 文生图接口（HTTP \(status)\(suffix)）。"
+                    + "如果是插画、图标、流程图、海报、信息图或卡片，请立刻改用 render_image 工具用精美 SVG/HTML 渲染高清 PNG 展示给用户；"
+                    + "如果是写实照片，请如实告知用户当前模型暂不支持 AI 写实生图，并提示可在设置中配置支持生图的模型。",
+                nil,
+                nil
+            )
+        }
+
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let list = obj["data"] as? [[String: Any]],
+              let first = list.first else {
+            throw LocalAgentError.provider("生图接口返回格式异常")
+        }
+
+        let imageData: Data
+        if let b64 = first["b64_json"] as? String, !b64.isEmpty,
+           let decoded = Data(base64Encoded: b64, options: .ignoreUnknownCharacters) {
+            imageData = decoded
+        } else if let urlStr = first["url"] as? String, let imgURL = URL(string: urlStr) {
+            let (dlData, dlResp) = try await URLSession.shared.data(from: imgURL)
+            let dlCode = (dlResp as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200..<300).contains(dlCode), !dlData.isEmpty else {
+                throw LocalAgentError.provider("下载生成图片失败（HTTP \(dlCode)）")
+            }
+            imageData = dlData
+        } else {
+            throw LocalAgentError.provider("生图接口未返回图片数据")
+        }
+
+        let isJpeg = imageData.count >= 2 && imageData[0] == 0xFF && imageData[1] == 0xD8
+        let ext = isJpeg ? "jpg" : "png"
+        let baseName = rawPath.isEmpty ? "generated_image.\(ext)" : (rawPath.lowercased().hasSuffix(".\(ext)") ? rawPath : "\(rawPath).\(ext)")
+        let fileURL = try resolve(baseName)
+        try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try imageData.write(to: fileURL, options: Self.writeOptions)
+        let rel = normalizedRelativePath(baseName)
+        let preview = UIImage(data: imageData).flatMap { Self.jpeg($0, maxEdge: 1024, quality: 0.85) }
+        return ("已生成 \(rel)（\(imageData.count) 字节）", rel, preview)
+    }
+
     /// Resolves files written during the assistant message's turn, including legacy
     /// sessions saved before `LocalMessage.files` was persisted directly.
     func generatedFiles(for message: LocalMessage) -> [RemoteDownloadedFile] {
         guard message.role == .assistant else { return [] }
         var candidatePaths = message.files
         if candidatePaths.isEmpty, let msgIndex = messages.firstIndex(where: { $0.id == message.id }) {
-            var idx = msgIndex - 1
-            var legacyPaths: [String] = []
-            while idx >= 0 {
-                let prev = messages[idx]
-                if prev.role == .user { break }
-                if prev.role == .tool, ["write_file", "create_pptx", "create_docx", "create_xlsx", "create_pdf", "merge_pdf", "split_pdf", "pdf_to_images", "rename_file", "create_zip"].contains(prev.toolName ?? "") {
-                    for prefix in ["已写入 ", "已生成 "] {
-                        if prev.text.hasPrefix(prefix),
-                           let endRange = prev.text.range(of: "（") {
-                            let name = String(prev.text[prev.text.index(prev.text.startIndex, offsetBy: prefix.count)..<endRange.lowerBound])
-                                .trimmingCharacters(in: .whitespacesAndNewlines)
-                            if !name.isEmpty, !legacyPaths.contains(name) {
-                                legacyPaths.insert(name, at: 0)
-                            }
-                        }
-                    }
-                }
-                idx -= 1
-            }
-            candidatePaths = legacyPaths
+            candidatePaths = LocalChatSyncEngine.extractLegacyToolFiles(messages: messages, assistantIndex: msgIndex)
         }
         var seen = Set<String>()
         return candidatePaths.compactMap { rel in
@@ -5558,6 +5752,39 @@ struct LocalChatSyncMeta: Codable, Sendable, Equatable {
     var groupUpdatedAt: [String: Int64] = [:]
     var dirtySessionIDs: Set<String> = []
     var dirtyGroupIDs: Set<String> = []
+    var fileSyncVersion: Int = 0
+
+    init(
+        accountKey: String = "",
+        lastSyncedAt: Int64 = 0,
+        deletedSessions: [String: Int64] = [:],
+        deletedGroups: [String: Int64] = [:],
+        groupUpdatedAt: [String: Int64] = [:],
+        dirtySessionIDs: Set<String> = [],
+        dirtyGroupIDs: Set<String> = [],
+        fileSyncVersion: Int = 0
+    ) {
+        self.accountKey = accountKey
+        self.lastSyncedAt = lastSyncedAt
+        self.deletedSessions = deletedSessions
+        self.deletedGroups = deletedGroups
+        self.groupUpdatedAt = groupUpdatedAt
+        self.dirtySessionIDs = dirtySessionIDs
+        self.dirtyGroupIDs = dirtyGroupIDs
+        self.fileSyncVersion = fileSyncVersion
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        accountKey = try container.decodeIfPresent(String.self, forKey: .accountKey) ?? ""
+        lastSyncedAt = try container.decodeIfPresent(Int64.self, forKey: .lastSyncedAt) ?? 0
+        deletedSessions = try container.decodeIfPresent([String: Int64].self, forKey: .deletedSessions) ?? [:]
+        deletedGroups = try container.decodeIfPresent([String: Int64].self, forKey: .deletedGroups) ?? [:]
+        groupUpdatedAt = try container.decodeIfPresent([String: Int64].self, forKey: .groupUpdatedAt) ?? [:]
+        dirtySessionIDs = try container.decodeIfPresent(Set<String>.self, forKey: .dirtySessionIDs) ?? []
+        dirtyGroupIDs = try container.decodeIfPresent(Set<String>.self, forKey: .dirtyGroupIDs) ?? []
+        fileSyncVersion = try container.decodeIfPresent(Int.self, forKey: .fileSyncVersion) ?? 0
+    }
 }
 
 enum LocalChatSyncEngine {
@@ -5565,6 +5792,62 @@ enum LocalChatSyncEngine {
     static let maxBatchSessions = 40
     static let maxBatchBytes = 3_000_000
     static let tombstoneRetentionMs: Int64 = 30 * 24 * 60 * 60 * 1000
+    static let maxSyncFileBytes = 512 * 1024
+    static let currentFileSyncVersion = 1
+
+    static let syncableToolNames: Set<String> = [
+        "write_file",
+        "create_pptx",
+        "create_docx",
+        "create_xlsx",
+        "create_pdf",
+        "merge_pdf",
+        "split_pdf",
+        "pdf_to_images",
+        "rename_file",
+        "create_zip",
+        "generate_image",
+        "render_image",
+    ]
+
+    static func normalizeSyncRelativePath(_ raw: String) -> String? {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\\", with: "/")
+        while cleaned.hasPrefix("./") { cleaned.removeFirst(2) }
+        guard !cleaned.isEmpty, cleaned.count <= 240 else { return nil }
+        guard !cleaned.hasPrefix("/"), !cleaned.contains("\0") else { return nil }
+        let chars = Array(cleaned)
+        if chars.count >= 2, chars[0].isLetter, chars[1] == ":" { return nil }
+        let segments = cleaned.split(separator: "/", omittingEmptySubsequences: false)
+        guard !segments.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else { return nil }
+        return segments.joined(separator: "/")
+    }
+
+    static func extractLegacyToolFiles(messages: [LocalMessage], assistantIndex: Int) -> [String] {
+        guard assistantIndex > 0, assistantIndex < messages.count else { return [] }
+        var idx = assistantIndex - 1
+        var legacyPaths: [String] = []
+        while idx >= 0 {
+            let prev = messages[idx]
+            if prev.role == .user { break }
+            if prev.role == .tool, syncableToolNames.contains(prev.toolName ?? "") {
+                for prefix in ["已写入 ", "已生成 ", "已渲染 "] {
+                    if prev.text.hasPrefix(prefix),
+                       let endRange = prev.text.range(of: "（") ?? prev.text.range(of: "(") {
+                        let startIdx = prev.text.index(prev.text.startIndex, offsetBy: prefix.count)
+                        guard endRange.lowerBound > startIdx else { continue }
+                        let name = String(prev.text[startIdx..<endRange.lowerBound])
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !name.isEmpty, !legacyPaths.contains(name) {
+                            legacyPaths.insert(name, at: 0)
+                        }
+                    }
+                }
+            }
+            idx -= 1
+        }
+        return legacyPaths
+    }
 
     static func normalizeID(_ raw: String) -> String {
         raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -5607,56 +5890,85 @@ enum LocalChatSyncEngine {
         )
     }
 
-    static func toWireSession(_ session: LocalSession, maxBytes: Int = maxSessionWireBytes) -> HubChatSessionSync {
+    static func toWireSession(
+        _ session: LocalSession,
+        maxBytes: Int = maxSessionWireBytes,
+        fileLoader: ((String) -> Data?)? = nil
+    ) -> HubChatSessionSync {
         let updated = dateToMs(session.updated)
         let created = session.created.map(dateToMs) ?? updated
-        let baseMessages = session.messages.map { msg in
-            HubChatMessageSync(
+        let baseMessages: [HubChatMessageSync] = session.messages.enumerated().map { idx, msg in
+            let resolvedFiles: [String]
+            if !msg.files.isEmpty || msg.role != .assistant {
+                resolvedFiles = msg.files
+            } else {
+                resolvedFiles = extractLegacyToolFiles(messages: session.messages, assistantIndex: idx)
+            }
+            var blobs: [String: String] = [:]
+            if let fileLoader, !resolvedFiles.isEmpty {
+                for rawPath in resolvedFiles {
+                    guard let rel = normalizeSyncRelativePath(rawPath), blobs[rel] == nil else { continue }
+                    guard let data = fileLoader(rel), !data.isEmpty, data.count <= maxSyncFileBytes else { continue }
+                    blobs[rel] = data.base64EncodedString()
+                }
+            }
+            return HubChatMessageSync(
                 id: normalizeID(msg.id.uuidString),
                 role: msg.role.rawValue,
                 text: msg.text,
                 toolName: msg.toolName,
                 images: msg.images,
-                files: msg.files,
+                files: resolvedFiles,
+                fileBlobs: blobs,
                 attachmentContext: msg.attachmentContext
             )
         }
-        let candidate = HubChatSessionSync(
-            id: normalizeID(session.id.uuidString),
-            title: session.title,
-            groupId: session.groupID.map { normalizeID($0.uuidString) },
-            createdAt: created,
-            updatedAt: updated,
-            lastInputAt: session.lastInputAt.map(dateToMs),
-            archivedAt: session.archivedAt.map(dateToMs),
-            deletedAt: nil,
-            messages: baseMessages
-        )
-        if let data = try? JSONEncoder().encode(candidate), data.count <= maxBytes {
-            return candidate
+        func makeCandidate(_ msgs: [HubChatMessageSync]) -> HubChatSessionSync {
+            HubChatSessionSync(
+                id: normalizeID(session.id.uuidString),
+                title: session.title,
+                groupId: session.groupID.map { normalizeID($0.uuidString) },
+                createdAt: created,
+                updatedAt: updated,
+                lastInputAt: session.lastInputAt.map(dateToMs),
+                archivedAt: session.archivedAt.map(dateToMs),
+                deletedAt: nil,
+                messages: msgs
+            )
         }
-        // Preserve full conversation text & metadata when inline images exceed wire budget.
-        return HubChatSessionSync(
-            id: candidate.id,
-            title: candidate.title,
-            groupId: candidate.groupId,
-            createdAt: candidate.createdAt,
-            updatedAt: candidate.updatedAt,
-            lastInputAt: candidate.lastInputAt,
-            archivedAt: candidate.archivedAt,
-            deletedAt: nil,
-            messages: baseMessages.map {
-                HubChatMessageSync(
-                    id: $0.id,
-                    role: $0.role,
-                    text: $0.text,
-                    toolName: $0.toolName,
-                    images: [],
-                    files: $0.files,
-                    attachmentContext: $0.attachmentContext
-                )
-            }
-        )
+        let encoder = JSONEncoder()
+        let full = makeCandidate(baseMessages)
+        if let data = try? encoder.encode(full), data.count <= maxBytes {
+            return full
+        }
+        let compactBlobs = makeCandidate(baseMessages.map {
+            HubChatMessageSync(
+                id: $0.id, role: $0.role, text: $0.text, toolName: $0.toolName,
+                images: $0.images, files: $0.files,
+                fileBlobs: $0.fileBlobs.filter { $0.value.count <= 175_000 },
+                attachmentContext: $0.attachmentContext
+            )
+        })
+        if let data = try? encoder.encode(compactBlobs), data.count <= maxBytes {
+            return compactBlobs
+        }
+        let withoutBlobs = makeCandidate(baseMessages.map {
+            HubChatMessageSync(
+                id: $0.id, role: $0.role, text: $0.text, toolName: $0.toolName,
+                images: $0.images, files: $0.files, fileBlobs: [:],
+                attachmentContext: $0.attachmentContext
+            )
+        })
+        if let data = try? encoder.encode(withoutBlobs), data.count <= maxBytes {
+            return withoutBlobs
+        }
+        return makeCandidate(baseMessages.map {
+            HubChatMessageSync(
+                id: $0.id, role: $0.role, text: $0.text, toolName: $0.toolName,
+                images: [], files: $0.files, fileBlobs: [:],
+                attachmentContext: $0.attachmentContext
+            )
+        })
     }
 
     struct MergeResult {
@@ -5664,6 +5976,7 @@ enum LocalChatSyncEngine {
         let sessions: [LocalSession]
         let meta: LocalChatSyncMeta
         let changed: Bool
+        let materializedFiles: Bool
     }
 
     static func merge(
@@ -5671,10 +5984,12 @@ enum LocalChatSyncEngine {
         localSessions: [LocalSession],
         meta: LocalChatSyncMeta,
         remote: HubChatSyncResult,
-        activeStreamingIDs: Set<UUID> = []
+        activeStreamingIDs: Set<UUID> = [],
+        fileWriter: ((String, Data) -> Bool)? = nil
     ) -> MergeResult {
         let streamingKeys = Set(activeStreamingIDs.map { normalizeID($0.uuidString) })
         var changed = false
+        var materializedAny = false
 
         var groupsByKey: [String: LocalSessionGroup] = [:]
         var groupOrder: [String] = []
@@ -5766,9 +6081,22 @@ enum LocalChatSyncEngine {
             } else {
                 if localDeletedAt > rs.updatedAt { continue }
                 guard !rs.messages.isEmpty else { continue }
+                if let fileWriter {
+                    for msg in rs.messages {
+                        for (rawPath, b64) in msg.fileBlobs {
+                            guard let rel = normalizeSyncRelativePath(rawPath),
+                                  let data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters),
+                                  !data.isEmpty, data.count <= maxSyncFileBytes else { continue }
+                            if fileWriter(rel, data) {
+                                materializedAny = true
+                            }
+                        }
+                    }
+                }
                 let remoteWins = existing == nil
                     || rs.updatedAt > localUpdated
                     || (rs.updatedAt == localUpdated && rs.messages.count > (existing?.messages.count ?? 0))
+                    || (rs.updatedAt == localUpdated && rs.archivedAt != existing?.archivedAt.map(dateToMs))
                 if remoteWins {
                     let resolvedGroupUUID: UUID?
                     if let gid = rs.groupId.map(normalizeID), validGroupKeys.contains(gid) {
@@ -5808,8 +6136,32 @@ enum LocalChatSyncEngine {
                     deletedSessions.removeValue(forKey: key)
                     dirtySessions.remove(key)
                     changed = true
-                } else if rs.updatedAt == localUpdated, let existing, rs.messages.count == existing.messages.count {
-                    dirtySessions.remove(key)
+                } else if let existing {
+                    var remoteById: [String: HubChatMessageSync] = [:]
+                    for rm in rs.messages { remoteById[normalizeID(rm.id)] = rm }
+                    var backfilled = false
+                    let patched: [LocalMessage] = existing.messages.map { lm in
+                        guard let rm = remoteById[normalizeID(lm.id.uuidString)] else { return lm }
+                        var next = lm
+                        if next.files.isEmpty && !rm.files.isEmpty {
+                            next.files = rm.files
+                            backfilled = true
+                        }
+                        if next.images.isEmpty && !rm.images.isEmpty {
+                            next.images = rm.images
+                            backfilled = true
+                        }
+                        return next
+                    }
+                    if backfilled {
+                        var copy = existing
+                        copy.messages = patched
+                        sessionsByKey[key] = copy
+                        changed = true
+                    }
+                    if rs.updatedAt == localUpdated && rs.messages.count == existing.messages.count {
+                        dirtySessions.remove(key)
+                    }
                 }
             }
         }
@@ -5834,10 +6186,17 @@ enum LocalChatSyncEngine {
             deletedGroups: deletedGroups.filter { $0.value >= cutoff },
             groupUpdatedAt: groupUpdatedAt.filter { validGroupKeys.contains($0.key) },
             dirtySessionIDs: dirtySessions,
-            dirtyGroupIDs: dirtyGroups
+            dirtyGroupIDs: dirtyGroups,
+            fileSyncVersion: meta.fileSyncVersion
         )
 
-        return MergeResult(groups: orderedGroups, sessions: cleanedSessions, meta: nextMeta, changed: changed)
+        return MergeResult(
+            groups: orderedGroups,
+            sessions: cleanedSessions,
+            meta: nextMeta,
+            changed: changed,
+            materializedFiles: materializedAny
+        )
     }
 }
 
@@ -5879,7 +6238,8 @@ extension LocalAgent {
         do {
             guard let accountKey = await keyProvider(), !accountKey.isEmpty else { return }
             let switchedAccount = !syncMeta.accountKey.isEmpty && syncMeta.accountKey != accountKey
-            let initialForAccount = forceFull || syncMeta.accountKey != accountKey || syncMeta.lastSyncedAt <= 0
+            let needsFileSyncMigration = syncMeta.fileSyncVersion < LocalChatSyncEngine.currentFileSyncVersion
+            let initialForAccount = forceFull || needsFileSyncMigration || syncMeta.accountKey != accountKey || syncMeta.lastSyncedAt <= 0
             if switchedAccount {
                 syncMeta.accountKey = accountKey
                 syncMeta.lastSyncedAt = 0
@@ -5916,7 +6276,12 @@ extension LocalAgent {
                 existingSessionKeys.insert(key)
                 if runningSessionIDs.contains(session.id) { continue }
                 if initialForAccount || syncMeta.dirtySessionIDs.contains(key) {
-                    sessionsToPush.append(LocalChatSyncEngine.toWireSession(session))
+                    sessionsToPush.append(
+                        LocalChatSyncEngine.toWireSession(
+                            session,
+                            fileLoader: { [weak self] rel in self?.loadSyncWorkspaceFile(rel) }
+                        )
+                    )
                 }
             }
             for (key, deletedAt) in syncMeta.deletedSessions where !existingSessionKeys.contains(key) {
@@ -5952,9 +6317,15 @@ extension LocalAgent {
                     localSessions: sessions,
                     meta: metaWithAccount,
                     remote: response,
-                    activeStreamingIDs: runningSessionIDs
+                    activeStreamingIDs: runningSessionIDs,
+                    fileWriter: { [weak self] rel, data in
+                        self?.materializeSyncWorkspaceFile(rel: rel, data: data) ?? false
+                    }
                 )
                 syncMeta = merged.meta
+                if merged.materializedFiles {
+                    workspaceFileRevision &+= 1
+                }
                 if merged.changed {
                     mergedAny = true
                     groups = merged.groups
@@ -5974,12 +6345,38 @@ extension LocalAgent {
             let uploadedSessions = Set(sessionsToPush.map(\.id))
             syncMeta.dirtyGroupIDs.subtract(uploadedGroups)
             syncMeta.dirtySessionIDs.subtract(uploadedSessions)
+            syncMeta.fileSyncVersion = LocalChatSyncEngine.currentFileSyncVersion
             saveSyncMeta()
             chatSyncLastAt = Date()
         } catch is CancellationError {
             return
         } catch {
             chatSyncError = "对话同步暂时不可用，已保存在本机"
+        }
+    }
+
+    private func loadSyncWorkspaceFile(_ rel: String) -> Data? {
+        guard let safe = LocalChatSyncEngine.normalizeSyncRelativePath(rel),
+              let url = try? resolve(safe) else { return nil }
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = attrs[.size] as? Int,
+              size > 0, size <= LocalChatSyncEngine.maxSyncFileBytes else { return nil }
+        return try? Data(contentsOf: url)
+    }
+
+    private func materializeSyncWorkspaceFile(rel: String, data: Data) -> Bool {
+        guard let safe = LocalChatSyncEngine.normalizeSyncRelativePath(rel),
+              !data.isEmpty, data.count <= LocalChatSyncEngine.maxSyncFileBytes,
+              let url = try? resolve(safe) else { return false }
+        if let existing = try? Data(contentsOf: url), existing == data {
+            return false
+        }
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: url, options: Self.writeOptions)
+            return true
+        } catch {
+            return false
         }
     }
 
@@ -6039,5 +6436,55 @@ extension LocalAgent {
         try? FileManager.default.createDirectory(at: syncMetaURL.deletingLastPathComponent(),
                                                  withIntermediateDirectories: true)
         try? data.write(to: syncMetaURL, options: Self.writeOptions)
+    }
+}
+
+
+@MainActor
+private final class OffscreenWebImageRenderer: NSObject, WKNavigationDelegate {
+    private let webView: WKWebView
+    private var continuation: CheckedContinuation<Void, Error>?
+
+    private init(width: Int, height: Int, opaque: Bool) {
+        let config = WKWebViewConfiguration()
+        config.defaultWebpagePreferences.allowsContentJavaScript = false
+        webView = WKWebView(frame: CGRect(x: 0, y: 0, width: width, height: height), configuration: config)
+        webView.isOpaque = opaque
+        webView.backgroundColor = opaque ? .white : .clear
+        webView.scrollView.backgroundColor = opaque ? .white : .clear
+        super.init()
+        webView.navigationDelegate = self
+    }
+
+    static func render(html: String, width: Int, height: Int, opaque: Bool) async throws -> UIImage {
+        let renderer = OffscreenWebImageRenderer(width: width, height: height, opaque: opaque)
+        try await renderer.load(html: html)
+        try? await Task.sleep(for: .milliseconds(180))
+        let snapConfig = WKSnapshotConfiguration()
+        snapConfig.rect = CGRect(x: 0, y: 0, width: width, height: height)
+        snapConfig.snapshotWidth = NSNumber(value: width)
+        return try await renderer.webView.takeSnapshot(configuration: snapConfig)
+    }
+
+    private func load(html: String) async throws {
+        try await withCheckedThrowingContinuation { cont in
+            self.continuation = cont
+            webView.loadHTMLString(html, baseURL: nil)
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        continuation?.resume()
+        continuation = nil
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        continuation?.resume(throwing: error)
+        continuation = nil
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        continuation?.resume(throwing: error)
+        continuation = nil
     }
 }

@@ -127,7 +127,7 @@ class LocalChatSyncTest {
             lastInputAt = archivedTs - 500L,
             archivedAt = archivedTs,
         )
-        val payload = LocalChatSyncEngine.buildSessionPayload(session)
+        val payload = LocalChatSyncEngine.toWireSession(session)
         assertEquals(archivedTs, payload.archivedAt)
 
         val merged = LocalChatSyncEngine.merge(
@@ -139,10 +139,60 @@ class LocalChatSyncTest {
                 groups = emptyList(),
                 sessions = listOf(payload),
             ),
-            streamingSessionIDs = emptySet(),
+            activeStreamingIDs = emptySet(),
         )
         assertEquals(1, merged.sessions.size)
         assertEquals(archivedTs, merged.sessions.first().archivedAt)
         assertTrue(merged.sessions.first().isArchived)
+    }
+
+    @Test
+    fun fileBlobsSyncLegacyMarkdownAndRejectUnsafePaths() {
+        val mdBytes = "# 上海速览\n\n欢迎来到上海".toByteArray(Charsets.UTF_8)
+        val session = LocalSession(
+            id = "sess-md-1",
+            title = "给我一个md文件",
+            messages = listOf(
+                LocalMessage(id = "u1", role = LocalMessage.Role.User, text = "给我一个md文件"),
+                LocalMessage(id = "t1", role = LocalMessage.Role.Tool, text = "已写入 上海速览.md（26 字节）", toolName = "write_file"),
+                LocalMessage(id = "a1", role = LocalMessage.Role.Assistant, text = "已生成上海速览.md", files = emptyList()),
+            ),
+            updated = 5000L,
+        )
+        val wire = LocalChatSyncEngine.toWireSession(
+            session = session,
+            fileLoader = { rel -> if (rel == "上海速览.md") mdBytes else null },
+        )
+        val assistantWire = wire.messages.last()
+        assertEquals(listOf("上海速览.md"), assistantWire.files)
+        assertTrue(assistantWire.fileBlobs.containsKey("上海速览.md"))
+
+        val written = mutableMapOf<String, ByteArray>()
+        val maliciousWire = wire.copy(
+            messages = wire.messages.dropLast(1) + assistantWire.copy(
+                fileBlobs = assistantWire.fileBlobs + mapOf(
+                    "../escape.md" to assistantWire.fileBlobs.getValue("上海速览.md"),
+                    "/etc/passwd" to assistantWire.fileBlobs.getValue("上海速览.md"),
+                ),
+            ),
+        )
+        val merged = LocalChatSyncEngine.merge(
+            localGroups = emptyList(),
+            localSessions = listOf(session),
+            meta = LocalChatSyncMeta(),
+            remote = dev.miao.core.HubChatSyncResult(
+                serverTime = 6000L,
+                groups = emptyList(),
+                sessions = listOf(maliciousWire),
+            ),
+            fileWriter = { rel, bytes ->
+                written[rel] = bytes
+                true
+            },
+        )
+        assertTrue(merged.materializedFiles)
+        assertEquals(setOf("上海速览.md"), written.keys)
+        assertEquals("# 上海速览\n\n欢迎来到上海", written.getValue("上海速览.md").toString(Charsets.UTF_8))
+        assertEquals(listOf("上海速览.md"), merged.sessions.first().messages.last().files)
     }
 }

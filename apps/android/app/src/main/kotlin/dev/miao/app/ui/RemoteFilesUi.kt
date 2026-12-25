@@ -110,10 +110,16 @@ import dev.miao.app.pathLastComponent
 import dev.miao.core.RemoteRPCException
 import java.io.File
 import java.util.Locale
+import android.webkit.WebView
+import androidx.compose.ui.viewinterop.AndroidView
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+
+private val remoteThumbnailDownloadSemaphore = Semaphore(3)
 
 object RemoteSentThumbnailCache {
     private const val CAPACITY = 80
@@ -232,7 +238,9 @@ private fun RemoteSentImageThumbnail(
         loading = true
         failed = false
         try {
-            val file = client.downloadRemoteFileToTemp(reference.path)
+            val file = remoteThumbnailDownloadSemaphore.withPermit {
+                client.downloadRemoteFileToTemp(reference.path)
+            }
             downloadedFile = file
             val decoded = withContext(Dispatchers.IO) {
                 decodeSampledBitmap(file.localFile, if (single) 800 else 440)?.asImageBitmap()
@@ -547,16 +555,17 @@ fun FilePreviewDialog(
     val palette = LocalMiaoPalette.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var showRawMarkdown by remember(file.localFile.absolutePath) { mutableStateOf(false) }
+    var showRawSource by remember(file.localFile.absolutePath) { mutableStateOf(false) }
     var statusBanner by remember(file.localFile.absolutePath) { mutableStateOf<Pair<String, Boolean>?>(null) }
     var saving by remember { mutableStateOf(false) }
     var copiedText by remember { mutableStateOf(false) }
 
     val isInlineTextCandidate = file.size <= 1024L * 1024L && (file.isMarkdown || file.isPlainTextOrCode)
+    val isSvgCandidate = file.isSvg && file.size <= 2L * 1024L * 1024L
     var inlineTextState by remember(file.localFile.absolutePath, file.size) { mutableStateOf<String?>(null) }
-    var inlineTextLoaded by remember(file.localFile.absolutePath, file.size) { mutableStateOf(!isInlineTextCandidate) }
+    var inlineTextLoaded by remember(file.localFile.absolutePath, file.size) { mutableStateOf(!isInlineTextCandidate && !isSvgCandidate) }
     LaunchedEffect(file.localFile.absolutePath, file.size) {
-        if (isInlineTextCandidate) {
+        if (isInlineTextCandidate || isSvgCandidate) {
             inlineTextState = withContext(Dispatchers.IO) {
                 runCatching { file.localFile.readText(Charsets.UTF_8) }.getOrNull()
             }
@@ -613,9 +622,9 @@ fun FilePreviewDialog(
                             color = palette.secondaryText,
                         )
                     }
-                    if (file.isMarkdown && inlineTextContent != null) {
-                        TextButton(onClick = { showRawMarkdown = !showRawMarkdown }) {
-                            Text(if (showRawMarkdown) "渲染" else "源码", fontSize = 13.sp, color = MiaoBlue)
+                    if ((file.isMarkdown || file.isSvg) && inlineTextContent != null) {
+                        TextButton(onClick = { showRawSource = !showRawSource }) {
+                            Text(if (showRawSource) "渲染" else "源码", fontSize = 13.sp, color = MiaoBlue)
                         }
                     }
                     IconButton(onClick = { shareFileWithSystem(context, file) }) {
@@ -637,6 +646,12 @@ fun FilePreviewDialog(
                                 CircularProgressIndicator(color = palette.accent)
                             }
                         }
+                        file.isSvg && inlineTextContent != null && !showRawSource -> {
+                            SvgPreviewBody(
+                                svgContent = inlineTextContent,
+                                isDark = palette.isDark,
+                            )
+                        }
                         inlineTextContent != null -> {
                             Column(
                                 modifier = Modifier
@@ -651,7 +666,7 @@ fun FilePreviewDialog(
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
                                     Box(modifier = Modifier.padding(16.dp)) {
-                                        if (file.isMarkdown && !showRawMarkdown) {
+                                        if (file.isMarkdown && !showRawSource) {
                                             MarkdownContent(text = inlineTextContent, textColor = palette.primaryText)
                                         } else {
                                             SelectionContainer {
@@ -891,6 +906,52 @@ fun FilePreviewDialog(
             }
         }
     }
+}
+
+@Composable
+private fun SvgPreviewBody(
+    svgContent: String,
+    isDark: Boolean,
+) {
+    val bgHex = if (isDark) "#181A1F" else "#FFFFFF"
+    val pageHex = if (isDark) "#101216" else "#F4F5F7"
+    val html = remember(svgContent, isDark) {
+        buildString {
+            append("<!DOCTYPE html><html><head><meta charset='utf-8'>")
+            append("<meta name='viewport' content='width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes'>")
+            append("<style>")
+            append("html,body{margin:0;padding:16px;width:100%;min-height:100%;box-sizing:border-box;")
+            append("background:").append(pageHex).append(";display:flex;align-items:center;justify-content:center;}")
+            append(".stage{background:").append(bgHex).append(";border-radius:14px;padding:16px;box-shadow:0 2px 12px rgba(0,0,0,0.08);")
+            append("max-width:100%;box-sizing:border-box;display:flex;align-items:center;justify-content:center;}")
+            append("svg{max-width:100%;height:auto;display:block;}")
+            append("</style></head><body><div class='stage'>")
+            append(svgContent)
+            append("</div></body></html>")
+        }
+    }
+    AndroidView(
+        factory = { ctx ->
+            WebView(ctx).apply {
+                settings.javaScriptEnabled = false
+                settings.allowFileAccess = false
+                settings.allowContentAccess = false
+                settings.builtInZoomControls = true
+                settings.displayZoomControls = false
+                settings.useWideViewPort = true
+                settings.loadWithOverviewMode = true
+                setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
+            }
+        },
+        update = { webView ->
+            if (webView.tag != html) {
+                webView.tag = html
+                webView.loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
+            }
+        },
+        modifier = Modifier.fillMaxSize(),
+    )
 }
 
 @Composable

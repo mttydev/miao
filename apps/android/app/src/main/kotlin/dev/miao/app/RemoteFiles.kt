@@ -30,9 +30,14 @@ data class RemoteDownloadedFile(
     val extension: String
         get() = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
 
+    val isSvg: Boolean
+        get() = extension == "svg" || mimeType.lowercase(Locale.ROOT).startsWith("image/svg")
+
     val isImage: Boolean
-        get() = mimeType.lowercase(Locale.ROOT).startsWith("image/") ||
-            extension in setOf("png", "jpg", "jpeg", "webp", "gif", "heic", "heif", "bmp")
+        get() = !isSvg && (
+            mimeType.lowercase(Locale.ROOT).startsWith("image/") ||
+                extension in setOf("png", "jpg", "jpeg", "webp", "gif", "heic", "heif", "bmp")
+            )
 
     val isVideo: Boolean
         get() = mimeType.lowercase(Locale.ROOT).startsWith("video/") ||
