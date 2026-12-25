@@ -17,6 +17,9 @@ import dev.miao.core.DeviceIdentity
 import dev.miao.core.HostRegistry
 import dev.miao.core.HubAccount
 import dev.miao.core.HubAccountException
+import dev.miao.core.HubChatGroupSync
+import dev.miao.core.HubChatSessionSync
+import dev.miao.core.HubChatSyncResult
 import dev.miao.core.HubConnection
 import dev.miao.core.HubDirectoryHost
 import dev.miao.core.MiaoWalletSnapshot
@@ -61,6 +64,8 @@ class AppModel(private val context: Context) {
         private set
     var walletError by mutableStateOf<String?>(null)
     var discoveredHosts by mutableStateOf<List<HubDirectoryHost>>(emptyList())
+    var chatSyncTrigger by mutableStateOf(0)
+        private set
 
     val isMiaoBizAccount: Boolean
         get() = HubAccount.walletOriginForHub(account?.origin ?: accountURL) != null
@@ -675,7 +680,27 @@ class AppModel(private val context: Context) {
         if (phase == ClientScenePhase.ACTIVE && accountSignedIn && !accountBusy) {
             scheduleSessionSlide(delayMs = 0L)
             if (hosts.isEmpty()) refreshDirectory()
+            chatSyncTrigger += 1
         }
+    }
+
+    suspend fun currentAccountSyncKey(): String? {
+        val current = account ?: return null
+        if (!accountSignedIn) return null
+        val id = accountIdentityID ?: runCatching { current.authenticatedAccountID() }.getOrNull()?.also {
+            accountIdentityID = it
+        } ?: return null
+        return "${current.origin.lowercase()}|$id"
+    }
+
+    suspend fun syncChatHistory(
+        since: Long,
+        groups: List<HubChatGroupSync>,
+        sessions: List<HubChatSessionSync>,
+    ): HubChatSyncResult? {
+        val current = account ?: return null
+        if (!accountSignedIn) return null
+        return current.syncChatHistory(since = since, groups = groups, sessions = sessions)
     }
 
     /** Proactively slide mhub's 30-day session forward daily when active (matching iOS). */

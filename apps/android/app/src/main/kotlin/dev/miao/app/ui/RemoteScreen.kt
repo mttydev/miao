@@ -134,9 +134,31 @@ fun MiaoRoot(model: AppModel) {
         if (model.accountSignedIn) {
             hadAccountSignedIn = true
             ThemePrefs.setRemoteEnabled(context, true)
-        } else if (hadAccountSignedIn) {
-            hadAccountSignedIn = false
-            agent.removeManagedMiaoWallet()
+            agent.bindAccountSync(
+                accountKeyProvider = { model.currentAccountSyncKey() },
+                transport = { since, groups, sessions -> model.syncChatHistory(since, groups, sessions) },
+            )
+            agent.syncAccountChats(forceFull = false)
+        } else {
+            agent.bindAccountSync(null, null)
+            if (hadAccountSignedIn) {
+                hadAccountSignedIn = false
+                agent.removeManagedMiaoWallet()
+            }
+        }
+    }
+
+    LaunchedEffect(model.accountSignedIn, model.chatSyncTrigger) {
+        if (model.accountSignedIn && model.chatSyncTrigger > 0) {
+            agent.syncAccountChats(forceFull = false)
+        }
+    }
+
+    LaunchedEffect(model.accountSignedIn) {
+        if (!model.accountSignedIn) return@LaunchedEffect
+        while (true) {
+            kotlinx.coroutines.delay(60_000L)
+            agent.syncAccountChats(forceFull = false)
         }
     }
 

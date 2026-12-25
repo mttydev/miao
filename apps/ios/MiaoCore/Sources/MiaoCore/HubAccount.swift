@@ -29,6 +29,145 @@ public struct HubAccountProfile: Codable, Sendable, Equatable {
     }
 }
 
+public struct HubChatGroupSync: Codable, Sendable, Equatable {
+    public let id: String
+    public let name: String
+    public let createdAt: Int64
+    public let updatedAt: Int64
+    public let deletedAt: Int64?
+
+    public init(id: String, name: String, createdAt: Int64, updatedAt: Int64, deletedAt: Int64? = nil) {
+        self.id = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.name = name
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+        self.deletedAt = deletedAt
+    }
+}
+
+public struct HubChatMessageSync: Codable, Sendable, Equatable {
+    public let id: String
+    public let role: String
+    public let text: String
+    public let toolName: String?
+    public let images: [String]
+    public let files: [String]
+    public let attachmentContext: String?
+
+    public init(
+        id: String,
+        role: String,
+        text: String,
+        toolName: String? = nil,
+        images: [String] = [],
+        files: [String] = [],
+        attachmentContext: String? = nil
+    ) {
+        self.id = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.role = role
+        self.text = text
+        self.toolName = toolName
+        self.images = images
+        self.files = files
+        self.attachmentContext = attachmentContext
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, role, text, toolName, images, files, attachmentContext
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        role = try container.decode(String.self, forKey: .role)
+        text = try container.decodeIfPresent(String.self, forKey: .text) ?? ""
+        toolName = try container.decodeIfPresent(String.self, forKey: .toolName)
+        images = try container.decodeIfPresent([String].self, forKey: .images) ?? []
+        files = try container.decodeIfPresent([String].self, forKey: .files) ?? []
+        attachmentContext = try container.decodeIfPresent(String.self, forKey: .attachmentContext)
+    }
+}
+
+public struct HubChatSessionSync: Codable, Sendable, Equatable {
+    public let id: String
+    public let title: String
+    public let groupId: String?
+    public let createdAt: Int64
+    public let updatedAt: Int64
+    public let lastInputAt: Int64?
+    public let archivedAt: Int64?
+    public let deletedAt: Int64?
+    public let messages: [HubChatMessageSync]
+
+    public init(
+        id: String,
+        title: String,
+        groupId: String? = nil,
+        createdAt: Int64,
+        updatedAt: Int64,
+        lastInputAt: Int64? = nil,
+        archivedAt: Int64? = nil,
+        deletedAt: Int64? = nil,
+        messages: [HubChatMessageSync] = []
+    ) {
+        self.id = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.title = title
+        let normalizedGroup = groupId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.groupId = (normalizedGroup?.isEmpty == false) ? normalizedGroup : nil
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+        self.lastInputAt = lastInputAt
+        self.archivedAt = archivedAt
+        self.deletedAt = deletedAt
+        self.messages = messages
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, groupId, groupID, createdAt, updatedAt, lastInputAt, archivedAt, deletedAt, messages
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        title = try container.decodeIfPresent(String.self, forKey: .title) ?? ""
+        let rawGroup = try container.decodeIfPresent(String.self, forKey: .groupId)
+            ?? container.decodeIfPresent(String.self, forKey: .groupID)
+        let normalizedGroup = rawGroup?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        groupId = (normalizedGroup?.isEmpty == false) ? normalizedGroup : nil
+        updatedAt = try container.decodeIfPresent(Int64.self, forKey: .updatedAt) ?? 0
+        createdAt = try container.decodeIfPresent(Int64.self, forKey: .createdAt) ?? updatedAt
+        lastInputAt = try container.decodeIfPresent(Int64.self, forKey: .lastInputAt)
+        archivedAt = try container.decodeIfPresent(Int64.self, forKey: .archivedAt)
+        deletedAt = try container.decodeIfPresent(Int64.self, forKey: .deletedAt)
+        messages = try container.decodeIfPresent([HubChatMessageSync].self, forKey: .messages) ?? []
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(title, forKey: .title)
+        try container.encodeIfPresent(groupId, forKey: .groupId)
+        try container.encode(createdAt, forKey: .createdAt)
+        try container.encode(updatedAt, forKey: .updatedAt)
+        try container.encodeIfPresent(lastInputAt, forKey: .lastInputAt)
+        try container.encodeIfPresent(archivedAt, forKey: .archivedAt)
+        try container.encodeIfPresent(deletedAt, forKey: .deletedAt)
+        try container.encode(messages, forKey: .messages)
+    }
+}
+
+public struct HubChatSyncResult: Decodable, Sendable, Equatable {
+    public let serverTime: Int64
+    public let groups: [HubChatGroupSync]
+    public let sessions: [HubChatSessionSync]
+
+    public init(serverTime: Int64, groups: [HubChatGroupSync], sessions: [HubChatSessionSync]) {
+        self.serverTime = serverTime
+        self.groups = groups
+        self.sessions = sessions
+    }
+}
+
 public struct HubDirectoryHost: Decodable, Sendable, Equatable, Identifiable {
     public let hostID: String
     public let name: String
@@ -407,6 +546,30 @@ public actor HubAccount {
         }
     }
 
+    public func syncChatHistory(
+        since: Int64,
+        groups: [HubChatGroupSync],
+        sessions: [HubChatSessionSync]
+    ) async throws -> HubChatSyncResult? {
+        let expected = generation
+        let token = try await bearer()
+        guard generation == expected else { throw HubAccountError.superseded }
+        let body = try JSONEncoder().encode(ChatSyncRequest(since: max(0, since), groups: groups, sessions: sessions))
+        do {
+            let (data, _) = try await send(
+                "/api/hub/chat/sync",
+                credential: token,
+                body: body,
+                retryable: true,
+                maxResponseBytes: 8 * 1024 * 1024
+            )
+            guard generation == expected else { throw HubAccountError.superseded }
+            return try JSONDecoder().decode(HubChatSyncResult.self, from: data)
+        } catch HubAccountError.rejected(404) {
+            return nil
+        }
+    }
+
     public func hosts() async throws -> [HubDirectoryHost] {
         let expected = generation
         let token = try await bearer()
@@ -671,6 +834,11 @@ public actor HubAccount {
     }
     private struct ExchangeResult: Decodable { let token: String }
     private struct Token: Decodable { let token: String }
+    private struct ChatSyncRequest: Encodable {
+        let since: Int64
+        let groups: [HubChatGroupSync]
+        let sessions: [HubChatSessionSync]
+    }
     private struct RosterUpdate: Encodable { let sequence: Int64; let payload: AccountRosterPayload; let signature: String; let digest: String }
     private struct Directory: Decodable { let data: [HubDirectoryHost] }
     private struct HubVersion: Decodable {
@@ -720,7 +888,8 @@ public actor HubAccount {
 
     private func send(_ path: String, credential: String? = nil, body: Data? = nil,
                       query: [URLQueryItem] = [], method: String? = nil,
-                      retryable: Bool = false, retryTransportOnly: Bool = false) async throws -> (Data, HTTPURLResponse) {
+                      retryable: Bool = false, retryTransportOnly: Bool = false,
+                      maxResponseBytes: Int = 128 * 1024) async throws -> (Data, HTTPURLResponse) {
         var components = URLComponents(url: origin.appendingPathComponent(String(path.dropFirst())), resolvingAgainstBaseURL: false)!
         if !query.isEmpty { components.queryItems = query }
         guard let url = components.url else { throw HubAccountError.invalidEndpoint }
@@ -748,7 +917,7 @@ public actor HubAccount {
                     }
                     throw HubAccountError.rejected(response.statusCode)
                 }
-                guard data.count < 128 * 1024 else { throw HubAccountError.malformed }
+                guard data.count <= maxResponseBytes else { throw HubAccountError.malformed }
                 return (data, response)
             } catch {
                 if canRetryTransport && attempt + 1 < maxAttempts && Self.isTransientTransportError(error) {

@@ -308,17 +308,32 @@ struct LocalView: View {
                 Task { await detachRemote() }
             }
             .onChange(of: phase) { _, value in
-                if value == .active { agent.reloadProtectedDataIfNeeded() }
+                if value == .active {
+                    agent.reloadProtectedDataIfNeeded()
+                    if remote.accountSignedIn {
+                        Task { await agent.syncAccountChats(forceFull: false) }
+                    }
+                }
                 if value == .background { dismissComposerToken &+= 1 }
                 Task { await updateRemotePhase(value) }
             }
             .onChange(of: remote.accountSignedIn) { _, signedIn in
                 if !signedIn {
+                    agent.bindAccountSync(accountKeyProvider: nil, transport: nil)
                     activeRemote = nil
                     agent.removeManagedMiaoWallet()
                     if !remote.accountBusy { remoteEnabled = false }
-                } else if remoteEnabled {
-                    Task { await syncRemoteConnections() }
+                } else {
+                    agent.bindAccountSync(
+                        accountKeyProvider: { await remote.currentAccountSyncKey() },
+                        transport: { since, groups, sessions in
+                            try await remote.syncChatHistory(since: since, groups: groups, sessions: sessions)
+                        }
+                    )
+                    Task { await agent.syncAccountChats(forceFull: false) }
+                    if remoteEnabled {
+                        Task { await syncRemoteConnections() }
+                    }
                 }
             }
             .onChange(of: remote.walletSnapshot) { _, snap in
@@ -338,8 +353,26 @@ struct LocalView: View {
                 if let snap = remote.walletSnapshot {
                     agent.applyManagedMiaoWallet(snap)
                 }
+                if remote.accountSignedIn {
+                    agent.bindAccountSync(
+                        accountKeyProvider: { await remote.currentAccountSyncKey() },
+                        transport: { since, groups, sessions in
+                            try await remote.syncChatHistory(since: since, groups: groups, sessions: sessions)
+                        }
+                    )
+                    await agent.syncAccountChats(forceFull: false)
+                }
                 if remoteEnabled && remote.accountSignedIn {
                     await syncRemoteConnections()
+                }
+            }
+            .task(id: remote.accountSignedIn) {
+                guard remote.accountSignedIn else { return }
+                while !Task.isCancelled && remote.accountSignedIn {
+                    do { try await Task.sleep(for: .seconds(60)) } catch { return }
+                    if phase == .active && remote.accountSignedIn {
+                        await agent.syncAccountChats(forceFull: false)
+                    }
                 }
             }
             .task(id: remoteEnabled) {
