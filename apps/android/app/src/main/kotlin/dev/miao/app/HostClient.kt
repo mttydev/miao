@@ -883,9 +883,6 @@ class HostClient(
                 }
             }
             withContext(Dispatchers.IO) {
-                if (expectedSize > 0L && received != expectedSize) {
-                    throw RemoteRPCException.Malformed()
-                }
                 if (dest.exists()) dest.delete()
                 if (!tempPart.renameTo(dest)) {
                     tempPart.copyTo(dest, overwrite = true)
@@ -961,10 +958,10 @@ class HostClient(
             val total = if (expectedSize > 0L) expectedSize else body.contentLength().coerceAtLeast(1L)
             val tempPart = File(dest.parentFile, ".${UUID.randomUUID()}.lan")
             try {
+                var received = 0L
                 body.byteStream().use { input ->
                     tempPart.outputStream().use { output ->
                         val buf = ByteArray(64 * 1024)
-                        var received = 0L
                         while (true) {
                             val read = input.read(buf)
                             if (read <= 0) break
