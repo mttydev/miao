@@ -178,7 +178,12 @@ async fn switch_workspace(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            cli::relink_session_location(&db_path, sid, &resolved_workspace)?;
+            // Never abort a workspace switch after stopping the sidecar if the
+            // previous conversation still has a running row in SQLite: skip
+            // relinking that conversation and let the new workspace start clean.
+            if let Err(err) = cli::relink_session_location(&db_path, sid, &resolved_workspace) {
+                tracing::warn!(session_id = sid, error = %err, "Skipping session relink during workspace switch");
+            }
         }
     }
 
@@ -619,7 +624,11 @@ fn sanitize_upload_filename(name: &str) -> String {
 
 #[tauri::command]
 #[specta::specta]
-fn save_desktop_attachment(name: String, data_base64: String) -> Result<String, String> {
+fn save_desktop_attachment(
+    app: AppHandle,
+    name: String,
+    data_base64: String,
+) -> Result<String, String> {
     const MAX_UPLOAD_BYTES: usize = 100 * 1024 * 1024;
     let bytes = decode_base64(&data_base64)?;
     if bytes.len() > MAX_UPLOAD_BYTES {
@@ -628,12 +637,14 @@ fn save_desktop_attachment(name: String, data_base64: String) -> Result<String, 
             bytes.len()
         ));
     }
-    let home = dirs::home_dir().ok_or_else(|| "Failed to resolve home directory".to_string())?;
+    let saved_ws = server::get_workspace_dir(app.clone())
+        .ok()
+        .flatten()
+        .map(PathBuf::from);
+    let (workspace, _) = cli::resolve_workspace_and_db(&app, saved_ws.as_deref());
     let id = uuid::Uuid::new_v4().simple().to_string();
-    let dir = home
-        .join(".local")
-        .join("share")
-        .join("miao")
+    let dir = workspace
+        .join(".miao")
         .join("uploads")
         .join(format!("desktop_{}", &id[..16]));
     std::fs::create_dir_all(&dir)

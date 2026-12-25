@@ -1412,7 +1412,7 @@ export function SessionSurface(props: {
       const res = await props.providerBridge.syncMiaoAccountWallet()
       setMiaoWallet(res)
       if (res.connected) {
-        if (res.newly_synced) {
+        if (res.newly_synced && !view().running) {
           await effectiveProviderBridge().reloadEngine()
         }
         await refreshProviderAndModelCatalog()
@@ -2733,7 +2733,7 @@ export function SessionSurface(props: {
               type="button"
               class="miao-press inline-flex h-8 max-w-[230px] items-center gap-1.5 rounded-lg px-2.5 text-12-medium text-v2-text-text-base hover:bg-v2-background-bg-layer-01 disabled:opacity-60"
               title={props.workspace}
-              disabled={props.switchingWorkspace || view().running}
+              disabled={props.switchingWorkspace}
               aria-expanded={workspaceMenuOpen()}
               aria-haspopup="menu"
               onClick={() => {
@@ -2754,13 +2754,23 @@ export function SessionSurface(props: {
                 role="menu"
                 class="miao-menu-enter miao-modal-card absolute left-0 top-full z-50 mt-1.5 w-72 overflow-hidden rounded-2xl border border-v2-border-border-muted bg-v2-background-bg-base p-1.5"
               >
+                <Show when={props.workspace}>
+                  {(dir) => (
+                    <div
+                      class="mb-1 border-b border-v2-border-border-muted px-2.5 py-1.5 font-mono text-[10px] text-v2-text-text-faint break-all"
+                      title={dir()}
+                    >
+                      {dir()}
+                    </div>
+                  )}
+                </Show>
                 <button
                   type="button"
                   role="menuitem"
                   class="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-12-medium text-v2-text-text-base transition-colors hover:bg-v2-background-bg-layer-01"
                   onClick={() => {
                     setWorkspaceMenuOpen(false)
-                    props.onPickWorkspace(selected())
+                    props.onPickWorkspace(view().running ? undefined : selected())
                   }}
                 >
                   <FolderIcon class="size-3.5 shrink-0 text-v2-text-text-muted" />
@@ -2787,7 +2797,7 @@ export function SessionSurface(props: {
                   class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-12-regular text-v2-text-text-muted transition-colors hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
                   onClick={() => {
                     setWorkspaceMenuOpen(false)
-                    props.onSelectWorkspace(undefined, selected())
+                    props.onSelectWorkspace(undefined, view().running ? undefined : selected())
                   }}
                 >
                   <span class="truncate">{desktop.t("workspace.default")}</span>
@@ -2815,7 +2825,7 @@ export function SessionSurface(props: {
                               class="min-w-0 flex-1 text-left"
                               onClick={() => {
                                 setWorkspaceMenuOpen(false)
-                                if (!isCurrent()) props.onSelectWorkspace(tree.path, selected())
+                                if (!isCurrent()) props.onSelectWorkspace(tree.path, view().running ? undefined : selected())
                               }}
                             >
                               <div class="flex items-center gap-1.5">
@@ -2899,7 +2909,7 @@ export function SessionSurface(props: {
                             classList={{ "bg-v2-background-bg-layer-01": isCurrent() }}
                             onClick={() => {
                               setWorkspaceMenuOpen(false)
-                              if (!isCurrent()) props.onSelectWorkspace(dir, selected())
+                              if (!isCurrent()) props.onSelectWorkspace(dir, view().running ? undefined : selected())
                             }}
                           >
                             <div class="min-w-0 flex-1">

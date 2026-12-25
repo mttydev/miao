@@ -1395,10 +1395,23 @@ async fn sync_miao_wallet_with_auth(
         .to_string();
 
     let db_path = credential_db_path()?;
-    let existed = list_credentials_in(&db_path)
-        .unwrap_or_default()
-        .iter()
-        .any(|c| c.integration == integration);
+    let previous_key: Option<String> = if db_path.exists() {
+        open_credential_db(&db_path)
+            .ok()
+            .and_then(|conn| {
+                conn.query_row(
+                    "SELECT value FROM credential WHERE integration_id = ?1 AND COALESCE(label, '') = '' AND active = 1 LIMIT 1",
+                    rusqlite::params![integration],
+                    |row| row.get::<_, String>(0),
+                )
+                .ok()
+            })
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|val| val.get("key").and_then(Value::as_str).map(str::to_string))
+    } else {
+        None
+    };
+    let key_changed = previous_key.as_deref() != Some(api_key);
 
     let stored = json!({
         "type": "key",
@@ -1438,7 +1451,7 @@ async fn sync_miao_wallet_with_auth(
         models,
         topup_url,
         source: source.to_string(),
-        newly_synced: !existed,
+        newly_synced: key_changed,
     })
 }
 
