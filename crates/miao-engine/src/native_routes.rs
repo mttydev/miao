@@ -113,9 +113,10 @@ fn routes_with(
             continue;
         }
         let provider_api = provider.get("api");
-        let models = provider.get("models").and_then(Value::as_object);
-        let Some(models) = models else { continue };
-        for (model_id, model) in models {
+        let Some(models) = provider_models_map(provider.get("models")) else {
+            continue;
+        };
+        for (model_id, model) in &models {
             if model.get("disabled").and_then(Value::as_bool) == Some(true) {
                 continue;
             }
@@ -556,6 +557,22 @@ fn plan_allows(plan: Option<&str>, plans: Option<&Value>) -> bool {
 /// Merge a configured provider over its catalog entry. Only the top level is
 /// replaced field by field; models are merged per id so a config that adds one
 /// model or overrides one field keeps the catalog's other models.
+fn provider_models_map(value: Option<&Value>) -> Option<serde_json::Map<String, Value>> {
+    match value? {
+        Value::Object(map) => Some(map.clone()),
+        Value::Array(items) => {
+            let mut map = serde_json::Map::new();
+            for item in items {
+                if let Some(id) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    map.entry(id.to_string()).or_insert_with(|| json!({}));
+                }
+            }
+            Some(map)
+        }
+        _ => None,
+    }
+}
+
 fn merge_provider(base: &Value, declared: &Value) -> Value {
     let (Some(base_fields), Some(declared_fields)) = (base.as_object(), declared.as_object())
     else {
@@ -571,7 +588,7 @@ fn merge_provider(base: &Value, declared: &Value) -> Value {
             // An explicit model list is the operator's catalog for this
             // provider. Only an absent or empty list inherits the shipped
             // models, which is what a plan-only entry needs.
-            let Some(declared_models) = value.as_object() else {
+            let Some(declared_models) = provider_models_map(Some(value)) else {
                 continue;
             };
             if declared_models.is_empty() {
@@ -579,11 +596,11 @@ fn merge_provider(base: &Value, declared: &Value) -> Value {
             }
             let mut replaced = serde_json::Map::new();
             for (model_id, model) in declared_models {
-                let merged_model = match models.get(model_id) {
-                    Some(base_model) => merge_model(base_model, model),
-                    None => model.clone(),
+                let merged_model = match models.get(&model_id) {
+                    Some(base_model) => merge_model(base_model, &model),
+                    None => model,
                 };
-                replaced.insert(model_id.clone(), merged_model);
+                replaced.insert(model_id, merged_model);
             }
             models = replaced;
             continue;
@@ -1705,5 +1722,45 @@ mod tests {
         assert!(plan_allows(Some("pro"), None));
         assert!(plan_allows(Some("team"), Some(&json!(["max"]))));
         assert!(plan_allows(None, Some(&json!(["max"]))));
+    }
+
+    #[test]
+    fn array_models_in_miao_json_route_cleanly() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("miao.json"),
+            serde_json::to_string(&json!({
+                "model": "miao-cn/deepseek-v4-1-flash-261214",
+                "providers": {
+                    "miao-cn": {
+                        "api": { "type": "openai", "url": "https://miao.biz/v1" },
+                        "models": ["deepseek-v4-1-flash-261214", "deepseek-v4-pro"]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let database =
+            snapshot_database_for(directory.path(), "miao-cn", &[("cred_miao_cn", "default")]);
+        let entries = routes_with(
+            &[Source::Dir(directory.path().to_path_buf())],
+            Some(&database),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let ids: Vec<&str> = entries
+            .iter()
+            .filter_map(|entry| entry["id"].as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "miao-cn/deepseek-v4-1-flash-261214",
+                "miao-cn/deepseek-v4-pro"
+            ]
+        );
+        assert_eq!(entries[0]["primary"], json!(true));
     }
 }

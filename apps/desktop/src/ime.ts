@@ -31,6 +31,9 @@ export function createImeGuard(options?: { postCompositionWindowMs?: number }) {
       setComposing(false)
       endedAt = Date.now()
     },
+    onInput: (isComposing?: boolean) => {
+      if (isComposing === false && composing()) setComposing(false)
+    },
     onBlur: () => setComposing(false),
   }
 }

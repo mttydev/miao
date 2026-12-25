@@ -3,8 +3,9 @@
 //! A thin, versioned mapping of the same method table as stdio: one JSON
 //! [`Request`] per `POST /rpc`, the same `{id, result|error}` envelope, and the
 //! wire revision echoed in the `miao-engine-protocol` header. The transport owns
-//! no domain state; it locks a [`Host`] for the duration of one command, so
-//! approvals, questions and cancellation reuse the exact stdio code path.
+//! no domain state; each request dispatches through a fresh [`Host`] handle
+//! backed by the shared [`Runtime`], so slow reads (quota, VCS, external sync)
+//! never serialize or stall interactive `initialize`/`admit`/`cancel` RPCs.
 //!
 //! `GET /events?session_id=..&after=..` is the streaming half: Server-Sent
 //! Events for the same committed `event` notifications and ephemeral `progress`
@@ -246,7 +247,6 @@ mod cors_tests {
     /// success. This is the G2 "unsupported features error clearly" proof.
     #[tokio::test]
     async fn the_rpc_plane_names_every_rejection_instead_of_degrading() {
-        use super::Host;
         use axum::body::{to_bytes, Body};
         use axum::http::Request;
         use std::collections::HashMap;
@@ -282,7 +282,6 @@ mod cors_tests {
         .await
         .unwrap();
         let state = std::sync::Arc::new(super::Shared {
-            host: Mutex::new(Host::new(runtime.clone())),
             runtime,
             token: "test-token".to_string(),
             leases: Mutex::new(HashMap::new()),
@@ -398,7 +397,6 @@ mod cors_tests {
 const MAX_BODY: usize = 9 * 1024 * 1024;
 
 struct Shared {
-    host: Mutex<Host>,
     runtime: Runtime,
     token: String,
     leases: Mutex<HashMap<String, tokio::time::Instant>>,
@@ -420,7 +418,6 @@ pub async fn serve_with_idle_timeout(
     idle: Option<Duration>,
 ) -> std::io::Result<()> {
     let state = Arc::new(Shared {
-        host: Mutex::new(Host::new(runtime.clone())),
         runtime,
         token,
         leases: Mutex::new(HashMap::new()),
@@ -687,7 +684,7 @@ async fn rpc(State(state): State<Arc<Shared>>, headers: HeaderMap, body: Bytes) 
         }
     };
     let id = request.id.clone();
-    let mut host = state.host.lock().await;
+    let mut host = Host::new(state.runtime.clone());
     let result = host.dispatch(request.command).await;
     ok(match result {
         Ok(value) => json!({ "id": id, "result": value }),

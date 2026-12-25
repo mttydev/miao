@@ -46,6 +46,7 @@ export class EngineHttpClient {
   private failure?: EngineError
   private readonly events: Array<(event: EngineEvent) => void> = []
   private readonly progress: Array<(event: EngineProgress) => void> = []
+  private readonly streamEnded: Array<(session: string, error: EngineError) => void> = []
   private readonly subscriptions = new Map<string, AbortController>()
   private readonly stop = new AbortController()
   private readonly url: URL
@@ -79,6 +80,10 @@ export class EngineHttpClient {
 
   onProgress(handler: (event: EngineProgress) => void) {
     this.progress.push(handler)
+  }
+
+  onStreamEnd(handler: (session: string, error: EngineError) => void) {
+    this.streamEnded.push(handler)
   }
 
   async request(method: string, params?: unknown): Promise<unknown> {
@@ -126,12 +131,14 @@ export class EngineHttpClient {
       this.validate(response)
       if (!response.body) throw new EngineError("engine_protocol", "the engine event response has no body")
       void this.readEvents(response.body, session, after, controller).catch((error: unknown) => {
-        if (controller.signal.aborted) return
-        this.failure =
+        if (controller.signal.aborted || this.closed) return
+        // A dropped per-session SSE stream must never poison subsequent POST /rpc
+        // calls (initialize, admit, snapshot, events) or other sessions.
+        const streamError =
           error instanceof EngineError
             ? error
             : new EngineError("engine_stream", "the engine event stream failed; reconnect the attachment")
-        this.abortSubscriptions()
+        for (const handler of this.streamEnded) handler(session, streamError)
       })
     } catch (error) {
       this.subscriptions.delete(session)
