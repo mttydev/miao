@@ -1827,6 +1827,7 @@ pub async fn set_remote_control_enabled(
 ) -> Result<RemoteControlStatus, String> {
     if !enabled {
         crate::server::save_remote_control_enabled(&app, false)?;
+        crate::stop_remote_host_process(&app);
         return Ok(read_remote_control_status_for(&app));
     }
 
@@ -1893,6 +1894,7 @@ pub async fn set_remote_control_enabled(
     }
 
     crate::server::save_remote_control_enabled(&app, true)?;
+    crate::sync_remote_host_process(&app);
     Ok(read_remote_control_status_for(&app))
 }
 

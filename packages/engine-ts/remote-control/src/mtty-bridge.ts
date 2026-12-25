@@ -2439,6 +2439,7 @@ async function runCli(cli: string, args: string[], timeoutMs: number): Promise<s
     stdout: "pipe",
     stderr: "ignore",
     stdin: "ignore",
+    windowsHide: true,
   })
   const timer = setTimeout(() => {
     proc.kill()

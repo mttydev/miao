@@ -87,12 +87,110 @@ struct ServerState {
     child: Arc<Mutex<Option<CommandChild>>>,
 }
 
+#[derive(Clone)]
+struct RemoteHostRuntime {
+    url: String,
+    token: String,
+    db_path: PathBuf,
+}
+
+#[derive(Default)]
+struct RemoteHostState {
+    runtime: Mutex<Option<RemoteHostRuntime>>,
+    child: Mutex<Option<std::process::Child>>,
+}
+
+pub(crate) fn set_remote_host_runtime(app: &AppHandle, url: String, token: String, db_path: PathBuf) {
+    if let Some(state) = app.try_state::<RemoteHostState>() {
+        *state.runtime.lock().expect("Failed to acquire remote runtime lock") =
+            Some(RemoteHostRuntime { url, token, db_path });
+    }
+}
+
+pub(crate) fn stop_remote_host_process(app: &AppHandle) {
+    let child = app.try_state::<RemoteHostState>().and_then(|state| {
+        state
+            .child
+            .lock()
+            .expect("Failed to acquire remote child lock")
+            .take()
+    });
+    if let Some(mut child) = child {
+        let _ = child.kill();
+        let _ = child.wait();
+        tracing::info!("Stopped remote host sidecar");
+    }
+}
+
+pub(crate) fn sync_remote_host_process(app: &AppHandle) {
+    stop_remote_host_process(app);
+    if !server::get_remote_control_enabled(app) {
+        return;
+    }
+    let Some(sidecar) = providers::resolve_remote_sidecar_path() else {
+        tracing::warn!("Remote Control enabled but miao-remote sidecar binary was not found");
+        return;
+    };
+    let Some(config) = providers::active_remote_host_config_path() else {
+        tracing::warn!("Remote Control enabled but remote-host.json is not configured");
+        return;
+    };
+    let runtime = app.try_state::<RemoteHostState>().and_then(|state| {
+        state
+            .runtime
+            .lock()
+            .expect("Failed to acquire remote runtime lock")
+            .clone()
+    });
+    let Some(runtime) = runtime else {
+        return;
+    };
+
+    let runtime_id = uuid::Uuid::new_v4().to_string();
+    let storage = PathBuf::from(format!(
+        "{}.remote-host-{}.json",
+        runtime.db_path.display(),
+        runtime_id
+    ));
+    let mut cmd = std::process::Command::new(&sidecar);
+    cmd.env("MIAO_ENGINE_HTTP_URL", &runtime.url)
+        .env("MIAO_ENGINE_HTTP_TOKEN", &runtime.token)
+        .env("MIAO_RUNTIME_ID", &runtime_id)
+        .env("MIAO_REMOTE_CONTROL_CONFIG", &config)
+        .env("MIAO_REMOTE_STORAGE", &storage)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+
+    match cmd.spawn() {
+        Ok(child) => {
+            tracing::info!(
+                runtime_id = %runtime_id,
+                sidecar = %sidecar.display(),
+                "Spawned remote host sidecar live"
+            );
+            if let Some(state) = app.try_state::<RemoteHostState>() {
+                *state.child.lock().expect("Failed to acquire remote child lock") = Some(child);
+            }
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "Failed to spawn remote host sidecar");
+        }
+    }
+}
+
 /// Resolves with sidecar credentials as soon as the sidecar is spawned (before health check).
 struct SidecarReady(futures::future::Shared<oneshot::Receiver<ServerReadyData>>);
 
 #[tauri::command]
 #[specta::specta]
 fn kill_sidecar(app: AppHandle) {
+    stop_remote_host_process(&app);
     let Some(server_state) = app.try_state::<ServerState>() else {
         tracing::info!("Server not running");
         return;
@@ -114,6 +212,7 @@ fn kill_sidecar(app: AppHandle) {
 }
 
 async fn stop_sidecar(app: &AppHandle) {
+    stop_remote_host_process(app);
     let child = app.try_state::<ServerState>().and_then(|server_state| {
         server_state
             .child
@@ -215,12 +314,16 @@ async fn switch_workspace(
     }
 
     match timeout(Duration::from_secs(20), health_check.0).await {
-        Ok(Ok(Ok(()))) => Ok(ServerReadyData {
-            url,
-            username: Some("miao".to_string()),
-            password: Some(password),
-            workspace: Some(workspace.display().to_string()),
-        }),
+        Ok(Ok(Ok(()))) => {
+            set_remote_host_runtime(&app, url.clone(), password.clone(), db_path);
+            sync_remote_host_process(&app);
+            Ok(ServerReadyData {
+                url,
+                username: Some("miao".to_string()),
+                password: Some(password),
+                workspace: Some(workspace.display().to_string()),
+            })
+        }
         Ok(Ok(Err(e))) => Err(e),
         Ok(Err(e)) => Err(format!("Sidecar health check failed: {e}")),
         Err(_) => Err("Timed out waiting for sidecar to start in workspace".to_string()),
@@ -883,6 +986,7 @@ pub fn run() {
             // ensuring all buffered logs are flushed on shutdown.
             handle.manage(logging::init(&log_dir));
             handle.manage(providers::OAuthFlowStore::default());
+            handle.manage(RemoteHostState::default());
 
             builder.mount_events(&handle);
             tauri::async_runtime::spawn(initialize(handle));
@@ -994,6 +1098,7 @@ async fn initialize(app: AppHandle) {
         .filter(|path| path.is_dir());
 
     tracing::info!("Spawning sidecar on {url}");
+    let (_, initial_db_path) = cli::resolve_workspace_and_db(&app, saved_workspace.as_deref());
     let (child, health_check, workspace) = server::spawn_local_server(
         app.clone(),
         hostname.to_string(),
@@ -1001,6 +1106,8 @@ async fn initialize(app: AppHandle) {
         password.clone(),
         saved_workspace.as_deref(),
     );
+
+    set_remote_host_runtime(&app, url.clone(), password.clone(), initial_db_path);
 
     // Make sidecar credentials available immediately (before health check completes)
     let (ready_tx, ready_rx) = oneshot::channel();
@@ -1050,6 +1157,7 @@ async fn initialize(app: AppHandle) {
     // The loading task waits for SQLite migration (if needed) then for the sidecar health check.
     // This is only used to drive the loading window progress - the main window is shown immediately.
     let loading_task = tokio::spawn({
+        let app = app.clone();
         async move {
             if let Some(sqlite_done_rx) = sqlite_done {
                 let _ = sqlite_done_rx.await;
@@ -1058,7 +1166,10 @@ async fn initialize(app: AppHandle) {
             // Wait for sidecar to become healthy (for loading window progress)
             let res = timeout(Duration::from_secs(30), health_check.0).await;
             match res {
-                Ok(Ok(Ok(()))) => tracing::info!("Sidecar health check OK"),
+                Ok(Ok(Ok(()))) => {
+                    tracing::info!("Sidecar health check OK");
+                    sync_remote_host_process(&app);
+                }
                 Ok(Ok(Err(e))) => tracing::error!("Sidecar health check failed: {e}"),
                 Ok(Err(e)) => tracing::error!("Sidecar health check task failed: {e}"),
                 Err(_) => tracing::error!("Sidecar health check timed out"),
