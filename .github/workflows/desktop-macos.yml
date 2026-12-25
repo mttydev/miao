@@ -51,7 +51,9 @@ permissions:
 jobs:
   build-macos:
     name: Build macOS Desktop Installer (${{ matrix.arch }})
-    runs-on: macos-15-intel
+    # Use macos-26-intel (same idle pool used by ios-testflight.yml) because
+    # macos-15-intel regularly hits 15-minute runner acquisition timeouts.
+    runs-on: macos-26-intel
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -160,7 +162,15 @@ jobs:
           OUT="dist-desktop"
           mkdir -p "$OUT"
           DMG_NAME="miao-desktop-macos-${{ matrix.arch }}.dmg"
-          hdiutil create -volname "MiaoDesktop" -srcfolder "$DMG_STAGE" -ov -format UDZO "$OUT/$DMG_NAME"
+          for attempt in 1 2 3; do
+            if hdiutil create -volname "MiaoDesktop" -srcfolder "$DMG_STAGE" -ov -format UDZO "$OUT/$DMG_NAME"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            sleep 5
+          done
           (cd "$OUT" && shasum -a 256 "$DMG_NAME" > "${DMG_NAME}.sha256")
           ls -lh "$OUT"
 

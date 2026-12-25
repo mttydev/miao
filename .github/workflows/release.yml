@@ -64,9 +64,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # One macOS job builds darwin-arm64 and darwin-x64. Use macos-15-intel
-          # because hosted macos-15 (ARM64) regularly cancels queued jobs at 15m.
-          - host: macos-15-intel # darwin-arm64, darwin-x64
+          # One macOS job builds darwin-arm64 and darwin-x64. Use macos-26-intel
+          # because hosted macos-15 (ARM64) and macos-15-intel regularly cancel
+          # queued jobs at 15m.
+          - host: macos-26-intel # darwin-arm64, darwin-x64
           - host: ubuntu-latest # linux-x64
           - host: ubuntu-24.04-arm # linux-arm64
           - host: windows-2025 # windows-x64
@@ -125,6 +126,7 @@ jobs:
             exit 0
           fi
           keychain="$RUNNER_TEMP/miao-build.keychain"
+          previous_default_keychain=$(security default-keychain -d user | tr -d ' "' || true)
           keychain_password=$(openssl rand -hex 16)
           security create-keychain -p "$keychain_password" "$keychain"
           security set-keychain-settings -lut 21600 "$keychain"
@@ -138,6 +140,10 @@ jobs:
           security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"' | tr '\n' ' ')
           identity=$(security find-identity -v -p codesigning "$keychain" | grep "Developer ID Application" | head -1 | sed -E 's/.*"(.*)"/\1/')
           {
+            echo "MIAO_BUILD_KEYCHAIN=$keychain"
+            if [[ -n "$previous_default_keychain" ]]; then
+              echo "MIAO_PREVIOUS_DEFAULT_KEYCHAIN=$previous_default_keychain"
+            fi
             echo "MIAO_CODESIGN_IDENTITY=$identity"
             if [[ -n "${APPLE_API_KEY_P8_B64:-}" ]]; then
               key_path="$RUNNER_TEMP/AuthKey_$APPLE_API_KEY_ID.p8"
@@ -209,6 +215,14 @@ jobs:
           GH_REPO: ${{ needs.version.outputs.repo }}
           MIAO_VERSION: ${{ needs.version.outputs.version }}
           MIAO_RELEASE: ${{ needs.version.outputs.release }}
+
+      - name: Clean up temporary macOS build keychain
+        if: always() && runner.os == 'macOS' && env.MIAO_BUILD_KEYCHAIN != ''
+        run: |
+          if [ -n "${MIAO_PREVIOUS_DEFAULT_KEYCHAIN:-}" ] && [ -f "$MIAO_PREVIOUS_DEFAULT_KEYCHAIN" ]; then
+            security default-keychain -d user -s "$MIAO_PREVIOUS_DEFAULT_KEYCHAIN" || true
+          fi
+          security delete-keychain "$MIAO_BUILD_KEYCHAIN" || true
 
   # Windows validation is not part of the per-commit gate (see
   # specs/ci-windows.md): pull requests and pushes skip it, so the release is
