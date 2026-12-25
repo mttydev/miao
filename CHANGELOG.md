@@ -16,6 +16,14 @@ at `docs/releases/vX.Y.Z.md` and `docs/releases/vX.Y.Z.zh.md`; both are required
 
 ## [Unreleased]
 
+## [0.5.43] - 2026-12-25
+
+### Added
+- **tui,desktop**: add /resume slash command to pick or directly resume sessions (#3741) (`549407f88d`)
+
+### Fixed
+- **android**: keep explicit missing file cards visible and surface real preview errors (#3750) (`96777b8408`)
+
 ## [0.5.42] - 2026-12-24
 
 ### Added
