@@ -1467,6 +1467,7 @@ struct SessionView: View {
     @State private var questionSubmitted = false
     @State private var questionError: String?
     @State private var previewingFile: RemoteDownloadedFile?
+    @State private var sessionViewVisible = true
     @State private var pinTask: Task<Void, Never>?
     @State private var selectingMessageText: String?
     @State private var inlineSelectingMessageKey: String?
@@ -1778,7 +1779,10 @@ struct SessionView: View {
                         isCopied: copiedMessageID == row.messageKey,
                         isInlineSelecting: inlineSelectingMessageKey == row.messageKey,
                         client: client,
-                        onPreviewFile: { previewingFile = $0 },
+                        onPreviewFile: { file in
+                            guard sessionViewVisible else { return }
+                            previewingFile = file
+                        },
                         onSelectText: { selectingMessageText = $0 },
                         onBeginInlineSelect: {
                             composing = false
@@ -1829,7 +1833,10 @@ struct SessionView: View {
                         message: trailingLiveMessage,
                         animateStreaming: false,
                         client: client,
-                        onPreviewFile: { previewingFile = $0 },
+                        onPreviewFile: { file in
+                            guard sessionViewVisible else { return }
+                            previewingFile = file
+                        },
                         onRevealTick: { scheduleStreamingPin(proxy) },
                         onRevealComplete: { session.markRevealComplete(trailingLiveMessage.messageID) }
                     )
@@ -2246,7 +2253,15 @@ struct SessionView: View {
             guard !isRunning, session.summary.projectID == "mtty", client.ready else { return }
             scheduleSelectionRefresh()
         }
+        .onAppear {
+            sessionViewVisible = true
+        }
+        .onChange(of: session.summary.id) { _, _ in
+            previewingFile = nil
+        }
         .onDisappear {
+            sessionViewVisible = false
+            previewingFile = nil
             selectionRefreshTask?.cancel()
             selectionRefreshTask = nil
             selectionRefreshPending = false
@@ -6877,6 +6892,7 @@ private struct RemoteSentImageThumbnail: View {
     @State private var downloadedFile: RemoteDownloadedFile?
     @State private var loading = false
     @State private var failed = false
+    @State private var previewTask: Task<Void, Never>?
 
     private var cachedImage: UIImage? {
         if let thumbnail { return thumbnail }
@@ -6935,7 +6951,11 @@ private struct RemoteSentImageThumbnail: View {
                     .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
             )
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.borderless)
+        .onDisappear {
+            previewTask?.cancel()
+            previewTask = nil
+        }
         .task(id: "\(reference.path):\(client.ready)") {
             await loadThumbnailIfNeeded()
         }
@@ -6986,10 +7006,15 @@ private struct RemoteSentImageThumbnail: View {
         guard client.ready else { return }
         loading = true
         failed = false
-        Task {
-            defer { loading = false }
+        previewTask?.cancel()
+        previewTask = Task {
+            defer {
+                loading = false
+                previewTask = nil
+            }
             do {
                 let file = try await client.downloadRemoteFileToTemp(path: reference.path) { _ in }
+                guard !Task.isCancelled else { return }
                 downloadedFile = file
                 let localPath = file.localURL.path
                 if let decoded = await Task.detached(priority: .userInitiated, operation: {
@@ -6998,9 +7023,12 @@ private struct RemoteSentImageThumbnail: View {
                     RemoteSentThumbnailCache.shared.store(decoded, for: reference.path)
                     thumbnail = decoded
                 }
+                guard !Task.isCancelled else { return }
                 onPreview(file)
             } catch {
-                failed = true
+                if !Task.isCancelled {
+                    failed = true
+                }
             }
         }
     }
@@ -7031,6 +7059,7 @@ private struct RemoteFileCard: View {
     @State private var downloading = false
     @State private var progress: Double = 0
     @State private var errorText: String?
+    @State private var previewTask: Task<Void, Never>?
 
     private var effectiveProbe: RemoteFileProbeResult? {
         probeResult ?? client.cachedRemoteFileProbe(path: reference.path)
@@ -7098,6 +7127,10 @@ private struct RemoteFileCard: View {
                         .accessibilityHidden(true)
                 }
             }
+        }
+        .onDisappear {
+            previewTask?.cancel()
+            previewTask = nil
         }
         .task(id: "\(reference.path):\(client.ready)") {
             guard client.ready else { return }
@@ -7186,10 +7219,16 @@ private struct RemoteFileCard: View {
         downloading = true
         progress = 0.02
         errorText = nil
-        Task {
+        previewTask?.cancel()
+        previewTask = Task {
+            defer { previewTask = nil }
             do {
                 let downloaded = try await client.downloadRemoteFileToTemp(path: targetPath) { pct in
                     progress = pct
+                }
+                guard !Task.isCancelled else {
+                    downloading = false
+                    return
                 }
                 if let refreshed = client.cachedRemoteFileProbe(path: targetPath) {
                     probeResult = refreshed
@@ -7198,7 +7237,9 @@ private struct RemoteFileCard: View {
                 onPreview(downloaded)
             } catch {
                 downloading = false
-                errorText = "预览加载失败，请重试"
+                if !Task.isCancelled {
+                    errorText = "预览加载失败，请重试"
+                }
             }
         }
     }
