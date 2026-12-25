@@ -1571,7 +1571,12 @@ private fun MathNodeView(
 
         is MathNode.Scripts -> {
             val scriptSize = (fontSizeSp * 0.70f).coerceAtLeast(10f)
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            val rowAlign = when {
+                node.sup != null && node.sub == null -> Alignment.Bottom
+                node.sub != null && node.sup == null -> Alignment.Top
+                else -> Alignment.CenterVertically
+            }
+            Row(verticalAlignment = rowAlign) {
                 MathNodeView(node.base, textColor, fontSizeSp)
                 when {
                     node.sup != null && node.sub != null -> {
@@ -1584,12 +1589,12 @@ private fun MathNodeView(
                         }
                     }
                     node.sup != null -> {
-                        Box(modifier = Modifier.padding(start = 1.dp, bottom = (fontSizeSp * 0.40f).dp)) {
+                        Box(modifier = Modifier.padding(start = 1.dp, bottom = (fontSizeSp * 0.55f).dp)) {
                             MathNodeView(node.sup, textColor, scriptSize)
                         }
                     }
                     node.sub != null -> {
-                        Box(modifier = Modifier.padding(start = 1.dp, top = (fontSizeSp * 0.40f).dp)) {
+                        Box(modifier = Modifier.padding(start = 1.dp, top = (fontSizeSp * 0.55f).dp)) {
                             MathNodeView(node.sub, textColor, scriptSize)
                         }
                     }

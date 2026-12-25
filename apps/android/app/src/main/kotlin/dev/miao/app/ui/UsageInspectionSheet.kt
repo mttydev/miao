@@ -93,9 +93,26 @@ fun UsageInspectionDialog(
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
                                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                        Text(window.label, fontWeight = FontWeight.Medium)
-                                        Text(window.valueText, fontFamily = FontFamily.Monospace, color = tint, fontWeight = FontWeight.SemiBold)
+                                    Row(
+                                        Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            window.label,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        Text(
+                                            window.valueText,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = tint,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                        )
                                     }
                                     LinearProgressIndicator(
                                         progress = { window.progressFraction },

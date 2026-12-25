@@ -8,6 +8,8 @@ import android.provider.OpenableColumns
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -232,8 +234,9 @@ internal fun RemoteComposer(
     val selection = remote.selection
 
     var showAttachMenu by remember { mutableStateOf(false) }
-    var showSlashBar by remember { mutableStateOf(false) }
-    var showSendMenu by remember { mutableStateOf(false) }
+    var showSlashBar by remember(remote.summary.id) { mutableStateOf(false) }
+    var showSendMenu by remember(remote.summary.id) { mutableStateOf(false) }
+    BackHandler(enabled = showSlashBar) { showSlashBar = false }
 
     val allSlashCommands = remember(remote.clientAccess().capabilities.commands) {
         val hostCommands = remote.clientAccess().capabilities.commands.map { cmd ->
@@ -647,7 +650,7 @@ internal fun RemoteComposer(
                                         .clickable(onClick = onSpeech),
                                 ) {
                                     Box(contentAlignment = Alignment.Center) {
-                                        Icon(Icons.Rounded.GraphicEq, contentDescription = "语音输入", tint = Color.White, modifier = Modifier.size(18.dp))
+                                        Icon(Icons.Rounded.GraphicEq, contentDescription = "语音对话", tint = Color.White, modifier = Modifier.size(18.dp))
                                     }
                                 }
                             }
@@ -757,10 +760,16 @@ internal fun SpeechCapture(remote: RemoteSession, onDone: () -> Unit) {
     var expected by remember { mutableStateOf(base) }
     DisposableEffect(Unit) {
         if (!SpeechRecognizer.isRecognitionAvailable(context)) {
+            Toast.makeText(context, "当前设备暂不支持系统语音识别，可使用输入法语音输入", Toast.LENGTH_SHORT).show()
             onDone()
             return@DisposableEffect onDispose {}
         }
-        val recognizer = SpeechRecognizer.createSpeechRecognizer(context)
+        val recognizer = runCatching { SpeechRecognizer.createSpeechRecognizer(context) }.getOrNull()
+        if (recognizer == null) {
+            Toast.makeText(context, "无法启动系统语音识别，请改用输入法语音输入", Toast.LENGTH_SHORT).show()
+            onDone()
+            return@DisposableEffect onDispose {}
+        }
         recognizer.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) = Unit
             override fun onBeginningOfSpeech() = Unit
@@ -784,8 +793,17 @@ internal fun SpeechCapture(remote: RemoteSession, onDone: () -> Unit) {
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
         }
-        recognizer.startListening(intent)
-        onDispose { recognizer.cancel(); recognizer.destroy() }
+        val started = runCatching { recognizer.startListening(intent) }.isSuccess
+        if (!started) {
+            runCatching { recognizer.destroy() }
+            Toast.makeText(context, "当前系统限制绑定语音服务，请使用输入法语音输入", Toast.LENGTH_SHORT).show()
+            onDone()
+            return@DisposableEffect onDispose {}
+        }
+        onDispose {
+            runCatching { recognizer.cancel() }
+            runCatching { recognizer.destroy() }
+        }
     }
 }
 

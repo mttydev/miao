@@ -113,16 +113,16 @@ fun SessionScreen(
     val context = LocalContext.current
     val listState = rememberLazyListState()
 
-    var speech by rememberSaveable { mutableStateOf(false) }
-    var speechBackupDraft by remember { mutableStateOf("") }
-    var showMenu by remember { mutableStateOf(false) }
-    var showRename by rememberSaveable { mutableStateOf(false) }
-    var showSettings by rememberSaveable { mutableStateOf(false) }
-    var showDiff by rememberSaveable { mutableStateOf(false) }
-    var showSearch by rememberSaveable { mutableStateOf(false) }
-    var showCloseConfirm by rememberSaveable { mutableStateOf(false) }
-    var selectModalText by remember { mutableStateOf<String?>(null) }
-    var previewFile by remember { mutableStateOf<RemoteDownloadedFile?>(null) }
+    var speech by rememberSaveable(remote.summary.id) { mutableStateOf(false) }
+    var speechBackupDraft by remember(remote.summary.id) { mutableStateOf("") }
+    var showMenu by remember(remote.summary.id) { mutableStateOf(false) }
+    var showRename by rememberSaveable(remote.summary.id) { mutableStateOf(false) }
+    var showSettings by rememberSaveable(remote.summary.id) { mutableStateOf(false) }
+    var showDiff by rememberSaveable(remote.summary.id) { mutableStateOf(false) }
+    var showSearch by rememberSaveable(remote.summary.id) { mutableStateOf(false) }
+    var showCloseConfirm by rememberSaveable(remote.summary.id) { mutableStateOf(false) }
+    var selectModalText by remember(remote.summary.id) { mutableStateOf<String?>(null) }
+    var previewFile by remember(remote.summary.id) { mutableStateOf<RemoteDownloadedFile?>(null) }
     var attachments by remember { mutableStateOf<List<ComposerAttachment>>(emptyList()) }
     var activeQuestion by remember(remote.summary.id) { mutableStateOf<InteractiveQuestion?>(null) }
     var dismissedQuestionIDs by remember(remote.summary.id) { mutableStateOf<Set<String>>(emptySet()) }
@@ -333,11 +333,13 @@ fun SessionScreen(
                                 leadingIcon = { Icon(Icons.Rounded.Speed, contentDescription = null) },
                                 onClick = { showMenu = false; remote.runInspection("/usage", "用量与配额") },
                             )
-                            DropdownMenuItem(
-                                text = { Text("查看代码改动 (Diff)") },
-                                leadingIcon = { Icon(Icons.Rounded.Difference, contentDescription = null) },
-                                onClick = { showMenu = false; showDiff = true },
-                            )
+                            if (!remote.summary.isTerminal) {
+                                DropdownMenuItem(
+                                    text = { Text("查看代码改动 (Diff)") },
+                                    leadingIcon = { Icon(Icons.Rounded.Difference, contentDescription = null) },
+                                    onClick = { showMenu = false; showDiff = true },
+                                )
+                            }
                             DropdownMenuItem(
                                 text = { Text("重命名会话") },
                                 leadingIcon = { Icon(Icons.Rounded.DriveFileRenameOutline, contentDescription = null) },

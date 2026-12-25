@@ -215,9 +215,11 @@ data class LocalSession(
     val groupID: String? = null,
     val created: Long? = null,
     val lastInputAt: Long? = null,
+    val archivedAt: Long? = null,
 ) {
     val effectiveCreated: Long get() = created ?: updated
     val effectiveLastInput: Long get() = lastInputAt ?: updated
+    val isArchived: Boolean get() = archivedAt != null
 
     fun toJson(): JsonValue = JsonValue.obj(
         "id" to JsonValue.of(id),
@@ -227,6 +229,7 @@ data class LocalSession(
         "groupID" to (groupID?.let { JsonValue.of(it) } ?: JsonValue.Null),
         "created" to (created?.let { JsonValue.of(it) } ?: JsonValue.Null),
         "lastInputAt" to (lastInputAt?.let { JsonValue.of(it) } ?: JsonValue.Null),
+        "archivedAt" to (archivedAt?.let { JsonValue.of(it) } ?: JsonValue.Null),
     )
 
     companion object {
@@ -240,6 +243,7 @@ data class LocalSession(
                 groupID = value["groupID"]?.string?.takeIf { it.isNotBlank() },
                 created = value["created"]?.long,
                 lastInputAt = value["lastInputAt"]?.long,
+                archivedAt = value["archivedAt"]?.takeUnless { it == JsonValue.Null }?.long,
             )
         }
 

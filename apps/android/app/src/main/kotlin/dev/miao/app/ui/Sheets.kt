@@ -410,8 +410,17 @@ fun AccountDialog(model: AppModel, onDismiss: () -> Unit) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier.fillMaxWidth(),
                                 ) {
-                                    Text("miao.biz 钱包与内置模型", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = palette.primaryText)
+                                    Text(
+                                        "miao.biz 钱包与内置模型",
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.primaryText,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                    )
                                     PricingWindowBadge(compact = false)
                                 }
                                 Text(
@@ -437,10 +446,16 @@ fun AccountDialog(model: AppModel, onDismiss: () -> Unit) {
                                     color = palette.primaryText,
                                 )
                             }
-                            wallet.usedFraction?.let { fraction ->
+                            wallet.usedFraction?.let { used ->
+                                val remaining = (1f - used).coerceIn(0f, 1f)
+                                val barColor = when {
+                                    remaining <= 0.05f -> MiaoRed
+                                    remaining <= 0.20f -> MiaoOrange
+                                    else -> MiaoGreen
+                                }
                                 LinearProgressIndicator(
-                                    progress = { fraction },
-                                    color = MiaoOrange,
+                                    progress = { remaining },
+                                    color = barColor,
                                     trackColor = palette.groupedBackground,
                                     modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)),
                                 )
@@ -906,6 +921,14 @@ fun ProvidersDialog(client: HostClient, onDismiss: () -> Unit) {
     val scope = rememberCoroutineScope()
     var keyProvider by remember { mutableStateOf<String?>(null) }
     var apiKey by remember { mutableStateOf("") }
+    var loading by remember(client) { mutableStateOf(client.providers == null) }
+    LaunchedEffect(client, client.ready) {
+        if (client.ready) {
+            loading = true
+            client.loadProviders()
+            loading = false
+        }
+    }
 
     if (keyProvider != null) {
         AlertDialog(
@@ -948,10 +971,27 @@ fun ProvidersDialog(client: HostClient, onDismiss: () -> Unit) {
                 modifier = Modifier.heightIn(max = 480.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                client.providersError?.let { Text(it, color = MaterialTheme.colorScheme.error, fontSize = 12.sp) }
+                client.providersError?.let { err ->
+                    Text(err, color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
+                    TextButton(onClick = { scope.launch { loading = true; client.loadProviders(); loading = false } }) {
+                        Text("重试")
+                    }
+                }
                 val directory = client.providers
                 if (directory == null) {
-                    Text(stringResource(R.string.diff_loading), fontSize = 12.sp)
+                    if (client.providersError == null) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (loading || client.ready) {
+                                CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                                Text(stringResource(R.string.diff_loading), fontSize = 12.5.sp)
+                            } else {
+                                Text("电脑尚未就绪，请稍候再试", fontSize = 12.5.sp)
+                            }
+                        }
+                    }
                     return@Column
                 }
                 directory.providers.forEach { provider ->

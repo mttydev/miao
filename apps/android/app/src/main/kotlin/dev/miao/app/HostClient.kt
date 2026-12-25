@@ -985,8 +985,11 @@ fun userMessage(error: Throwable): String = when (error) {
     is dev.miao.core.ClientStateException -> "设备数据无法读取或保存，请解锁设备后重试"
     is AuthorizationBlockedException -> "授权或协议需要核对，请检查电脑上的设备接入状态"
     is ProtocolIncompatibleException -> "请更新电脑和 App 的版本"
-    is RemoteRPCException.Rejected -> {
-        if (error.code == "uncertain") "操作结果待核对，不会自动重新发送" else "状态或授权已更新，请刷新后再试"
+    is RemoteRPCException.Rejected -> when (error.code) {
+        "uncertain" -> "操作结果待核对，不会自动重新发送"
+        "unsupported", "method_not_found" -> "当前会话或电脑端版本暂不支持此操作"
+        "not_found" -> "目标会话或内容不存在，请刷新后重试"
+        else -> "状态或授权已更新，请刷新后再试"
     }
     else -> "连接暂时不可用，已保留输入，请重新连接后核对结果"
 }

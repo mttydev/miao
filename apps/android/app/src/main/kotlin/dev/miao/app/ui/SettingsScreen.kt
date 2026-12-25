@@ -1,6 +1,12 @@
 package dev.miao.app.ui
 
+import android.os.Build
 import androidx.activity.ComponentActivity
+import androidx.compose.material.icons.rounded.Archive
+import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Sort
+import androidx.compose.material.icons.rounded.Unarchive
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -81,12 +87,15 @@ fun SettingsScreen(
     onOpenAccount: () -> Unit,
     onOpenPairing: () -> Unit,
     onOpenProviders: (HostClient) -> Unit,
+    onOpenLocalProviders: () -> Unit,
+    onOpenArchivedSession: (String) -> Unit,
     onOpenGuide: () -> Unit,
     onClose: () -> Unit,
 ) {
     val palette = LocalMiaoPalette.current
     val context = LocalContext.current
     var showClearConfirm by rememberSaveable { mutableStateOf(false) }
+    var showArchivedDialog by rememberSaveable { mutableStateOf(false) }
 
     Surface(color = palette.groupedBackground, modifier = Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
@@ -164,6 +173,8 @@ fun SettingsScreen(
                         options = AppearanceMode.entries.map { it.key to it.labelZh },
                         selectedKey = ThemePrefs.appearance.key,
                         onSelect = { ThemePrefs.setAppearance(context, AppearanceMode.fromKey(it)) },
+                        leadingIcon = Icons.Rounded.DarkMode,
+                        badgeColor = MiaoIndigo,
                     )
                     SettingsDivider()
                     val scaleOptions = listOf("-1" to "小", "0" to "标准", "1" to "大", "2" to "特大")
@@ -173,15 +184,19 @@ fun SettingsScreen(
                         options = scaleOptions,
                         selectedKey = ThemePrefs.fontScale.toString(),
                         onSelect = { ThemePrefs.setFontScale(context, it.toIntOrNull() ?: 0) },
+                        leadingIcon = Icons.Rounded.FormatSize,
+                        badgeColor = MiaoBlue,
                     )
-                    SettingsDivider()
-                    SettingsToggleRow(
-                        icon = Icons.Rounded.Palette,
-                        badgeColor = MiaoPurple,
-                        title = "跟随系统动态取色 (Material You)",
-                        checked = ThemePrefs.dynamic,
-                        onCheckedChange = { ThemePrefs.set(context, it) },
-                    )
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        SettingsDivider()
+                        SettingsToggleRow(
+                            icon = Icons.Rounded.Palette,
+                            badgeColor = MiaoPurple,
+                            title = "跟随系统动态取色 (Material You)",
+                            checked = ThemePrefs.dynamic,
+                            onCheckedChange = { ThemePrefs.set(context, it) },
+                        )
+                    }
                 }
 
                 // 3. Interaction & Keep-Alive
@@ -205,7 +220,7 @@ fun SettingsScreen(
                     SettingsNavRow(
                         icon = Icons.Rounded.BatteryChargingFull,
                         badgeColor = MiaoGreen,
-                        title = "后台保活（忽略电池优化）",
+                        title = "后台保活",
                         trailingText = if (KeepAlive.shouldRemind(context)) "去开启" else "已允许",
                         onClick = {
                             (context as? ComponentActivity)?.let { KeepAlive.requestExemption(it) }
@@ -221,6 +236,16 @@ fun SettingsScreen(
                         options = LocalSessionSortOrder.entries.map { it.key to it.labelZh },
                         selectedKey = ThemePrefs.localSessionSortOrder.key,
                         onSelect = { ThemePrefs.setLocalSessionSortOrder(context, LocalSessionSortOrder.fromKey(it)) },
+                        leadingIcon = Icons.Rounded.Sort,
+                        badgeColor = MiaoTeal,
+                    )
+                    SettingsDivider()
+                    SettingsNavRow(
+                        icon = Icons.Rounded.Archive,
+                        badgeColor = MiaoOrange,
+                        title = "已归档会话",
+                        trailingText = "${agent.archivedSessions.size} 个",
+                        onClick = { showArchivedDialog = true },
                     )
                     SettingsDivider()
                     SettingsNavRow(
@@ -228,14 +253,14 @@ fun SettingsScreen(
                         badgeColor = MiaoIndigo,
                         title = "本机已配置服务商",
                         trailingText = "${agent.providers.size} 个",
-                        onClick = onClose,
+                        onClick = onOpenLocalProviders,
                     )
                     SettingsDivider()
                     SettingsNavRow(
                         icon = Icons.Rounded.DeleteSweep,
                         badgeColor = MiaoRed,
                         title = "清空当前本机对话",
-                        trailingText = "${agent.sessions.size} 个会话",
+                        trailingText = "${agent.activeSessions.size} 个会话",
                         onClick = { showClearConfirm = true },
                     )
                 }
@@ -262,6 +287,65 @@ fun SettingsScreen(
                 }
             }
         }
+    }
+
+    if (showArchivedDialog) {
+        val archived = agent.archivedSessions
+        AlertDialog(
+            onDismissRequest = { showArchivedDialog = false },
+            title = { Text("已归档会话 (${archived.size})") },
+            text = {
+                if (archived.isEmpty()) {
+                    Text("暂无已归档会话。在侧边栏长按或点会话右侧菜单即可归档。", fontSize = 13.5.sp, color = palette.secondaryText)
+                } else {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        for (session in archived) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = palette.groupedBackground,
+                                modifier = Modifier.fillMaxWidth().clickable {
+                                    showArchivedDialog = false
+                                    agent.unarchiveSession(session.id)
+                                    onOpenArchivedSession(session.id)
+                                },
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text(
+                                            session.title.ifBlank { "新对话" },
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = palette.primaryText,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            "${session.messages.size} 条消息",
+                                            fontSize = 12.sp,
+                                            color = palette.secondaryText,
+                                        )
+                                    }
+                                    IconButton(onClick = { agent.unarchiveSession(session.id) }, modifier = Modifier.size(34.dp)) {
+                                        Icon(Icons.Rounded.Unarchive, contentDescription = "取消归档", tint = palette.accent, modifier = Modifier.size(18.dp))
+                                    }
+                                    IconButton(onClick = { agent.deleteSession(session.id) }, modifier = Modifier.size(34.dp)) {
+                                        Icon(Icons.Rounded.Delete, contentDescription = "删除", tint = MiaoRed, modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showArchivedDialog = false }) { Text("关闭") } },
+        )
     }
 
     if (showClearConfirm) {
@@ -394,16 +478,19 @@ fun UserGuideScreen(onClose: () -> Unit) {
                     .padding(bottom = 28.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
-                GuideCard("1. 在电脑端安装 miao CLI") {
-                    Text("macOS / Linux 一键安装：", fontSize = 13.5.sp, color = palette.secondaryText)
-                    GuideCommandBox("curl -fsSL https://raw.githubusercontent.com/mttydev/miao/main/install | bash")
-                    Text("Windows PowerShell 安装：", fontSize = 13.5.sp, color = palette.secondaryText)
-                    GuideCommandBox("irm https://raw.githubusercontent.com/mttydev/miao/main/install.ps1 | iex")
+                GuideCard("1. 在电脑端安装 mtty 与 miao") {
+                    Text("推荐前往官网下载页直接安装桌面端 / 终端（国内直连免代理）：", fontSize = 13.5.sp, color = palette.secondaryText)
+                    GuideCommandBox("https://miao.biz/zh/docs/getting-started/")
+                    Text("macOS / Linux 终端一键安装 miao CLI：", fontSize = 13.5.sp, color = palette.secondaryText)
+                    GuideCommandBox("curl -fsSL https://miao.biz/install | bash")
+                    Text("Windows PowerShell 安装 miao CLI：", fontSize = 13.5.sp, color = palette.secondaryText)
+                    GuideCommandBox("irm https://miao.biz/install.ps1 | iex")
                 }
 
-                GuideCard("2. 启动电脑端远程控制") {
-                    Text("在电脑终端运行以下命令登录并开启端到端加密远程控制：", fontSize = 13.5.sp, color = palette.secondaryText)
-                    GuideCommandBox("miao remote setup && miao serve --remote-host")
+                GuideCard("2. 一键开启电脑端远程控制") {
+                    Text("在电脑端打开 mtty 终端或桌面端，在软件内使用同一个 GitHub 账号登录并开启「远程控制」即可自动被手机发现。", fontSize = 13.5.sp, lineHeight = 20.sp, color = palette.secondaryText)
+                    Text("或在终端直接启动远程控制主机：", fontSize = 13.sp, color = palette.secondaryText)
+                    GuideCommandBox("miao remote")
                     Text("电脑端配合 mtty 终端使用时，手机端可直接浏览目录新建/关闭终端标签页，并实时识别 agy / codex / claude / gemini / miao 运行环境。", fontSize = 13.5.sp, lineHeight = 20.sp, color = palette.secondaryText)
                 }
 

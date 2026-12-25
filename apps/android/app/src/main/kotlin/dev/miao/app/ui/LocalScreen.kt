@@ -9,6 +9,8 @@ import android.os.SystemClock
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -157,7 +159,7 @@ fun LocalScreen(
     var showRename by rememberSaveable { mutableStateOf(false) }
     var showMoveGroup by rememberSaveable { mutableStateOf(false) }
     var selectModalText by remember { mutableStateOf<String?>(null) }
-    var previewFile by remember { mutableStateOf<RemoteDownloadedFile?>(null) }
+    var previewFile by remember(agent.currentID) { mutableStateOf<RemoteDownloadedFile?>(null) }
     var speechActive by rememberSaveable { mutableStateOf(false) }
     var speechBackup by remember { mutableStateOf("") }
     var lastStopTapMs by remember { mutableLongStateOf(0L) }
@@ -920,6 +922,21 @@ private fun LocalFloatingComposer(
     val palette = LocalMiaoPalette.current
     val hasInput = draft.trim().isNotEmpty() || attachments.isNotEmpty()
     var showAttachMenu by remember { mutableStateOf(false) }
+    val localSlashSuggestions = remember(draft, agent.currentID) {
+        val trimmed = draft.trim()
+        if (!trimmed.startsWith("/") || trimmed.contains(" ")) emptyList()
+        else buildList {
+            add("/new" to "新建本地对话")
+            add("/model" to "切换服务商与模型")
+            if (agent.currentID != null) {
+                add("/clear" to "清空当前对话内容")
+                add("/archive" to "归档当前对话")
+            }
+        }.filter { it.first.startsWith(trimmed, ignoreCase = true) }
+    }
+    BackHandler(enabled = localSlashSuggestions.isNotEmpty()) {
+        onDraftChange("")
+    }
 
     Column(
         modifier = Modifier
@@ -932,6 +949,48 @@ private fun LocalFloatingComposer(
     ) {
         if (speechActive) {
             VoiceWaveformStrip(onFinish = onSpeech, onCancel = onCancelSpeech)
+        }
+
+        if (localSlashSuggestions.isNotEmpty()) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = palette.cardBackground,
+                border = BorderStroke(0.75.dp, palette.hairline),
+                shadowElevation = 3.dp,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    localSlashSuggestions.forEachIndexed { idx, (cmd, desc) ->
+                        if (idx > 0) HorizontalDivider(color = palette.hairline, modifier = Modifier.padding(horizontal = 12.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    onDraftChange("")
+                                    when (cmd) {
+                                        "/new" -> agent.newSession()
+                                        "/model" -> onOpenConfig()
+                                        "/clear" -> agent.clear()
+                                        "/archive" -> agent.currentID?.let { agent.archiveSession(it) }
+                                    }
+                                }
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text(cmd, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = palette.accent)
+                            Text(
+                                desc,
+                                fontSize = 13.sp,
+                                color = palette.secondaryText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+            }
         }
 
         Surface(
@@ -1167,10 +1226,16 @@ private fun LocalSpeechCapture(
     var expected by remember { mutableStateOf(base) }
     DisposableEffect(Unit) {
         if (!SpeechRecognizer.isRecognitionAvailable(context)) {
+            Toast.makeText(context, "当前设备暂不支持系统语音识别，可使用输入法语音输入", Toast.LENGTH_SHORT).show()
             onDone()
             return@DisposableEffect onDispose {}
         }
-        val recognizer = SpeechRecognizer.createSpeechRecognizer(context)
+        val recognizer = runCatching { SpeechRecognizer.createSpeechRecognizer(context) }.getOrNull()
+        if (recognizer == null) {
+            Toast.makeText(context, "无法启动系统语音识别，请改用输入法语音输入", Toast.LENGTH_SHORT).show()
+            onDone()
+            return@DisposableEffect onDispose {}
+        }
         recognizer.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) = Unit
             override fun onBeginningOfSpeech() = Unit
@@ -1193,8 +1258,17 @@ private fun LocalSpeechCapture(
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
         }
-        recognizer.startListening(intent)
-        onDispose { recognizer.cancel(); recognizer.destroy() }
+        val started = runCatching { recognizer.startListening(intent) }.isSuccess
+        if (!started) {
+            runCatching { recognizer.destroy() }
+            Toast.makeText(context, "当前系统限制绑定语音服务，请使用输入法语音输入", Toast.LENGTH_SHORT).show()
+            onDone()
+            return@DisposableEffect onDispose {}
+        }
+        onDispose {
+            runCatching { recognizer.cancel() }
+            runCatching { recognizer.destroy() }
+        }
     }
 }
 

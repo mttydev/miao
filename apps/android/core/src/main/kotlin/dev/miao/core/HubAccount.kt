@@ -177,7 +177,7 @@ data class MiaoPricingWindow(
                 rateSummary = if (isPeak) {
                     "DeepSeek-V4.1-Flash 输入 ¥1.50 / 输出 ¥6.00（7.5折起，每百万 Token）"
                 } else {
-                    "DeepSeek-V4.1-Flash 输入 ¥0.75 / 输出 ¥3.00（谷时半价，7.5折起）"
+                    "DeepSeek-V4.1-Flash 输入 ¥0.75 / 输出 ¥3.00（谷时半价，每百万 Token）"
                 },
                 scheduleNote = "工作日 09:00–12:00、14:00–18:00（北京时间）为峰时，其余时段及周末为谷时。",
             )

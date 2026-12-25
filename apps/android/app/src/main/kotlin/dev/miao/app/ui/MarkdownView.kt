@@ -216,6 +216,8 @@ fun PricingWindowBadge(
                 color = tint,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                softWrap = false,
             )
         }
     }
