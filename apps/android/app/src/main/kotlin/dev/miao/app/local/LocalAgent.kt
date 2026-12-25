@@ -1603,11 +1603,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         if (active.authKind == LocalProvider.AuthKind.OpenaiOAuth) {
             active = ensureFreshOpenAIToken(active.id, force = false)
         }
-        val apiKey = if (active.authKind == LocalProvider.AuthKind.OpenaiOAuth) {
-            active.oauthAccessToken.trim()
-        } else {
-            active.apiKey.trim()
-        }
+        val apiKey = active.apiKey.trim()
         if (apiKey.isEmpty()) {
             return "当前未配置模型 API Key，无法调用生图接口。如果是插画、图标、流程图或海报，请改用 render_image 工具生成 PNG 图片。"
         }

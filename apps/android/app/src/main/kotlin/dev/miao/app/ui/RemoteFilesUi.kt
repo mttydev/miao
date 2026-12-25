@@ -917,15 +917,15 @@ private fun SvgPreviewBody(
     val pageHex = if (isDark) "#101216" else "#F4F5F7"
     val html = remember(svgContent, isDark) {
         buildString {
-            append("<!DOCTYPE html><html><head><meta charset="utf-8">")
-            append("<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">")
+            append("<!DOCTYPE html><html><head><meta charset='utf-8'>")
+            append("<meta name='viewport' content='width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes'>")
             append("<style>")
             append("html,body{margin:0;padding:16px;width:100%;min-height:100%;box-sizing:border-box;")
             append("background:").append(pageHex).append(";display:flex;align-items:center;justify-content:center;}")
             append(".stage{background:").append(bgHex).append(";border-radius:14px;padding:16px;box-shadow:0 2px 12px rgba(0,0,0,0.08);")
             append("max-width:100%;box-sizing:border-box;display:flex;align-items:center;justify-content:center;}")
             append("svg{max-width:100%;height:auto;display:block;}")
-            append("</style></head><body><div class="stage">")
+            append("</style></head><body><div class='stage'>")
             append(svgContent)
             append("</div></body></html>")
         }

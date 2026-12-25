@@ -27,7 +27,7 @@ object LocalImageRenderer {
             cleaned.substringAfter("base64,", "")
         } else {
             cleaned
-        }.replace("\s+".toRegex(), "")
+        }.replace(Regex("\\s+"), "")
         if (noPrefix.isEmpty()) return null
         return runCatching { Base64.getDecoder().decode(noPrefix) }.getOrNull()
             ?: runCatching { Base64.getUrlDecoder().decode(noPrefix) }.getOrNull()
@@ -78,7 +78,7 @@ object LocalImageRenderer {
             bodyMarkup
         } else {
             buildString {
-                append("<!DOCTYPE html><html><head><meta charset="utf-8">")
+                append("<!DOCTYPE html><html><head><meta charset='utf-8'>")
                 append("<style>")
                 append("*{box-sizing:border-box;}")
                 append("html,body{margin:0;padding:0;width:").append(safeW).append("px;height:").append(safeH)
