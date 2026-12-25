@@ -85,6 +85,7 @@ import {
 import {
   classifyDesktopAttachment,
   composePromptWithLocalAttachments,
+  splitLocalAttachmentsFromPrompt,
   type DesktopAttachment,
 } from "./attachments"
 import { createImeGuard } from "./ime"
@@ -1477,9 +1478,6 @@ export function SessionSurface(props: {
     try {
       const updated = await props.onSetRemoteControlEnabled(next)
       setRemoteControl(updated)
-      if (props.onReloadEngine) {
-        await props.onReloadEngine(view().running ? undefined : selected(), false)
-      }
     } catch (cause) {
       fail(cause)
     } finally {
@@ -4187,18 +4185,19 @@ export function SessionSurface(props: {
                       <Show when={item().kind === "user" ? item() : undefined}>
                         {(user) => {
                           const entry = () => user() as Extract<ReturnType<typeof item>, { kind: "user" }>
+                          const parsedPrompt = () => splitLocalAttachmentsFromPrompt(entry().text)
                           return (
                             <div class="group flex flex-col items-end">
-                              <Show when={entry().attachments.length > 0}>
-                                <div class="mb-1.5 flex flex-wrap justify-end gap-2">
+                              <Show when={entry().attachments.length > 0 || parsedPrompt().files.length > 0}>
+                                <div class="mb-1.5 flex max-w-[82%] flex-wrap justify-end gap-2">
                                   <For each={entry().attachments}>
                                     {(att) => (
                                       <Show
                                         when={att.mime.startsWith("image/")}
                                         fallback={
-                                          <div class="inline-flex items-center gap-1.5 rounded-lg border border-v2-border-border-muted bg-v2-background-bg-layer-01 px-2.5 py-1 text-11-regular text-v2-text-text-muted">
-                                            <FileCodeIcon class="size-3.5" />
-                                            <span>{att.name ?? att.mime}</span>
+                                          <div class="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-v2-border-border-muted bg-v2-background-bg-layer-01 px-2.5 py-1 text-11-regular text-v2-text-text-muted">
+                                            <FileCodeIcon class="size-3.5 shrink-0" />
+                                            <span class="truncate">{att.name ?? att.mime}</span>
                                           </div>
                                         }
                                       >
@@ -4216,12 +4215,27 @@ export function SessionSurface(props: {
                                       </Show>
                                     )}
                                   </For>
+                                  <For each={parsedPrompt().files}>
+                                    {(file) => (
+                                      <button
+                                        type="button"
+                                        title={file.localPath}
+                                        class="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-v2-border-border-muted bg-v2-background-bg-layer-01 px-2.5 py-1 text-11-regular text-v2-text-text-muted transition-colors hover:border-v2-border-border-strong hover:text-v2-text-text-base"
+                                        onClick={() => handleInspectPath(file.localPath)}
+                                      >
+                                        <FileCodeIcon class="size-3.5 shrink-0" />
+                                        <span class="truncate">{file.name}</span>
+                                      </button>
+                                    )}
+                                  </For>
                                 </div>
                               </Show>
-                              <Show when={entry().text}>
-                                <div class="miao-user-bubble max-w-[82%] whitespace-pre-wrap bg-v2-background-bg-layer-02 px-4 py-2.5">
-                                  {entry().text}
-                                </div>
+                              <Show when={parsedPrompt().body || parsedPrompt().files.length > 0}>
+                                <Show when={parsedPrompt().body}>
+                                  <div class="miao-user-bubble max-w-[82%] whitespace-pre-wrap bg-v2-background-bg-layer-02 px-4 py-2.5">
+                                    {parsedPrompt().body}
+                                  </div>
+                                </Show>
                                 <div class="flex items-center gap-1">
                                   <Show when={!view().running && entry().seq > 0}>
                                     <button
@@ -4329,8 +4343,14 @@ export function SessionSurface(props: {
                 {/* Running Pulse Indicator */}
                 <Show when={view().running && !streamingText() && !streamingThinking() && view().pendingApprovals.length === 0 && view().pendingQuestions.length === 0}>
                   <div class="flex items-center gap-2 py-2 text-12-regular text-v2-text-text-faint">
-                    <span class="size-2 animate-pulse rounded-full miao-accent-bg" />
-                    {desktop.t("timeline.thinkingLive")}
+                    <span class="size-2 shrink-0 animate-pulse rounded-full miao-accent-bg" />
+                    <Show when={view().retryNotice} fallback={desktop.t("timeline.thinkingLive")}>
+                      {(retry) => (
+                        <span class="min-w-0 break-words text-v2-text-text-muted">
+                          {`${desktop.t("timeline.thinkingLive")} · #${retry().attempt}: ${retry().reason}`}
+                        </span>
+                      )}
+                    </Show>
                   </div>
                 </Show>
               </div>

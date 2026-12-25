@@ -104,6 +104,7 @@ export type DerivedSessionView = {
   artifacts: SessionArtifact[]
   running: boolean
   status: "running" | "approval" | "question" | "failed" | "idle"
+  retryNotice?: { attempt: number; reason: string }
   model?: string
   agent?: string
   stateRevision: number
@@ -199,6 +200,7 @@ export function deriveSessionView(events: EngineEvent[]): DerivedSessionView {
   let model: string | undefined
   let agent: string | undefined
   let isRunning = false
+  let retryNotice: DerivedSessionView["retryNotice"]
   let lastAssistantSeq = 0
   let stateRevision = 0
   let vcsDirtySignal = 0
@@ -239,11 +241,20 @@ export function deriveSessionView(events: EngineEvent[]): DerivedSessionView {
 
     if (event.kind === "run.started") {
       isRunning = true
+      retryNotice = undefined
+      continue
+    }
+
+    if (event.kind === "provider.retry") {
+      const attempt = typeof data.attempt === "number" ? data.attempt : 1
+      const reason = typeof data.reason === "string" ? data.reason.trim() : ""
+      if (reason) retryNotice = { attempt, reason }
       continue
     }
 
     if (event.kind === "run.finished" || event.kind === "stop") {
       isRunning = false
+      retryNotice = undefined
       vcsDirtySignal = event.seq
       usageRevision = event.seq
       const reason = typeof data.reason === "string" ? data.reason : ""
@@ -617,6 +628,7 @@ export function deriveSessionView(events: EngineEvent[]): DerivedSessionView {
     artifacts: Array.from(artifacts.values()).sort((a, b) => b.lastSeq - a.lastSeq),
     running: isRunning,
     status,
+    retryNotice: isRunning ? retryNotice : undefined,
     model,
     agent,
     stateRevision,

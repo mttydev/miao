@@ -45,3 +45,35 @@ export function composePromptWithLocalAttachments(
   const body = prompt.trim()
   return body ? `${lines.join("\n")}\n\n${body}` : lines.join("\n")
 }
+
+const LOCAL_ATTACHMENT_LINE_RE = /^\[(?:附件已保存到本地|附件已保存到电脑|attachment)[:：]\s*(.+?)\]$/i
+
+function basenameFromPath(rawPath: string): string {
+  const normalized = rawPath.replace(/\\/g, "/").replace(/\/+$/, "")
+  const slash = normalized.lastIndexOf("/")
+  return slash >= 0 ? normalized.slice(slash + 1) : normalized
+}
+
+export function splitLocalAttachmentsFromPrompt(text: string): {
+  files: Array<{ name: string; localPath: string }>
+  body: string
+} {
+  if (!text) return { files: [], body: "" }
+  const files: Array<{ name: string; localPath: string }> = []
+  const kept: string[] = []
+  for (const line of text.split(/\r?\n/)) {
+    const match = LOCAL_ATTACHMENT_LINE_RE.exec(line.trim())
+    if (match?.[1]) {
+      const localPath = match[1].trim()
+      if (localPath) {
+        files.push({ name: basenameFromPath(localPath) || localPath, localPath })
+        continue
+      }
+    }
+    kept.push(line)
+  }
+  return {
+    files,
+    body: files.length > 0 ? kept.join("\n").trim() : text,
+  }
+}
