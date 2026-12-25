@@ -242,6 +242,7 @@ class EnrollmentTest {
         assertTrue(!lunchOffPeak.isPeak)
         assertEquals("谷", lunchOffPeak.shortLabel)
         assertEquals("谷时·半价", lunchOffPeak.badgeLabel)
+        assertTrue(lunchOffPeak.rateSummary.contains("每百万 Token"))
         assertEquals("14:00 切峰时", lunchOffPeak.nextChangeText)
 
         val afternoonPeak = MiaoPricingWindow.current(java.time.Instant.parse("2026-12-24T09:30:00Z").toEpochMilli())

@@ -33,6 +33,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** Same shape as the iOS AppModel: one signed-in Hub identity, many authorized computers. */
 class AppModel(private val context: Context) {
@@ -119,9 +120,14 @@ class AppModel(private val context: Context) {
     }
 
     private suspend fun initialize() {
-        val key = identity.loadOrCreate()
-        if (registry == null) registry = HostRegistry(directory, key.publicKeyEncoded)
-        if (enrollmentStore == null) enrollmentStore = AccountEnrollmentStore(directory, key.publicKeyEncoded)
+        val (reg, enroll) = withContext(Dispatchers.IO) {
+            val key = identity.loadOrCreate()
+            val r = registry ?: HostRegistry(directory, key.publicKeyEncoded)
+            val e = enrollmentStore ?: AccountEnrollmentStore(directory, key.publicKeyEncoded)
+            r to e
+        }
+        registry = reg
+        enrollmentStore = enroll
         if (!accountLoaded) {
             accountLoaded = true
             restoreAccount()

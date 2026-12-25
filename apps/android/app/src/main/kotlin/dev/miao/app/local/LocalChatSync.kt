@@ -101,7 +101,7 @@ object LocalChatSyncEngine {
             createdAt = created,
             updatedAt = updated,
             lastInputAt = session.lastInputAt,
-            archivedAt = null,
+            archivedAt = session.archivedAt,
             deletedAt = null,
             messages = baseMessages,
         )
@@ -246,6 +246,7 @@ object LocalChatSyncEngine {
                         groupID = resolvedGroupID,
                         created = rs.createdAt.takeIf { it > 0L } ?: rs.updatedAt,
                         lastInputAt = rs.lastInputAt ?: rs.updatedAt,
+                        archivedAt = rs.archivedAt,
                     )
                     deletedSessions.remove(key)
                     dirtySessions.remove(key)

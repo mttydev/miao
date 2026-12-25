@@ -5,6 +5,8 @@ import android.content.Intent
 import android.net.Uri
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -186,6 +188,8 @@ fun MiaoRoot(model: AppModel) {
             onOpenAccount = { showAccount = true },
             onOpenPairing = { showPairing = true },
             onOpenProviders = { providersHost = it },
+            onOpenLocalProviders = { showSettings = false; openSession = null; showLocalConfig = true },
+            onOpenArchivedSession = { id -> showSettings = false; openSession = null; agent.selectSession(id) },
             onOpenGuide = { showGuide = true },
             onClose = { showSettings = false },
         )
@@ -438,9 +442,21 @@ private fun IosAlignedSessionDrawer(
 
     val trimmedQuery = query.trim()
     val sortOrder = ThemePrefs.localSessionSortOrder
+    val searchFocusRequester = remember { FocusRequester() }
+    LaunchedEffect(searching) {
+        if (searching) {
+            kotlinx.coroutines.delay(80)
+            runCatching { searchFocusRequester.requestFocus() }
+        }
+    }
+    BackHandler(enabled = searching) {
+        searching = false
+        query = ""
+    }
     val filteredLocal = remember(agent.sessions, trimmedQuery, sortOrder) {
-        val base = if (trimmedQuery.isEmpty()) agent.sessions
-        else agent.sessions.filter { s ->
+        val active = agent.activeSessions
+        val base = if (trimmedQuery.isEmpty()) active
+        else active.filter { s ->
             s.title.contains(trimmedQuery, ignoreCase = true) ||
                 s.messages.any { it.text.contains(trimmedQuery, ignoreCase = true) }
         }
@@ -525,7 +541,7 @@ private fun IosAlignedSessionDrawer(
                             singleLine = true,
                             textStyle = TextStyle(color = palette.primaryText, fontSize = 14.sp),
                             cursorBrush = SolidColor(palette.accent),
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.fillMaxWidth().focusRequester(searchFocusRequester),
                         )
                     }
                     if (query.isNotEmpty()) {
@@ -761,6 +777,7 @@ private fun IosAlignedSessionDrawer(
                                 busy = agent.isSessionBusy(s.id),
                                 indented = true,
                                 onClick = { onSelectLocal(s.id) },
+                                onArchive = { agent.archiveSession(s.id) },
                                 onDelete = { agent.deleteSession(s.id) },
                             )
                         }
@@ -787,6 +804,7 @@ private fun IosAlignedSessionDrawer(
                     busy = agent.isSessionBusy(s.id),
                     indented = false,
                     onClick = { onSelectLocal(s.id) },
+                    onArchive = { agent.archiveSession(s.id) },
                     onDelete = { agent.deleteSession(s.id) },
                 )
             }
@@ -972,6 +990,7 @@ private fun LocalDrawerRow(
     busy: Boolean,
     indented: Boolean,
     onClick: () -> Unit,
+    onArchive: () -> Unit,
     onDelete: () -> Unit,
 ) {
     val palette = LocalMiaoPalette.current
@@ -1011,6 +1030,7 @@ private fun LocalDrawerRow(
                 modifier = Modifier.size(16.dp).clickable { showMenu = true },
             )
             DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
+                DropdownMenuItem(text = { Text("归档对话") }, onClick = { showMenu = false; onArchive() })
                 DropdownMenuItem(text = { Text("删除对话", color = MiaoRed) }, onClick = { showMenu = false; onDelete() })
             }
         }

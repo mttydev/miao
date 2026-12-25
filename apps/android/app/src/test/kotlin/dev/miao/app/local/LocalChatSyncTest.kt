@@ -114,4 +114,35 @@ class LocalChatSyncTest {
         assertTrue(wire.messages.first().images.isEmpty())
         assertNull(wire.deletedAt)
     }
+
+    @Test
+    fun archivedAtRoundTripsThroughPayloadAndMerge() {
+        val archivedTs = 1_735_100_000_000L
+        val session = LocalSession(
+            id = "sess-arch-1",
+            title = "Archived Chat",
+            messages = listOf(LocalMessage(id = "m1", role = LocalMessage.Role.User, text = "hi")),
+            updated = archivedTs,
+            created = archivedTs - 1000L,
+            lastInputAt = archivedTs - 500L,
+            archivedAt = archivedTs,
+        )
+        val payload = LocalChatSyncEngine.buildSessionPayload(session)
+        assertEquals(archivedTs, payload.archivedAt)
+
+        val merged = LocalChatSyncEngine.merge(
+            localGroups = emptyList(),
+            localSessions = emptyList(),
+            meta = LocalChatSyncMeta(),
+            remote = dev.miao.core.HubChatSyncResult(
+                serverTime = archivedTs + 1000L,
+                groups = emptyList(),
+                sessions = listOf(payload),
+            ),
+            streamingSessionIDs = emptySet(),
+        )
+        assertEquals(1, merged.sessions.size)
+        assertEquals(archivedTs, merged.sessions.first().archivedAt)
+        assertTrue(merged.sessions.first().isArchived)
+    }
 }

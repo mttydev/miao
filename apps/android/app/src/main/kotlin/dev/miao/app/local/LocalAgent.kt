@@ -473,6 +473,35 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         scheduleChatSync()
     }
 
+    val activeSessions: List<LocalSession>
+        get() = sessions.filterNot { it.isArchived }
+
+    val archivedSessions: List<LocalSession>
+        get() = sessions.filter { it.isArchived }.sortedByDescending { it.archivedAt ?: it.updated }
+
+    fun archiveSession(id: String) {
+        val now = System.currentTimeMillis()
+        if (sessions.none { it.id == id }) return
+        stop(id)
+        sessions = sessions.map { if (it.id == id) it.copy(archivedAt = now, updated = now) else it }
+        if (currentID == id) {
+            currentID = activeSessions.firstOrNull()?.id
+            draftGroupID = null
+        }
+        markSessionDirty(id)
+        persist()
+        scheduleChatSync()
+    }
+
+    fun unarchiveSession(id: String) {
+        val now = System.currentTimeMillis()
+        if (sessions.none { it.id == id }) return
+        sessions = sessions.map { if (it.id == id) it.copy(archivedAt = null, updated = now) else it }
+        markSessionDirty(id)
+        persist()
+        scheduleChatSync()
+    }
+
     fun deleteSession(id: String) {
         stop(id)
         sessions = sessions.filterNot { it.id == id }
@@ -480,7 +509,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         sessionTransientStatuses = sessionTransientStatuses - id
         streamingTexts = streamingTexts - id
         if (currentID == id) {
-            currentID = sessions.firstOrNull()?.id
+            currentID = activeSessions.firstOrNull()?.id
             draftGroupID = null
         }
         markSessionDeleted(id)
@@ -1402,213 +1431,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         return wire
     }
 
-    private fun toolDefinitions(): List<JsonValue> = listOf(
-        tool("web_search", "Search the web for up-to-date news, facts, and real-time information.", listOf("query")),
-        tool("fetch_url", "Fetch an HTTP(S) URL and return its readable text content", listOf("url")),
-        tool("list_files", "List files under a workspace directory", listOf("path")),
-        tool("read_file", "Read a file from the workspace (supports UTF-8 text/code as well as PDF, DOCX, PPTX, and XLSX documents)", listOf("path")),
-        tool("write_file", "Write a UTF-8 text file in the workspace", listOf("path", "content")),
-        tool("rename_file", "Rename or move an existing file inside the workspace", listOf("from", "to")),
-        tool("delete_file", "Delete a file from the workspace", listOf("path")),
-        JsonValue.obj(
-            "type" to JsonValue.of("function"),
-            "function" to JsonValue.obj(
-                "name" to JsonValue.of("create_pptx"),
-                "description" to JsonValue.of("Create a real, natively editable 16:9 PowerPoint (.pptx) presentation file in the workspace."),
-                "parameters" to JsonValue.obj(
-                    "type" to JsonValue.of("object"),
-                    "properties" to JsonValue.obj(
-                        "path" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("Output filename ending in .pptx")),
-                        "title" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("Presentation title")),
-                        "theme" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("blue (default), dark, green, or warm")),
-                        "slides" to JsonValue.obj(
-                            "type" to JsonValue.of("array"),
-                            "items" to JsonValue.obj(
-                                "type" to JsonValue.of("object"),
-                                "properties" to JsonValue.obj(
-                                    "title" to JsonValue.obj("type" to JsonValue.of("string")),
-                                    "subtitle" to JsonValue.obj("type" to JsonValue.of("string")),
-                                    "bullets" to JsonValue.obj("type" to JsonValue.of("array"), "items" to JsonValue.obj("type" to JsonValue.of("string"))),
-                                    "body" to JsonValue.obj("type" to JsonValue.of("string")),
-                                    "table" to JsonValue.obj(
-                                        "type" to JsonValue.of("array"),
-                                        "items" to JsonValue.obj("type" to JsonValue.of("array"), "items" to JsonValue.obj("type" to JsonValue.of("string"))),
-                                    ),
-                                ),
-                                "required" to JsonValue.Arr(listOf(JsonValue.of("title"))),
-                            ),
-                        ),
-                    ),
-                    "required" to JsonValue.Arr(listOf(JsonValue.of("path"), JsonValue.of("slides"))),
-                ),
-            ),
-        ),
-        JsonValue.obj(
-            "type" to JsonValue.of("function"),
-            "function" to JsonValue.obj(
-                "name" to JsonValue.of("create_docx"),
-                "description" to JsonValue.of("Create a real, natively editable Microsoft Word (.docx) document in the workspace."),
-                "parameters" to JsonValue.obj(
-                    "type" to JsonValue.of("object"),
-                    "properties" to JsonValue.obj(
-                        "path" to JsonValue.obj("type" to JsonValue.of("string")),
-                        "title" to JsonValue.obj("type" to JsonValue.of("string")),
-                        "content" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("Markdown content (# headings, - bullets, > quotes, | tables)")),
-                        "blocks" to JsonValue.obj(
-                            "type" to JsonValue.of("array"),
-                            "items" to JsonValue.obj(
-                                "type" to JsonValue.of("object"),
-                                "properties" to JsonValue.obj(
-                                    "type" to JsonValue.of("string"),
-                                    "level" to JsonValue.obj("type" to JsonValue.of("integer")),
-                                    "text" to JsonValue.obj("type" to JsonValue.of("string")),
-                                    "items" to JsonValue.obj("type" to JsonValue.of("array"), "items" to JsonValue.obj("type" to JsonValue.of("string"))),
-                                    "rows" to JsonValue.obj(
-                                        "type" to JsonValue.of("array"),
-                                        "items" to JsonValue.obj("type" to JsonValue.of("array"), "items" to JsonValue.obj("type" to JsonValue.of("string"))),
-                                    ),
-                                ),
-                            ),
-                        ),
-                    ),
-                    "required" to JsonValue.Arr(listOf(JsonValue.of("path"))),
-                ),
-            ),
-        ),
-        JsonValue.obj(
-            "type" to JsonValue.of("function"),
-            "function" to JsonValue.obj(
-                "name" to JsonValue.of("create_xlsx"),
-                "description" to JsonValue.of("Create a real, natively editable Microsoft Excel (.xlsx) workbook in the workspace."),
-                "parameters" to JsonValue.obj(
-                    "type" to JsonValue.of("object"),
-                    "properties" to JsonValue.obj(
-                        "path" to JsonValue.obj("type" to JsonValue.of("string")),
-                        "sheets" to JsonValue.obj(
-                            "type" to JsonValue.of("array"),
-                            "items" to JsonValue.obj(
-                                "type" to JsonValue.of("object"),
-                                "properties" to JsonValue.obj(
-                                    "name" to JsonValue.obj("type" to JsonValue.of("string")),
-                                    "rows" to JsonValue.obj(
-                                        "type" to JsonValue.of("array"),
-                                        "items" to JsonValue.obj("type" to JsonValue.of("array"), "items" to JsonValue.obj("type" to JsonValue.of("string"))),
-                                    ),
-                                ),
-                                "required" to JsonValue.Arr(listOf(JsonValue.of("name"), JsonValue.of("rows"))),
-                            ),
-                        ),
-                        "rows" to JsonValue.obj(
-                            "type" to JsonValue.of("array"),
-                            "items" to JsonValue.obj("type" to JsonValue.of("array"), "items" to JsonValue.obj("type" to JsonValue.of("string"))),
-                        ),
-                    ),
-                    "required" to JsonValue.Arr(listOf(JsonValue.of("path"))),
-                ),
-            ),
-        ),
-        JsonValue.obj(
-            "type" to JsonValue.of("function"),
-            "function" to JsonValue.obj(
-                "name" to JsonValue.of("create_pdf"),
-                "description" to JsonValue.of("Create a clean paginated PDF (.pdf) file in the workspace from Markdown text AND/OR images (e.g. combining user-uploaded photos into one PDF)."),
-                "parameters" to JsonValue.obj(
-                    "type" to JsonValue.of("object"),
-                    "properties" to JsonValue.obj(
-                        "path" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("Output filename ending in .pdf")),
-                        "title" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("Optional document title")),
-                        "content" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("Optional Markdown text content")),
-                        "images" to JsonValue.obj(
-                            "type" to JsonValue.of("array"),
-                            "items" to JsonValue.obj("type" to JsonValue.of("string")),
-                            "description" to JsonValue.of("Optional list of workspace image paths (e.g. uploads/photo.jpg) to embed as PDF pages"),
-                        ),
-                        "use_attached_images" to JsonValue.obj(
-                            "type" to JsonValue.of("boolean"),
-                            "description" to JsonValue.of("Set true to automatically embed the images attached in the user's message"),
-                        ),
-                        "page_size" to JsonValue.obj(
-                            "type" to JsonValue.of("string"),
-                            "description" to JsonValue.of("'a4' (default) or 'fit' (match each image's aspect ratio)"),
-                        ),
-                    ),
-                    "required" to JsonValue.Arr(listOf(JsonValue.of("path"))),
-                ),
-            ),
-        ),
-        JsonValue.obj(
-            "type" to JsonValue.of("function"),
-            "function" to JsonValue.obj(
-                "name" to JsonValue.of("merge_pdf"),
-                "description" to JsonValue.of("Merge two or more workspace PDF files into a single PDF file."),
-                "parameters" to JsonValue.obj(
-                    "type" to JsonValue.of("object"),
-                    "properties" to JsonValue.obj(
-                        "inputs" to JsonValue.obj(
-                            "type" to JsonValue.of("array"),
-                            "items" to JsonValue.obj("type" to JsonValue.of("string")),
-                            "description" to JsonValue.of("Ordered workspace paths of source PDF files"),
-                        ),
-                        "path" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("Output filename ending in .pdf")),
-                    ),
-                    "required" to JsonValue.Arr(listOf(JsonValue.of("inputs"), JsonValue.of("path"))),
-                ),
-            ),
-        ),
-        JsonValue.obj(
-            "type" to JsonValue.of("function"),
-            "function" to JsonValue.obj(
-                "name" to JsonValue.of("split_pdf"),
-                "description" to JsonValue.of("Extract specific pages or page ranges (1-based, e.g. '1-3,5,7-9') from a workspace PDF into a new PDF file."),
-                "parameters" to JsonValue.obj(
-                    "type" to JsonValue.of("object"),
-                    "properties" to JsonValue.obj(
-                        "input" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("Source PDF path in the workspace")),
-                        "pages" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("1-based page specification, e.g. '1-3', '2,4,6-8'")),
-                        "path" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("Output filename ending in .pdf")),
-                    ),
-                    "required" to JsonValue.Arr(listOf(JsonValue.of("input"), JsonValue.of("pages"), JsonValue.of("path"))),
-                ),
-            ),
-        ),
-        JsonValue.obj(
-            "type" to JsonValue.of("function"),
-            "function" to JsonValue.obj(
-                "name" to JsonValue.of("pdf_to_images"),
-                "description" to JsonValue.of("Render pages of a workspace PDF into high-resolution JPG or PNG image files."),
-                "parameters" to JsonValue.obj(
-                    "type" to JsonValue.of("object"),
-                    "properties" to JsonValue.obj(
-                        "input" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("Source PDF path in the workspace")),
-                        "pages" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("Optional 1-based page range, e.g. '1-5' (defaults to all pages, up to 20)")),
-                        "output_prefix" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("Optional filename prefix for output images")),
-                        "format" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("'jpg' (default) or 'png'")),
-                    ),
-                    "required" to JsonValue.Arr(listOf(JsonValue.of("input"))),
-                ),
-            ),
-        ),
-        JsonValue.obj(
-            "type" to JsonValue.of("function"),
-            "function" to JsonValue.obj(
-                "name" to JsonValue.of("create_zip"),
-                "description" to JsonValue.of("Package one or more workspace files into a single downloadable .zip archive."),
-                "parameters" to JsonValue.obj(
-                    "type" to JsonValue.of("object"),
-                    "properties" to JsonValue.obj(
-                        "path" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("Output filename ending in .zip")),
-                        "files" to JsonValue.obj(
-                            "type" to JsonValue.of("array"),
-                            "items" to JsonValue.obj("type" to JsonValue.of("string")),
-                            "description" to JsonValue.of("Workspace relative paths of files to include"),
-                        ),
-                    ),
-                    "required" to JsonValue.Arr(listOf(JsonValue.of("path"), JsonValue.of("files"))),
-                ),
-            ),
-        ),
-        tool("ask_question", "Ask the user a structured single- or multi-select question.", listOf("question")),
-    ) + mcpTools.map { definition ->
+    private fun toolDefinitions(): List<JsonValue> = builtinToolDefinitions() + mcpTools.map { definition ->
         JsonValue.obj(
             "type" to JsonValue.of("function"),
             "function" to JsonValue.obj(
@@ -1619,18 +1442,8 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         )
     }
 
-    private fun tool(name: String, description: String, parameters: List<String>): JsonValue = JsonValue.obj(
-        "type" to JsonValue.of("function"),
-        "function" to JsonValue.obj(
-            "name" to JsonValue.of(name),
-            "description" to JsonValue.of(description),
-            "parameters" to JsonValue.obj(
-                "type" to JsonValue.of("object"),
-                "properties" to JsonValue.obj(*parameters.map { it to JsonValue.obj("type" to JsonValue.of("string")) }.toTypedArray()),
-                "required" to JsonValue.Arr(parameters.map { JsonValue.of(it) }),
-            ),
-        ),
-    )
+
+
 
     private suspend fun allowed(sessionID: String, call: ToolCall): Boolean {
         if (autoAllowTools) return true
@@ -2585,6 +2398,227 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         .trim()
 
     companion object {
+        internal fun builtinToolDefinitions(): List<JsonValue> = listOf(
+            tool("web_search", "Search the web for up-to-date news, facts, and real-time information.", listOf("query")),
+            tool("fetch_url", "Fetch an HTTP(S) URL and return its readable text content", listOf("url")),
+            tool("list_files", "List files under a workspace directory", listOf("path")),
+            tool("read_file", "Read a file from the workspace (supports UTF-8 text/code as well as PDF, DOCX, PPTX, and XLSX documents)", listOf("path")),
+            tool("write_file", "Write a UTF-8 text file in the workspace", listOf("path", "content")),
+            tool("rename_file", "Rename or move an existing file inside the workspace", listOf("from", "to")),
+            tool("delete_file", "Delete a file from the workspace", listOf("path")),
+            JsonValue.obj(
+                "type" to JsonValue.of("function"),
+                "function" to JsonValue.obj(
+                    "name" to JsonValue.of("create_pptx"),
+                    "description" to JsonValue.of("Create a real, natively editable 16:9 PowerPoint (.pptx) presentation file in the workspace."),
+                    "parameters" to JsonValue.obj(
+                        "type" to JsonValue.of("object"),
+                        "properties" to JsonValue.obj(
+                            "path" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("Output filename ending in .pptx")),
+                            "title" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("Presentation title")),
+                            "theme" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("blue (default), dark, green, or warm")),
+                            "slides" to JsonValue.obj(
+                                "type" to JsonValue.of("array"),
+                                "items" to JsonValue.obj(
+                                    "type" to JsonValue.of("object"),
+                                    "properties" to JsonValue.obj(
+                                        "title" to JsonValue.obj("type" to JsonValue.of("string")),
+                                        "subtitle" to JsonValue.obj("type" to JsonValue.of("string")),
+                                        "bullets" to JsonValue.obj("type" to JsonValue.of("array"), "items" to JsonValue.obj("type" to JsonValue.of("string"))),
+                                        "body" to JsonValue.obj("type" to JsonValue.of("string")),
+                                        "table" to JsonValue.obj(
+                                            "type" to JsonValue.of("array"),
+                                            "items" to JsonValue.obj("type" to JsonValue.of("array"), "items" to JsonValue.obj("type" to JsonValue.of("string"))),
+                                        ),
+                                    ),
+                                    "required" to JsonValue.Arr(listOf(JsonValue.of("title"))),
+                                ),
+                            ),
+                        ),
+                        "required" to JsonValue.Arr(listOf(JsonValue.of("path"), JsonValue.of("slides"))),
+                    ),
+                ),
+            ),
+            JsonValue.obj(
+                "type" to JsonValue.of("function"),
+                "function" to JsonValue.obj(
+                    "name" to JsonValue.of("create_docx"),
+                    "description" to JsonValue.of("Create a real, natively editable Microsoft Word (.docx) document in the workspace."),
+                    "parameters" to JsonValue.obj(
+                        "type" to JsonValue.of("object"),
+                        "properties" to JsonValue.obj(
+                            "path" to JsonValue.obj("type" to JsonValue.of("string")),
+                            "title" to JsonValue.obj("type" to JsonValue.of("string")),
+                            "content" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("Markdown content (# headings, - bullets, > quotes, | tables)")),
+                            "blocks" to JsonValue.obj(
+                                "type" to JsonValue.of("array"),
+                                "items" to JsonValue.obj(
+                                    "type" to JsonValue.of("object"),
+                                    "properties" to JsonValue.obj(
+                                        "type" to JsonValue.obj("type" to JsonValue.of("string")),
+                                        "level" to JsonValue.obj("type" to JsonValue.of("integer")),
+                                        "text" to JsonValue.obj("type" to JsonValue.of("string")),
+                                        "items" to JsonValue.obj("type" to JsonValue.of("array"), "items" to JsonValue.obj("type" to JsonValue.of("string"))),
+                                        "rows" to JsonValue.obj(
+                                            "type" to JsonValue.of("array"),
+                                            "items" to JsonValue.obj("type" to JsonValue.of("array"), "items" to JsonValue.obj("type" to JsonValue.of("string"))),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                        "required" to JsonValue.Arr(listOf(JsonValue.of("path"))),
+                    ),
+                ),
+            ),
+            JsonValue.obj(
+                "type" to JsonValue.of("function"),
+                "function" to JsonValue.obj(
+                    "name" to JsonValue.of("create_xlsx"),
+                    "description" to JsonValue.of("Create a real, natively editable Microsoft Excel (.xlsx) workbook in the workspace."),
+                    "parameters" to JsonValue.obj(
+                        "type" to JsonValue.of("object"),
+                        "properties" to JsonValue.obj(
+                            "path" to JsonValue.obj("type" to JsonValue.of("string")),
+                            "sheets" to JsonValue.obj(
+                                "type" to JsonValue.of("array"),
+                                "items" to JsonValue.obj(
+                                    "type" to JsonValue.of("object"),
+                                    "properties" to JsonValue.obj(
+                                        "name" to JsonValue.obj("type" to JsonValue.of("string")),
+                                        "rows" to JsonValue.obj(
+                                            "type" to JsonValue.of("array"),
+                                            "items" to JsonValue.obj("type" to JsonValue.of("array"), "items" to JsonValue.obj("type" to JsonValue.of("string"))),
+                                        ),
+                                    ),
+                                    "required" to JsonValue.Arr(listOf(JsonValue.of("name"), JsonValue.of("rows"))),
+                                ),
+                            ),
+                            "rows" to JsonValue.obj(
+                                "type" to JsonValue.of("array"),
+                                "items" to JsonValue.obj("type" to JsonValue.of("array"), "items" to JsonValue.obj("type" to JsonValue.of("string"))),
+                            ),
+                        ),
+                        "required" to JsonValue.Arr(listOf(JsonValue.of("path"))),
+                    ),
+                ),
+            ),
+            JsonValue.obj(
+                "type" to JsonValue.of("function"),
+                "function" to JsonValue.obj(
+                    "name" to JsonValue.of("create_pdf"),
+                    "description" to JsonValue.of("Create a clean paginated PDF (.pdf) file in the workspace from Markdown text AND/OR images (e.g. combining user-uploaded photos into one PDF)."),
+                    "parameters" to JsonValue.obj(
+                        "type" to JsonValue.of("object"),
+                        "properties" to JsonValue.obj(
+                            "path" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("Output filename ending in .pdf")),
+                            "title" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("Optional document title")),
+                            "content" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("Optional Markdown text content")),
+                            "images" to JsonValue.obj(
+                                "type" to JsonValue.of("array"),
+                                "items" to JsonValue.obj("type" to JsonValue.of("string")),
+                                "description" to JsonValue.of("Optional list of workspace image paths (e.g. uploads/photo.jpg) to embed as PDF pages"),
+                            ),
+                            "use_attached_images" to JsonValue.obj(
+                                "type" to JsonValue.of("boolean"),
+                                "description" to JsonValue.of("Set true to automatically embed the images attached in the user's message"),
+                            ),
+                            "page_size" to JsonValue.obj(
+                                "type" to JsonValue.of("string"),
+                                "description" to JsonValue.of("'a4' (default) or 'fit' (match each image's aspect ratio)"),
+                            ),
+                        ),
+                        "required" to JsonValue.Arr(listOf(JsonValue.of("path"))),
+                    ),
+                ),
+            ),
+            JsonValue.obj(
+                "type" to JsonValue.of("function"),
+                "function" to JsonValue.obj(
+                    "name" to JsonValue.of("merge_pdf"),
+                    "description" to JsonValue.of("Merge two or more workspace PDF files into a single PDF file."),
+                    "parameters" to JsonValue.obj(
+                        "type" to JsonValue.of("object"),
+                        "properties" to JsonValue.obj(
+                            "inputs" to JsonValue.obj(
+                                "type" to JsonValue.of("array"),
+                                "items" to JsonValue.obj("type" to JsonValue.of("string")),
+                                "description" to JsonValue.of("Ordered workspace paths of source PDF files"),
+                            ),
+                            "path" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("Output filename ending in .pdf")),
+                        ),
+                        "required" to JsonValue.Arr(listOf(JsonValue.of("inputs"), JsonValue.of("path"))),
+                    ),
+                ),
+            ),
+            JsonValue.obj(
+                "type" to JsonValue.of("function"),
+                "function" to JsonValue.obj(
+                    "name" to JsonValue.of("split_pdf"),
+                    "description" to JsonValue.of("Extract specific pages or page ranges (1-based, e.g. '1-3,5,7-9') from a workspace PDF into a new PDF file."),
+                    "parameters" to JsonValue.obj(
+                        "type" to JsonValue.of("object"),
+                        "properties" to JsonValue.obj(
+                            "input" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("Source PDF path in the workspace")),
+                            "pages" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("1-based page specification, e.g. '1-3', '2,4,6-8'")),
+                            "path" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("Output filename ending in .pdf")),
+                        ),
+                        "required" to JsonValue.Arr(listOf(JsonValue.of("input"), JsonValue.of("pages"), JsonValue.of("path"))),
+                    ),
+                ),
+            ),
+            JsonValue.obj(
+                "type" to JsonValue.of("function"),
+                "function" to JsonValue.obj(
+                    "name" to JsonValue.of("pdf_to_images"),
+                    "description" to JsonValue.of("Render pages of a workspace PDF into high-resolution JPG or PNG image files."),
+                    "parameters" to JsonValue.obj(
+                        "type" to JsonValue.of("object"),
+                        "properties" to JsonValue.obj(
+                            "input" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("Source PDF path in the workspace")),
+                            "pages" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("Optional 1-based page range, e.g. '1-5' (defaults to all pages, up to 20)")),
+                            "output_prefix" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("Optional filename prefix for output images")),
+                            "format" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("'jpg' (default) or 'png'")),
+                        ),
+                        "required" to JsonValue.Arr(listOf(JsonValue.of("input"))),
+                    ),
+                ),
+            ),
+            JsonValue.obj(
+                "type" to JsonValue.of("function"),
+                "function" to JsonValue.obj(
+                    "name" to JsonValue.of("create_zip"),
+                    "description" to JsonValue.of("Package one or more workspace files into a single downloadable .zip archive."),
+                    "parameters" to JsonValue.obj(
+                        "type" to JsonValue.of("object"),
+                        "properties" to JsonValue.obj(
+                            "path" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("Output filename ending in .zip")),
+                            "files" to JsonValue.obj(
+                                "type" to JsonValue.of("array"),
+                                "items" to JsonValue.obj("type" to JsonValue.of("string")),
+                                "description" to JsonValue.of("Workspace relative paths of files to include"),
+                            ),
+                        ),
+                        "required" to JsonValue.Arr(listOf(JsonValue.of("path"), JsonValue.of("files"))),
+                    ),
+                ),
+            ),
+            tool("ask_question", "Ask the user a structured single- or multi-select question.", listOf("question")),
+        )
+
+        private fun tool(name: String, description: String, parameters: List<String>): JsonValue = JsonValue.obj(
+            "type" to JsonValue.of("function"),
+            "function" to JsonValue.obj(
+                "name" to JsonValue.of(name),
+                "description" to JsonValue.of(description),
+                "parameters" to JsonValue.obj(
+                    "type" to JsonValue.of("object"),
+                    "properties" to JsonValue.obj(*parameters.map { it to JsonValue.obj("type" to JsonValue.of("string")) }.toTypedArray()),
+                    "required" to JsonValue.Arr(parameters.map { JsonValue.of(it) }),
+                ),
+            ),
+        )
+
         private const val STREAM_FLUSH_MS = 100L
         private const val MAX_PRE_TOKEN_RETRIES = 4
         private const val MAX_AUTO_CONTINUATIONS = 3
