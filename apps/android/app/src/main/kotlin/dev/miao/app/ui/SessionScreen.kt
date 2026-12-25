@@ -123,7 +123,16 @@ fun SessionScreen(
     var showCloseConfirm by rememberSaveable(remote.summary.id) { mutableStateOf(false) }
     var selectModalText by remember(remote.summary.id) { mutableStateOf<String?>(null) }
     var previewFile by remember(remote.summary.id) { mutableStateOf<RemoteDownloadedFile?>(null) }
+    var openingLinkName by remember(remote.summary.id) { mutableStateOf<String?>(null) }
+    var linkErrorMessage by remember(remote.summary.id) { mutableStateOf<String?>(null) }
     var attachments by remember { mutableStateOf<List<ComposerAttachment>>(emptyList()) }
+
+    LaunchedEffect(linkErrorMessage) {
+        if (linkErrorMessage != null) {
+            delay(4_000L)
+            linkErrorMessage = null
+        }
+    }
     var activeQuestion by remember(remote.summary.id) { mutableStateOf<InteractiveQuestion?>(null) }
     var dismissedQuestionIDs by remember(remote.summary.id) { mutableStateOf<Set<String>>(emptySet()) }
 
@@ -487,6 +496,27 @@ fun SessionScreen(
                     client = remote.clientAccess(),
                     onOpenSelectSheet = { selectModalText = it },
                     onPreviewFile = { previewFile = it },
+                    onOpenFileLink = { remotePath ->
+                        if (remotePath.isBlank() || openingLinkName != null) return@RemoteMessageBubble
+                        val client = remote.clientAccess()
+                        val cached = client.cachedDownloadedFile(remotePath)
+                        if (cached != null) {
+                            previewFile = cached
+                        } else {
+                            val label = dev.miao.app.pathLastComponent(remotePath).ifBlank { remotePath }
+                            openingLinkName = label
+                            linkErrorMessage = null
+                            scope.launch {
+                                try {
+                                    previewFile = client.downloadRemoteFileToTemp(remotePath)
+                                } catch (err: Throwable) {
+                                    linkErrorMessage = "$label：${formatRemoteFilePreviewError(err)}"
+                                } finally {
+                                    openingLinkName = null
+                                }
+                            }
+                        }
+                    },
                 )
             }
 
@@ -537,6 +567,48 @@ fun SessionScreen(
 
             item("bottom-spacer") { Spacer(Modifier.height(8.dp)) }
         }
+
+            if (openingLinkName != null || linkErrorMessage != null) {
+                val errText = linkErrorMessage
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = palette.cardBackground,
+                    border = BorderStroke(0.75.dp, if (errText != null) MiaoRed.copy(alpha = 0.45f) else palette.hairline),
+                    shadowElevation = 4.dp,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    ) {
+                        if (errText == null) {
+                            CircularProgressIndicator(
+                                strokeWidth = 2.dp,
+                                color = palette.accent,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Text(
+                                text = "正在加载 $openingLinkName…",
+                                fontSize = 12.5.sp,
+                                color = palette.primaryText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        } else {
+                            Text(
+                                text = errText,
+                                fontSize = 12.5.sp,
+                                color = MiaoRed,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
 
             if (!followsLatest && displayedMessages.isNotEmpty()) {
                 Surface(
@@ -793,6 +865,7 @@ private fun RemoteMessageBubble(
     client: HostClient,
     onOpenSelectSheet: (String) -> Unit,
     onPreviewFile: (RemoteDownloadedFile) -> Unit,
+    onOpenFileLink: (String) -> Unit,
 ) {
     val palette = LocalMiaoPalette.current
     val scope = rememberCoroutineScope()
@@ -900,19 +973,7 @@ private fun RemoteMessageBubble(
             showActions = !item.isRunning && item.text.isNotBlank(),
             isTerminalScreen = item.isTerminalScreen,
             onOpenSelectSheet = onOpenSelectSheet,
-            onOpenFileLink = { remotePath ->
-                if (remotePath.isBlank()) return@ChatMessageBubble
-                val cached = client.cachedDownloadedFile(remotePath)
-                if (cached != null) {
-                    onPreviewFile(cached)
-                } else {
-                    scope.launch {
-                        runCatching { client.downloadRemoteFileToTemp(remotePath) }
-                            .getOrNull()
-                            ?.let(onPreviewFile)
-                    }
-                }
-            },
+            onOpenFileLink = onOpenFileLink,
             headerContent = if (hasHeader) {
                 {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {

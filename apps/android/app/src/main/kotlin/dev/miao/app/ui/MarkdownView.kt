@@ -1014,12 +1014,12 @@ private fun AnnotatedString.Builder.appendInlineMarkdown(
             }
             text[i] == '[' -> {
                 val closeBracket = text.indexOf(']', i + 1)
-                val closeParen = if (closeBracket > i + 1 && closeBracket + 1 < n && text[closeBracket + 1] == '(') {
-                    text.indexOf(')', closeBracket + 2)
-                } else -1
-                if (closeParen > closeBracket + 2) {
+                val parsedDest = if (closeBracket > i + 1 && closeBracket + 1 < n && text[closeBracket + 1] == '(') {
+                    dev.miao.app.findMarkdownLinkDestination(text, closeBracket + 1)
+                } else null
+                if (parsedDest != null) {
                     val label = text.substring(i + 1, closeBracket)
-                    val targetUrl = text.substring(closeBracket + 2, closeParen).trim()
+                    val (targetUrl, closeParen) = parsedDest
                     val linkStyle = SpanStyle(color = accent, textDecoration = TextDecoration.Underline)
                     if (onLinkClick != null && targetUrl.isNotEmpty()) {
                         withLink(

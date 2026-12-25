@@ -4,7 +4,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import dev.miao.core.BinaryEncoding
 import dev.miao.core.AuthorizationBlockedException
 import dev.miao.core.AuthorizationScope
 import dev.miao.core.AuthorizedHost
@@ -573,7 +572,7 @@ class HostClient(
         name.replace('/', '_').replace('\\', '_').replace(':', '_').ifBlank { "file.bin" }
 
     private fun immutableUploadDestination(remotePath: String, name: String): File {
-        val key = "${record.host.target.hostID}|$remotePath"
+        val key = "v2|${record.host.target.hostID}|$remotePath"
         val dir = File(File(cacheRoot, "uploads"), sha256Hex(key, 16))
         dir.mkdirs()
         return File(dir, sanitizeFileName(name))
@@ -583,7 +582,7 @@ class HostClient(
         if (isImmutableUploadPath(resolvedPath)) {
             return immutableUploadDestination(resolvedPath, name)
         }
-        val key = "${record.host.target.hostID}|$resolvedPath|$size|${mtimeMs ?: 0L}"
+        val key = "v2|${record.host.target.hostID}|$resolvedPath|$size|${mtimeMs ?: 0L}"
         val dir = File(File(cacheRoot, "files"), sha256Hex(key, 12))
         dir.mkdirs()
         return File(dir, sanitizeFileName(name))
@@ -681,8 +680,8 @@ class HostClient(
             val inlineB64 = result["inlineData"]?.string
             if (!inlineB64.isNullOrEmpty()) {
                 withContext(Dispatchers.IO) {
-                    val bytes = BinaryEncoding.decodeOrNull(inlineB64, null)
-                    if (bytes != null) {
+                    val bytes = decodeStandardBase64OrNull(inlineB64)
+                    if (bytes != null && bytes.size.toLong() == size) {
                         val dest = previewCacheDestination(resolvedPath, size, mtimeMs, name)
                         dest.writeBytes(bytes)
                         val downloaded = RemoteDownloadedFile(
@@ -770,7 +769,8 @@ class HostClient(
 
         val inlineB64 = initRes["inlineData"]?.string
         if (!inlineB64.isNullOrEmpty()) {
-            val bytes = BinaryEncoding.decodeOrNull(inlineB64, null) ?: throw RemoteRPCException.Malformed()
+            val bytes = decodeStandardBase64OrNull(inlineB64) ?: throw RemoteRPCException.Malformed()
+            if (bytes.size.toLong() != size) throw RemoteRPCException.Malformed()
             withContext(Dispatchers.IO) { dest.writeBytes(bytes) }
             val downloaded = RemoteDownloadedFile(resolvedPath, dest, name, bytes.size.toLong(), mimeType)
             val cacheEntry = CachedDownloadedFile(downloaded, System.currentTimeMillis())
@@ -854,7 +854,10 @@ class HostClient(
                                         )
                                         val b64 = chunkRes["data"]?.string.orEmpty()
                                         val bytes = if (b64.isEmpty()) ByteArray(0) else {
-                                            BinaryEncoding.decodeOrNull(b64, null) ?: ByteArray(0)
+                                            decodeStandardBase64OrNull(b64) ?: throw RemoteRPCException.Malformed()
+                                        }
+                                        if (bytes.isEmpty() && length > 0) {
+                                            throw RemoteRPCException.Malformed()
                                         }
                                         if (bytes.isNotEmpty()) {
                                             synchronized(writeLock) {
@@ -870,6 +873,9 @@ class HostClient(
                             }.awaitAll()
                         }
                     }
+                }
+                if (completed.get() != size) {
+                    throw RemoteRPCException.Malformed()
                 }
             }
             withContext(Dispatchers.IO) {

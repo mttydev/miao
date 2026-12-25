@@ -80,8 +80,79 @@ private val sentImageExtensions: Set<String> = setOf(
 
 private val lineAnchorRegex = Regex("#L\\d+(?:-L?\\d+)?$")
 private val windowsDriveRegex = Regex("^[A-Za-z]:[\\\\/]")
-private val markdownFileLinkRegex = Regex("\\[([^\\]]{1,120})\\]\\((file://[^)\\n]+)\\)")
 private val explicitFileTagRegex = Regex("\\[(?:文件|file|附件已保存到电脑|attachment)[:：]\\s*([^\\]]+)\\]", RegexOption.IGNORE_CASE)
+
+fun encodeStandardBase64(bytes: ByteArray): String =
+    java.util.Base64.getEncoder().encodeToString(bytes)
+
+fun decodeStandardBase64OrNull(value: String): ByteArray? {
+    val trimmed = value.trim()
+    if (trimmed.isEmpty()) return ByteArray(0)
+    val normalized = trimmed
+        .replace("\r", "")
+        .replace("\n", "")
+        .replace('-', '+')
+        .replace('_', '/')
+    val padded = when (normalized.length % 4) {
+        0 -> normalized
+        2 -> "$normalized=="
+        3 -> "$normalized="
+        else -> return null
+    }
+    return runCatching { java.util.Base64.getDecoder().decode(padded) }.getOrNull()
+}
+
+/**
+ * Parses a CommonMark inline link destination starting at `openParenIndex` (where `text[openParenIndex] == '('`).
+ * Supports both angle-bracketed destinations `[label](<url with (parens) and spaces>)` and
+ * balanced-parentheses destinations `[label](url(1).pdf)`.
+ * Returns `(destination, closeParenIndex)` or `null` if unterminated.
+ */
+fun findMarkdownLinkDestination(text: String, openParenIndex: Int): Pair<String, Int>? {
+    val n = text.length
+    if (openParenIndex < 0 || openParenIndex >= n || text[openParenIndex] != '(') return null
+    var start = openParenIndex + 1
+    while (start < n && (text[start] == ' ' || text[start] == '\t')) start += 1
+    if (start >= n || text[start] == '\n') return null
+
+    if (text[start] == '<') {
+        var j = start + 1
+        while (j < n) {
+            val ch = text[j]
+            if (ch == '\n' || ch == '<') return null
+            if (ch == '>') {
+                val dest = text.substring(start + 1, j).trim()
+                var k = j + 1
+                while (k < n && (text[k] == ' ' || text[k] == '\t')) k += 1
+                if (k < n && text[k] == ')') {
+                    return if (dest.isNotEmpty()) dest to k else null
+                }
+                return null
+            }
+            j += 1
+        }
+        return null
+    }
+
+    var depth = 0
+    var j = start
+    while (j < n) {
+        val ch = text[j]
+        when (ch) {
+            '\n' -> return null
+            '(' -> depth += 1
+            ')' -> {
+                if (depth == 0) {
+                    val dest = text.substring(start, j).trim()
+                    return if (dest.isNotEmpty()) dest to j else null
+                }
+                depth -= 1
+            }
+        }
+        j += 1
+    }
+    return null
+}
 private val standaloneDeliverablePathRegex = Regex(
     "(?:^|[\\s`('\":：])((?:/(?:Users|home|tmp|var|opt|mnt|Volumes|etc)/|~/|[A-Za-z]:\\\\)[^\\s`'\")\\]<>]+?\\.(?:pdf|png|jpe?g|webp|gif|heic|svg|mp4|mov|webm|mp3|m4a|wav|zip|tar|gz|tgz|docx?|xlsx?|pptx?|csv|md|markdown|txt|html?|epub))(?=$|[\\s`'\")\\]<>,，。；;])",
     RegexOption.IGNORE_CASE,
@@ -101,6 +172,9 @@ fun pathLastComponent(path: String): String {
 
 fun parseFileUrlToRemotePath(rawUrl: String): String {
     var cleaned = rawUrl.trim()
+    if (cleaned.startsWith("<") && cleaned.endsWith(">") && cleaned.length > 2) {
+        cleaned = cleaned.substring(1, cleaned.length - 1).trim()
+    }
     if (!cleaned.startsWith("file://", ignoreCase = true)) return cleaned
     val noAnchor = cleaned.replace(lineAnchorRegex, "")
     val parsed = runCatching {
@@ -171,12 +245,30 @@ fun extractRemoteFileReferences(text: String): List<RemoteFileReference> {
         results += RemoteFileReference(path = cleaned, label = displayLabel, explicit = explicit)
     }
 
-    // 1. Markdown file:// links
-    for (match in markdownFileLinkRegex.findAll(text)) {
-        val label = match.groupValues[1]
-        val urlStr = match.groupValues[2]
-        val standalone = isStandaloneMatch(match.range)
-        appendIfValid(urlStr, label, explicit = true, standaloneLine = standalone, allowSourceCode = false)
+    // 1. Markdown file:// links (supports <file://...> and balanced parentheses in filenames)
+    var scan = 0
+    while (scan < text.length) {
+        val openBracket = text.indexOf('[', scan)
+        if (openBracket < 0) break
+        val closeBracket = text.indexOf(']', openBracket + 1)
+        if (closeBracket <= openBracket + 1 || closeBracket - openBracket > 200) {
+            scan = openBracket + 1
+            continue
+        }
+        if (closeBracket + 1 < text.length && text[closeBracket + 1] == '(') {
+            val parsedDest = findMarkdownLinkDestination(text, closeBracket + 1)
+            if (parsedDest != null) {
+                val (urlStr, closeParen) = parsedDest
+                if (urlStr.startsWith("file://", ignoreCase = true)) {
+                    val label = text.substring(openBracket + 1, closeBracket)
+                    val standalone = isStandaloneMatch(openBracket..closeParen)
+                    appendIfValid(urlStr, label, explicit = true, standaloneLine = standalone, allowSourceCode = false)
+                }
+                scan = closeParen + 1
+                continue
+            }
+        }
+        scan = openBracket + 1
     }
 
     // 2. Explicit file tags: [文件: ...] / [file: ...] / [附件已保存到电脑: ...] / [attachment: ...]

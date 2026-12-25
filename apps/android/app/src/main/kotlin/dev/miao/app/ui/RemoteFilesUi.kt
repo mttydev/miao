@@ -35,7 +35,6 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -433,7 +432,7 @@ private fun RemoteFileCard(
     )
 }
 
-private fun formatRemoteFilePreviewError(err: Throwable): String {
+internal fun formatRemoteFilePreviewError(err: Throwable): String {
     return when (err) {
         is RemoteRPCException.Rejected -> when (err.code) {
             "not_found" -> "电脑上找不到该文件（可能已移动或删除）"
@@ -999,74 +998,180 @@ private fun ZoomableImageViewer(bitmap: ImageBitmap, contentDescription: String)
     }
 }
 
+private class LazyPdfDocument(
+    private val pfd: ParcelFileDescriptor,
+    private val renderer: PdfRenderer,
+    val pageCount: Int,
+    val defaultAspectRatio: Float,
+) {
+    private val renderLock = Any()
+    private var closed = false
+    private val cache = object : LinkedHashMap<Int, ImageBitmap>(10, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, ImageBitmap>?): Boolean =
+            size > 8
+    }
+
+    fun getCached(index: Int): ImageBitmap? = synchronized(cache) { cache[index] }
+
+    fun renderPage(index: Int, targetWidth: Int = 1080): ImageBitmap? {
+        getCached(index)?.let { return it }
+        val bmp = synchronized(renderLock) {
+            if (closed || index < 0 || index >= pageCount) return null
+            runCatching {
+                renderer.openPage(index).use { page ->
+                    val w = targetWidth.coerceIn(480, 1440)
+                    val h = (w.toFloat() * page.height / page.width.coerceAtLeast(1))
+                        .toInt()
+                        .coerceIn(200, 3000)
+                    val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                    bitmap.eraseColor(AndroidColor.WHITE)
+                    page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    bitmap.asImageBitmap()
+                }
+            }.getOrNull()
+        } ?: return null
+        synchronized(cache) {
+            if (!closed) cache[index] = bmp
+        }
+        return bmp
+    }
+
+    fun close() {
+        synchronized(renderLock) {
+            if (closed) return
+            closed = true
+            runCatching { renderer.close() }
+            runCatching { pfd.close() }
+        }
+        synchronized(cache) { cache.clear() }
+    }
+}
+
 @Composable
 private fun PdfPreviewBody(file: File) {
     val palette = LocalMiaoPalette.current
-    var pages by remember(file.absolutePath) { mutableStateOf<List<ImageBitmap>>(emptyList()) }
+    var document by remember(file.absolutePath) { mutableStateOf<LazyPdfDocument?>(null) }
     var loading by remember(file.absolutePath) { mutableStateOf(true) }
     var failed by remember(file.absolutePath) { mutableStateOf(false) }
 
     LaunchedEffect(file.absolutePath) {
         loading = true
         failed = false
-        val rendered = withContext(Dispatchers.IO) {
+        val opened = withContext(Dispatchers.IO) {
             runCatching {
                 val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
-                pfd.use { fd ->
-                    PdfRenderer(fd).use { renderer ->
-                        val maxPages = minOf(renderer.pageCount, 30)
-                        List(maxPages) { index ->
-                            renderer.openPage(index).use { page ->
-                                val targetWidth = 1080
-                                val targetHeight = (targetWidth.toFloat() * page.height / page.width.coerceAtLeast(1)).toInt().coerceIn(200, 3000)
-                                val bmp = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888)
-                                bmp.eraseColor(AndroidColor.WHITE)
-                                page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                                bmp.asImageBitmap()
-                            }
+                try {
+                    val renderer = PdfRenderer(pfd)
+                    val count = renderer.pageCount
+                    if (count <= 0) {
+                        renderer.close()
+                        pfd.close()
+                        null
+                    } else {
+                        val ratio = renderer.openPage(0).use { p0 ->
+                            (p0.width.toFloat() / p0.height.coerceAtLeast(1).toFloat()).coerceIn(0.45f, 2.2f)
                         }
+                        val doc = LazyPdfDocument(pfd, renderer, count, ratio)
+                        // Eagerly render page 0 so first paint shows content immediately without blank flash.
+                        doc.renderPage(0)
+                        doc
                     }
+                } catch (t: Throwable) {
+                    runCatching { pfd.close() }
+                    throw t
                 }
             }.getOrNull()
         }
         loading = false
-        if (rendered == null || rendered.isEmpty()) {
+        if (opened == null) {
             failed = true
         } else {
-            pages = rendered
+            document = opened
         }
     }
 
-    DisposableEffect(file.absolutePath) {
-        onDispose { pages = emptyList() }
+    DisposableEffect(document) {
+        val current = document
+        onDispose { current?.close() }
     }
 
     when {
         loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             CircularProgressIndicator(color = palette.accent)
         }
-        failed -> Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+        failed || document == null -> Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
             Text("PDF 渲染失败，请点击下方「用其他应用打开」查看", color = palette.secondaryText, fontSize = 13.5.sp)
         }
-        else -> LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-            contentPadding = androidx.compose.foundation.layout.PaddingValues(12.dp),
-        ) {
-            itemsIndexed(pages) { idx, bmp ->
-                Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = Color.White,
-                    shadowElevation = 2.dp,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Image(
-                        bitmap = bmp,
-                        contentDescription = "第 ${idx + 1} 页",
-                        contentScale = ContentScale.FillWidth,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+        else -> {
+            val doc = document!!
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(12.dp),
+            ) {
+                items(count = doc.pageCount, key = { it }) { idx ->
+                    PdfPageCard(doc = doc, pageIndex = idx)
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PdfPageCard(doc: LazyPdfDocument, pageIndex: Int) {
+    val palette = LocalMiaoPalette.current
+    var bitmap by remember(doc, pageIndex) { mutableStateOf(doc.getCached(pageIndex)) }
+
+    LaunchedEffect(doc, pageIndex) {
+        if (bitmap == null) {
+            bitmap = withContext(Dispatchers.IO) { doc.renderPage(pageIndex) }
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = Color.White,
+        shadowElevation = 2.dp,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        val bmp = bitmap
+        if (bmp != null) {
+            Box(modifier = Modifier.fillMaxWidth()) {
+                Image(
+                    bitmap = bmp,
+                    contentDescription = "第 ${pageIndex + 1} 页",
+                    contentScale = ContentScale.FillWidth,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (doc.pageCount > 1) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = Color(0x99000000),
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(8.dp),
+                    ) {
+                        Text(
+                            text = "${pageIndex + 1} / ${doc.pageCount}",
+                            color = Color.White,
+                            fontSize = 11.sp,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        )
+                    }
+                }
+            }
+        } else {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(doc.defaultAspectRatio),
+            ) {
+                CircularProgressIndicator(
+                    strokeWidth = 2.dp,
+                    color = palette.accent,
+                    modifier = Modifier.size(22.dp),
+                )
             }
         }
     }

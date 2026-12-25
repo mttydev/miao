@@ -127,7 +127,7 @@ import dev.miao.app.local.LocalMessage
 import dev.miao.app.local.LocalPreset
 import dev.miao.app.local.LocalPresets
 import dev.miao.app.local.LocalProvider
-import dev.miao.core.BinaryEncoding
+import dev.miao.app.decodeStandardBase64OrNull
 import dev.miao.core.DictationText
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
@@ -1277,7 +1277,7 @@ private fun LocalAttachmentChip(att: LocalDraftAttachment, onRemove: () -> Unit)
     val palette = LocalMiaoPalette.current
     val thumb = remember(att.id, att.imageBase64) {
         att.imageBase64?.let { b64 ->
-            val bytes = BinaryEncoding.decodeOrNull(b64, null) ?: return@let null
+            val bytes = decodeStandardBase64OrNull(b64) ?: return@let null
             runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() }.getOrNull()
         }
     }
