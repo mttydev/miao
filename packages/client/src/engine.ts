@@ -98,12 +98,29 @@ export class EngineHttpClient {
       params === undefined || (record(params) && Object.keys(params).length === 0)
         ? { id, method }
         : { id, method, params }
-    const response = await fetch(new URL("/rpc", this.url), {
-      method: "POST",
-      headers: this.headers(),
-      body: JSON.stringify(envelope),
-      signal: AbortSignal.any([this.stop.signal, AbortSignal.timeout(this.options.timeoutMs ?? 60_000)]),
-    })
+    let response: Response
+    try {
+      response = await fetch(new URL("/rpc", this.url), {
+        method: "POST",
+        headers: this.headers(),
+        body: JSON.stringify(envelope),
+        signal: AbortSignal.any([this.stop.signal, AbortSignal.timeout(this.options.timeoutMs ?? 60_000)]),
+      })
+    } catch (cause) {
+      if (cause instanceof Error && (cause.name === "AbortError" || cause.name === "TimeoutError")) {
+        throw cause
+      }
+      throw new EngineError(
+        "engine_unreachable",
+        "Failed to reach local miao engine (request payload may be too large or the local engine restarted). Please retry or restart MiaoDesktop.",
+      )
+    }
+    if (response.status === 413) {
+      throw new EngineError(
+        "engine_payload_too_large",
+        "Request payload exceeds local engine limit; try attaching large files as local documents.",
+      )
+    }
     this.validate(response)
     const message: unknown = await response.json()
     if (!record(message)) throw new EngineError("engine_protocol", "the engine response is not an envelope")

@@ -392,9 +392,9 @@ mod cors_tests {
     }
 }
 
-/// Provider requests may carry base64 image attachments; match the engine's
-/// 8 MiB attachment bound plus envelope headroom.
-const MAX_BODY: usize = 9 * 1024 * 1024;
+/// Provider requests may carry multiple base64 image attachments; allow generous
+/// loopback RPC headroom so large multi-attachment prompts never drop connections.
+const MAX_BODY: usize = 64 * 1024 * 1024;
 
 struct Shared {
     runtime: Runtime,
