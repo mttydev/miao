@@ -6,6 +6,7 @@ import {
   isEmptyDraftSession,
   isPlaceholderSessionTitle,
   isSessionToday,
+  matchSessionToResume,
   resolveSessionDisplayTitle,
 } from "./session-list"
 
@@ -73,5 +74,20 @@ describe("session-list", () => {
     const yesterday = new Date(2026, 11, 17, 13, 24, 0).getTime()
     expect(isSessionToday(yesterday, now)).toBe(false)
     expect(formatSessionTimestamp(yesterday, "刚刚", true, now)).toContain("17")
+  })
+
+  test("resolves a unique session to resume by exact id, id prefix, or title query", () => {
+    const list = [
+      base({ id: "ses_alpha123", title: "Fix OAuth login", preview: "github 429" }),
+      base({ id: "ses_beta456", title: "Fix search bar", preview: "filter rows" }),
+    ]
+    expect(matchSessionToResume(list, "", "New Task")).toBeUndefined()
+    expect(matchSessionToResume(list, "ses_alpha123", "New Task")?.id).toBe("ses_alpha123")
+    expect(matchSessionToResume(list, "ses_beta", "New Task")?.id).toBe("ses_beta456")
+    expect(matchSessionToResume(list, "fix oauth login", "New Task")?.id).toBe("ses_alpha123")
+    expect(matchSessionToResume(list, "github 429", "New Task")?.id).toBe("ses_alpha123")
+    // Ambiguous query returns undefined so the caller opens the filtered session list.
+    expect(matchSessionToResume(list, "Fix", "New Task")).toBeUndefined()
+    expect(matchSessionToResume(list, "ses_", "New Task")).toBeUndefined()
   })
 })

@@ -195,7 +195,7 @@ impl Builtin {
             Builtin::Worktrees => "Git worktrees of this checkout",
             Builtin::TurnTimings => "Show phase timings of this turn",
             Builtin::Theme => "Select a theme",
-            Builtin::Sessions => "Browse sessions",
+            Builtin::Sessions => "Browse and resume sessions",
             Builtin::NewSession => "New session",
             Builtin::Clear => "Clear this session's context",
             Builtin::Compact => "Compact this Session's history now",
@@ -305,13 +305,21 @@ pub struct Template {
     pub template: String,
 }
 
-/// Names offered by slash completion: every builtin, then discovered templates
-/// that do not shadow one.
+/// Names offered by slash completion: every builtin and its unique aliases,
+/// then discovered templates that do not shadow one.
 pub fn completion_names(templates: &[Template]) -> Vec<String> {
-    let mut names = Builtin::ALL
-        .into_iter()
-        .map(|builtin| builtin.name().to_string())
-        .collect::<Vec<_>>();
+    let mut names = Vec::new();
+    for builtin in Builtin::ALL {
+        let primary = builtin.name();
+        if !names.iter().any(|name| name == primary) {
+            names.push(primary.to_string());
+        }
+        for &alias in builtin.aliases() {
+            if !names.iter().any(|name| name == alias) {
+                names.push(alias.to_string());
+            }
+        }
+    }
     for template in templates {
         if !names.contains(&template.name) {
             names.push(template.name.clone());
@@ -320,14 +328,24 @@ pub fn completion_names(templates: &[Template]) -> Vec<String> {
     names
 }
 
-/// What each completion offers, as `(name, one-line meaning)`. Builtins carry
-/// their dialog label; a template carries its own description. The palette
-/// shows this beside the name so the operator does not have to open each one.
+/// What each completion offers, as `(name, one-line meaning)`. Builtins and
+/// their aliases carry the builtin's dialog label; a template carries its own
+/// description. The palette shows this beside the name so the operator does not
+/// have to open each one.
 pub fn completion_details(templates: &[Template]) -> Vec<(String, String)> {
-    let mut details = Builtin::ALL
-        .into_iter()
-        .map(|builtin| (builtin.name().to_string(), builtin.label().to_string()))
-        .collect::<Vec<_>>();
+    let mut details: Vec<(String, String)> = Vec::new();
+    for builtin in Builtin::ALL {
+        let primary = builtin.name();
+        let label = builtin.label();
+        if !details.iter().any(|(name, _)| name == primary) {
+            details.push((primary.to_string(), label.to_string()));
+        }
+        for &alias in builtin.aliases() {
+            if !details.iter().any(|(name, _)| name == alias) {
+                details.push((alias.to_string(), label.to_string()));
+            }
+        }
+    }
     for template in templates {
         if !details.iter().any(|(name, _)| name == &template.name) {
             details.push((template.name.clone(), template.description.clone()));
@@ -946,6 +964,21 @@ mod tests {
             1,
             "a builtin is described once"
         );
+        assert!(
+            details
+                .iter()
+                .any(|(name, detail)| name == "resume" && detail == "Browse and resume sessions"),
+            "resume alias is discoverable in slash completion"
+        );
+        assert_eq!(
+            details.iter().filter(|(name, _)| name == "resume").count(),
+            1,
+            "an alias is described once"
+        );
+        let names = completion_names(&[]);
+        assert!(names.iter().any(|name| name == "resume"));
+        let unique: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
+        assert_eq!(unique.len(), names.len(), "completion names are unique");
     }
 
     #[test]

@@ -146,6 +146,7 @@ import {
   initialSessionTitle,
   isEmptyDraftSession,
   isSessionToday,
+  matchSessionToResume,
   resolveSessionDisplayTitle,
 } from "./session-list"
 import { ProvidersModal, type MiaoAccountStatus, type ProviderBridge } from "./providers-modal"
@@ -204,6 +205,7 @@ const STARTER_KEYS: DesktopTextKey[] = [
 
 const SLASH_COMMANDS = [
   { name: "/new", descZh: "新建任务会话", descEn: "Create a new task session" },
+  { name: "/resume", descZh: "搜索并恢复历史会话", descEn: "Search and resume a previous session" },
   { name: "/clear", descZh: "清空当前会话上下文", descEn: "Clear current session context" },
   { name: "/compact", descZh: "压缩当前会话历史", descEn: "Compact conversation history" },
   { name: "/fork", descZh: "派生一个新会话分支", descEn: "Fork this session into a new branch" },
@@ -508,6 +510,7 @@ export function SessionSurface(props: {
   const [busy, setBusy] = createSignal(false)
   const [actionBusy, setActionBusy] = createSignal(false)
   const [query, setQuery] = createSignal("")
+  let sidebarSearchInput: HTMLInputElement | undefined
   const [dialog, setDialog] = createSignal<{ kind: "rename" | "delete"; session: EngineSessionSummary; title: string }>()
   const [catalog, setCatalog] = createSignal<EngineModelRow[]>([])
   const [providerCatalog, setProviderCatalog] = createSignal<EngineProviderCatalogRow[]>([])
@@ -2256,6 +2259,27 @@ export function SessionSurface(props: {
       startNewDraft()
       return
     }
+    if (trimmed === "/resume" || trimmed.startsWith("/resume ") || trimmed === "/sessions" || trimmed.startsWith("/sessions ")) {
+      const arg = trimmed.replace(/^\/(resume|sessions)\b/, "").trim()
+      setDraft("")
+      setMentions([])
+      const matched = arg
+        ? matchSessionToResume(visibleSessions(), arg, desktop.t("sidebar.newTask")) ??
+          matchSessionToResume(sessions(), arg, desktop.t("sidebar.newTask"))
+        : undefined
+      if (matched) {
+        await open(matched)
+        return
+      }
+      setSidebarOpen(true)
+      setQuery(arg)
+      void refreshSessions().catch(() => {})
+      window.requestAnimationFrame(() => {
+        sidebarSearchInput?.focus()
+        sidebarSearchInput?.select()
+      })
+      return
+    }
     if (trimmed === "/plan") {
       setDraft("")
       await switchMode("plan")
@@ -2430,6 +2454,19 @@ export function SessionSurface(props: {
 
   const paletteCommands = createMemo<PaletteCommand[]>(() => [
     { id: "new", label: desktop.t("sidebar.newTask"), shortcut: "Ctrl+N", run: () => startNewDraft() },
+    {
+      id: "resume",
+      label: desktop.isZh() ? "恢复历史会话" : "Resume Session",
+      hint: "/resume",
+      run: () => {
+        setSidebarOpen(true)
+        void refreshSessions().catch(() => {})
+        window.requestAnimationFrame(() => {
+          sidebarSearchInput?.focus()
+          sidebarSearchInput?.select()
+        })
+      },
+    },
     {
       id: "models-search",
       label: desktop.isZh() ? "搜索并切换模型" : "Search & Switch Model",
@@ -3161,6 +3198,9 @@ export function SessionSurface(props: {
                     <Icon name="magnifying-glass" size="small" />
                   </span>
                   <input
+                    ref={(el) => {
+                      sidebarSearchInput = el
+                    }}
                     type="search"
                     class="w-full rounded-xl border border-v2-border-border-muted/60 bg-v2-background-bg-base/75 py-1.5 pl-8 pr-2.5 text-12-regular outline-none transition-colors placeholder:text-v2-text-text-faint focus:border-v2-border-border-strong focus:bg-v2-background-bg-base"
                     placeholder={language.t("desktop.surface.sidebar.search")}

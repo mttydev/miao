@@ -72,3 +72,28 @@ export function formatSessionTimestamp(
     day: "numeric",
   })
 }
+
+export function matchSessionToResume(
+  sessions: readonly EngineSessionSummary[],
+  rawQuery: string,
+  fallbackTitle: string,
+): EngineSessionSummary | undefined {
+  const query = rawQuery.trim()
+  if (!query) return undefined
+  const exactId = sessions.find((item) => item.id === query)
+  if (exactId) return exactId
+  const prefixMatches = sessions.filter((item) => item.id.startsWith(query))
+  if (prefixMatches.length === 1) return prefixMatches[0]
+  const lower = query.toLowerCase()
+  const exactTitleMatches = sessions.filter(
+    (item) => resolveSessionDisplayTitle(item.title, item.preview, fallbackTitle).toLowerCase() === lower,
+  )
+  if (exactTitleMatches.length === 1) return exactTitleMatches[0]
+  const partialMatches = sessions.filter((item) => {
+    const title = resolveSessionDisplayTitle(item.title, item.preview, fallbackTitle).toLowerCase()
+    const preview = (item.preview ?? "").toLowerCase()
+    return item.id.toLowerCase().includes(lower) || title.includes(lower) || preview.includes(lower)
+  })
+  if (partialMatches.length === 1) return partialMatches[0]
+  return undefined
+}
