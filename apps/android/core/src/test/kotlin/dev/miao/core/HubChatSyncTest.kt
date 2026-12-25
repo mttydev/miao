@@ -60,6 +60,19 @@ class HubChatSyncTest {
         val emptyBlobs = HubChatMessageSync(id = "m-plain", role = "user", text = "hi")
         val plainJson = emptyBlobs.toJson()
         assertNull(plainJson["fileBlobs"])
+        assertNull(plainJson["fileRefs"])
         assertEquals(emptyMap(), HubChatMessageSync.fromJson(plainJson)?.fileBlobs)
+        assertEquals(emptyMap(), HubChatMessageSync.fromJson(plainJson)?.fileRefs)
+
+        val sha = "a".repeat(64)
+        val withRefs = HubChatMessageSync(
+            id = "m-ref",
+            role = "assistant",
+            text = "PDF ready",
+            files = listOf("report.pdf"),
+            fileRefs = mapOf("report.pdf" to sha),
+        )
+        val refDecoded = HubChatMessageSync.fromJson(CanonicalJson.parse(CanonicalJson.encodeBytes(withRefs.toJson())))
+        assertEquals(mapOf("report.pdf" to sha), refDecoded?.fileRefs)
     }
 }

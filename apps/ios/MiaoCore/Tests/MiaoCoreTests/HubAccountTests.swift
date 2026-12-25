@@ -212,5 +212,18 @@ final class HubAccountTests: XCTestCase {
         XCTAssertNil(plainObj["fileBlobs"])
         let decodedPlain = try JSONDecoder().decode(HubChatMessageSync.self, from: plainData)
         XCTAssertTrue(decodedPlain.fileBlobs.isEmpty)
+        XCTAssertTrue(decodedPlain.fileRefs.isEmpty)
+        XCTAssertNil(plainObj["fileRefs"])
+
+        let sha = String(repeating: "a", count: 64)
+        let withRefs = HubChatMessageSync(
+            id: "m-ref",
+            role: "assistant",
+            text: "PDF ready",
+            files: ["report.pdf"],
+            fileRefs: ["report.pdf": sha]
+        )
+        let refDecoded = try JSONDecoder().decode(HubChatMessageSync.self, from: try JSONEncoder().encode(withRefs))
+        XCTAssertEqual(refDecoded.fileRefs, ["report.pdf": sha])
     }
 }

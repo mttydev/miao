@@ -118,8 +118,15 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
     private val syncMetaFile = File(context.filesDir, "LocalAgent/chat-sync-meta.json")
     private var catalogFetchedAt: Long = 0L
     private var syncMeta = LocalChatSyncMeta()
+    interface ChatFileSyncTransport {
+        suspend fun existingFiles(hashes: List<String>): Set<String>
+        suspend fun uploadFile(sha256: String, name: String, mimeType: String, data: ByteArray): Boolean
+        suspend fun downloadFile(sha256: String): ByteArray?
+    }
+
     private var syncAccountKeyProvider: (suspend () -> String?)? = null
     private var syncTransport: (suspend (Long, List<HubChatGroupSync>, List<HubChatSessionSync>) -> HubChatSyncResult?)? = null
+    private var syncFileTransport: ChatFileSyncTransport? = null
     private var syncDebounceJob: Job? = null
     private val syncLock = Mutex()
 
@@ -2228,9 +2235,11 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
     fun bindAccountSync(
         accountKeyProvider: (suspend () -> String?)?,
         transport: (suspend (Long, List<HubChatGroupSync>, List<HubChatSessionSync>) -> HubChatSyncResult?)?,
+        fileTransport: ChatFileSyncTransport? = null,
     ) {
         syncAccountKeyProvider = accountKeyProvider
         syncTransport = transport
+        syncFileTransport = fileTransport
         if (accountKeyProvider == null || transport == null) {
             syncDebounceJob?.cancel()
             syncDebounceJob = null
@@ -2290,21 +2299,33 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                     }
                 }
 
+                val sessionsEligibleToPush = buildList {
+                    for (session in sessions) {
+                        if (session.messages.isEmpty()) continue
+                        val key = LocalChatSyncEngine.normalizeID(session.id)
+                        if (session.id in runningSessionIDs) continue
+                        if (initialForAccount || key in syncMeta.dirtySessionIDs) {
+                            add(session)
+                        }
+                    }
+                }
+                val uploadedFileRefs = uploadMissingWorkspaceFiles(sessionsEligibleToPush)
+
                 val sessionsToPush = buildList {
                     val existingKeys = LinkedHashSet<String>()
                     for (session in sessions) {
                         if (session.messages.isEmpty()) continue
                         val key = LocalChatSyncEngine.normalizeID(session.id)
                         existingKeys += key
-                        if (session.id in runningSessionIDs) continue
-                        if (initialForAccount || key in syncMeta.dirtySessionIDs) {
-                            add(
-                                LocalChatSyncEngine.toWireSession(
-                                    session = session,
-                                    fileLoader = { rel -> loadSyncWorkspaceFile(rel) },
-                                ),
-                            )
-                        }
+                    }
+                    for (session in sessionsEligibleToPush) {
+                        add(
+                            LocalChatSyncEngine.toWireSession(
+                                session = session,
+                                fileLoader = { rel -> loadInlineSyncWorkspaceFile(rel) },
+                                fileRefResolver = { rel -> uploadedFileRefs[rel] },
+                            ),
+                        )
                     }
                     for ((key, deletedAt) in syncMeta.deletedSessions) {
                         if (key !in existingKeys && (initialForAccount || key in syncMeta.dirtySessionIDs)) {
@@ -2326,6 +2347,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                 val since = if (initialForAccount) 0L else maxOf(0L, syncMeta.lastSyncedAt - 2000L)
                 val batches = buildSessionBatches(sessionsToPush)
                 var mergedAny = false
+                val allPendingFileRefs = LinkedHashMap<String, String>()
                 for ((idx, batch) in batches.withIndex()) {
                     val isFirst = idx == 0
                     val isLast = idx == batches.lastIndex
@@ -2346,6 +2368,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                     if (merged.materializedFiles) {
                         fileSyncRevision += 1
                     }
+                    allPendingFileRefs.putAll(merged.pendingFileRefs)
                     if (merged.changed) {
                         mergedAny = true
                         groups = merged.groups
@@ -2359,6 +2382,12 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                 if (mergedAny) {
                     saveGroups()
                     persist()
+                }
+                if (allPendingFileRefs.isNotEmpty()) {
+                    val downloadedAny = downloadMissingWorkspaceFiles(allPendingFileRefs)
+                    if (downloadedAny) {
+                        fileSyncRevision += 1
+                    }
                 }
                 // Clear dirty flags for items we just uploaded cleanly.
                 val uploadedGroupKeys = groupsToPush.map { it.id }.toSet()
@@ -2380,13 +2409,74 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         }
     }
 
-    private fun loadSyncWorkspaceFile(rel: String): ByteArray? {
+    private fun loadInlineSyncWorkspaceFile(rel: String): ByteArray? {
         val safe = LocalChatSyncEngine.normalizeSyncRelativePath(rel) ?: return null
         val file = runCatching { resolve(safe) }.getOrNull() ?: return null
         if (!file.isFile) return null
         val len = file.length()
-        if (len <= 0L || len > LocalChatSyncEngine.MAX_SYNC_FILE_BYTES) return null
+        if (len <= 0L || len > LocalChatSyncEngine.MAX_INLINE_BLOB_BYTES) return null
         return runCatching { file.readBytes() }.getOrNull()
+    }
+
+    private suspend fun uploadMissingWorkspaceFiles(sessionsToPush: List<LocalSession>): Map<String, String> {
+        val fileTransport = syncFileTransport ?: return emptyMap()
+        val relPaths = LinkedHashSet<String>()
+        for (s in sessionsToPush) {
+            relPaths.addAll(LocalChatSyncEngine.referencedFiles(s))
+        }
+        if (relPaths.isEmpty()) return emptyMap()
+
+        data class LocalCandidate(val rel: String, val file: File, val sha256: String, val mime: String)
+        val candidates = withContext(Dispatchers.IO) {
+            relPaths.mapNotNull { rel ->
+                val file = runCatching { resolve(rel) }.getOrNull() ?: return@mapNotNull null
+                if (!file.isFile) return@mapNotNull null
+                val len = file.length()
+                if (len <= 0L || len > LocalChatSyncEngine.MAX_SYNC_FILE_BYTES) return@mapNotNull null
+                val bytes = runCatching { file.readBytes() }.getOrNull() ?: return@mapNotNull null
+                val sha = LocalChatSyncEngine.sha256Hex(bytes)
+                LocalCandidate(rel, file, sha, guessMimeType(file.name))
+            }
+        }
+        if (candidates.isEmpty()) return emptyMap()
+
+        val uniqueHashes = candidates.map { it.sha256 }.distinct()
+        val alreadyPresent = runCatching { fileTransport.existingFiles(uniqueHashes) }.getOrDefault(emptySet())
+        val uploadedHashes = alreadyPresent.toMutableSet()
+        for (item in candidates) {
+            if (item.sha256 in uploadedHashes) continue
+            val bytes = withContext(Dispatchers.IO) { runCatching { item.file.readBytes() }.getOrNull() } ?: continue
+            val ok = runCatching {
+                fileTransport.uploadFile(item.sha256, item.file.name, item.mime, bytes)
+            }.getOrDefault(false)
+            if (ok) uploadedHashes += item.sha256
+        }
+        return buildMap {
+            for (item in candidates) {
+                if (item.sha256 in uploadedHashes) put(item.rel, item.sha256)
+            }
+        }
+    }
+
+    private suspend fun downloadMissingWorkspaceFiles(refs: Map<String, String>): Boolean {
+        val fileTransport = syncFileTransport ?: return false
+        val missing = withContext(Dispatchers.IO) {
+            refs.entries.filter { (rel, _) ->
+                val target = runCatching { resolve(rel) }.getOrNull()
+                target != null && (!target.isFile || target.length() <= 0L)
+            }
+        }
+        if (missing.isEmpty()) return false
+        var anyWritten = false
+        for ((rel, expectedSha) in missing) {
+            val bytes = runCatching { fileTransport.downloadFile(expectedSha) }.getOrNull() ?: continue
+            if (bytes.isEmpty() || bytes.size > LocalChatSyncEngine.MAX_SYNC_FILE_BYTES) continue
+            val actualSha = withContext(Dispatchers.IO) { LocalChatSyncEngine.sha256Hex(bytes) }
+            if (actualSha != expectedSha) continue
+            val written = withContext(Dispatchers.IO) { materializeSyncWorkspaceFile(rel, bytes) }
+            if (written) anyWritten = true
+        }
+        return anyWritten
     }
 
     private fun materializeSyncWorkspaceFile(rel: String, bytes: ByteArray): Boolean {

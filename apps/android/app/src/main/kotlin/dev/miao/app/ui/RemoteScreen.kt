@@ -139,6 +139,16 @@ fun MiaoRoot(model: AppModel) {
             agent.bindAccountSync(
                 accountKeyProvider = { model.currentAccountSyncKey() },
                 transport = { since, groups, sessions -> model.syncChatHistory(since, groups, sessions) },
+                fileTransport = object : LocalAgent.ChatFileSyncTransport {
+                    override suspend fun existingFiles(hashes: List<String>): Set<String> =
+                        model.existingChatFiles(hashes)
+
+                    override suspend fun uploadFile(sha256: String, name: String, mimeType: String, data: ByteArray): Boolean =
+                        model.uploadChatFile(sha256, name, mimeType, data)
+
+                    override suspend fun downloadFile(sha256: String): ByteArray? =
+                        model.downloadChatFile(sha256)
+                },
             )
             agent.syncAccountChats(forceFull = false)
         } else {

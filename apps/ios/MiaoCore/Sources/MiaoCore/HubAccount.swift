@@ -53,6 +53,7 @@ public struct HubChatMessageSync: Codable, Sendable, Equatable {
     public let images: [String]
     public let files: [String]
     public let fileBlobs: [String: String]
+    public let fileRefs: [String: String]
     public let attachmentContext: String?
 
     public init(
@@ -63,6 +64,7 @@ public struct HubChatMessageSync: Codable, Sendable, Equatable {
         images: [String] = [],
         files: [String] = [],
         fileBlobs: [String: String] = [:],
+        fileRefs: [String: String] = [:],
         attachmentContext: String? = nil
     ) {
         self.id = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -72,11 +74,12 @@ public struct HubChatMessageSync: Codable, Sendable, Equatable {
         self.images = images
         self.files = files
         self.fileBlobs = fileBlobs
+        self.fileRefs = fileRefs
         self.attachmentContext = attachmentContext
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, role, text, toolName, images, files, fileBlobs, attachmentContext
+        case id, role, text, toolName, images, files, fileBlobs, fileRefs, attachmentContext
     }
 
     public init(from decoder: Decoder) throws {
@@ -88,6 +91,7 @@ public struct HubChatMessageSync: Codable, Sendable, Equatable {
         images = try container.decodeIfPresent([String].self, forKey: .images) ?? []
         files = try container.decodeIfPresent([String].self, forKey: .files) ?? []
         fileBlobs = try container.decodeIfPresent([String: String].self, forKey: .fileBlobs) ?? [:]
+        fileRefs = try container.decodeIfPresent([String: String].self, forKey: .fileRefs) ?? [:]
         attachmentContext = try container.decodeIfPresent(String.self, forKey: .attachmentContext)
     }
 
@@ -101,6 +105,9 @@ public struct HubChatMessageSync: Codable, Sendable, Equatable {
         try container.encode(files, forKey: .files)
         if !fileBlobs.isEmpty {
             try container.encode(fileBlobs, forKey: .fileBlobs)
+        }
+        if !fileRefs.isEmpty {
+            try container.encode(fileRefs, forKey: .fileRefs)
         }
         try container.encodeIfPresent(attachmentContext, forKey: .attachmentContext)
     }
@@ -588,6 +595,86 @@ public actor HubAccount {
         }
     }
 
+    private struct ChatFilesExistsRequest: Encodable {
+        let hashes: [String]
+    }
+
+    private struct ChatFilesExistsResponse: Decodable {
+        let present: [String]
+    }
+
+    public func existingChatFiles(hashes: [String]) async throws -> Set<String> {
+        let clean = Array(Set(hashes.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { $0.count == 64 })).prefix(200)
+        guard !clean.isEmpty else { return [] }
+        let expected = generation
+        let token = try await bearer()
+        guard generation == expected else { throw HubAccountError.superseded }
+        let body = try JSONEncoder().encode(ChatFilesExistsRequest(hashes: Array(clean)))
+        do {
+            let (data, _) = try await send(
+                "/api/hub/chat/files/exists",
+                credential: token,
+                body: body,
+                retryable: true,
+                maxResponseBytes: 128 * 1024
+            )
+            guard generation == expected else { throw HubAccountError.superseded }
+            let decoded = try JSONDecoder().decode(ChatFilesExistsResponse.self, from: data)
+            return Set(decoded.present.map { $0.lowercased() }.filter { $0.count == 64 })
+        } catch HubAccountError.rejected(404) {
+            return []
+        }
+    }
+
+    public func uploadChatFile(sha256: String, name: String, mimeType: String, data: Data) async throws -> Bool {
+        let cleanSha = sha256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard cleanSha.count == 64, !data.isEmpty, data.count <= 25 * 1024 * 1024 else { return false }
+        let expected = generation
+        let token = try await bearer()
+        guard generation == expected else { throw HubAccountError.superseded }
+        let safeMime = mimeType.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "application/octet-stream" : mimeType
+        do {
+            _ = try await send(
+                "/api/hub/chat/files/\(cleanSha)",
+                credential: token,
+                body: data,
+                query: [
+                    URLQueryItem(name: "name", value: String(name.prefix(200))),
+                    URLQueryItem(name: "mime", value: safeMime),
+                ],
+                method: "PUT",
+                retryable: true,
+                maxResponseBytes: 64 * 1024,
+                contentType: safeMime
+            )
+            return true
+        } catch HubAccountError.rejected(let code) where code == 404 || code == 413 || code == 429 {
+            return false
+        }
+    }
+
+    public func downloadChatFile(sha256: String) async throws -> Data? {
+        let cleanSha = sha256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard cleanSha.count == 64 else { return nil }
+        let expected = generation
+        let token = try await bearer()
+        guard generation == expected else { throw HubAccountError.superseded }
+        do {
+            let (data, _) = try await send(
+                "/api/hub/chat/files/\(cleanSha)",
+                credential: token,
+                method: "GET",
+                retryable: true,
+                maxResponseBytes: 26 * 1024 * 1024,
+                accept: "*/*"
+            )
+            guard generation == expected else { throw HubAccountError.superseded }
+            return data.isEmpty ? nil : data
+        } catch HubAccountError.rejected(404) {
+            return nil
+        }
+    }
+
     public func hosts() async throws -> [HubDirectoryHost] {
         let expected = generation
         let token = try await bearer()
@@ -907,7 +994,9 @@ public actor HubAccount {
     private func send(_ path: String, credential: String? = nil, body: Data? = nil,
                       query: [URLQueryItem] = [], method: String? = nil,
                       retryable: Bool = false, retryTransportOnly: Bool = false,
-                      maxResponseBytes: Int = 128 * 1024) async throws -> (Data, HTTPURLResponse) {
+                      maxResponseBytes: Int = 128 * 1024,
+                      contentType: String = "application/json",
+                      accept: String = "application/json") async throws -> (Data, HTTPURLResponse) {
         var components = URLComponents(url: origin.appendingPathComponent(String(path.dropFirst())), resolvingAgainstBaseURL: false)!
         if !query.isEmpty { components.queryItems = query }
         guard let url = components.url else { throw HubAccountError.invalidEndpoint }
@@ -916,8 +1005,8 @@ public actor HubAccount {
         request.httpMethod = resolvedMethod
         request.httpBody = body
         request.setValue(origin.absoluteString, forHTTPHeaderField: "Origin")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        if body != nil { request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
+        request.setValue(accept, forHTTPHeaderField: "Accept")
+        if body != nil { request.setValue(contentType, forHTTPHeaderField: "Content-Type") }
         if let credential { request.setValue("Bearer " + credential, forHTTPHeaderField: "Authorization") }
 
         let canRetryHTTP = retryable || resolvedMethod == "GET"
