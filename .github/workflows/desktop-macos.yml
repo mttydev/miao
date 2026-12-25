@@ -78,9 +78,22 @@ jobs:
       - name: Ensure self-hosted macOS tool paths
         if: runner.environment == 'self-hosted'
         run: |
+          set -euo pipefail
           for p in "$HOME/.cargo/bin" "/opt/homebrew/bin" "/usr/local/bin"; do
-            [ -d "$p" ] && echo "$p" >> "$GITHUB_PATH"
+            if [ -d "$p" ]; then
+              echo "$p" >> "$GITHUB_PATH"
+              export PATH="$p:$PATH"
+            fi
           done
+          if ! command -v gh >/dev/null 2>&1; then
+            gh_arch=$([ "$(uname -m)" = "arm64" ] && echo "arm64" || echo "amd64")
+            gh_ver="2.108.0"
+            mkdir -p "$RUNNER_TEMP/gh-cli"
+            curl -fsSL "https://github.com/cli/cli/releases/download/v${gh_ver}/gh_${gh_ver}_macOS_${gh_arch}.zip" -o "$RUNNER_TEMP/gh.zip"
+            unzip -q "$RUNNER_TEMP/gh.zip" -d "$RUNNER_TEMP/gh-cli"
+            gh_bin="$(dirname "$(find "$RUNNER_TEMP/gh-cli" -type f -name gh | head -n 1)")"
+            echo "$gh_bin" >> "$GITHUB_PATH"
+          fi
 
       - name: Setup Node
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
