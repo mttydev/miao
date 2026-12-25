@@ -489,6 +489,26 @@ final class AppModel {
         }
     }
 
+    func currentAccountSyncKey() async -> String? {
+        guard accountSignedIn, let account else { return nil }
+        let origin = (await account.origin).absoluteString.lowercased()
+        if let id = accountIdentityID ?? accountProfile?.id, !id.isEmpty {
+            return "\(origin)|\(id)"
+        }
+        guard let profile = try? await account.authenticatedProfile() else { return nil }
+        persistAccountProfile(profile)
+        return "\(origin)|\(profile.id)"
+    }
+
+    func syncChatHistory(
+        since: Int64,
+        groups: [HubChatGroupSync],
+        sessions: [HubChatSessionSync]
+    ) async throws -> HubChatSyncResult? {
+        guard accountSignedIn, let account else { return nil }
+        return try await account.syncChatHistory(since: since, groups: groups, sessions: sessions)
+    }
+
     func syncMiaoWallet() async {
         guard !walletBusy else { return }
         guard accountSignedIn, let account else {

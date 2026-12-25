@@ -1,5 +1,6 @@
 import AVFoundation
 import Compression
+import CryptoKit
 import Foundation
 import MCP
 import MiaoCore
@@ -237,6 +238,13 @@ final class LocalAgent {
     /// Target group for an unsaved blank draft (`currentID == nil`); promoted into
     /// `sessions` only when the user actually sends the first message.
     private(set) var draftGroupID: UUID?
+    private(set) var chatSyncBusy = false
+    private(set) var chatSyncLastAt: Date?
+    private(set) var chatSyncError: String?
+    private var syncMeta = LocalChatSyncMeta()
+    private var syncAccountKeyProvider: (@MainActor () async -> String?)?
+    private var syncTransport: (@MainActor (Int64, [HubChatGroupSync], [HubChatSessionSync]) async throws -> HubChatSyncResult?)?
+    private var syncDebounceTask: Task<Void, Never>?
 
     var currentSession: LocalSession? {
         sessions.first { $0.id == currentID }
@@ -385,6 +393,7 @@ final class LocalAgent {
     private var groupsURL: URL { configURL.deletingLastPathComponent().appendingPathComponent("groups.json") }
     private var legacyHistoryURL: URL { configURL.deletingLastPathComponent().appendingPathComponent("history.json") }
     private var catalogURL: URL { configURL.deletingLastPathComponent().appendingPathComponent("models-catalog.json") }
+    private var syncMetaURL: URL { configURL.deletingLastPathComponent().appendingPathComponent("chat-sync-meta.json") }
 
     private nonisolated static func makeStreamingConfiguration(ephemeral: Bool) -> URLSessionConfiguration {
         let config: URLSessionConfiguration = ephemeral ? .ephemeral : .default
@@ -809,6 +818,10 @@ final class LocalAgent {
             groupsLoadBlocked = false
         }
 
+        if case .loaded(let meta) = readProtectedJSON(LocalChatSyncMeta.self, from: syncMetaURL) {
+            syncMeta = meta
+        }
+
         switch readProtectedJSON([LocalSession].self, from: historyURL) {
         case .loaded(let value):
             sessions = value
@@ -901,7 +914,10 @@ final class LocalAgent {
     func renameSession(_ id: UUID, title: String) {
         guard let index = sessions.firstIndex(where: { $0.id == id }) else { return }
         sessions[index].title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        sessions[index].updated = Date()
+        markSessionDirty(id)
         persist()
+        scheduleChatSync()
     }
 
     var activeSessions: [LocalSession] {
@@ -916,19 +932,25 @@ final class LocalAgent {
 
     func archiveSession(_ id: UUID) {
         guard let index = sessions.firstIndex(where: { $0.id == id }) else { return }
-        sessions[index].archivedAt = Date()
+        let now = Date()
+        sessions[index].archivedAt = now
+        sessions[index].updated = now
         if currentID == id {
             currentID = nil
             draftGroupID = nil
         }
+        markSessionDirty(id)
         persist()
+        scheduleChatSync()
     }
 
     func unarchiveSession(_ id: UUID) {
         guard let index = sessions.firstIndex(where: { $0.id == id }) else { return }
         sessions[index].archivedAt = nil
         sessions[index].updated = Date()
+        markSessionDirty(id)
         persist()
+        scheduleChatSync()
     }
 
     func deleteSession(_ id: UUID) {
@@ -939,7 +961,9 @@ final class LocalAgent {
             currentID = sessions.first(where: { !$0.isArchived })?.id
             draftGroupID = nil
         }
+        markSessionDeleted(id)
         persist()
+        scheduleChatSync()
     }
 
     @discardableResult
@@ -951,7 +975,9 @@ final class LocalAgent {
         }
         let group = LocalSessionGroup(name: trimmed)
         groups.append(group)
+        markGroupDirty(group.id)
         persistGroups()
+        scheduleChatSync()
         return group
     }
 
@@ -959,24 +985,36 @@ final class LocalAgent {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let index = groups.firstIndex(where: { $0.id == id }) else { return }
         groups[index].name = trimmed
+        markGroupDirty(id)
         persistGroups()
+        scheduleChatSync()
     }
 
     func deleteGroup(_ id: UUID) {
+        let now = Date()
         groups.removeAll { $0.id == id }
         if draftGroupID == id { draftGroupID = nil }
+        var affected: [UUID] = []
         for index in sessions.indices where sessions[index].groupID == id {
             sessions[index].groupID = nil
+            sessions[index].updated = now
+            affected.append(sessions[index].id)
         }
+        markGroupDeleted(id, at: now)
+        for sid in affected { markSessionDirty(sid) }
         persistGroups()
         persist()
+        scheduleChatSync()
     }
 
     func moveSession(_ id: UUID, to groupID: UUID?) {
         guard let index = sessions.firstIndex(where: { $0.id == id }) else { return }
         if let groupID, !groups.contains(where: { $0.id == groupID }) { return }
         sessions[index].groupID = groupID
+        sessions[index].updated = Date()
+        markSessionDirty(id)
         persist()
+        scheduleChatSync()
     }
 
     func clear() {
@@ -987,7 +1025,9 @@ final class LocalAgent {
                 draftGroupID = sessions[index].groupID
                 sessions.remove(at: index)
                 currentID = nil
+                markSessionDeleted(id)
                 persist()
+                scheduleChatSync()
             }
         } else {
             stop()
@@ -1119,6 +1159,7 @@ final class LocalAgent {
             }
             targetSessionID = session.id
         }
+        markSessionDirty(targetSessionID)
         persist()
         startRun(for: targetSessionID)
     }
@@ -1152,6 +1193,8 @@ final class LocalAgent {
                 self.runningSessionIDs.remove(sessionID)
                 self.sessionTasks.removeValue(forKey: sessionID)
                 self.endBackgroundRunIfIdle()
+                self.markSessionDirty(sessionID)
+                self.scheduleChatSync(delayMs: 800)
             }
         }
     }
@@ -1205,7 +1248,9 @@ final class LocalAgent {
         while let last = list.last, last.role == .assistant || last.role == .tool { list.removeLast() }
         guard list.contains(where: { $0.role == .user }) else { return }
         sessions[index].messages = list
+        sessions[index].updated = Date()
         let targetSessionID = sessions[index].id
+        markSessionDirty(targetSessionID)
         persist()
         sessionErrors[targetSessionID] = nil
         startRun(for: targetSessionID)
@@ -1257,14 +1302,20 @@ final class LocalAgent {
                 || (rawText.hasPrefix("（") && rawText.hasSuffix("个附件）"))
         )
         let editableText = isSyntheticPlaceholder ? "" : rawText
+        let targetSessionID = sessions[index].id
         sessions[index].messages.removeSubrange(position...)
         if sessions[index].messages.isEmpty {
             draftGroupID = sessions[index].groupID
             sessions.remove(at: index)
             currentID = nil
+            markSessionDeleted(targetSessionID)
+        } else {
+            sessions[index].updated = Date()
+            markSessionDirty(targetSessionID)
         }
         error = nil
         persist()
+        scheduleChatSync()
         return RewindDraft(text: editableText, attachments: restoredAttachments)
     }
 
@@ -5494,5 +5545,499 @@ enum LocalOAuthClient {
         if let orgs = claims["organizations"] as? [[String: Any]],
            let first = orgs.first?["id"] as? String, !first.isEmpty { return first }
         return nil
+    }
+}
+
+// MARK: - Account Chat History Sync
+
+struct LocalChatSyncMeta: Codable, Sendable, Equatable {
+    var accountKey: String = ""
+    var lastSyncedAt: Int64 = 0
+    var deletedSessions: [String: Int64] = [:]
+    var deletedGroups: [String: Int64] = [:]
+    var groupUpdatedAt: [String: Int64] = [:]
+    var dirtySessionIDs: Set<String> = []
+    var dirtyGroupIDs: Set<String> = []
+}
+
+enum LocalChatSyncEngine {
+    static let maxSessionWireBytes = 1_200_000
+    static let maxBatchSessions = 40
+    static let maxBatchBytes = 3_000_000
+    static let tombstoneRetentionMs: Int64 = 30 * 24 * 60 * 60 * 1000
+
+    static func normalizeID(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    static func uuidForID(_ raw: String) -> UUID {
+        let normalized = normalizeID(raw)
+        if let parsed = UUID(uuidString: normalized) {
+            return parsed
+        }
+        let digest = Array(SHA256.hash(data: Data(normalized.utf8)))
+        var bytes = Array(digest.prefix(16))
+        bytes[6] = (bytes[6] & 0x0F) | 0x50
+        bytes[8] = (bytes[8] & 0x3F) | 0x80
+        return UUID(uuid: (
+            bytes[0], bytes[1], bytes[2], bytes[3],
+            bytes[4], bytes[5], bytes[6], bytes[7],
+            bytes[8], bytes[9], bytes[10], bytes[11],
+            bytes[12], bytes[13], bytes[14], bytes[15]
+        ))
+    }
+
+    static func dateToMs(_ date: Date) -> Int64 {
+        max(1, Int64((date.timeIntervalSince1970 * 1000.0).rounded()))
+    }
+
+    static func msToDate(_ ms: Int64) -> Date {
+        Date(timeIntervalSince1970: Double(ms) / 1000.0)
+    }
+
+    static func toWireGroup(_ group: LocalSessionGroup, updatedAt: Int64) -> HubChatGroupSync {
+        let created = dateToMs(group.created)
+        let updated = max(updatedAt, created)
+        return HubChatGroupSync(
+            id: normalizeID(group.id.uuidString),
+            name: group.name,
+            createdAt: created,
+            updatedAt: updated,
+            deletedAt: nil
+        )
+    }
+
+    static func toWireSession(_ session: LocalSession, maxBytes: Int = maxSessionWireBytes) -> HubChatSessionSync {
+        let updated = dateToMs(session.updated)
+        let created = session.created.map(dateToMs) ?? updated
+        let baseMessages = session.messages.map { msg in
+            HubChatMessageSync(
+                id: normalizeID(msg.id.uuidString),
+                role: msg.role.rawValue,
+                text: msg.text,
+                toolName: msg.toolName,
+                images: msg.images,
+                files: msg.files,
+                attachmentContext: msg.attachmentContext
+            )
+        }
+        let candidate = HubChatSessionSync(
+            id: normalizeID(session.id.uuidString),
+            title: session.title,
+            groupId: session.groupID.map { normalizeID($0.uuidString) },
+            createdAt: created,
+            updatedAt: updated,
+            lastInputAt: session.lastInputAt.map(dateToMs),
+            archivedAt: session.archivedAt.map(dateToMs),
+            deletedAt: nil,
+            messages: baseMessages
+        )
+        if let data = try? JSONEncoder().encode(candidate), data.count <= maxBytes {
+            return candidate
+        }
+        // Preserve full conversation text & metadata when inline images exceed wire budget.
+        return HubChatSessionSync(
+            id: candidate.id,
+            title: candidate.title,
+            groupId: candidate.groupId,
+            createdAt: candidate.createdAt,
+            updatedAt: candidate.updatedAt,
+            lastInputAt: candidate.lastInputAt,
+            archivedAt: candidate.archivedAt,
+            deletedAt: nil,
+            messages: baseMessages.map {
+                HubChatMessageSync(
+                    id: $0.id,
+                    role: $0.role,
+                    text: $0.text,
+                    toolName: $0.toolName,
+                    images: [],
+                    files: $0.files,
+                    attachmentContext: $0.attachmentContext
+                )
+            }
+        )
+    }
+
+    struct MergeResult {
+        let groups: [LocalSessionGroup]
+        let sessions: [LocalSession]
+        let meta: LocalChatSyncMeta
+        let changed: Bool
+    }
+
+    static func merge(
+        localGroups: [LocalSessionGroup],
+        localSessions: [LocalSession],
+        meta: LocalChatSyncMeta,
+        remote: HubChatSyncResult,
+        activeStreamingIDs: Set<UUID> = []
+    ) -> MergeResult {
+        let streamingKeys = Set(activeStreamingIDs.map { normalizeID($0.uuidString) })
+        var changed = false
+
+        var groupsByKey: [String: LocalSessionGroup] = [:]
+        var groupOrder: [String] = []
+        for group in localGroups {
+            let key = normalizeID(group.id.uuidString)
+            if groupsByKey[key] == nil { groupOrder.append(key) }
+            groupsByKey[key] = group
+        }
+        var deletedGroups = meta.deletedGroups
+        var groupUpdatedAt = meta.groupUpdatedAt
+        var dirtyGroups = meta.dirtyGroupIDs
+
+        for rg in remote.groups {
+            let key = normalizeID(rg.id)
+            guard !key.isEmpty else { continue }
+            let existing = groupsByKey[key]
+            let localDeletedAt = deletedGroups[key] ?? 0
+            let localUpdated = groupUpdatedAt[key] ?? existing.map { dateToMs($0.created) } ?? 0
+
+            if let remoteDeleted = rg.deletedAt, remoteDeleted > 0 {
+                if rg.updatedAt >= localUpdated && rg.updatedAt >= localDeletedAt {
+                    if existing != nil {
+                        groupsByKey.removeValue(forKey: key)
+                        groupOrder.removeAll { $0 == key }
+                        changed = true
+                    }
+                    deletedGroups[key] = max(remoteDeleted, rg.updatedAt)
+                    groupUpdatedAt.removeValue(forKey: key)
+                    dirtyGroups.remove(key)
+                }
+            } else {
+                if localDeletedAt > rg.updatedAt { continue }
+                let resolvedName = rg.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let existing {
+                    if rg.updatedAt > localUpdated || (rg.updatedAt == localUpdated && !resolvedName.isEmpty && resolvedName != existing.name) {
+                        var updatedGroup = existing
+                        if !resolvedName.isEmpty && resolvedName != existing.name {
+                            updatedGroup.name = resolvedName
+                            changed = true
+                        }
+                        groupsByKey[key] = updatedGroup
+                        groupUpdatedAt[key] = max(1, rg.updatedAt)
+                        deletedGroups.removeValue(forKey: key)
+                        dirtyGroups.remove(key)
+                    } else if rg.updatedAt == localUpdated {
+                        dirtyGroups.remove(key)
+                    }
+                } else {
+                    let createdGroup = LocalSessionGroup(
+                        id: uuidForID(key),
+                        name: resolvedName.isEmpty ? "未命名分组" : resolvedName,
+                        created: msToDate(rg.createdAt > 0 ? rg.createdAt : rg.updatedAt)
+                    )
+                    groupsByKey[key] = createdGroup
+                    groupOrder.append(key)
+                    groupUpdatedAt[key] = max(1, rg.updatedAt)
+                    deletedGroups.removeValue(forKey: key)
+                    dirtyGroups.remove(key)
+                    changed = true
+                }
+            }
+        }
+
+        let validGroupKeys = Set(groupsByKey.keys)
+
+        var sessionsByKey: [String: LocalSession] = [:]
+        for session in localSessions {
+            sessionsByKey[normalizeID(session.id.uuidString)] = session
+        }
+        var deletedSessions = meta.deletedSessions
+        var dirtySessions = meta.dirtySessionIDs
+
+        for rs in remote.sessions {
+            let key = normalizeID(rs.id)
+            guard !key.isEmpty, !streamingKeys.contains(key) else { continue }
+            let existing = sessionsByKey[key]
+            let localDeletedAt = deletedSessions[key] ?? 0
+            let localUpdated = existing.map { dateToMs($0.updated) } ?? 0
+
+            if let remoteDeleted = rs.deletedAt, remoteDeleted > 0 {
+                if rs.updatedAt >= localUpdated && rs.updatedAt >= localDeletedAt {
+                    if existing != nil {
+                        sessionsByKey.removeValue(forKey: key)
+                        changed = true
+                    }
+                    deletedSessions[key] = max(remoteDeleted, rs.updatedAt)
+                    dirtySessions.remove(key)
+                }
+            } else {
+                if localDeletedAt > rs.updatedAt { continue }
+                guard !rs.messages.isEmpty else { continue }
+                let remoteWins = existing == nil
+                    || rs.updatedAt > localUpdated
+                    || (rs.updatedAt == localUpdated && rs.messages.count > (existing?.messages.count ?? 0))
+                if remoteWins {
+                    let resolvedGroupUUID: UUID?
+                    if let gid = rs.groupId.map(normalizeID), validGroupKeys.contains(gid) {
+                        resolvedGroupUUID = groupsByKey[gid]?.id ?? uuidForID(gid)
+                    } else {
+                        resolvedGroupUUID = nil
+                    }
+                    let localMessages: [LocalMessage] = rs.messages.compactMap { msg in
+                        guard let role = LocalMessage.Role(rawValue: msg.role) else { return nil }
+                        return LocalMessage(
+                            id: uuidForID(msg.id),
+                            role: role,
+                            text: msg.text,
+                            toolName: msg.toolName,
+                            images: msg.images,
+                            files: msg.files,
+                            modelImages: [],
+                            attachmentContext: msg.attachmentContext
+                        )
+                    }
+                    guard !localMessages.isEmpty else { continue }
+                    let targetUUID = existing?.id ?? uuidForID(key)
+                    let trimmedTitle = rs.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let resolvedTitle = trimmedTitle.isEmpty
+                        ? String(localMessages.first(where: { $0.role == .user })?.text.prefix(30) ?? "")
+                        : trimmedTitle
+                    sessionsByKey[key] = LocalSession(
+                        id: targetUUID,
+                        title: resolvedTitle,
+                        groupID: resolvedGroupUUID,
+                        messages: localMessages,
+                        updated: msToDate(rs.updatedAt),
+                        created: msToDate(rs.createdAt > 0 ? rs.createdAt : rs.updatedAt),
+                        lastInputAt: rs.lastInputAt.map(msToDate) ?? msToDate(rs.updatedAt),
+                        archivedAt: rs.archivedAt.map(msToDate)
+                    )
+                    deletedSessions.removeValue(forKey: key)
+                    dirtySessions.remove(key)
+                    changed = true
+                } else if rs.updatedAt == localUpdated, let existing, rs.messages.count == existing.messages.count {
+                    dirtySessions.remove(key)
+                }
+            }
+        }
+
+        let cleanedSessions: [LocalSession] = sessionsByKey.values.map { session in
+            guard let gid = session.groupID else { return session }
+            if !validGroupKeys.contains(normalizeID(gid.uuidString)) {
+                changed = true
+                var copy = session
+                copy.groupID = nil
+                return copy
+            }
+            return session
+        }.sorted { $0.updated > $1.updated }
+
+        let orderedGroups = groupOrder.compactMap { groupsByKey[$0] }
+        let cutoff = remote.serverTime - tombstoneRetentionMs
+        let nextMeta = LocalChatSyncMeta(
+            accountKey: meta.accountKey,
+            lastSyncedAt: max(meta.lastSyncedAt, remote.serverTime),
+            deletedSessions: deletedSessions.filter { $0.value >= cutoff },
+            deletedGroups: deletedGroups.filter { $0.value >= cutoff },
+            groupUpdatedAt: groupUpdatedAt.filter { validGroupKeys.contains($0.key) },
+            dirtySessionIDs: dirtySessions,
+            dirtyGroupIDs: dirtyGroups
+        )
+
+        return MergeResult(groups: orderedGroups, sessions: cleanedSessions, meta: nextMeta, changed: changed)
+    }
+}
+
+extension LocalAgent {
+    func bindAccountSync(
+        accountKeyProvider: (@MainActor () async -> String?)?,
+        transport: (@MainActor (Int64, [HubChatGroupSync], [HubChatSessionSync]) async throws -> HubChatSyncResult?)?
+    ) {
+        syncAccountKeyProvider = accountKeyProvider
+        syncTransport = transport
+        if accountKeyProvider == nil || transport == nil {
+            syncDebounceTask?.cancel()
+            syncDebounceTask = nil
+            chatSyncError = nil
+        }
+    }
+
+    func scheduleChatSync(delayMs: Int = 1500) {
+        guard syncAccountKeyProvider != nil, syncTransport != nil else { return }
+        syncDebounceTask?.cancel()
+        syncDebounceTask = Task { [weak self] in
+            if delayMs > 0 {
+                try? await Task.sleep(for: .milliseconds(delayMs))
+            }
+            guard !Task.isCancelled, let self else { return }
+            await self.syncAccountChats(forceFull: false)
+        }
+    }
+
+    func syncAccountChats(forceFull: Bool = false) async {
+        guard !chatSyncBusy,
+              !historyLoadBlocked, !groupsLoadBlocked,
+              let keyProvider = syncAccountKeyProvider,
+              let transport = syncTransport else { return }
+        chatSyncBusy = true
+        chatSyncError = nil
+        defer { chatSyncBusy = false }
+
+        do {
+            guard let accountKey = await keyProvider(), !accountKey.isEmpty else { return }
+            let switchedAccount = !syncMeta.accountKey.isEmpty && syncMeta.accountKey != accountKey
+            let initialForAccount = forceFull || syncMeta.accountKey != accountKey || syncMeta.lastSyncedAt <= 0
+            if switchedAccount {
+                syncMeta.accountKey = accountKey
+                syncMeta.lastSyncedAt = 0
+            } else if syncMeta.accountKey.isEmpty {
+                syncMeta.accountKey = accountKey
+            }
+
+            var groupsToPush: [HubChatGroupSync] = []
+            var existingGroupKeys: Set<String> = []
+            for group in groups {
+                let key = LocalChatSyncEngine.normalizeID(group.id.uuidString)
+                existingGroupKeys.insert(key)
+                if initialForAccount || syncMeta.dirtyGroupIDs.contains(key) {
+                    let updated = syncMeta.groupUpdatedAt[key] ?? LocalChatSyncEngine.dateToMs(group.created)
+                    groupsToPush.append(LocalChatSyncEngine.toWireGroup(group, updatedAt: updated))
+                }
+            }
+            for (key, deletedAt) in syncMeta.deletedGroups where !existingGroupKeys.contains(key) {
+                if initialForAccount || syncMeta.dirtyGroupIDs.contains(key) {
+                    groupsToPush.append(HubChatGroupSync(
+                        id: key,
+                        name: "",
+                        createdAt: deletedAt,
+                        updatedAt: deletedAt,
+                        deletedAt: deletedAt
+                    ))
+                }
+            }
+
+            var sessionsToPush: [HubChatSessionSync] = []
+            var existingSessionKeys: Set<String> = []
+            for session in sessions where !session.messages.isEmpty {
+                let key = LocalChatSyncEngine.normalizeID(session.id.uuidString)
+                existingSessionKeys.insert(key)
+                if runningSessionIDs.contains(session.id) { continue }
+                if initialForAccount || syncMeta.dirtySessionIDs.contains(key) {
+                    sessionsToPush.append(LocalChatSyncEngine.toWireSession(session))
+                }
+            }
+            for (key, deletedAt) in syncMeta.deletedSessions where !existingSessionKeys.contains(key) {
+                if initialForAccount || syncMeta.dirtySessionIDs.contains(key) {
+                    sessionsToPush.append(HubChatSessionSync(
+                        id: key,
+                        title: "",
+                        groupId: nil,
+                        createdAt: deletedAt,
+                        updatedAt: deletedAt,
+                        deletedAt: deletedAt,
+                        messages: []
+                    ))
+                }
+            }
+
+            let since: Int64 = initialForAccount ? 0 : max(0, syncMeta.lastSyncedAt - 2000)
+            let batches = Self.buildSyncBatches(sessionsToPush)
+            var mergedAny = false
+            for (index, batch) in batches.enumerated() {
+                let isFirst = index == 0
+                let isLast = index == batches.count - 1
+                guard let response = try await transport(
+                    isLast ? since : (Int64.max / 2),
+                    isFirst ? groupsToPush : [],
+                    batch
+                ) else { return }
+
+                var metaWithAccount = syncMeta
+                metaWithAccount.accountKey = accountKey
+                let merged = LocalChatSyncEngine.merge(
+                    localGroups: groups,
+                    localSessions: sessions,
+                    meta: metaWithAccount,
+                    remote: response,
+                    activeStreamingIDs: runningSessionIDs
+                )
+                syncMeta = merged.meta
+                if merged.changed {
+                    mergedAny = true
+                    groups = merged.groups
+                    sessions = merged.sessions
+                    if let activeID = currentID, !sessions.contains(where: { $0.id == activeID }) {
+                        currentID = nil
+                        draftGroupID = nil
+                    }
+                }
+            }
+
+            if mergedAny {
+                persistGroups()
+                persist()
+            }
+            let uploadedGroups = Set(groupsToPush.map(\.id))
+            let uploadedSessions = Set(sessionsToPush.map(\.id))
+            syncMeta.dirtyGroupIDs.subtract(uploadedGroups)
+            syncMeta.dirtySessionIDs.subtract(uploadedSessions)
+            saveSyncMeta()
+            chatSyncLastAt = Date()
+        } catch is CancellationError {
+            return
+        } catch {
+            chatSyncError = "对话同步暂时不可用，已保存在本机"
+        }
+    }
+
+    private static func buildSyncBatches(_ items: [HubChatSessionSync]) -> [[HubChatSessionSync]] {
+        guard !items.isEmpty else { return [[]] }
+        var batches: [[HubChatSessionSync]] = []
+        var current: [HubChatSessionSync] = []
+        var currentBytes = 0
+        let encoder = JSONEncoder()
+        for item in items {
+            let size = (try? encoder.encode(item).count) ?? 0
+            if !current.isEmpty && (current.count >= LocalChatSyncEngine.maxBatchSessions || currentBytes + size > LocalChatSyncEngine.maxBatchBytes) {
+                batches.append(current)
+                current = []
+                currentBytes = 0
+            }
+            current.append(item)
+            currentBytes += size
+        }
+        if !current.isEmpty { batches.append(current) }
+        return batches
+    }
+
+    fileprivate func markSessionDirty(_ id: UUID) {
+        let key = LocalChatSyncEngine.normalizeID(id.uuidString)
+        syncMeta.deletedSessions.removeValue(forKey: key)
+        syncMeta.dirtySessionIDs.insert(key)
+        saveSyncMeta()
+    }
+
+    fileprivate func markSessionDeleted(_ id: UUID, at date: Date = Date()) {
+        let key = LocalChatSyncEngine.normalizeID(id.uuidString)
+        syncMeta.deletedSessions[key] = LocalChatSyncEngine.dateToMs(date)
+        syncMeta.dirtySessionIDs.insert(key)
+        saveSyncMeta()
+    }
+
+    fileprivate func markGroupDirty(_ id: UUID, at date: Date = Date()) {
+        let key = LocalChatSyncEngine.normalizeID(id.uuidString)
+        syncMeta.deletedGroups.removeValue(forKey: key)
+        syncMeta.groupUpdatedAt[key] = LocalChatSyncEngine.dateToMs(date)
+        syncMeta.dirtyGroupIDs.insert(key)
+        saveSyncMeta()
+    }
+
+    fileprivate func markGroupDeleted(_ id: UUID, at date: Date = Date()) {
+        let key = LocalChatSyncEngine.normalizeID(id.uuidString)
+        syncMeta.deletedGroups[key] = LocalChatSyncEngine.dateToMs(date)
+        syncMeta.groupUpdatedAt.removeValue(forKey: key)
+        syncMeta.dirtyGroupIDs.insert(key)
+        saveSyncMeta()
+    }
+
+    private func saveSyncMeta() {
+        guard !historyLoadBlocked, !groupsLoadBlocked else { return }
+        guard let data = try? JSONEncoder().encode(syncMeta) else { return }
+        try? FileManager.default.createDirectory(at: syncMetaURL.deletingLastPathComponent(),
+                                                 withIntermediateDirectories: true)
+        try? data.write(to: syncMetaURL, options: Self.writeOptions)
     }
 }

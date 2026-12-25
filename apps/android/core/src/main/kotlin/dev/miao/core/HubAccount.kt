@@ -185,6 +185,145 @@ data class MiaoPricingWindow(
     }
 }
 
+data class HubChatGroupSync(
+    val id: String,
+    val name: String,
+    val createdAt: Long,
+    val updatedAt: Long,
+    val deletedAt: Long? = null,
+) {
+    fun toJson(): JsonValue = JsonValue.obj(
+        "id" to JsonValue.of(id.trim().lowercase()),
+        "name" to JsonValue.of(name),
+        "createdAt" to JsonValue.of(createdAt),
+        "updatedAt" to JsonValue.of(updatedAt),
+        "deletedAt" to (deletedAt?.let { JsonValue.of(it) } ?: JsonValue.Null),
+    )
+
+    companion object {
+        fun fromJson(value: JsonValue): HubChatGroupSync? {
+            val id = value["id"]?.string?.trim()?.lowercase()?.takeIf(String::isNotEmpty) ?: return null
+            val name = value["name"]?.string ?: ""
+            val updatedAt = value["updatedAt"]?.long ?: 0L
+            val createdAt = value["createdAt"]?.long ?: updatedAt
+            val deletedAt = value["deletedAt"]?.takeUnless { it == JsonValue.Null }?.long
+            return HubChatGroupSync(
+                id = id,
+                name = name,
+                createdAt = createdAt,
+                updatedAt = updatedAt,
+                deletedAt = deletedAt,
+            )
+        }
+    }
+}
+
+data class HubChatMessageSync(
+    val id: String,
+    val role: String,
+    val text: String,
+    val toolName: String? = null,
+    val images: List<String> = emptyList(),
+    val files: List<String> = emptyList(),
+    val attachmentContext: String? = null,
+) {
+    fun toJson(): JsonValue = JsonValue.obj(
+        "id" to JsonValue.of(id.trim().lowercase()),
+        "role" to JsonValue.of(role),
+        "text" to JsonValue.of(text),
+        "toolName" to (toolName?.let { JsonValue.of(it) } ?: JsonValue.Null),
+        "images" to JsonValue.Arr(images.map { JsonValue.of(it) }),
+        "files" to JsonValue.Arr(files.map { JsonValue.of(it) }),
+        "attachmentContext" to (attachmentContext?.let { JsonValue.of(it) } ?: JsonValue.Null),
+    )
+
+    companion object {
+        fun fromJson(value: JsonValue): HubChatMessageSync? {
+            val id = value["id"]?.string?.trim()?.lowercase()?.takeIf(String::isNotEmpty) ?: return null
+            val role = value["role"]?.string?.trim()?.takeIf(String::isNotEmpty) ?: return null
+            val text = value["text"]?.string ?: ""
+            val toolName = value["toolName"]?.takeUnless { it == JsonValue.Null }?.string
+            val images = (value["images"]?.array ?: emptyList()).mapNotNull { it.string }
+            val files = (value["files"]?.array ?: emptyList()).mapNotNull { it.string }
+            val attachmentContext = value["attachmentContext"]?.takeUnless { it == JsonValue.Null }?.string
+            return HubChatMessageSync(
+                id = id,
+                role = role,
+                text = text,
+                toolName = toolName,
+                images = images,
+                files = files,
+                attachmentContext = attachmentContext,
+            )
+        }
+    }
+}
+
+data class HubChatSessionSync(
+    val id: String,
+    val title: String,
+    val groupId: String? = null,
+    val createdAt: Long,
+    val updatedAt: Long,
+    val lastInputAt: Long? = null,
+    val archivedAt: Long? = null,
+    val deletedAt: Long? = null,
+    val messages: List<HubChatMessageSync> = emptyList(),
+) {
+    fun toJson(): JsonValue = JsonValue.obj(
+        "id" to JsonValue.of(id.trim().lowercase()),
+        "title" to JsonValue.of(title),
+        "groupId" to (groupId?.trim()?.lowercase()?.takeIf(String::isNotEmpty)?.let { JsonValue.of(it) } ?: JsonValue.Null),
+        "createdAt" to JsonValue.of(createdAt),
+        "updatedAt" to JsonValue.of(updatedAt),
+        "lastInputAt" to (lastInputAt?.let { JsonValue.of(it) } ?: JsonValue.Null),
+        "archivedAt" to (archivedAt?.let { JsonValue.of(it) } ?: JsonValue.Null),
+        "deletedAt" to (deletedAt?.let { JsonValue.of(it) } ?: JsonValue.Null),
+        "messages" to JsonValue.Arr(messages.map { it.toJson() }),
+    )
+
+    companion object {
+        fun fromJson(value: JsonValue): HubChatSessionSync? {
+            val id = value["id"]?.string?.trim()?.lowercase()?.takeIf(String::isNotEmpty) ?: return null
+            val title = value["title"]?.string ?: ""
+            val groupId = (value["groupId"] ?: value["groupID"])?.takeUnless { it == JsonValue.Null }
+                ?.string?.trim()?.lowercase()?.takeIf(String::isNotEmpty)
+            val updatedAt = value["updatedAt"]?.long ?: 0L
+            val createdAt = value["createdAt"]?.long ?: updatedAt
+            val lastInputAt = value["lastInputAt"]?.takeUnless { it == JsonValue.Null }?.long
+            val archivedAt = value["archivedAt"]?.takeUnless { it == JsonValue.Null }?.long
+            val deletedAt = value["deletedAt"]?.takeUnless { it == JsonValue.Null }?.long
+            val messages = (value["messages"]?.array ?: emptyList()).mapNotNull { HubChatMessageSync.fromJson(it) }
+            return HubChatSessionSync(
+                id = id,
+                title = title,
+                groupId = groupId,
+                createdAt = createdAt,
+                updatedAt = updatedAt,
+                lastInputAt = lastInputAt,
+                archivedAt = archivedAt,
+                deletedAt = deletedAt,
+                messages = messages,
+            )
+        }
+    }
+}
+
+data class HubChatSyncResult(
+    val serverTime: Long,
+    val groups: List<HubChatGroupSync>,
+    val sessions: List<HubChatSessionSync>,
+) {
+    companion object {
+        fun fromJson(value: JsonValue): HubChatSyncResult {
+            val serverTime = value["serverTime"]?.long ?: throw HubAccountException(HubAccountException.Kind.MALFORMED)
+            val groups = (value["groups"]?.array ?: emptyList()).mapNotNull { HubChatGroupSync.fromJson(it) }
+            val sessions = (value["sessions"]?.array ?: emptyList()).mapNotNull { HubChatSessionSync.fromJson(it) }
+            return HubChatSyncResult(serverTime = serverTime, groups = groups, sessions = sessions)
+        }
+    }
+}
+
 class HubAccountException(val kind: Kind, val status: Int = 0) : Exception(kind.name) {
     enum class Kind { INVALID_ENDPOINT, INVALID_CREDENTIALS, AUTHENTICATION_REQUIRED, REJECTED, MALFORMED, SUPERSEDED, STORAGE }
 }
@@ -353,6 +492,37 @@ class HubAccount(
             if (now - fetchedAt in 0..maxAgeMs) return items
         }
         return hosts()
+    }
+
+    suspend fun syncChatHistory(
+        since: Long,
+        groups: List<HubChatGroupSync>,
+        sessions: List<HubChatSessionSync>,
+    ): HubChatSyncResult? {
+        val expected = mutex.withLock { generation }
+        val token = bearer()
+        if (mutex.withLock { generation } != expected) throw HubAccountException(HubAccountException.Kind.SUPERSEDED)
+        val body = CanonicalJson.encodeBytes(
+            JsonValue.obj(
+                "since" to JsonValue.of(maxOf(0L, since)),
+                "groups" to JsonValue.Arr(groups.map { it.toJson() }),
+                "sessions" to JsonValue.Arr(sessions.map { it.toJson() }),
+            ),
+        )
+        val response = try {
+            send(
+                "/api/hub/chat/sync",
+                credential = token,
+                body = body,
+                retryable = true,
+                maxResponseBytes = 8 * 1024 * 1024,
+            )
+        } catch (error: HubAccountException) {
+            if (error.kind == HubAccountException.Kind.REJECTED && error.status == 404) return null
+            throw error
+        }
+        if (mutex.withLock { generation } != expected) throw HubAccountException(HubAccountException.Kind.SUPERSEDED)
+        return HubChatSyncResult.fromJson(response.json())
     }
 
     suspend fun hosts(): List<HubDirectoryHost> {
@@ -598,6 +768,7 @@ class HubAccount(
         method: String? = null,
         retryable: Boolean = false,
         retryTransportOnly: Boolean = false,
+        maxResponseBytes: Int = 128 * 1024,
     ): HttpResponse {
         val url = buildString {
             append(origin)
@@ -628,7 +799,7 @@ class HubAccount(
                 val response = withContext(Dispatchers.IO) { client.newCall(request).execute() }
                 response.use { value ->
                     val bytes = value.body?.bytes() ?: ByteArray(0)
-                    if (bytes.size > 128 * 1024) throw HubAccountException(HubAccountException.Kind.MALFORMED)
+                    if (bytes.size > maxResponseBytes) throw HubAccountException(HubAccountException.Kind.MALFORMED)
                     val headers = buildMap {
                         for (name in listOf("set-auth-token")) value.header(name)?.let { put(name, it) }
                     }

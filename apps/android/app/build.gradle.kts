@@ -98,4 +98,5 @@ dependencies {
     implementation(libs.androidx.browser)
     implementation(libs.zxing.embedded)
     implementation(libs.okhttp)
+    testImplementation(kotlin("test"))
 }

@@ -10,6 +10,9 @@ import dev.miao.app.R
 import dev.miao.app.RemoteDownloadedFile
 import dev.miao.app.guessMimeType
 import dev.miao.core.CanonicalJson
+import dev.miao.core.HubChatGroupSync
+import dev.miao.core.HubChatSessionSync
+import dev.miao.core.HubChatSyncResult
 import dev.miao.core.JsonParseException
 import dev.miao.core.JsonValue
 import dev.miao.core.McpClient
@@ -97,13 +100,25 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         private set
     var mcpError by mutableStateOf<String?>(null)
         private set
+    var chatSyncBusy by mutableStateOf(false)
+        private set
+    var chatSyncLastAt by mutableStateOf<Long?>(null)
+        private set
+    var chatSyncError by mutableStateOf<String?>(null)
+        private set
 
     val workspace: File = File(context.filesDir, "LocalAgent/workspace")
     private val configFile = File(context.filesDir, "LocalAgent/config.json")
     private val configBox = KeystoreBox(context, File(context.filesDir, "LocalAgent/config.enc"))
     private val sessionsFile = File(context.filesDir, "LocalAgent/sessions.json")
     private val catalogFile = File(context.filesDir, "LocalAgent/model-catalog.json")
+    private val syncMetaFile = File(context.filesDir, "LocalAgent/chat-sync-meta.json")
     private var catalogFetchedAt: Long = 0L
+    private var syncMeta = LocalChatSyncMeta()
+    private var syncAccountKeyProvider: (suspend () -> String?)? = null
+    private var syncTransport: (suspend (Long, List<HubChatGroupSync>, List<HubChatSessionSync>) -> HubChatSyncResult?)? = null
+    private var syncDebounceJob: Job? = null
+    private val syncLock = Mutex()
 
     private val sessionTasks = mutableMapOf<String, Job>()
     private val sessionCalls = mutableMapOf<String, Call>()
@@ -451,8 +466,11 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
     }
 
     fun renameSession(id: String, title: String) {
-        sessions = sessions.map { if (it.id == id) it.copy(title = title.trim()) else it }
+        val now = System.currentTimeMillis()
+        sessions = sessions.map { if (it.id == id) it.copy(title = title.trim(), updated = now) else it }
+        markSessionDirty(id)
         persist()
+        scheduleChatSync()
     }
 
     fun deleteSession(id: String) {
@@ -465,7 +483,9 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
             currentID = sessions.firstOrNull()?.id
             draftGroupID = null
         }
+        markSessionDeleted(id)
         persist()
+        scheduleChatSync()
     }
 
     fun clear() {
@@ -478,7 +498,9 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         streamingTexts = streamingTexts - id
         currentID = null
         draftGroupID = prevGroup
+        markSessionDeleted(id)
         persist()
+        scheduleChatSync()
     }
 
     fun send(
@@ -580,6 +602,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
             updateMessages(targetSessionID, markUserInput = true) { it.add(userMsg) }
         }
         persist()
+        markSessionDirty(targetSessionID)
         startRun(targetSessionID)
     }
 
@@ -592,6 +615,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         if (list.none { it.role == LocalMessage.Role.User }) return
         replaceMessages(targetID, list, markUserInput = false)
         persist()
+        markSessionDirty(targetID)
         sessionErrors = sessionErrors - targetID
         startRun(targetID)
     }
@@ -665,13 +689,16 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
             draftGroupID = session.groupID
             sessions = sessions.filterNot { it.id == session.id }
             currentID = null
+            markSessionDeleted(session.id)
         } else {
             replaceMessages(session.id, next, markUserInput = false)
+            markSessionDirty(session.id)
         }
         sessionErrors = sessionErrors - session.id
         sessionTransientStatuses = sessionTransientStatuses - session.id
         streamingTexts = streamingTexts - session.id
         persist()
+        scheduleChatSync()
         return LocalRewindDraft(text = cleanedText, attachments = restoredAttachments)
     }
 
@@ -725,6 +752,8 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                     runningSessionIDs = runningSessionIDs - sessionID
                     sessionTasks.remove(sessionID)
                     sessionCalls.remove(sessionID)
+                    markSessionDirty(sessionID)
+                    scheduleChatSync(delayMs = 800L)
                 }
             }
         }
@@ -2129,6 +2158,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
 
     private fun load() {
         loadGroups()
+        loadSyncMeta()
         val encryptedConfig = runCatching { configBox.load() }.getOrNull()?.let { bytes ->
             runCatching { CanonicalJson.parse(bytes) }.getOrNull()
         }
@@ -2206,7 +2236,9 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         if (clean.isEmpty()) return null
         val group = LocalSessionGroup(name = clean)
         groups = groups + group
+        markGroupDirty(group.id)
         saveGroups()
+        scheduleChatSync()
         return group
     }
 
@@ -2214,20 +2246,253 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         val clean = name.trim()
         if (clean.isEmpty()) return
         groups = groups.map { if (it.id == id) it.copy(name = clean) else it }
+        markGroupDirty(id)
         saveGroups()
+        scheduleChatSync()
     }
 
     fun deleteGroup(id: String) {
+        val now = System.currentTimeMillis()
         groups = groups.filterNot { it.id == id }
         if (draftGroupID == id) draftGroupID = null
-        sessions = sessions.map { if (it.groupID == id) it.copy(groupID = null) else it }
+        val affected = mutableListOf<String>()
+        sessions = sessions.map {
+            if (it.groupID == id) {
+                affected += it.id
+                it.copy(groupID = null, updated = now)
+            } else {
+                it
+            }
+        }
+        markGroupDeleted(id, now)
+        affected.forEach { markSessionDirty(it) }
         saveGroups()
         persist()
+        scheduleChatSync()
     }
 
     fun moveSession(sessionID: String, groupID: String?) {
-        sessions = sessions.map { if (it.id == sessionID) it.copy(groupID = groupID) else it }
+        val now = System.currentTimeMillis()
+        sessions = sessions.map { if (it.id == sessionID) it.copy(groupID = groupID, updated = now) else it }
+        markSessionDirty(sessionID)
         persist()
+        scheduleChatSync()
+    }
+
+    fun bindAccountSync(
+        accountKeyProvider: (suspend () -> String?)?,
+        transport: (suspend (Long, List<HubChatGroupSync>, List<HubChatSessionSync>) -> HubChatSyncResult?)?,
+    ) {
+        syncAccountKeyProvider = accountKeyProvider
+        syncTransport = transport
+        if (accountKeyProvider == null || transport == null) {
+            syncDebounceJob?.cancel()
+            syncDebounceJob = null
+            chatSyncError = null
+        }
+    }
+
+    fun scheduleChatSync(delayMs: Long = 1500L) {
+        if (syncAccountKeyProvider == null || syncTransport == null) return
+        syncDebounceJob?.cancel()
+        syncDebounceJob = scope.launch {
+            if (delayMs > 0L) delay(delayMs)
+            syncAccountChats(forceFull = false)
+        }
+    }
+
+    suspend fun syncAccountChats(forceFull: Boolean = false) {
+        val keyProvider = syncAccountKeyProvider ?: return
+        val transport = syncTransport ?: return
+        syncLock.withLock {
+            if (chatSyncBusy) return
+            chatSyncBusy = true
+            chatSyncError = null
+            try {
+                val accountKey = keyProvider()?.takeIf { it.isNotBlank() } ?: return
+                val switchedAccount = syncMeta.accountKey.isNotEmpty() && syncMeta.accountKey != accountKey
+                val initialForAccount = forceFull || syncMeta.accountKey != accountKey || syncMeta.lastSyncedAt <= 0L
+                if (switchedAccount) {
+                    syncMeta = syncMeta.copy(accountKey = accountKey, lastSyncedAt = 0L)
+                } else if (syncMeta.accountKey.isEmpty()) {
+                    syncMeta = syncMeta.copy(accountKey = accountKey)
+                }
+
+                val now = System.currentTimeMillis()
+                val groupsToPush = buildList {
+                    val existingKeys = LinkedHashSet<String>()
+                    for (group in groups) {
+                        val key = LocalChatSyncEngine.normalizeID(group.id)
+                        existingKeys += key
+                        if (initialForAccount || key in syncMeta.dirtyGroupIDs) {
+                            add(LocalChatSyncEngine.toWireGroup(group, syncMeta.groupUpdatedAt[key] ?: now))
+                        }
+                    }
+                    for ((key, deletedAt) in syncMeta.deletedGroups) {
+                        if (key !in existingKeys && (initialForAccount || key in syncMeta.dirtyGroupIDs)) {
+                            add(
+                                HubChatGroupSync(
+                                    id = key,
+                                    name = "",
+                                    createdAt = deletedAt,
+                                    updatedAt = deletedAt,
+                                    deletedAt = deletedAt,
+                                ),
+                            )
+                        }
+                    }
+                }
+
+                val sessionsToPush = buildList {
+                    val existingKeys = LinkedHashSet<String>()
+                    for (session in sessions) {
+                        if (session.messages.isEmpty()) continue
+                        val key = LocalChatSyncEngine.normalizeID(session.id)
+                        existingKeys += key
+                        if (session.id in runningSessionIDs) continue
+                        if (initialForAccount || key in syncMeta.dirtySessionIDs) {
+                            add(LocalChatSyncEngine.toWireSession(session))
+                        }
+                    }
+                    for ((key, deletedAt) in syncMeta.deletedSessions) {
+                        if (key !in existingKeys && (initialForAccount || key in syncMeta.dirtySessionIDs)) {
+                            add(
+                                HubChatSessionSync(
+                                    id = key,
+                                    title = "",
+                                    groupId = null,
+                                    createdAt = deletedAt,
+                                    updatedAt = deletedAt,
+                                    deletedAt = deletedAt,
+                                    messages = emptyList(),
+                                ),
+                            )
+                        }
+                    }
+                }
+
+                val since = if (initialForAccount) 0L else maxOf(0L, syncMeta.lastSyncedAt - 2000L)
+                val batches = buildSessionBatches(sessionsToPush)
+                var mergedAny = false
+                for ((idx, batch) in batches.withIndex()) {
+                    val isFirst = idx == 0
+                    val isLast = idx == batches.lastIndex
+                    val response = transport(
+                        if (isLast) since else Long.MAX_VALUE / 2,
+                        if (isFirst) groupsToPush else emptyList(),
+                        batch,
+                    ) ?: return
+                    val merged = LocalChatSyncEngine.merge(
+                        localGroups = groups,
+                        localSessions = sessions,
+                        meta = syncMeta.copy(accountKey = accountKey),
+                        remote = response,
+                        activeStreamingIDs = runningSessionIDs,
+                    )
+                    syncMeta = merged.meta
+                    if (merged.changed) {
+                        mergedAny = true
+                        groups = merged.groups
+                        sessions = merged.sessions
+                        if (currentID != null && sessions.none { it.id == currentID }) {
+                            currentID = null
+                            draftGroupID = null
+                        }
+                    }
+                }
+                if (mergedAny) {
+                    saveGroups()
+                    persist()
+                }
+                // Clear dirty flags for items we just uploaded cleanly.
+                val uploadedGroupKeys = groupsToPush.map { it.id }.toSet()
+                val uploadedSessionKeys = sessionsToPush.map { it.id }.toSet()
+                syncMeta = syncMeta.copy(
+                    dirtyGroupIDs = syncMeta.dirtyGroupIDs - uploadedGroupKeys,
+                    dirtySessionIDs = syncMeta.dirtySessionIDs - uploadedSessionKeys,
+                )
+                saveSyncMeta()
+                chatSyncLastAt = System.currentTimeMillis()
+            } catch (failure: Throwable) {
+                if (failure !is CancellationException) {
+                    chatSyncError = "对话同步暂时不可用，已保存在本机"
+                }
+            } finally {
+                chatSyncBusy = false
+            }
+        }
+    }
+
+    private fun buildSessionBatches(items: List<HubChatSessionSync>): List<List<HubChatSessionSync>> {
+        if (items.isEmpty()) return listOf(emptyList())
+        val batches = mutableListOf<List<HubChatSessionSync>>()
+        var current = mutableListOf<HubChatSessionSync>()
+        var currentBytes = 0
+        for (item in items) {
+            val size = CanonicalJson.encodeBytes(item.toJson()).size
+            if (current.isNotEmpty() && (current.size >= LocalChatSyncEngine.MAX_BATCH_SESSIONS || currentBytes + size > LocalChatSyncEngine.MAX_BATCH_BYTES)) {
+                batches += current
+                current = mutableListOf()
+                currentBytes = 0
+            }
+            current += item
+            currentBytes += size
+        }
+        if (current.isNotEmpty()) batches += current
+        return batches
+    }
+
+    private fun markSessionDirty(id: String) {
+        val key = LocalChatSyncEngine.normalizeID(id)
+        if (key.isEmpty()) return
+        syncMeta = syncMeta.copy(
+            deletedSessions = syncMeta.deletedSessions - key,
+            dirtySessionIDs = syncMeta.dirtySessionIDs + key,
+        )
+        saveSyncMeta()
+    }
+
+    private fun markSessionDeleted(id: String, at: Long = System.currentTimeMillis()) {
+        val key = LocalChatSyncEngine.normalizeID(id)
+        if (key.isEmpty()) return
+        syncMeta = syncMeta.copy(
+            deletedSessions = syncMeta.deletedSessions + (key to at),
+            dirtySessionIDs = syncMeta.dirtySessionIDs + key,
+        )
+        saveSyncMeta()
+    }
+
+    private fun markGroupDirty(id: String, at: Long = System.currentTimeMillis()) {
+        val key = LocalChatSyncEngine.normalizeID(id)
+        if (key.isEmpty()) return
+        syncMeta = syncMeta.copy(
+            deletedGroups = syncMeta.deletedGroups - key,
+            groupUpdatedAt = syncMeta.groupUpdatedAt + (key to at),
+            dirtyGroupIDs = syncMeta.dirtyGroupIDs + key,
+        )
+        saveSyncMeta()
+    }
+
+    private fun markGroupDeleted(id: String, at: Long = System.currentTimeMillis()) {
+        val key = LocalChatSyncEngine.normalizeID(id)
+        if (key.isEmpty()) return
+        syncMeta = syncMeta.copy(
+            deletedGroups = syncMeta.deletedGroups + (key to at),
+            groupUpdatedAt = syncMeta.groupUpdatedAt - key,
+            dirtyGroupIDs = syncMeta.dirtyGroupIDs + key,
+        )
+        saveSyncMeta()
+    }
+
+    private fun loadSyncMeta() {
+        val parsed = readJson(syncMetaFile) ?: return
+        syncMeta = LocalChatSyncMeta.fromJson(parsed)
+    }
+
+    private fun saveSyncMeta() {
+        runCatching {
+            writeAtomic(syncMetaFile, CanonicalJson.encodeBytes(syncMeta.toJson()))
+        }
     }
 
     private fun saveGroups() {

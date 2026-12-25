@@ -153,4 +153,43 @@ final class HubAccountTests: XCTestCase {
         XCTAssertFalse(weekend.isPeak)
         XCTAssertEqual(weekend.nextChangeText, "周一 09:00 切峰时")
     }
+
+    func testChatSyncWireShapeNormalizesUUIDsAndDecodesAliases() throws {
+        let group = HubChatGroupSync(
+            id: "11111111-2222-3333-4444-555555555555",
+            name: "工作",
+            createdAt: 1000,
+            updatedAt: 2000
+        )
+        let session = HubChatSessionSync(
+            id: "550E8400-E29B-41D4-A716-446655440000",
+            title: "跨设备同步测试",
+            groupId: "11111111-2222-3333-4444-555555555555",
+            createdAt: 1000,
+            updatedAt: 3000,
+            lastInputAt: 2500,
+            messages: [
+                HubChatMessageSync(id: "AAAA-BBBB", role: "user", text: "你好"),
+            ]
+        )
+        XCTAssertEqual(session.id, "550e8400-e29b-41d4-a716-446655440000")
+        XCTAssertEqual(session.messages.first?.id, "aaaa-bbbb")
+
+        let encoded = try JSONEncoder().encode(session)
+        let decoded = try JSONDecoder().decode(HubChatSessionSync.self, from: encoded)
+        XCTAssertEqual(decoded, session)
+
+        let rawResponse = """
+        {
+          "serverTime": 9000,
+          "groups": [{"id":"11111111-2222-3333-4444-555555555555","name":"工作","createdAt":1000,"updatedAt":2000}],
+          "sessions": [{"id":"550E8400-E29B-41D4-A716-446655440000","title":"来自安卓","groupID":"11111111-2222-3333-4444-555555555555","createdAt":1000,"updatedAt":4000,"messages":[{"id":"m1","role":"user","text":"hi"}]}]
+        }
+        """
+        let result = try JSONDecoder().decode(HubChatSyncResult.self, from: Data(rawResponse.utf8))
+        XCTAssertEqual(result.serverTime, 9000)
+        XCTAssertEqual(result.groups, [group])
+        XCTAssertEqual(result.sessions.first?.id, "550e8400-e29b-41d4-a716-446655440000")
+        XCTAssertEqual(result.sessions.first?.groupId, "11111111-2222-3333-4444-555555555555")
+    }
 }
