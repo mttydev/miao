@@ -20,6 +20,7 @@ export async function register() {
   const hubURL = process.env.MIAO_HUB_URL?.trim() || defaultHubURL
   const email = process.env.MIAO_HUB_EMAIL?.trim()
   const password = process.env.MIAO_HUB_PASSWORD
+  const bearerToken = process.env.MIAO_HUB_BEARER_TOKEN?.trim()
   const provider = process.env.MIAO_HUB_PROVIDER?.trim() || "github"
   const name = process.env.MIAO_HUB_HOST_NAME?.trim() || os.hostname().trim() || "miao"
   const grantFile = path.resolve(
@@ -59,7 +60,18 @@ export async function register() {
     },
   }
 
-  if (email && password) {
+  if (bearerToken) {
+    await HubSetup.connectWithBearerToken({
+      hubURL,
+      token: bearerToken,
+      name,
+      runtime,
+      onAccountProfile: (profile) => {
+        accountProfile = profile
+      },
+      allowLoopbackHTTP,
+    })
+  } else if (email && password) {
     await HubSetup.connect({
       hubURL,
       email,

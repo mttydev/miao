@@ -170,6 +170,46 @@ export async function connectWithOAuth(input: {
   }
 }
 
+/**
+ * Registers this host using an already-authenticated relay bearer token (for
+ * example MiaoDesktop's persisted Hub account session) without launching a
+ * second browser login flow or revoking the caller's session token.
+ */
+export async function connectWithBearerToken(input: {
+  hubURL: string
+  token: string
+  name: string
+  runtime: Runtime
+  onAccountProfile?: (profile: AccountProfile) => void
+  fetch?: FetchLike
+  allowLoopbackHTTP?: boolean
+}): Promise<RemoteAccess.Status> {
+  const origin = hubOrigin(input.hubURL, input.allowLoopbackHTTP)
+  const host = await requireHost(input.runtime)
+  const request = relayRequest(origin, input.fetch ?? fetch)
+  try {
+    let accountID: string | undefined
+    const sessionResponse = await request("/api/auth/get-session", input.token).catch(() => undefined)
+    if (sessionResponse?.ok) {
+      const sessionBody: unknown = await sessionResponse.json().catch(() => undefined)
+      accountID = authAccount(sessionBody)
+      const profile = extractAccountProfile(sessionBody)
+      if (profile) input.onAccountProfile?.(profile)
+    }
+    return await registerHost({
+      origin,
+      name: input.name,
+      token: input.token,
+      accountID,
+      host,
+      request,
+      runtime: input.runtime,
+    })
+  } catch {
+    throw new Error("Relay setup could not be confirmed; check the Runtime status and relay host directory")
+  }
+}
+
 async function registerHost(input: {
   origin: string
   name: string

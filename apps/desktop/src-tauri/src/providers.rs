@@ -1716,6 +1716,186 @@ pub fn logout_miao_account_wallet() -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone, Serialize, Deserialize, specta::Type, Debug)]
+pub struct RemoteControlStatus {
+    pub enabled: bool,
+    pub signed_in: bool,
+    pub hub_url: String,
+    pub host_name: Option<String>,
+    pub account_name: Option<String>,
+    pub sidecar_available: bool,
+}
+
+pub fn resolve_remote_sidecar_path() -> Option<PathBuf> {
+    let name = if cfg!(windows) {
+        "miao-remote.exe"
+    } else {
+        "miao-remote"
+    };
+    if let Ok(explicit) = std::env::var("MIAO_REMOTE_HOST_BIN") {
+        let path = PathBuf::from(explicit.trim());
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let bundled = dir.join(name);
+        if bundled.is_file() {
+            return Some(bundled);
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        let installed = home.join(".miao").join("bin").join(name);
+        if installed.is_file() {
+            return Some(installed);
+        }
+    }
+    None
+}
+
+pub fn active_remote_host_config_path() -> Option<PathBuf> {
+    let path = remote_host_json_path().ok()?;
+    let text = std::fs::read_to_string(&path).ok()?;
+    let parsed: Value = serde_json::from_str(&text).ok()?;
+    let has_token = parsed
+        .get("hostToken")
+        .and_then(Value::as_str)
+        .is_some_and(|token| !token.trim().is_empty());
+    let has_hub = parsed
+        .get("hubURL")
+        .and_then(Value::as_str)
+        .is_some_and(|url| !url.trim().is_empty());
+    if has_token && has_hub {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+fn read_remote_control_status_for(app: &tauri::AppHandle) -> RemoteControlStatus {
+    let enabled = crate::server::get_remote_control_enabled(app);
+    let sidecar_available = resolve_remote_sidecar_path().is_some();
+    let parsed = remote_host_json_path()
+        .ok()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .unwrap_or(Value::Null);
+    let hub_url = parsed
+        .get("hubURL")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(MIAO_CN_HUB_ORIGIN)
+        .to_string();
+    let signed_in = parsed
+        .get("hostToken")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let host_name = parsed
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| Some(default_device_name()));
+    let account_name = parsed
+        .get("accountName")
+        .and_then(Value::as_str)
+        .or_else(|| parsed.get("accountEmail").and_then(Value::as_str))
+        .or_else(|| parsed.get("accountID").and_then(Value::as_str))
+        .map(str::to_string);
+    RemoteControlStatus {
+        enabled: enabled && signed_in && sidecar_available,
+        signed_in,
+        hub_url,
+        host_name,
+        account_name,
+        sidecar_available,
+    }
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn get_remote_control_status(app: tauri::AppHandle) -> Result<RemoteControlStatus, String> {
+    Ok(read_remote_control_status_for(&app))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn set_remote_control_enabled(
+    app: tauri::AppHandle,
+    enabled: bool,
+) -> Result<RemoteControlStatus, String> {
+    if !enabled {
+        crate::server::save_remote_control_enabled(&app, false)?;
+        return Ok(read_remote_control_status_for(&app));
+    }
+
+    let sidecar = resolve_remote_sidecar_path().ok_or_else(|| {
+        "miao-remote sidecar binary was not found; please update MiaoDesktop or install the miao CLI."
+            .to_string()
+    })?;
+
+    if active_remote_host_config_path().is_none() {
+        let config_path = remote_host_json_path()?;
+        let (hub_url, bearer_token) = miao_account_token_path()
+            .ok()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .map(|parsed| {
+                let hub = parsed
+                    .get("hubURL")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(MIAO_CN_HUB_ORIGIN)
+                    .to_string();
+                let tok = parsed
+                    .get("token")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                (hub, tok)
+            })
+            .unwrap_or_else(|| (MIAO_CN_HUB_ORIGIN.to_string(), None));
+
+        let host_name = default_device_name();
+        let output = tokio::task::spawn_blocking(move || {
+            let mut cmd = std::process::Command::new(&sidecar);
+            cmd.arg("register")
+                .env("MIAO_REMOTE_CONTROL_CONFIG", &config_path)
+                .env("MIAO_HUB_URL", &hub_url)
+                .env("MIAO_HUB_HOST_NAME", &host_name);
+            if let Some(tok) = bearer_token {
+                cmd.env("MIAO_HUB_BEARER_TOKEN", tok);
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            cmd.output()
+                .map_err(|e| format!("Failed to start miao-remote registration: {e}"))
+        })
+        .await
+        .map_err(|e| format!("Remote Control registration task failed: {e}"))??;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            return Err(if detail.is_empty() {
+                "Remote Control registration failed; please sign in to your miao.biz account first."
+                    .to_string()
+            } else {
+                format!("Remote Control registration failed: {detail}")
+            });
+        }
+    }
+
+    crate::server::save_remote_control_enabled(&app, true)?;
+    Ok(read_remote_control_status_for(&app))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
