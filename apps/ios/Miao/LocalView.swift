@@ -118,10 +118,24 @@ struct LocalView: View {
                 localChatSurface
             }
         }
-        .simultaneousGesture(DragGesture(minimumDistance: 24).onEnded { value in
-            // Only a drag that starts at the left edge opens the drawer.
-            if !sidebarVisible, value.startLocation.x < 28, value.translation.width > 60 { open() }
-        })
+        .overlay(alignment: .leading) {
+            if !sidebarVisible {
+                // Dedicated leading-edge swipe grabber so swiping to open the drawer
+                // never simultaneously activates file links or cards in the chat List,
+                // while leaving bottom composer controls untouched.
+                Color.clear
+                    .frame(width: 20)
+                    .padding(.bottom, 84)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 20).onEnded { value in
+                            if value.translation.width > 56 && abs(value.translation.width) > abs(value.translation.height) {
+                                open()
+                            }
+                        }
+                    )
+            }
+        }
         .alert("重命名会话", isPresented: $renamingCurrent) {
             TextField("名称", text: $renameDraft)
             Button("保存") {
@@ -306,6 +320,17 @@ struct LocalView: View {
             .onDisappear {
                 dismissComposerToken &+= 1
                 Task { await detachRemote() }
+            }
+            .onChange(of: sidebarVisible) { _, open in
+                if open {
+                    previewingLocalFile = nil
+                }
+            }
+            .onChange(of: activeRemote) { _, _ in
+                previewingLocalFile = nil
+            }
+            .onChange(of: agent.currentID) { _, _ in
+                previewingLocalFile = nil
             }
             .onChange(of: phase) { _, value in
                 if value == .active {
