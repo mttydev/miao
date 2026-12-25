@@ -1452,7 +1452,7 @@ final class HostClient {
         return entry.metadata.map(RemoteFileProbeResult.found) ?? .missing
     }
 
-    private func isImmutableUploadPath(_ path: String) -> Bool {
+    func isImmutableUploadPath(_ path: String) -> Bool {
         let normalized = path.replacingOccurrences(of: "\\", with: "/").lowercased()
         return normalized.contains("/uploads/up_") || normalized.contains("/uploads/msg_remote_")
     }

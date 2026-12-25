@@ -229,4 +229,53 @@ class LocalChatSyncTest {
         )
         assertEquals(mapOf("merged.pdf" to sha), merged.pendingFileRefs)
     }
+
+    @Test
+    fun olderRemoteSessionDoesNotClobberNewerSessionImageWithSameFilename() {
+        val olderSha = LocalChatSyncEngine.sha256Hex("old-image-v1".toByteArray())
+        val newerSha = LocalChatSyncEngine.sha256Hex("new-image-v2".toByteArray())
+        val newerSession = HubChatSessionSync(
+            id = "sess-new",
+            title = "Newer",
+            createdAt = 2000L,
+            updatedAt = 9000L,
+            messages = listOf(
+                HubChatMessageSync(
+                    id = "m-new",
+                    role = "assistant",
+                    text = "generated v2",
+                    files = listOf("cloud_sync_test.png"),
+                    fileRefs = mapOf("cloud_sync_test.png" to newerSha),
+                ),
+            ),
+        )
+        val olderSession = HubChatSessionSync(
+            id = "sess-old",
+            title = "Older",
+            createdAt = 1000L,
+            updatedAt = 5000L,
+            messages = listOf(
+                HubChatMessageSync(
+                    id = "m-old",
+                    role = "assistant",
+                    text = "generated v1",
+                    files = listOf("cloud_sync_test.png"),
+                    fileRefs = mapOf("cloud_sync_test.png" to olderSha),
+                ),
+            ),
+        )
+        // Even when the older session arrives AFTER the newer session in the sync payload,
+        // the newer session's sha256 must win so disk files never revert to stale images.
+        val merged = LocalChatSyncEngine.merge(
+            localGroups = emptyList(),
+            localSessions = emptyList(),
+            meta = LocalChatSyncMeta(),
+            remote = HubChatSyncResult(
+                serverTime = 10_000L,
+                groups = emptyList(),
+                sessions = listOf(newerSession, olderSession),
+            ),
+        )
+        assertEquals(mapOf("cloud_sync_test.png" to newerSha), merged.pendingFileRefs)
+    }
 }
