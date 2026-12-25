@@ -30,12 +30,33 @@ class LocalToolSchemaTest {
     fun allBuiltinToolSchemasAreValidJsonSchema() {
         val tools = LocalAgent.builtinToolDefinitions()
         assertTrue(tools.isNotEmpty())
+        val names = mutableSetOf<String>()
         tools.forEachIndexed { idx, tool ->
             val fn = tool["function"] as? JsonValue.Obj ?: error("tools[$idx] missing function")
             val name = fn["name"]?.string ?: "tool_$idx"
+            names += name
             val params = fn["parameters"] ?: error("tools[$idx] ($name) missing parameters")
             assertValidSchema(params, "tools[$idx]($name).parameters")
         }
+        assertTrue("render_image" in names, "builtinToolDefinitions missing render_image")
+        assertTrue("generate_image" in names, "builtinToolDefinitions missing generate_image")
+    }
+
+    @Test
+    fun svgFileIsClassifiedAsSvgAndNotRasterImage() {
+        val svg = dev.miao.app.RemoteDownloadedFile(
+            remotePath = "/tmp/test_image.svg",
+            localFile = java.io.File("/tmp/test_image.svg"),
+            name = "test_image.svg",
+            size = 1922L,
+            mimeType = "image/svg+xml",
+        )
+        assertTrue(svg.isSvg)
+        assertTrue(!svg.isImage)
+
+        val png = svg.copy(name = "cat.png", mimeType = "image/png")
+        assertTrue(!png.isSvg)
+        assertTrue(png.isImage)
     }
 
     @Test

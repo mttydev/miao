@@ -1023,8 +1023,13 @@ struct RemoteDownloadedFile: Identifiable, Sendable, Equatable {
     let size: Int64
     let mimeType: String
 
+    var isSvg: Bool {
+        let ext = (name as NSString).pathExtension.lowercased()
+        return ext == "svg" || mimeType.lowercased().hasPrefix("image/svg")
+    }
+
     var isImage: Bool {
-        mimeType.lowercased().hasPrefix("image/")
+        !isSvg && mimeType.lowercased().hasPrefix("image/")
     }
 
     var isVideo: Bool {

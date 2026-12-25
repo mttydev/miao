@@ -5,6 +5,7 @@ import Photos
 import PhotosUI
 import QuickLook
 import UniformTypeIdentifiers
+import WebKit
 import MiaoCore
 
 /// The drawer reads as its own surface: one system step away from the page
@@ -7286,6 +7287,10 @@ struct RemoteFilePreviewSheet: View {
         fileExtension == "md" || fileExtension == "markdown"
     }
 
+    private var isSvgFile: Bool {
+        file.isSvg
+    }
+
     private var isPlainTextOrCodeFile: Bool {
         let exts: Set<String> = [
             "txt", "json", "swift", "ts", "tsx", "js", "jsx", "py", "rs", "go",
@@ -7296,7 +7301,8 @@ struct RemoteFilePreviewSheet: View {
     }
 
     private var inlineTextContent: String? {
-        guard file.size <= 1024 * 1024, (isMarkdownFile || isPlainTextOrCodeFile) else { return nil }
+        let maxBytes: Int64 = isSvgFile ? 2 * 1024 * 1024 : 1024 * 1024
+        guard file.size <= maxBytes, (isMarkdownFile || isSvgFile || isPlainTextOrCodeFile) else { return nil }
         guard let data = try? Data(contentsOf: file.localURL) else { return nil }
         return String(data: data, encoding: .utf8)
     }
@@ -7395,7 +7401,7 @@ struct RemoteFilePreviewSheet: View {
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     HStack(spacing: 12) {
-                        if isMarkdownFile && inlineTextContent != nil {
+                        if (isMarkdownFile || isSvgFile) && inlineTextContent != nil {
                             Button(showRawMarkdown ? "渲染" : "源码") {
                                 showRawMarkdown.toggle()
                             }
@@ -7424,7 +7430,9 @@ struct RemoteFilePreviewSheet: View {
 
     @ViewBuilder
     private var previewBody: some View {
-        if let textContent = inlineTextContent {
+        if isSvgFile, let svgContent = inlineTextContent, !showRawMarkdown {
+            SvgPreviewWebView(svgContent: svgContent)
+        } else if let textContent = inlineTextContent {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     if isMarkdownFile && !showRawMarkdown {
@@ -7481,6 +7489,45 @@ struct RemoteFilePreviewSheet: View {
 }
 
 @MainActor
+private struct SvgPreviewWebView: UIViewRepresentable {
+    let svgContent: String
+    @Environment(\.colorScheme) private var colorScheme
+
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.defaultWebpagePreferences.allowsContentJavaScript = false
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.isOpaque = false
+        webView.backgroundColor = .clear
+        webView.scrollView.backgroundColor = .clear
+        webView.scrollView.minimumZoomScale = 1.0
+        webView.scrollView.maximumZoomScale = 5.0
+        return webView
+    }
+
+    func updateUIView(_ webView: WKWebView, context: Context) {
+        let isDark = colorScheme == .dark
+        let bgHex = isDark ? "#181A1F" : "#FFFFFF"
+        let pageHex = isDark ? "#101216" : "#F4F5F7"
+        let html = """
+        <!DOCTYPE html><html><head><meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
+        <style>
+        html,body{margin:0;padding:16px;width:100%;min-height:100%;box-sizing:border-box;background:\(pageHex);display:flex;align-items:center;justify-content:center;}
+        .stage{background:\(bgHex);border-radius:14px;padding:16px;box-shadow:0 2px 12px rgba(0,0,0,0.08);max-width:100%;box-sizing:border-box;display:flex;align-items:center;justify-content:center;}
+        svg{max-width:100%;height:auto;display:block;}
+        </style></head><body><div class="stage">\(svgContent)</div></body></html>
+        """
+        if context.coordinator.lastHTML != html {
+            context.coordinator.lastHTML = html
+            webView.loadHTMLString(html, baseURL: nil)
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    final class Coordinator { var lastHTML: String? }
+}
+
 private struct ZoomableImagePreview: UIViewRepresentable {
     let image: UIImage
 

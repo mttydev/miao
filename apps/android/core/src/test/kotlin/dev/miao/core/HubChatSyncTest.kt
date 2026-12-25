@@ -39,4 +39,27 @@ class HubChatSyncTest {
         assertEquals("550e8400-e29b-41d4-a716-446655440000", result.sessions.first().id)
         assertEquals("11111111-2222-3333-4444-555555555555", result.sessions.first().groupId)
     }
+
+    @Test
+    fun messageFileBlobsRoundTripAndOmitWhenEmpty() {
+        val withBlobs = HubChatMessageSync(
+            id = "m-blob",
+            role = "assistant",
+            text = "已生成文件",
+            files = listOf("上海速览.md", "chart.svg"),
+            fileBlobs = mapOf(
+                "上海速览.md" to "IyDkuIrmtbc=",
+                "chart.svg" to "PHN2Zz48L3N2Zz4=",
+            ),
+        )
+        val encoded = CanonicalJson.encodeBytes(withBlobs.toJson())
+        val decoded = HubChatMessageSync.fromJson(CanonicalJson.parse(encoded))
+        assertEquals(withBlobs.fileBlobs, decoded?.fileBlobs)
+        assertEquals(listOf("上海速览.md", "chart.svg"), decoded?.files)
+
+        val emptyBlobs = HubChatMessageSync(id = "m-plain", role = "user", text = "hi")
+        val plainJson = emptyBlobs.toJson()
+        assertNull(plainJson["fileBlobs"])
+        assertEquals(emptyMap(), HubChatMessageSync.fromJson(plainJson)?.fileBlobs)
+    }
 }

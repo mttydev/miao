@@ -225,17 +225,24 @@ data class HubChatMessageSync(
     val toolName: String? = null,
     val images: List<String> = emptyList(),
     val files: List<String> = emptyList(),
+    val fileBlobs: Map<String, String> = emptyMap(),
     val attachmentContext: String? = null,
 ) {
-    fun toJson(): JsonValue = JsonValue.obj(
-        "id" to JsonValue.of(id.trim().lowercase()),
-        "role" to JsonValue.of(role),
-        "text" to JsonValue.of(text),
-        "toolName" to (toolName?.let { JsonValue.of(it) } ?: JsonValue.Null),
-        "images" to JsonValue.Arr(images.map { JsonValue.of(it) }),
-        "files" to JsonValue.Arr(files.map { JsonValue.of(it) }),
-        "attachmentContext" to (attachmentContext?.let { JsonValue.of(it) } ?: JsonValue.Null),
-    )
+    fun toJson(): JsonValue {
+        val entries = mutableListOf(
+            "id" to JsonValue.of(id.trim().lowercase()),
+            "role" to JsonValue.of(role),
+            "text" to JsonValue.of(text),
+            "toolName" to (toolName?.let { JsonValue.of(it) } ?: JsonValue.Null),
+            "images" to JsonValue.Arr(images.map { JsonValue.of(it) }),
+            "files" to JsonValue.Arr(files.map { JsonValue.of(it) }),
+            "attachmentContext" to (attachmentContext?.let { JsonValue.of(it) } ?: JsonValue.Null),
+        )
+        if (fileBlobs.isNotEmpty()) {
+            entries += "fileBlobs" to JsonValue.Obj(fileBlobs.mapValues { JsonValue.of(it.value) })
+        }
+        return JsonValue.obj(*entries.toTypedArray())
+    }
 
     companion object {
         fun fromJson(value: JsonValue): HubChatMessageSync? {
@@ -245,6 +252,9 @@ data class HubChatMessageSync(
             val toolName = value["toolName"]?.takeUnless { it == JsonValue.Null }?.string
             val images = (value["images"]?.array ?: emptyList()).mapNotNull { it.string }
             val files = (value["files"]?.array ?: emptyList()).mapNotNull { it.string }
+            val fileBlobs = (value["fileBlobs"]?.objectMap ?: emptyMap())
+                .mapNotNull { (k, v) -> v.string?.takeIf(String::isNotEmpty)?.let { k to it } }
+                .toMap()
             val attachmentContext = value["attachmentContext"]?.takeUnless { it == JsonValue.Null }?.string
             return HubChatMessageSync(
                 id = id,
@@ -253,6 +263,7 @@ data class HubChatMessageSync(
                 toolName = toolName,
                 images = images,
                 files = files,
+                fileBlobs = fileBlobs,
                 attachmentContext = attachmentContext,
             )
         }

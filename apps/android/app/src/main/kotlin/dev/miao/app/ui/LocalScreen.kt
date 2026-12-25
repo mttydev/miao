@@ -4,6 +4,8 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
+import android.util.LruCache
+import java.io.File
 import android.os.Bundle
 import android.os.SystemClock
 import android.speech.RecognitionListener
@@ -119,6 +121,7 @@ import dev.miao.app.RemoteDownloadedFile
 import dev.miao.app.formatFileSize
 import dev.miao.app.local.LocalAgent
 import dev.miao.app.local.LocalDraftAttachment
+import dev.miao.app.local.LocalImageRenderer
 import dev.miao.app.local.LocalImages
 import dev.miao.app.local.LocalMessage
 import dev.miao.app.local.LocalPreset
@@ -753,20 +756,26 @@ private fun LocalMessageRow(
     when (msg.role) {
         LocalMessage.Role.User -> {
             var showUserMenu by remember { mutableStateOf(false) }
-            val decodedBitmaps = remember(msg.id, msg.images) {
-                msg.images.mapNotNull { b64 ->
-                    val bytes = BinaryEncoding.decodeOrNull(b64, null) ?: return@mapNotNull null
-                    runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() }.getOrNull()
-                }
-            }
-            val userFiles = remember(msg.id, msg.files) { agent.attachedUserFiles(msg) }
+            val scope = rememberCoroutineScope()
+            val decodedBitmaps = rememberLocalDecodedImages(msg.id, msg.images)
+            val userFiles = remember(msg.id, msg.files, agent.fileSyncRevision) { agent.attachedUserFiles(msg) }
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalAlignment = Alignment.End,
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 if (decodedBitmaps.isNotEmpty()) {
-                    LocalSentImageStrip(bitmaps = decodedBitmaps)
+                    LocalInlineImageStrip(
+                        bitmaps = decodedBitmaps,
+                        alignment = Alignment.End,
+                        onTapIndex = { idx ->
+                            val b64 = msg.images.getOrNull(idx) ?: return@LocalInlineImageStrip
+                            scope.launch {
+                                val file = materializeInlinePreviewFile(context, "${msg.id}_$idx", b64)
+                                if (file != null) onPreviewFile(file)
+                            }
+                        },
+                    )
                 }
                 if (userFiles.isNotEmpty()) {
                     Column(
@@ -821,7 +830,10 @@ private fun LocalMessageRow(
         }
         LocalMessage.Role.Tool -> CollapsibleToolCard(title = msg.toolName ?: "工具调用", detail = msg.text)
         else -> {
-            val generated = remember(msg.id, msg.files, msg.text) { agent.generatedFiles(msg) }
+            val scope = rememberCoroutineScope()
+            val generated = remember(msg.id, msg.files, msg.text, agent.fileSyncRevision) { agent.generatedFiles(msg) }
+            val assistantBitmaps = rememberLocalDecodedImages(msg.id, msg.images)
+            val generatedImages = remember(generated) { generated.filter { it.isImage } }
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalAlignment = Alignment.Start,
@@ -837,6 +849,25 @@ private fun LocalMessageRow(
                         agent.localDownloadedFile(rel)?.let(onPreviewFile)
                     },
                 )
+                if (assistantBitmaps.isNotEmpty()) {
+                    LocalInlineImageStrip(
+                        bitmaps = assistantBitmaps,
+                        alignment = Alignment.Start,
+                        modifier = Modifier.padding(start = 4.dp),
+                        onTapIndex = { idx ->
+                            val directFile = generatedImages.getOrNull(idx)
+                            if (directFile != null) {
+                                onPreviewFile(directFile)
+                            } else {
+                                val b64 = msg.images.getOrNull(idx) ?: return@LocalInlineImageStrip
+                                scope.launch {
+                                    val file = materializeInlinePreviewFile(context, "${msg.id}_$idx", b64)
+                                    if (file != null) onPreviewFile(file)
+                                }
+                            }
+                        },
+                    )
+                }
                 if (generated.isNotEmpty()) {
                     Column(
                         modifier = Modifier.padding(start = 4.dp),
@@ -861,37 +892,119 @@ private fun LocalMessageRow(
     }
 }
 
+private object LocalChatImageCache {
+    private val cache = object : LruCache<String, ImageBitmap>(48) {}
+
+    @Synchronized
+    fun get(key: String): ImageBitmap? = cache.get(key)
+
+    @Synchronized
+    fun put(key: String, bitmap: ImageBitmap) {
+        cache.put(key, bitmap)
+    }
+}
+
 @Composable
-private fun LocalSentImageStrip(bitmaps: List<ImageBitmap>) {
+private fun rememberLocalDecodedImages(
+    messageId: String,
+    encodedImages: List<String>,
+): List<ImageBitmap> {
+    if (encodedImages.isEmpty()) return emptyList()
+    val keys = remember(messageId, encodedImages) {
+        encodedImages.mapIndexed { idx, b64 -> "$messageId:$idx:${b64.length}:${b64.hashCode()}" }
+    }
+    var decoded by remember(keys) {
+        mutableStateOf(keys.mapNotNull { LocalChatImageCache.get(it) })
+    }
+    LaunchedEffect(keys) {
+        if (decoded.size == encodedImages.size) return@LaunchedEffect
+        val loaded = withContext(Dispatchers.IO) {
+            encodedImages.mapIndexedNotNull { idx, b64 ->
+                val key = keys[idx]
+                LocalChatImageCache.get(key)?.let { return@mapIndexedNotNull it }
+                val bytes = LocalImageRenderer.decodeBase64OrNull(b64) ?: return@mapIndexedNotNull null
+                val bmp = LocalImageRenderer.decodeSampledBitmap(bytes, 960)?.asImageBitmap()
+                    ?: return@mapIndexedNotNull null
+                LocalChatImageCache.put(key, bmp)
+                bmp
+            }
+        }
+        decoded = loaded
+    }
+    return decoded
+}
+
+private suspend fun materializeInlinePreviewFile(
+    context: android.content.Context,
+    key: String,
+    b64: String,
+): RemoteDownloadedFile? = withContext(Dispatchers.IO) {
+    val bytes = LocalImageRenderer.decodeBase64OrNull(b64) ?: return@withContext null
+    val isPng = bytes.size >= 4 &&
+        bytes[0] == 0x89.toByte() &&
+        bytes[1] == 0x50.toByte() &&
+        bytes[2] == 0x4E.toByte() &&
+        bytes[3] == 0x47.toByte()
+    val ext = if (isPng) "png" else "jpg"
+    val mime = if (isPng) "image/png" else "image/jpeg"
+    val dir = File(context.cacheDir, "local_inline_images").apply { mkdirs() }
+    val safeName = "image_${key.replace(Regex("[^A-Za-z0-9_-]"), "_").take(40)}.$ext"
+    val out = File(dir, safeName)
+    runCatching { out.writeBytes(bytes) }.onFailure { return@withContext null }
+    RemoteDownloadedFile(
+        remotePath = out.absolutePath,
+        localFile = out,
+        name = safeName,
+        size = bytes.size.toLong(),
+        mimeType = mime,
+    )
+}
+
+@Composable
+private fun LocalInlineImageStrip(
+    bitmaps: List<ImageBitmap>,
+    alignment: Alignment.Horizontal,
+    onTapIndex: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val palette = LocalMiaoPalette.current
     if (bitmaps.size == 1) {
         val img = bitmaps.first()
         val ratio = (img.width.toFloat() / img.height.coerceAtLeast(1).toFloat()).coerceIn(0.6f, 1.8f)
+        val shape = RoundedCornerShape(16.dp)
         Surface(
-            shape = RoundedCornerShape(16.dp),
+            shape = shape,
             border = BorderStroke(0.75.dp, palette.hairline),
+            modifier = modifier.clip(shape).clickable { onTapIndex(0) },
         ) {
             Image(
                 bitmap = img,
-                contentDescription = "已发送图片",
+                contentDescription = "图片",
                 contentScale = ContentScale.Crop,
-                modifier = Modifier.widthIn(min = 120.dp, max = 220.dp).aspectRatio(ratio),
+                modifier = Modifier.widthIn(min = 140.dp, max = 240.dp).aspectRatio(ratio),
             )
         }
     } else {
-        Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            bitmaps.chunked(2).forEach { rowImgs ->
+        Column(
+            horizontalAlignment = alignment,
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = modifier,
+        ) {
+            bitmaps.chunked(2).forEachIndexed { rowIdx, rowImgs ->
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    for (img in rowImgs) {
+                    rowImgs.forEachIndexed { colIdx, img ->
+                        val itemIndex = rowIdx * 2 + colIdx
+                        val shape = RoundedCornerShape(12.dp)
                         Surface(
-                            shape = RoundedCornerShape(12.dp),
+                            shape = shape,
                             border = BorderStroke(0.75.dp, palette.hairline),
+                            modifier = Modifier.clip(shape).clickable { onTapIndex(itemIndex) },
                         ) {
                             Image(
                                 bitmap = img,
-                                contentDescription = "已发送图片",
+                                contentDescription = "图片",
                                 contentScale = ContentScale.Crop,
-                                modifier = Modifier.size(112.dp),
+                                modifier = Modifier.size(116.dp),
                             )
                         }
                     }

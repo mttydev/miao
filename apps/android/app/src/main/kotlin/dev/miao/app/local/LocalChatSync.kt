@@ -6,6 +6,7 @@ import dev.miao.core.HubChatMessageSync
 import dev.miao.core.HubChatSessionSync
 import dev.miao.core.HubChatSyncResult
 import dev.miao.core.JsonValue
+import java.util.Base64
 import java.util.Locale
 
 data class LocalChatSyncMeta(
@@ -16,6 +17,7 @@ data class LocalChatSyncMeta(
     val groupUpdatedAt: Map<String, Long> = emptyMap(),
     val dirtySessionIDs: Set<String> = emptySet(),
     val dirtyGroupIDs: Set<String> = emptySet(),
+    val fileSyncVersion: Int = 0,
 ) {
     fun toJson(): JsonValue = JsonValue.obj(
         "accountKey" to JsonValue.of(accountKey),
@@ -25,6 +27,7 @@ data class LocalChatSyncMeta(
         "groupUpdatedAt" to JsonValue.Obj(groupUpdatedAt.mapValues { JsonValue.of(it.value) }),
         "dirtySessionIDs" to JsonValue.Arr(dirtySessionIDs.sorted().map { JsonValue.of(it) }),
         "dirtyGroupIDs" to JsonValue.Arr(dirtyGroupIDs.sorted().map { JsonValue.of(it) }),
+        "fileSyncVersion" to JsonValue.of(fileSyncVersion.toLong()),
     )
 
     companion object {
@@ -53,6 +56,7 @@ data class LocalChatSyncMeta(
                 groupUpdatedAt = readLongMap(value["groupUpdatedAt"]),
                 dirtySessionIDs = readIdSet(value["dirtySessionIDs"]),
                 dirtyGroupIDs = readIdSet(value["dirtyGroupIDs"]),
+                fileSyncVersion = (value["fileSyncVersion"]?.long ?: 0L).toInt(),
             )
         }
     }
@@ -63,8 +67,58 @@ object LocalChatSyncEngine {
     const val MAX_BATCH_SESSIONS: Int = 40
     const val MAX_BATCH_BYTES: Int = 3_000_000
     const val TOMBSTONE_RETENTION_MS: Long = 30L * 24L * 60L * 60L * 1000L
+    const val MAX_SYNC_FILE_BYTES: Int = 512 * 1024
+    const val CURRENT_FILE_SYNC_VERSION: Int = 1
+
+    val SYNCABLE_TOOL_NAMES: Set<String> = setOf(
+        "write_file",
+        "create_pptx",
+        "create_docx",
+        "create_xlsx",
+        "create_pdf",
+        "merge_pdf",
+        "split_pdf",
+        "pdf_to_images",
+        "rename_file",
+        "create_zip",
+        "generate_image",
+        "render_image",
+    )
 
     fun normalizeID(raw: String): String = raw.trim().lowercase(Locale.ROOT)
+
+    fun normalizeSyncRelativePath(raw: String): String? {
+        val cleaned = raw.trim().replace('\\', '/').removePrefix("./")
+        if (cleaned.isEmpty() || cleaned.length > 240) return null
+        if (cleaned.startsWith("/") || cleaned.contains('\u0000')) return null
+        if (cleaned.length >= 2 && cleaned[0].isLetter() && cleaned[1] == ':') return null
+        val segments = cleaned.split('/')
+        if (segments.any { it.isEmpty() || it == "." || it == ".." }) return null
+        return segments.joinToString("/")
+    }
+
+    fun extractLegacyToolFiles(messages: List<LocalMessage>, assistantIndex: Int): List<String> {
+        if (assistantIndex <= 0 || assistantIndex >= messages.size) return emptyList()
+        val legacy = mutableListOf<String>()
+        var idx = assistantIndex - 1
+        while (idx >= 0) {
+            val prev = messages[idx]
+            if (prev.role == LocalMessage.Role.User) break
+            if (prev.role == LocalMessage.Role.Tool && prev.toolName in SYNCABLE_TOOL_NAMES) {
+                for (prefix in listOf("已写入 ", "已生成 ", "已渲染 ")) {
+                    if (prev.text.startsWith(prefix)) {
+                        val end = prev.text.indexOf('（').takeIf { it > prefix.length } ?: prev.text.indexOf('(')
+                        if (end > prefix.length) {
+                            val name = prev.text.substring(prefix.length, end).trim()
+                            if (name.isNotEmpty() && name !in legacy) legacy.add(0, name)
+                        }
+                    }
+                }
+            }
+            idx -= 1
+        }
+        return legacy
+    }
 
     fun toWireGroup(group: LocalSessionGroup, updatedAt: Long): HubChatGroupSync {
         val ts = maxOf(1L, updatedAt)
@@ -80,21 +134,42 @@ object LocalChatSyncEngine {
     fun toWireSession(
         session: LocalSession,
         maxBytes: Int = MAX_SESSION_WIRE_BYTES,
+        fileLoader: ((String) -> ByteArray?)? = null,
     ): HubChatSessionSync {
         val updated = maxOf(1L, session.updated)
         val created = session.created?.takeIf { it > 0L } ?: updated
-        val baseMessages = session.messages.map { msg ->
+        val baseMessages = session.messages.mapIndexed { idx, msg ->
+            val resolvedFiles = if (msg.files.isNotEmpty() || msg.role != LocalMessage.Role.Assistant) {
+                msg.files
+            } else {
+                extractLegacyToolFiles(session.messages, idx)
+            }
+            val blobs = if (fileLoader != null && resolvedFiles.isNotEmpty()) {
+                buildMap {
+                    for (rawPath in resolvedFiles) {
+                        val rel = normalizeSyncRelativePath(rawPath) ?: continue
+                        if (containsKey(rel)) continue
+                        val bytes = runCatching { fileLoader(rel) }.getOrNull() ?: continue
+                        if (bytes.isEmpty() || bytes.size > MAX_SYNC_FILE_BYTES) continue
+                        put(rel, Base64.getEncoder().encodeToString(bytes))
+                    }
+                }
+            } else {
+                emptyMap()
+            }
             HubChatMessageSync(
                 id = normalizeID(msg.id),
                 role = msg.role.wire,
                 text = msg.text,
                 toolName = msg.toolName,
                 images = msg.images,
-                files = msg.files,
+                files = resolvedFiles,
+                fileBlobs = blobs,
                 attachmentContext = msg.attachmentContext,
             )
         }
-        val candidate = HubChatSessionSync(
+
+        fun makeCandidate(messages: List<HubChatMessageSync>) = HubChatSessionSync(
             id = normalizeID(session.id),
             title = session.title,
             groupId = session.groupID?.let(::normalizeID)?.takeIf(String::isNotEmpty),
@@ -103,16 +178,26 @@ object LocalChatSyncEngine {
             lastInputAt = session.lastInputAt,
             archivedAt = session.archivedAt,
             deletedAt = null,
-            messages = baseMessages,
+            messages = messages,
         )
-        if (CanonicalJson.encodeBytes(candidate.toJson()).size <= maxBytes) {
-            return candidate
-        }
-        // Keep full text & metadata synced even when a chat contains large inline images.
-        val stripped = candidate.copy(
-            messages = baseMessages.map { it.copy(images = emptyList()) },
+
+        val full = makeCandidate(baseMessages)
+        if (CanonicalJson.encodeBytes(full.toJson()).size <= maxBytes) return full
+
+        // Step 1: Drop larger file blobs (> 128 KB raw) while preserving small text/svg/md files and inline images.
+        val compactBlobs = makeCandidate(
+            baseMessages.map { m ->
+                m.copy(fileBlobs = m.fileBlobs.filterValues { it.length <= 175_000 })
+            },
         )
-        return stripped
+        if (CanonicalJson.encodeBytes(compactBlobs.toJson()).size <= maxBytes) return compactBlobs
+
+        // Step 2: Drop all file blobs while keeping inline images.
+        val withoutBlobs = makeCandidate(baseMessages.map { it.copy(fileBlobs = emptyMap()) })
+        if (CanonicalJson.encodeBytes(withoutBlobs.toJson()).size <= maxBytes) return withoutBlobs
+
+        // Step 3: Preserve full conversation text & metadata when images also exceed wire budget.
+        return makeCandidate(baseMessages.map { it.copy(images = emptyList(), fileBlobs = emptyMap()) })
     }
 
     data class MergeResult(
@@ -120,7 +205,15 @@ object LocalChatSyncEngine {
         val sessions: List<LocalSession>,
         val meta: LocalChatSyncMeta,
         val changed: Boolean,
+        val materializedFiles: Boolean = false,
     )
+
+    private fun decodeBlobBytes(raw: String): ByteArray? {
+        val cleaned = raw.trim()
+        if (cleaned.isEmpty()) return null
+        return runCatching { Base64.getDecoder().decode(cleaned) }.getOrNull()
+            ?: runCatching { Base64.getUrlDecoder().decode(cleaned) }.getOrNull()
+    }
 
     fun merge(
         localGroups: List<LocalSessionGroup>,
@@ -128,9 +221,11 @@ object LocalChatSyncEngine {
         meta: LocalChatSyncMeta,
         remote: HubChatSyncResult,
         activeStreamingIDs: Set<String> = emptySet(),
+        fileWriter: ((String, ByteArray) -> Boolean)? = null,
     ): MergeResult {
         val streamingNormalized = activeStreamingIDs.map(::normalizeID).toSet()
         var changed = false
+        var materializedAny = false
 
         val groupsByKey = LinkedHashMap<String, LocalSessionGroup>()
         for (g in localGroups) {
@@ -215,9 +310,26 @@ object LocalChatSyncEngine {
                     continue
                 }
                 if (rs.messages.isEmpty()) continue
+
+                // Always materialize any synced workspace file blobs for non-deleted sessions,
+                // even if message metadata was already synced in an earlier version.
+                if (fileWriter != null) {
+                    for (m in rs.messages) {
+                        for ((rawPath, b64) in m.fileBlobs) {
+                            val rel = normalizeSyncRelativePath(rawPath) ?: continue
+                            val bytes = decodeBlobBytes(b64) ?: continue
+                            if (bytes.isEmpty() || bytes.size > MAX_SYNC_FILE_BYTES) continue
+                            if (runCatching { fileWriter(rel, bytes) }.getOrDefault(false)) {
+                                materializedAny = true
+                            }
+                        }
+                    }
+                }
+
                 val remoteWins = existing == null ||
                     rs.updatedAt > localUpdated ||
-                    (rs.updatedAt == localUpdated && rs.messages.size > existing.messages.size)
+                    (rs.updatedAt == localUpdated && rs.messages.size > existing.messages.size) ||
+                    (rs.updatedAt == localUpdated && rs.archivedAt != existing.archivedAt)
                 if (remoteWins) {
                     val resolvedGroupID = rs.groupId?.let(::normalizeID)?.takeIf { it in validGroupKeys }
                         ?.let { groupsByKey[it]?.id ?: it }
@@ -251,16 +363,36 @@ object LocalChatSyncEngine {
                     deletedSessions.remove(key)
                     dirtySessions.remove(key)
                     changed = true
-                } else if (rs.updatedAt == localUpdated && existing != null && rs.messages.size == existing.messages.size) {
-                    dirtySessions.remove(key)
+                } else if (existing != null) {
+                    // Backfill missing files/images from remote messages when timestamps matched.
+                    val remoteById = rs.messages.associateBy { normalizeID(it.id) }
+                    var sessionBackfilled = false
+                    val patched = existing.messages.map { lm ->
+                        val rm = remoteById[normalizeID(lm.id)] ?: return@map lm
+                        val nextFiles = if (lm.files.isEmpty() && rm.files.isNotEmpty()) rm.files else lm.files
+                        val nextImages = if (lm.images.isEmpty() && rm.images.isNotEmpty()) rm.images else lm.images
+                        if (nextFiles !== lm.files || nextImages !== lm.images) {
+                            sessionBackfilled = true
+                            lm.copy(files = nextFiles, images = nextImages)
+                        } else {
+                            lm
+                        }
+                    }
+                    if (sessionBackfilled) {
+                        sessionsByKey[key] = existing.copy(messages = patched)
+                        changed = true
+                    }
+                    if (rs.updatedAt == localUpdated && rs.messages.size == existing.messages.size) {
+                        dirtySessions.remove(key)
+                    }
                 }
             }
         }
 
         // Clean up any local sessions pointing to groups deleted remotely.
         val cleanedSessions = sessionsByKey.values.map { s ->
-            val gid = s.groupID?.let(::normalizeID)
-            if (gid != null && gid !in validGroupKeys) {
+            val gid = s.groupID
+            if (gid != null && normalizeID(gid) !in validGroupKeys) {
                 changed = true
                 s.copy(groupID = null)
             } else {
@@ -268,18 +400,16 @@ object LocalChatSyncEngine {
             }
         }.sortedByDescending { it.updated }
 
-        // Prune tombstones older than retention window after syncing.
         val cutoff = remote.serverTime - TOMBSTONE_RETENTION_MS
-        val prunedDeletedSessions = deletedSessions.filterValues { it >= cutoff }
-        val prunedDeletedGroups = deletedGroups.filterValues { it >= cutoff }
-
-        val nextMeta = meta.copy(
+        val nextMeta = LocalChatSyncMeta(
+            accountKey = meta.accountKey,
             lastSyncedAt = maxOf(meta.lastSyncedAt, remote.serverTime),
-            deletedSessions = prunedDeletedSessions,
-            deletedGroups = prunedDeletedGroups,
+            deletedSessions = deletedSessions.filterValues { it >= cutoff },
+            deletedGroups = deletedGroups.filterValues { it >= cutoff },
             groupUpdatedAt = groupUpdatedAt.filterKeys { it in validGroupKeys },
             dirtySessionIDs = dirtySessions,
             dirtyGroupIDs = dirtyGroups,
+            fileSyncVersion = meta.fileSyncVersion,
         )
 
         return MergeResult(
@@ -287,6 +417,7 @@ object LocalChatSyncEngine {
             sessions = cleanedSessions,
             meta = nextMeta,
             changed = changed,
+            materializedFiles = materializedAny,
         )
     }
 }

@@ -2,6 +2,7 @@ package dev.miao.app.local
 
 import android.content.Context
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import dev.miao.app.InteractiveQuestion
@@ -106,6 +107,8 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         private set
     var chatSyncError by mutableStateOf<String?>(null)
         private set
+    var fileSyncRevision by mutableIntStateOf(0)
+        private set
 
     val workspace: File = File(context.filesDir, "LocalAgent/workspace")
     private val configFile = File(context.filesDir, "LocalAgent/config.json")
@@ -126,6 +129,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
     private val sessionDecisions = mutableMapOf<String, CompletableDeferred<Boolean>>()
     private val sessionQuestionWaiters = mutableMapOf<String, CompletableDeferred<String>>()
     private val sessionWrittenFiles = mutableMapOf<String, MutableList<String>>()
+    private val sessionGeneratedImages = mutableMapOf<String, MutableList<String>>()
     private val openaiRefreshLock = Mutex()
     private val openaiRefreshInFlight = mutableMapOf<String, CompletableDeferred<LocalProvider>>()
     private var mcp: McpClient? = null
@@ -743,7 +747,8 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         sessionTransientStatuses = sessionTransientStatuses - id
         runningSessionIDs = runningSessionIDs - id
         val written = sessionWrittenFiles.remove(id)?.distinct().orEmpty()
-        commitStreamingDraftIfNeeded(id, written)
+        val images = sessionGeneratedImages.remove(id)?.distinct().orEmpty()
+        commitStreamingDraftIfNeeded(id, written, images)
     }
 
     fun resolve(approved: Boolean) {
@@ -768,6 +773,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         sessionTransientStatuses = sessionTransientStatuses - sessionID
         runningSessionIDs = runningSessionIDs + sessionID
         sessionWrittenFiles[sessionID] = initialWrittenFiles.toMutableList()
+        sessionGeneratedImages[sessionID] = mutableListOf()
         sessionTasks[sessionID] = scope.launch {
             try {
                 run(
@@ -788,15 +794,20 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         }
     }
 
-    private fun commitStreamingDraftIfNeeded(sessionID: String, files: List<String>) {
+    private fun commitStreamingDraftIfNeeded(
+        sessionID: String,
+        files: List<String>,
+        images: List<String> = emptyList(),
+    ) {
         val draftText = streamingTexts[sessionID]
         streamingTexts = streamingTexts - sessionID
-        if (draftText.isNullOrBlank() && files.isEmpty()) return
+        if (draftText.isNullOrBlank() && files.isEmpty() && images.isEmpty()) return
         updateMessages(sessionID, markUserInput = false) { list ->
             list.add(
                 LocalMessage(
                     role = LocalMessage.Role.Assistant,
                     text = draftText.orEmpty(),
+                    images = images,
                     files = files,
                 ),
             )
@@ -821,7 +832,8 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
             } catch (failure: Throwable) {
                 if (!isGenerationActive(sessionID, generation)) return
                 val partialFiles = sessionWrittenFiles.remove(sessionID)?.distinct().orEmpty()
-                commitStreamingDraftIfNeeded(sessionID, partialFiles)
+                val partialImages = sessionGeneratedImages.remove(sessionID)?.distinct().orEmpty()
+                commitStreamingDraftIfNeeded(sessionID, partialFiles, partialImages)
                 sessionErrors = sessionErrors + (sessionID to message(failure))
                 return
             }
@@ -829,6 +841,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
             if (!isGenerationActive(sessionID, generation)) return
             if (reply.tools.isEmpty()) {
                 val attachedFiles = sessionWrittenFiles.remove(sessionID)?.distinct().orEmpty()
+                val attachedImages = sessionGeneratedImages.remove(sessionID)?.distinct().orEmpty()
                 streamingTexts = streamingTexts - sessionID
                 val finalText = reply.text.ifBlank { context.getString(R.string.local_error_empty_reply) }
                 updateMessages(sessionID, markUserInput = false) {
@@ -836,6 +849,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                         LocalMessage(
                             role = LocalMessage.Role.Assistant,
                             text = finalText,
+                            images = attachedImages,
                             files = attachedFiles,
                         ),
                     )
@@ -880,12 +894,14 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         }
         if (!isGenerationActive(sessionID, generation)) return
         val attachedFiles = sessionWrittenFiles.remove(sessionID)?.distinct().orEmpty()
+        val attachedImages = sessionGeneratedImages.remove(sessionID)?.distinct().orEmpty()
         streamingTexts = streamingTexts - sessionID
         updateMessages(sessionID, markUserInput = false) {
             it.add(
                 LocalMessage(
                     role = LocalMessage.Role.Assistant,
                     text = context.getString(R.string.local_tool_limit),
+                    images = attachedImages,
                     files = attachedFiles,
                 ),
             )
@@ -1385,6 +1401,13 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
             "as sampled keyframes plus saved files under `uploads/`), and documents/files (whose extracted text is " +
             "inline, scanned PDF pages are rendered as images, and original copies live under `uploads/`). " +
             "Paths are relative to the workspace (for example `slides.pptx`, `report.docx`, `budget.xlsx`, `summary.pdf`, or `hello.md`). " +
+            "You can also create visual images with two native tools: `generate_image` (calls the active provider's " +
+            "`/images/generations` AI image model when supported) and `render_image` (renders rich SVG or HTML/CSS markup " +
+            "natively on the phone into a crisp PNG image that appears inline in the chat and syncs across devices). " +
+            "Whenever the user asks you to draw/generate an image, illustration, icon, poster, card, diagram, or chart: " +
+            "prefer `render_image` directly for vector art, diagrams, cards, posters, charts, and stylized illustrations " +
+            "(or fall back to `render_image` if `generate_image` reports the current provider does not support `/images/generations`). " +
+            "NEVER just write raw `.svg` text without rendering when the user asks for an image — use `render_image` so they see a real PNG picture inline! " +
             "Whenever the user asks to convert photos to PDF, merge/split/export PDFs, package files into ZIP, or " +
             "create PPT / Word / Excel / PDF files, ALWAYS call the corresponding native tool directly (NEVER write " +
             "Python scripts to generate files) so the app immediately shows a native preview and download card below your reply. " +
@@ -1484,6 +1507,8 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                     "split_pdf" -> splitPdf(sessionID, arguments)
                     "pdf_to_images" -> pdfToImages(sessionID, arguments)
                     "create_zip" -> createZip(sessionID, arguments)
+                    "generate_image" -> generateImage(sessionID, arguments)
+                    "render_image" -> renderImage(sessionID, arguments)
                     "web_search" -> webSearch(arguments["query"]?.string ?: "")
                     "ask_question" -> askUserQuestion(sessionID, JsonValue.Obj(arguments))
                     "fetch_url" -> fetch(arguments["url"]?.string ?: "")
@@ -1522,6 +1547,13 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         if (rel.isEmpty()) return
         val bucket = sessionWrittenFiles.getOrPut(sessionID) { mutableListOf() }
         if (rel !in bucket) bucket += rel
+        fileSyncRevision += 1
+    }
+
+    private fun recordGeneratedImage(sessionID: String, base64: String) {
+        if (base64.isBlank()) return
+        val bucket = sessionGeneratedImages.getOrPut(sessionID) { mutableListOf() }
+        if (bucket.size < 4 && base64 !in bucket) bucket += base64
     }
 
     private fun writeBinaryFile(sessionID: String, rawPath: String, requiredExt: String, bytes: ByteArray): Pair<File, String> {
@@ -1533,6 +1565,131 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         val rel = relativePathOf(file)
         recordWrittenFile(sessionID, rel)
         return file to rel
+    }
+
+    private suspend fun renderImage(sessionID: String, args: Map<String, JsonValue>): String {
+        val rawPath = args["path"]?.string?.trim().orEmpty().ifEmpty { "image.png" }
+        val svg = args["svg"]?.string
+        val html = args["html"]?.string
+        val width = (args["width"]?.long?.toInt() ?: 1024).coerceIn(256, 2048)
+        val height = (args["height"]?.long?.toInt() ?: 1024).coerceIn(256, 2048)
+        val background = args["background"]?.string?.trim().orEmpty().ifEmpty { "#FFFFFF" }
+        val pngBytes = LocalImageRenderer.renderToPng(
+            context = context,
+            svg = svg,
+            html = html,
+            width = width,
+            height = height,
+            background = background,
+        )
+        val (file, rel) = writeBinaryFile(sessionID, rawPath, "png", pngBytes)
+        val previewB64 = withContext(Dispatchers.IO) {
+            LocalImageRenderer.encodeInlinePreviewBase64(pngBytes, maxEdge = 1024, quality = 85)
+        }
+        if (!previewB64.isNullOrBlank()) {
+            recordGeneratedImage(sessionID, previewB64)
+        }
+        return "已生成 $rel（${file.length()} 字节，${width}×${height} PNG）"
+    }
+
+    private suspend fun generateImage(sessionID: String, args: Map<String, JsonValue>): String {
+        val prompt = args["prompt"]?.string?.trim().orEmpty()
+        if (prompt.isEmpty()) throw LocalAgentException("请提供要生成的图片描述（prompt）")
+        val rawPath = args["path"]?.string?.trim().orEmpty().ifEmpty { "generated_image.png" }
+        val size = args["size"]?.string?.trim().orEmpty().ifEmpty { "1024x1024" }
+        val explicitModel = args["model"]?.string?.trim().orEmpty()
+
+        var active = provider
+        if (active.authKind == LocalProvider.AuthKind.OpenaiOAuth) {
+            active = ensureFreshOpenAIToken(active.id, force = false)
+        }
+        val apiKey = if (active.authKind == LocalProvider.AuthKind.OpenaiOAuth) {
+            active.oauthAccessToken.trim()
+        } else {
+            active.apiKey.trim()
+        }
+        if (apiKey.isEmpty()) {
+            return "当前未配置模型 API Key，无法调用生图接口。如果是插画、图标、流程图或海报，请改用 render_image 工具生成 PNG 图片。"
+        }
+
+        val base = active.baseURL.trim().trimEnd('/')
+            .removeSuffix("/chat/completions")
+            .removeSuffix("/responses")
+            .removeSuffix("/messages")
+        if (base.isEmpty()) {
+            return "当前模型服务商未配置接口地址。请改用 render_image 工具绘制 SVG/HTML 并渲染为 PNG 图片。"
+        }
+        val imageEndpoint = "$base/images/generations"
+
+        val bodyFields = linkedMapOf<String, JsonValue>(
+            "prompt" to JsonValue.of(prompt),
+            "size" to JsonValue.of(size),
+            "n" to JsonValue.of(1L),
+            "response_format" to JsonValue.of("b64_json"),
+        )
+        val chosenModel = explicitModel.ifEmpty {
+            val lower = active.model.lowercase(Locale.ROOT)
+            if (listOf("image", "dall-e", "seedream", "flux", "imagen", "cogview", "wanx", "kolors").any { it in lower }) {
+                active.model
+            } else {
+                ""
+            }
+        }
+        if (chosenModel.isNotEmpty()) {
+            bodyFields["model"] = JsonValue.of(chosenModel)
+        }
+
+        val reqBody = CanonicalJson.encodeBytes(JsonValue.Obj(bodyFields))
+            .toRequestBody("application/json; charset=utf-8".toMediaType())
+        val req = Request.Builder()
+            .url(imageEndpoint)
+            .header("Authorization", "Bearer $apiKey")
+            .header("Accept", "application/json")
+            .post(reqBody)
+            .build()
+
+        val imageBytes: ByteArray = withContext(Dispatchers.IO) {
+            val client = webToolClient.newBuilder()
+                .readTimeout(90, TimeUnit.SECONDS)
+                .callTimeout(105, TimeUnit.SECONDS)
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    val snippet = raw.take(240).replace('\n', ' ')
+                    throw LocalAgentException(
+                        "当前模型服务商暂不支持 /images/generations 文生图接口（HTTP ${resp.code}${if (snippet.isNotBlank()) ": $snippet" else ""}）。" +
+                            "如果是插画、图标、流程图、海报、信息图或卡片，请立刻改用 render_image 工具用精美 SVG/HTML 渲染高清 PNG 展示给用户；" +
+                            "如果是写实照片，请如实告知用户当前模型暂不支持 AI 写实生图，并提示可在设置中配置支持生图的模型。",
+                    )
+                }
+                val parsed = runCatching { CanonicalJson.parse(raw) }.getOrNull()
+                val item = parsed?.get("data")?.array?.firstOrNull()
+                val b64 = item?.get("b64_json")?.string
+                if (!b64.isNullOrBlank()) {
+                    LocalImageRenderer.decodeBase64OrNull(b64)
+                        ?: throw LocalAgentException("图片数据解码失败")
+                } else {
+                    val url = item?.get("url")?.string?.trim().orEmpty()
+                    if (url.isEmpty()) throw LocalAgentException("生图接口未返回图片数据")
+                    val imgReq = Request.Builder().url(url).get().build()
+                    client.newCall(imgReq).execute().use { dl ->
+                        if (!dl.isSuccessful) throw LocalAgentException("下载生成图片失败（HTTP ${dl.code}）")
+                        dl.body?.bytes() ?: throw LocalAgentException("生成图片内容为空")
+                    }
+                }
+            }
+        }
+
+        val ext = if (imageBytes.size >= 3 && imageBytes[0] == 0xFF.toByte() && imageBytes[1] == 0xD8.toByte()) "jpg" else "png"
+        val (file, rel) = writeBinaryFile(sessionID, rawPath, ext, imageBytes)
+        val previewB64 = withContext(Dispatchers.IO) {
+            LocalImageRenderer.encodeInlinePreviewBase64(imageBytes, maxEdge = 1024, quality = 85)
+        }
+        if (!previewB64.isNullOrBlank()) {
+            recordGeneratedImage(sessionID, previewB64)
+        }
+        return "已生成 $rel（${file.length()} 字节）"
     }
 
     private fun createPptx(sessionID: String, args: Map<String, JsonValue>): String {
@@ -1633,7 +1790,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         // Fallback for older sessions whose images were stored only as base64 in message.images
         val uploadsDir = File(workspace, "uploads").apply { mkdirs() }
         return recentUser.images.mapIndexedNotNull { idx, b64 ->
-            val bytes = dev.miao.core.BinaryEncoding.decodeOrNull(b64, null) ?: return@mapIndexedNotNull null
+            val bytes = LocalImageRenderer.decodeBase64OrNull(b64) ?: return@mapIndexedNotNull null
             val tmp = File(uploadsDir, "attached_${recentUser.id.take(8)}_${idx + 1}.jpg")
             if (!tmp.isFile) runCatching { writeAtomic(tmp, bytes) }
             tmp.takeIf { it.isFile }
@@ -1791,27 +1948,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
             val all = messages
             val msgIndex = all.indexOfFirst { it.id == message.id }
             if (msgIndex > 0) {
-                val legacy = mutableListOf<String>()
-                var idx = msgIndex - 1
-                while (idx >= 0) {
-                    val prev = all[idx]
-                    if (prev.role == LocalMessage.Role.User) break
-                    if (prev.role == LocalMessage.Role.Tool &&
-                        prev.toolName in setOf("write_file", "create_pptx", "create_docx", "create_xlsx", "create_pdf")
-                    ) {
-                        for (prefix in listOf("已写入 ", "已生成 ")) {
-                            if (prev.text.startsWith(prefix)) {
-                                val end = prev.text.indexOf('（').takeIf { it > prefix.length } ?: prev.text.indexOf('(')
-                                if (end > prefix.length) {
-                                    val name = prev.text.substring(prefix.length, end).trim()
-                                    if (name.isNotEmpty() && name !in legacy) legacy.add(0, name)
-                                }
-                            }
-                        }
-                    }
-                    idx -= 1
-                }
-                candidatePaths = legacy
+                candidatePaths = LocalChatSyncEngine.extractLegacyToolFiles(all, msgIndex)
             }
         }
         val seen = LinkedHashSet<String>()
@@ -2124,7 +2261,8 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
             try {
                 val accountKey = keyProvider()?.takeIf { it.isNotBlank() } ?: return
                 val switchedAccount = syncMeta.accountKey.isNotEmpty() && syncMeta.accountKey != accountKey
-                val initialForAccount = forceFull || syncMeta.accountKey != accountKey || syncMeta.lastSyncedAt <= 0L
+                val needsFileSyncMigration = syncMeta.fileSyncVersion < LocalChatSyncEngine.CURRENT_FILE_SYNC_VERSION
+                val initialForAccount = forceFull || needsFileSyncMigration || syncMeta.accountKey != accountKey || syncMeta.lastSyncedAt <= 0L
                 if (switchedAccount) {
                     syncMeta = syncMeta.copy(accountKey = accountKey, lastSyncedAt = 0L)
                 } else if (syncMeta.accountKey.isEmpty()) {
@@ -2164,7 +2302,12 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                         existingKeys += key
                         if (session.id in runningSessionIDs) continue
                         if (initialForAccount || key in syncMeta.dirtySessionIDs) {
-                            add(LocalChatSyncEngine.toWireSession(session))
+                            add(
+                                LocalChatSyncEngine.toWireSession(
+                                    session = session,
+                                    fileLoader = { rel -> loadSyncWorkspaceFile(rel) },
+                                ),
+                            )
                         }
                     }
                     for ((key, deletedAt) in syncMeta.deletedSessions) {
@@ -2201,8 +2344,12 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                         meta = syncMeta.copy(accountKey = accountKey),
                         remote = response,
                         activeStreamingIDs = runningSessionIDs,
+                        fileWriter = { rel, bytes -> materializeSyncWorkspaceFile(rel, bytes) },
                     )
                     syncMeta = merged.meta
+                    if (merged.materializedFiles) {
+                        fileSyncRevision += 1
+                    }
                     if (merged.changed) {
                         mergedAny = true
                         groups = merged.groups
@@ -2223,6 +2370,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                 syncMeta = syncMeta.copy(
                     dirtyGroupIDs = syncMeta.dirtyGroupIDs - uploadedGroupKeys,
                     dirtySessionIDs = syncMeta.dirtySessionIDs - uploadedSessionKeys,
+                    fileSyncVersion = LocalChatSyncEngine.CURRENT_FILE_SYNC_VERSION,
                 )
                 saveSyncMeta()
                 chatSyncLastAt = System.currentTimeMillis()
@@ -2234,6 +2382,30 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                 chatSyncBusy = false
             }
         }
+    }
+
+    private fun loadSyncWorkspaceFile(rel: String): ByteArray? {
+        val safe = LocalChatSyncEngine.normalizeSyncRelativePath(rel) ?: return null
+        val file = runCatching { resolve(safe) }.getOrNull() ?: return null
+        if (!file.isFile) return null
+        val len = file.length()
+        if (len <= 0L || len > LocalChatSyncEngine.MAX_SYNC_FILE_BYTES) return null
+        return runCatching { file.readBytes() }.getOrNull()
+    }
+
+    private fun materializeSyncWorkspaceFile(rel: String, bytes: ByteArray): Boolean {
+        val safe = LocalChatSyncEngine.normalizeSyncRelativePath(rel) ?: return false
+        if (bytes.isEmpty() || bytes.size > LocalChatSyncEngine.MAX_SYNC_FILE_BYTES) return false
+        val target = runCatching { resolve(safe) }.getOrNull() ?: return false
+        if (target.isFile && target.length() == bytes.size.toLong()) {
+            val existing = runCatching { target.readBytes() }.getOrNull()
+            if (existing != null && existing.contentEquals(bytes)) return false
+        }
+        return runCatching {
+            target.parentFile?.mkdirs()
+            writeAtomic(target, bytes)
+            true
+        }.getOrDefault(false)
     }
 
     private fun buildSessionBatches(items: List<HubChatSessionSync>): List<List<HubChatSessionSync>> {
@@ -2600,6 +2772,42 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                             ),
                         ),
                         "required" to JsonValue.Arr(listOf(JsonValue.of("path"), JsonValue.of("files"))),
+                    ),
+                ),
+            ),
+            JsonValue.obj(
+                "type" to JsonValue.of("function"),
+                "function" to JsonValue.obj(
+                    "name" to JsonValue.of("render_image"),
+                    "description" to JsonValue.of("Render rich self-contained SVG or HTML/CSS markup natively into a crisp PNG image in the workspace and display it inline in the chat. Works with any text model for illustrations, diagrams, charts, posters, icons, and cards."),
+                    "parameters" to JsonValue.obj(
+                        "type" to JsonValue.of("object"),
+                        "properties" to JsonValue.obj(
+                            "path" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("Output filename ending in .png, e.g. 'cat.png' or 'poster.png'")),
+                            "svg" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("Complete <svg ...>...</svg> markup with explicit viewBox")),
+                            "html" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("Self-contained HTML/CSS snippet (alternative to svg)")),
+                            "width" to JsonValue.obj("type" to JsonValue.of("integer"), "description" to JsonValue.of("Output PNG width in pixels (256-2048, default 1024)")),
+                            "height" to JsonValue.obj("type" to JsonValue.of("integer"), "description" to JsonValue.of("Output PNG height in pixels (256-2048, default 1024)")),
+                            "background" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("CSS background color, e.g. '#FFFFFF' or 'transparent'")),
+                        ),
+                        "required" to JsonValue.Arr(listOf(JsonValue.of("path"))),
+                    ),
+                ),
+            ),
+            JsonValue.obj(
+                "type" to JsonValue.of("function"),
+                "function" to JsonValue.obj(
+                    "name" to JsonValue.of("generate_image"),
+                    "description" to JsonValue.of("Generate an image via the active provider's OpenAI-compatible /images/generations endpoint, save it to the workspace, and display it inline. If the provider does not support /images/generations, fall back to render_image."),
+                    "parameters" to JsonValue.obj(
+                        "type" to JsonValue.of("object"),
+                        "properties" to JsonValue.obj(
+                            "prompt" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("Detailed description of the image to generate")),
+                            "path" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("Optional output filename ending in .png or .jpg")),
+                            "size" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("Image size, e.g. '1024x1024', '1024x1536', or '1536x1024'")),
+                            "model" to JsonValue.obj("type" to JsonValue.of("string"), "description" to JsonValue.of("Optional explicit image generation model ID")),
+                        ),
+                        "required" to JsonValue.Arr(listOf(JsonValue.of("prompt"))),
                     ),
                 ),
             ),
