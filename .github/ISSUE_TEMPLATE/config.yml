@@ -1,5 +1,11 @@
 blank_issues_enabled: false
 contact_links:
-  - name: 💬 GitHub Discussions
+  - name: 💬 GitHub Discussions - 使用交流与提问
     url: https://github.com/mttydev/miao/discussions
-    about: For support, troubleshooting, how-to questions, and general discussion.
+    about: For support, troubleshooting, how-to questions, and general discussion. / 使用咨询、排查求助与常规讨论。
+  - name: ⬇️ Download Center & Docs - 官方下载中心与文档
+    url: https://miao.biz/zh/downloads/
+    about: Download the latest MiaoDesktop, CLI, MiaoRemote, and mtty builds. / 获取最新版客户端与新手文档。
+  - name: 🖥️ mtty Terminal Issues - mtty 终端问题反馈
+    url: https://github.com/mttydev/mtty/issues/new/choose
+    about: Report bugs or request features specifically for the mtty terminal. / 仅涉及 mtty 终端的问题与功能建议请前往 mtty 仓库。

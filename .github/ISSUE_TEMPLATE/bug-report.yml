@@ -1,66 +1,96 @@
-name: Bug report
-description: Report an issue that should be fixed (avoid pasting giant AI generated summaries or your issue may be closed/ignored)
+name: Bug Report - Bug 反馈
+description: Create a report to help us improve. - 反馈问题，帮助我们改进
+title: "[Bug] "
+type: Bug
+labels:
+  - bug
+
 body:
-  - type: textarea
-    id: description
+  - type: markdown
     attributes:
-      label: Description
-      description: Describe the bug you encountered
-      placeholder: What happened?
+      value: |
+        Before filling in this `issue`, please make sure that there are no similar or duplicate `issues` that have been opened.
+        填写此 `issue` 前，请先确认已经开启的 `issue` 中没有类似或重复的问题。
+
+  - type: dropdown
+    id: product
+    attributes:
+      label: Product / Surface - 涉及产品端
+      options:
+        - MiaoDesktop (macOS / Windows)
+        - miao CLI / Engine
+        - MiaoRemote (iOS)
+        - MiaoRemote (Android)
+        - Remote Control / Hub
+        - miao.biz Website / Portal
+    validations:
+      required: true
+
+  - type: dropdown
+    id: system
+    attributes:
+      label: OS Version - 操作系统
+      options:
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Windows
+        - Linux
+        - iOS / iPadOS
+        - Android
     validations:
       required: true
 
   - type: input
-    id: plugins
+    id: version
     attributes:
-      label: Plugins
-      description: What plugins are you using?
+      label: Version Details - 版本信息
+      description: |
+        What version are you using? (e.g., `v0.5.42`, TestFlight build number, or output of `miao --version`)
+        你使用的版本号是什么？（例如 `v0.5.42`、TestFlight 构建号或 `miao --version` 输出）
+      placeholder: v0.5.42
     validations:
-      required: false
+      required: true
 
-  - type: input
-    id: opencode-version
+  - type: textarea
+    id: exist
     attributes:
-      label: OpenCode version
-      description: What version of OpenCode are you using?
+      label: Existing behavior - 现有行为
+      description: |
+        Please describe the problem you encountered carefully. You can drag and drop screenshots/recordings or paste relevant error logs here (please redact any API keys or secrets).
+        请仔细描述你遇到的问题，可以直接拖拽上传截图/录屏，或粘贴相关报错日志（注意隐去 API Key 等敏感信息）。
     validations:
-      required: false
+      required: true
+
+  - type: textarea
+    id: expect
+    attributes:
+      label: Expected behavior - 预期行为
+      description: |
+        Please describe what you expected to happen instead.
+        请描述你预期的正常行为是什么。
+    validations:
+      required: true
 
   - type: textarea
     id: reproduce
     attributes:
-      label: Steps to reproduce
-      description: How can we reproduce this issue?
+      label: To Reproduce - 复现步骤
+      description: |
+        How do you trigger this bug? Please walk us through it step by step.
+        这个 Bug 是怎么触发的？请一步步说明复现路径。
       placeholder: |
-        1.
-        2.
-        3.
+        1. ...
+        2. ...
+        3. ...
     validations:
       required: false
 
-  - type: textarea
-    id: screenshot-or-link
+  - type: checkboxes
+    id: checks
     attributes:
-      label: Screenshot and/or share link
-      description: Run `/share` to get a share link, or attach a screenshot
-      placeholder: Paste link or drag and drop screenshot here
-    validations:
-      required: false
-
-  - type: input
-    id: os
-    attributes:
-      label: Operating System
-      description: what OS are you using?
-      placeholder: e.g., macOS 26.0.1, Ubuntu 22.04, Windows 11
-    validations:
-      required: false
-
-  - type: input
-    id: terminal
-    attributes:
-      label: Terminal
-      description: what terminal are you using?
-      placeholder: e.g., iTerm2, Ghostty, Alacritty, Windows Terminal
-    validations:
-      required: false
+      label: Checks - 检查项
+      options:
+        - label: I have searched the [issue tracker](https://github.com/mttydev/miao/issues) and confirmed there is no duplicate issue. / 我已搜索问题列表，确认没有重复的 Issue。
+          required: true
+        - label: I have confirmed this happens on the latest available release (or noted the exact version above). / 我已确认在最新版本复现（或已在上方注明具体版本）。
+          required: false
