@@ -1665,9 +1665,10 @@ export function make(
       }
       const pane = paneCache?.panes.find((entry) => entry.paneID === paneID)
       const rawTitle = pane?.rawTitle ?? pane?.title ?? ""
-      const agent = detectAgentFromPane(rawTitle, plainScreen)
+      const hasAgyTranscript = pane ? Boolean(await resolveTranscript(pane).catch(() => undefined)) : false
+      const runtime = detectTerminalRuntime({ title: rawTitle, plainScreen, hasAgyTranscript })
       const trimmed = text.trim()
-      if (agent.id === "agy") {
+      if (runtime.id === "agy") {
         if (trimmed) {
           const sent = await runCli(cli, ["pane", "send", "--pane", paneID, "--data", trimmed], 3000)
           if (sent === undefined) throw new Error("mtty-cli pane send failed")
