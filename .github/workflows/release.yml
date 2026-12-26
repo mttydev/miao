@@ -77,21 +77,6 @@ jobs:
             rust_target: x86_64-apple-darwin
             cli_args: --darwin-arch=x64
             target_arch: x64
-          - name: linux-x64
-            host: ubuntu-latest
-            rust_target: x86_64-unknown-linux-musl
-            cli_args: ""
-            target_arch: x64
-          - name: linux-arm64
-            host: ubuntu-24.04-arm
-            rust_target: aarch64-unknown-linux-musl
-            cli_args: ""
-            target_arch: arm64
-          - name: windows-x64
-            host: windows-2025
-            rust_target: ""
-            cli_args: ""
-            target_arch: x64
     runs-on: ${{ matrix.host }}
     timeout-minutes: 90
     defaults:
@@ -103,6 +88,8 @@ jobs:
           ref: ${{ needs.version.outputs.commit }}
 
       - uses: ./.github/actions/setup-bun
+        with:
+          install-flags: --frozen-lockfile --ignore-scripts
 
       - name: Install musl tools
         if: runner.os == 'Linux'
@@ -238,6 +225,132 @@ jobs:
           fi
           security delete-keychain "$MIAO_BUILD_KEYCHAIN" || true
 
+  cli-windows:
+    name: cli (windows-x64)
+    needs: version
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ needs.version.outputs.commit }}
+
+      - uses: ./.github/actions/setup-bun
+        with:
+          install-flags: --frozen-lockfile --ignore-scripts
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v3-cli-windows-x64
+          workspaces: |
+            crates/miao-cli
+            crates/miao-native
+            crates/miao-sandbox
+            crates/miao-engine
+
+      - name: Build and upload windows-x64
+        run: bun script/build-native-cli.ts --native-cli
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ needs.version.outputs.repo }}
+          MIAO_VERSION: ${{ needs.version.outputs.version }}
+          MIAO_RELEASE: ${{ needs.version.outputs.release }}
+
+      - name: Smoke windows-x64 artifact
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          found=0
+          for binary in dist/miao-windows-x64*/miao.exe dist/miao-windows-x64*/bin/miao.exe; do
+            [ -f "$binary" ] || continue
+            found=$((found + 1))
+            "$binary" --version
+          done
+          if [ "$found" -eq 0 ]; then
+            echo "::error::this leg produced no artifact for windows-x64"
+            ls -d dist/* 2>/dev/null || true
+            exit 1
+          fi
+
+  cli-linux:
+    name: cli (${{ matrix.name }})
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64
+            host: ubuntu-latest
+            rust_target: x86_64-unknown-linux-musl
+            target_arch: x64
+          - name: linux-arm64
+            host: ubuntu-24.04-arm
+            rust_target: aarch64-unknown-linux-musl
+            target_arch: arm64
+    runs-on: ${{ matrix.host }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ needs.version.outputs.commit }}
+
+      - uses: ./.github/actions/setup-bun
+        with:
+          install-flags: --frozen-lockfile --ignore-scripts
+
+      - name: Install musl tools
+        run: command -v musl-gcc >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y musl-tools)
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v3-cli-${{ matrix.name }}
+          workspaces: |
+            crates/miao-cli
+            crates/miao-native
+            crates/miao-sandbox
+            crates/miao-engine
+
+      - name: Build and upload this platform
+        run: bun script/build-native-cli.ts --native-cli
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ needs.version.outputs.repo }}
+          MIAO_VERSION: ${{ needs.version.outputs.version }}
+          MIAO_RELEASE: ${{ needs.version.outputs.release }}
+
+      - name: Smoke the artifact this leg built
+        run: |
+          set -euo pipefail
+          arch="${{ matrix.target_arch }}"
+          shopt -s nullglob
+          found=0
+          for binary in "dist/miao-linux-${arch}"*/miao "dist/miao-linux-${arch}"*/bin/miao; do
+            [ -f "$binary" ] || continue
+            found=$((found + 1))
+            "$binary" --version
+          done
+          if [ "$found" -eq 0 ]; then
+            echo "::error::this leg produced no artifact for linux-${arch}"
+            ls -d dist/* 2>/dev/null || true
+            exit 1
+          fi
+
   # Windows validation is not part of the per-commit gate (see
   # specs/ci-windows.md): pull requests and pushes skip it, so the release is
   # where the full Windows engine suite is guaranteed to run against the exact
@@ -357,7 +470,7 @@ jobs:
   desktop-windows:
     needs:
       - version
-      - cli
+      - cli-windows
     uses: ./.github/workflows/desktop-windows.yml
     with:
       ref: ${{ needs.version.outputs.commit }}
@@ -369,6 +482,8 @@ jobs:
     needs:
       - version
       - cli
+      - cli-windows
+      - cli-linux
       - engine-windows
       - android
       - desktop-macos
