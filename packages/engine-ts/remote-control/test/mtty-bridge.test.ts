@@ -1385,4 +1385,55 @@ PY
     expect(snapshot?.id).toBe(targetID)
     expect(snapshot?.title).toBe("Archived Long Session")
   })
+
+  test("detectTerminalScreenQuestion and replyQuestion support miao TUI /resume sessions picker (zh & en)", async () => {
+    const zhScreen = [
+      "  /\\_/\\  MIAO",
+      " ( o.o )",
+      "  > ^ <",
+      "",
+      "  miao v0.5.47",
+      "  C:\\Windows\\System32",
+      "                                    ┌ 会话",
+      "▸ miao怎么配置key - 你好，有什么可以帮你的？   C:\\Window",
+      "  修复登录态问题 — 已完成测试   C:\\repo\\miao",
+      "  enter 打开 · 1-9 固定槽 · / 搜索 · r 重命名 · p 置顶 ·",
+      "│ 随便问... “修一个 TODO”",
+    ].join("\n")
+
+    const detected = MttyBridge.detectTerminalScreenQuestion(zhScreen, "pane1")
+    expect(detected).toBeDefined()
+    expect(detected?.selectedIndex).toBe(0)
+    expect(detected?.request.id.startsWith("term_picker_")).toBe(true)
+    expect(detected?.request.questions[0]?.options).toEqual([
+      { label: "miao怎么配置key - 你好，有什么可以帮你的？", description: "C:\\Window" },
+      { label: "修复登录态问题 — 已完成测试", description: "C:\\repo\\miao" },
+    ])
+
+    const { dir, cliPath, readCalls } = await createFakeCli({ screenText: zhScreen })
+    const bridge = MttyBridge.make({ cli: cliPath, scrollbackDir: path.join(dir, "scrollback") })
+    const questions = await bridge.listQuestions?.("pane1")
+    expect(questions?.length).toBe(1)
+    expect(questions?.[0]?.questions[0]?.options.length).toBe(2)
+
+    await bridge.replyQuestion?.("pane1", {
+      requestID: questions![0]!.id,
+      answers: [["修复登录态问题 — 已完成测试"]],
+    })
+    expect(sentDataPayloads(await readCalls())).toEqual(["\x1b[B", "\r"])
+
+    const enScreen = [
+      "┌ sessions ──────────────────────────────┐",
+      "│   Old Session (pinned) — preview  /repo │",
+      "│ ▸ Current Session — hello  /repo · ● running │",
+      "│ enter open · 1-9 pinned · / search · r rename · esc close │",
+      "└────────────────────────────────────────┘",
+    ].join("\n")
+    const enDetected = MttyBridge.detectTerminalScreenQuestion(enScreen, "pane5")
+    expect(enDetected?.selectedIndex).toBe(1)
+    expect(enDetected?.request.questions[0]?.options).toEqual([
+      { label: "Old Session (pinned) — preview", description: "/repo" },
+      { label: "Current Session — hello", description: "/repo · ● running" },
+    ])
+  })
 })
