@@ -50,4 +50,35 @@ final class SessionTimelineTests: XCTestCase {
         XCTAssertNil(timeline.revert)
         XCTAssertEqual(timeline.cursor, 8)
     }
+
+    func testHistoryBoundsPersistAcrossCheckpointAndDecodeLegacyFormat() throws {
+        var timeline = SessionTimeline()
+        try timeline.apply(page([
+            event("prompted", 20, ["messageID": .string("msg_late"), "prompt": .object(["text": .string("latest")])])
+        ]), sessionID: "session")
+        timeline.setHistoryBounds(hasEarlier: true, earliestSeq: 20)
+
+        let encoded = try JSONEncoder().encode(timeline)
+        let restored = try JSONDecoder().decode(SessionTimeline.self, from: encoded)
+        XCTAssertEqual(restored.hasEarlier, true)
+        XCTAssertEqual(restored.earliestSeq, 20)
+        XCTAssertEqual(restored, timeline)
+
+        var complete = restored
+        try complete.prependEarlier(page([
+            event("prompted", 2, ["messageID": .string("msg_early"), "prompt": .object(["text": .string("earliest")])])
+        ]), sessionID: "session")
+        complete.setHistoryBounds(hasEarlier: false, earliestSeq: nil)
+        let restoredComplete = try JSONDecoder().decode(SessionTimeline.self, from: JSONEncoder().encode(complete))
+        XCTAssertEqual(restoredComplete.hasEarlier, false)
+        XCTAssertNil(restoredComplete.earliestSeq)
+        XCTAssertEqual(restoredComplete.messages.map { $0["id"]?.string }, ["msg_early", "msg_late"])
+
+        // Legacy checkpoint JSON without hasEarlier/earliestSeq decodes with nil bounds.
+        let legacyJSON = #"{"messages":[],"cursor":42,"title":"Legacy"}"#.data(using: .utf8)!
+        let legacy = try JSONDecoder().decode(SessionTimeline.self, from: legacyJSON)
+        XCTAssertEqual(legacy.cursor, 42)
+        XCTAssertNil(legacy.hasEarlier)
+        XCTAssertNil(legacy.earliestSeq)
+    }
 }

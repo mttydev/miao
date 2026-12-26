@@ -1491,6 +1491,7 @@ struct SessionView: View {
     @State private var streamingPinTask: Task<Void, Never>?
     @State private var lastStreamingPinAt: CFAbsoluteTime = 0
     @State private var didInitialPin = false
+    @State private var autoLoadEarlierCooldownUntil: Date = .distantPast
     @State private var searchPresented = false
     @State private var jumpTarget: String?
     @State private var commandInspection: CommandInspectionState?
@@ -1730,6 +1731,24 @@ struct SessionView: View {
         return result
     }
 
+    private func loadEarlierPreservingAnchor(proxy: ScrollViewProxy, anchorID: String?, autoTriggered: Bool) async {
+        guard session.hasEarlierHistory, !session.loadingEarlier, client.ready else { return }
+        followsLatest = false
+        let loaded = await session.loadEarlier()
+        if !loaded && autoTriggered {
+            autoLoadEarlierCooldownUntil = Date().addingTimeInterval(3)
+            return
+        }
+        if loaded, let anchorID {
+            try? await Task.sleep(for: .milliseconds(40))
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                proxy.scrollTo(anchorID, anchor: .top)
+            }
+        }
+    }
+
     var body: some View {
         let visibleMessages = session.displayed.filter(MessageView.isVisible)
         let trailingLiveMessage: JSONValue? = {
@@ -1775,17 +1794,8 @@ struct SessionView: View {
                         Spacer()
                         Button {
                             let anchorID = transcriptRows.first?.id
-                            followsLatest = false
                             Task {
-                                await session.loadEarlier()
-                                if let anchorID {
-                                    try? await Task.sleep(for: .milliseconds(40))
-                                    var transaction = Transaction()
-                                    transaction.disablesAnimations = true
-                                    withTransaction(transaction) {
-                                        proxy.scrollTo(anchorID, anchor: .top)
-                                    }
-                                }
+                                await loadEarlierPreservingAnchor(proxy: proxy, anchorID: anchorID, autoTriggered: false)
                             }
                         } label: {
                             Label("加载更早记录", systemImage: "clock.arrow.circlepath")
@@ -1797,6 +1807,17 @@ struct SessionView: View {
                         .buttonStyle(.borderless)
                         .disabled(!client.ready)
                         Spacer()
+                    }
+                    .onAppear {
+                        guard !followsLatest,
+                              !session.loading,
+                              !session.loadingEarlier,
+                              client.ready,
+                              Date() >= autoLoadEarlierCooldownUntil else { return }
+                        let anchorID = transcriptRows.first?.id
+                        Task {
+                            await loadEarlierPreservingAnchor(proxy: proxy, anchorID: anchorID, autoTriggered: true)
+                        }
                     }
                     .listRowSeparator(.hidden)
                     .listRowBackground(Color.clear)
@@ -1980,9 +2001,16 @@ struct SessionView: View {
                     }
                 )
             )
-            .refreshable { await session.refresh() }
+            .refreshable {
+                if session.hasEarlierHistory && client.ready {
+                    await loadEarlierPreservingAnchor(proxy: proxy, anchorID: transcriptRows.first?.id, autoTriggered: false)
+                } else {
+                    await session.refresh()
+                }
+            }
             .onChange(of: session.summary.id) { _, _ in
                 didInitialPin = false
+                autoLoadEarlierCooldownUntil = .distantPast
                 streamingPinTask?.cancel()
                 streamingPinTask = nil
                 hasOverflowBelow = false

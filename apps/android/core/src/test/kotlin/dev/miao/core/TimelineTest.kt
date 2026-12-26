@@ -205,6 +205,27 @@ class SessionTimelineTest {
         assertEquals(24L, merged.cursor)
         assertEquals("Recovered Title", merged.title)
         assertEquals(listOf("user-1", "user-2", "assistant-2"), merged.messages.map { it["id"]?.string })
+
+        val bounded = tail.withHistoryBounds(hasEarlier = true, earliestSeq = 20L)
+        val restored = SessionTimeline.fromJson(CanonicalJson.parse(CanonicalJson.encode(bounded.toJson())))
+        assertEquals(true, restored.hasEarlier)
+        assertEquals(20L, restored.earliestSeq)
+
+        val complete = merged.withHistoryBounds(hasEarlier = false, earliestSeq = null)
+        val restoredComplete = SessionTimeline.fromJson(CanonicalJson.parse(CanonicalJson.encode(complete.toJson())))
+        assertEquals(false, restoredComplete.hasEarlier)
+        assertNull(restoredComplete.earliestSeq)
+
+        val legacy = SessionTimeline.fromJson(
+            JsonValue.obj(
+                "messages" to JsonValue.Arr(emptyList()),
+                "cursor" to JsonValue.of(42L),
+                "title" to JsonValue.of("Legacy"),
+            ),
+        )
+        assertEquals(42L, legacy.cursor)
+        assertNull(legacy.hasEarlier)
+        assertNull(legacy.earliestSeq)
     }
 
     @Test

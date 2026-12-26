@@ -489,6 +489,18 @@ fun SessionScreen(
                         Text("正在由近及远加载更早记录…", fontSize = 12.sp, color = palette.secondaryText)
                     }
                 }
+            } else if (remote.hasEarlierHistory) {
+                item("load-earlier-button") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        TextButton(onClick = { remote.loadEarlier() }) {
+                            Text("加载更早记录", fontSize = 12.sp, color = palette.accent, fontWeight = FontWeight.Medium)
+                        }
+                    }
+                }
             }
 
             items(

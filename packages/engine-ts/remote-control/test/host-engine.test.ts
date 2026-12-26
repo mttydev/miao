@@ -1496,6 +1496,59 @@ describe("ControlHostEngine writes", () => {
     expect(seenReplies.length).toBe(12)
   })
 
+  test("boundedTailPage preserves step.started when a single assistant turn exceeds event limit", async () => {
+    const toolParts = Array.from({ length: 30 }, (_, i) => ({
+      type: "tool_use",
+      id: `call_${i}`,
+      name: "bash",
+      input: { command: `echo ${i}` },
+    }))
+    const methods = ControlHostEngine.methods({
+      request: async (method) => {
+        if (method !== "snapshot") return {}
+        return {
+          title: "Heavy Turn Session",
+          messages: [
+            { seq: 1, role: "user", content: [{ type: "text", text: "earliest prompt" }] },
+            {
+              seq: 2,
+              role: "assistant",
+              content: [...toolParts, { type: "text", text: "final answer" }],
+            },
+          ],
+        }
+      },
+      command: async () => [],
+      admit: async () => ({}),
+    })
+
+    const tailPage = (await methods["session.events"]!(
+      request({ after: 0, limit: 20, tail: true }, { method: "session.events", sessionID: "ses_heavy" }),
+      context,
+    )) as {
+      data: Array<{ type: string; durable: { seq: number }; data: Record<string, unknown> }>
+      hasEarlier?: boolean
+      oldestSeq?: number
+    }
+    expect(tailPage.data.length).toBeLessThanOrEqual(20)
+    const bodyEvents = tailPage.data.filter(
+      (ev) => ev.type !== "session.next.created" && ev.type !== "session.next.info.updated",
+    )
+    expect(bodyEvents[0]?.type).toBe("session.next.step.started")
+    expect(tailPage.hasEarlier).toBe(true)
+    expect(tailPage.oldestSeq).toBe(bodyEvents[0]?.durable.seq)
+
+    const earlierPage = (await methods["session.events"]!(
+      request({ before: tailPage.oldestSeq, limit: 20 }, { method: "session.events", sessionID: "ses_heavy" }),
+      context,
+    )) as {
+      data: Array<{ type: string; durable: { seq: number }; data: Record<string, unknown> }>
+      hasEarlier?: boolean
+    }
+    expect(earlierPage.hasEarlier).toBe(false)
+    expect(earlierPage.data.some((ev) => ev.type === "session.next.prompted")).toBe(true)
+  })
+
   test("fs.download supports stat, E2EE chunk reads, and Bearer-protected LAN direct downloads", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "miao-download-test-"))
     const filePath = path.join(dir, "demo report.txt")

@@ -9,12 +9,24 @@ data class SessionTimeline(
     val cursor: Long = 0,
     val title: String = "",
     val revert: JsonValue? = null,
+    val earliestSeq: Long? = null,
+    val hasEarlier: Boolean? = null,
 ) {
-    fun toJson(): JsonValue = JsonValue.obj(
-        "messages" to JsonValue.Arr(messages.map { JsonValue.Obj(it) }),
-        "cursor" to JsonValue.of(cursor),
-        "title" to JsonValue.of(title),
-        "revert" to (revert ?: JsonValue.Null),
+    fun toJson(): JsonValue {
+        val fields = linkedMapOf<String, JsonValue>(
+            "messages" to JsonValue.Arr(messages.map { JsonValue.Obj(it) }),
+            "cursor" to JsonValue.of(cursor),
+            "title" to JsonValue.of(title),
+            "revert" to (revert ?: JsonValue.Null),
+        )
+        earliestSeq?.let { fields["earliestSeq"] = JsonValue.of(it) }
+        hasEarlier?.let { fields["hasEarlier"] = JsonValue.of(it) }
+        return JsonValue.Obj(fields)
+    }
+
+    fun withHistoryBounds(hasEarlier: Boolean, earliestSeq: Long?): SessionTimeline = copy(
+        hasEarlier = hasEarlier,
+        earliestSeq = if (hasEarlier) earliestSeq else null,
     )
 
     fun apply(page: JsonValue, sessionID: String): SessionTimeline {
@@ -339,6 +351,8 @@ data class SessionTimeline(
                 cursor = value["cursor"]?.long ?: throw ProtocolIncompatibleException(),
                 title = value["title"]?.string ?: "",
                 revert = value["revert"]?.takeUnless { it == JsonValue.Null },
+                earliestSeq = value["earliestSeq"]?.long,
+                hasEarlier = value["hasEarlier"]?.bool,
             )
         }
     }

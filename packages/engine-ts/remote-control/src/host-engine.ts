@@ -1847,8 +1847,11 @@ function selectTrailingGroups(
       break
     }
     if (chosen.length === 0 && compacted.length > maxEvents) {
-      // Fall back to keeping the tail of a single oversized group so limit is never exceeded.
-      const trimmed = compacted.slice(-maxEvents)
+      // Keep the boundary starter event (e.g. session.next.step.started) plus the
+      // trailing events so mobile SessionTimeline always materializes the message
+      // and oldestSeq advances cleanly past this oversized group.
+      const trimmed =
+        maxEvents > 1 ? [compacted[0]!, ...compacted.slice(-(maxEvents - 1))] : compacted.slice(-1)
       chosen.push(trimmed)
       count += trimmed.length
       bytes += groupBytes
