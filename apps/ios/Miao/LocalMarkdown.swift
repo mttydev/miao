@@ -971,7 +971,7 @@ final class DismissibleSelectableTextView: UITextView, UIGestureRecognizerDelega
         requestCollectionViewResizing(targetScrollView)
     }
 
-    func detachOutsideTap(notifyCollectionView: Bool = true) {
+    func detachOutsideTap(notifyCollectionView: Bool = false) {
         let previousScrollView = observedScrollView
         if let tap = outsideTapRecognizer, let sv = observedScrollView {
             sv.removeGestureRecognizer(tap)
@@ -988,15 +988,11 @@ final class DismissibleSelectableTextView: UITextView, UIGestureRecognizerDelega
         Task { @MainActor [weak collectionView] in
             await Task.yield()
             if let collectionView, collectionView.window != nil {
-                UIView.performWithoutAnimation {
-                    collectionView.performBatchUpdates(nil)
-                }
+                collectionView.collectionViewLayout.invalidateLayout()
             }
             try? await Task.sleep(for: .milliseconds(60))
             if let collectionView, collectionView.window != nil {
-                UIView.performWithoutAnimation {
-                    collectionView.performBatchUpdates(nil)
-                }
+                collectionView.collectionViewLayout.invalidateLayout()
             }
         }
     }
