@@ -2341,6 +2341,17 @@ async function listAgyTranscripts(
   return found
 }
 
+function parseAnnotationTitle(raw: string): string | undefined {
+  const match = raw.match(/(?:^|\n)\s*title\s*:\s*"((?:[^"\\]|\\.)*)"/)
+  if (!match?.[1]) return undefined
+  try {
+    const decoded = JSON.parse(`"${match[1]}"`)
+    return typeof decoded === "string" && decoded.trim() ? decoded.trim() : undefined
+  } catch {
+    return match[1].trim() || undefined
+  }
+}
+
 async function readAgyTitles(root: string): Promise<Map<string, string>> {
   const map = new Map<string, string>()
   const raw = await readFile(path.join(root, "cache", "conversation_metadata.json"), "utf8").catch(() => "")
@@ -2349,13 +2360,25 @@ async function readAgyTitles(root: string): Promise<Map<string, string>> {
     parsed && typeof parsed.conversations === "object" && parsed.conversations !== null
       ? (parsed.conversations as Record<string, unknown>)
       : undefined
-  if (!conversations) return map
-  for (const [id, value] of Object.entries(conversations)) {
-    if (typeof value !== "object" || value === null) continue
-    const summary = (value as Record<string, unknown>).summary
-    if (typeof summary !== "object" || summary === null) continue
-    const title = (summary as Record<string, unknown>).Title
-    if (typeof title === "string" && title.trim()) map.set(id, title.trim())
+  if (conversations) {
+    for (const [id, value] of Object.entries(conversations)) {
+      if (typeof value !== "object" || value === null) continue
+      const summary = (value as Record<string, unknown>).summary
+      if (typeof summary !== "object" || summary === null) continue
+      const title = (summary as Record<string, unknown>).Title
+      if (typeof title === "string" && title.trim()) map.set(id, title.trim())
+    }
+  }
+  // User-renamed titles in `annotations/<id>.pbtxt` take precedence over cached summaries.
+  const annDir = path.join(root, "annotations")
+  const annEntries = await readdir(annDir, { withFileTypes: true }).catch(() => [])
+  for (const entry of annEntries) {
+    if (!entry.isFile() || !entry.name.endsWith(".pbtxt")) continue
+    const id = entry.name.slice(0, -".pbtxt".length)
+    if (!id) continue
+    const content = await readFile(path.join(annDir, entry.name), "utf8").catch(() => "")
+    const title = content ? parseAnnotationTitle(content) : undefined
+    if (title) map.set(id, title)
   }
   return map
 }
