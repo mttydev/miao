@@ -12,18 +12,60 @@
   <a href="README.md">English</a> | <a href="README.zh.md">简体中文</a> | <a href="README.tr.md">Türkçe</a>
 </p>
 <p align="center">
-  <a href="https://mtty.dev/zh/miao">官网</a> · <a href="#快速开始">快速开始</a> · <a href="#为什么选择-miao">为什么选择 miao</a> · <a href="docs/guide.zh.md">使用指南</a> · <a href="https://github.com/mttydev/miao/releases">下载版本</a> · <a href="#相关项目">相关项目</a>
+  <a href="https://mtty.dev/zh/miao">官网</a> · <a href="#miao-生态全家桶">生态全家桶</a> · <a href="#快速开始">快速开始</a> · <a href="#为什么选择-miao">为什么选择 miao</a> · <a href="docs/guide.zh.md">使用指南</a> · <a href="https://github.com/mttydev/miao/releases">下载版本</a> · <a href="#相关项目">相关项目</a>
 </p>
 
 ---
 
-**miao 是一个在终端中与你协作的开源 AI 智能体。** 使用你选择的模型，编写代码、开展调研、管理文件和自动化任务，并随时查看执行进展、上下文用量与费用。
+**miao 是一套围绕开源 Rust AI 智能体构建的全栈工作台生态**，覆盖终端智能体（**miao**）、AI 原生 GPU 终端与轻量 ADE（**mtty**）、三栏原生图形化开发工作室（**MiaoDesktop**），以及端到端加密的 iOS / Android 远程控制与随身 AI 工具箱（**Miao Remote**）。
 
-搭配 [mtty](https://github.com/mttydev/mtty)（AI 原生终端与编辑器）使用，可在每个窗格查看智能体状态、在需要输入时收到通知，并在任务运行时排队准备下一条提示。
+整个生态坚持同一条工程主线：**模型由你选、上下文高效复用、会话持久可续、费用透明可控，并把多台电脑与手机连成一套无缝协同的工作台。**
 
-miao 把重点放在模型周围的工程能力上：**上下文效率、持久化会话、代理协作，以及长任务的执行控制。** 目标是用更少的等待、更少浪费的 token，得到同样有用的结果。
+miao 衍生自 [opencode](https://github.com/anomalyco/opencode)，但继承来的运行时已被自研 V2 内核取代：引擎、终端界面和 CLI 均以 Rust 重写，并新增了原生桌面端和移动端客户端。具体重写了哪些部分，见[不只是一个 fork](#不只是一个-fork)。
 
-miao 衍生自 [opencode](https://github.com/anomalyco/opencode)，但继承来的运行时已被自研内核取代：引擎、终端界面和 CLI 用 Rust 重写，并新增了桌面端和移动端客户端。具体重写了哪些部分，见[不只是一个 fork](#不只是一个-fork)。
+## miao 生态全家桶
+
+四个核心产品既可以**各自独立使用**，也能组合成「**电脑多 Agent 并发干活 + 桌面可视审阅 + 手机随时远程接管与随身 AI**」的完整闭环：
+
+| 产品 | 定位 | 技术栈与平台 | 最适合的场景 | 链接 |
+| --- | --- | --- | --- | --- |
+| **miao** | 开源 Rust AI 智能体（CLI / TUI） | Rust（macOS、Linux、Windows），零 Node/Bun 依赖 | 轻量高速终端编程、多模型切换、自动化脚本与长任务 | [mtty.dev/zh/miao](https://mtty.dev/zh/miao) · [下载版本](https://github.com/mttydev/miao/releases) |
+| **mtty** | AI 原生 GPU 终端 + 轻量 ADE + 远程终端桥接 | Rust、`wgpu` + `glyphon`（macOS、Linux、Windows） | 多窗格并发运行 `miao` / `agy` / `claude` / `codex` / `gemini`，并随时接管 | [mtty.dev/zh/mtty](https://mtty.dev/zh/mtty) · [mttydev/mtty](https://github.com/mttydev/mtty) |
+| **MiaoDesktop** | 原生三栏图形化 AI 开发工作室 | Tauri 2 + 内置 Rust `miao` Sidecar（macOS `.dmg`、Windows `.exe`/`.zip`） | 偏好可视化工作流：多工作区任务、行内审批、Git Diff/PR/Worktree 与内嵌终端 | [mtty.dev/zh/desktop](https://mtty.dev/zh/desktop) · [下载最新版](https://github.com/mttydev/miao/releases/latest) |
+| **Miao Remote** | 原生移动端远程控制 + 独立随身 AI 工具箱 | Swift/SwiftUI（iOS TestFlight）· Kotlin/Compose（Android APK） | 手机随时接管多台电脑终端与 AI，离线/不连电脑也是全能手机 AI 工作台 | [mtty.dev/zh/remote](https://mtty.dev/zh/remote) · [下载页](https://mtty.dev/zh/downloads) |
+
+### 1. `miao` — 原生 Rust AI 终端智能体（CLI & TUI）
+
+- **纯 Rust 独立运行，启动快、零外部运行时依赖**：引擎、TUI 和 CLI 编译为原生二进制，无需安装 Node.js 或 Bun 即可直接运行。
+- **多模型自由组合，不锁死单一厂商**：统一接入 OpenAI、Anthropic、DeepSeek、Command Code 与自定义供应商；会话中途可随时换模型、调推理强度，也可为不同子代理分别指定模型与权限。
+- **长任务中途可插话、可排队**：V2 持久化输入箱让你在代理干活期间直接补充新要求（在安全的模型轮次边界注入），或显式排队下一条提示词等待本轮结束自动续跑。
+- **多代理协作与可恢复历史**：支持子代理委派、同项目跨会话通信（`list_sessions` / `send_message`），以及 `/resume` 恢复历史会话、`miao -c` 续接、分支（fork）和可移植导出导入。
+- **上下文与成本工程**：Context Epoch 稳定缓存前缀提高提示缓存命中率；实时展示逐轮 token、首字延迟、缓存和估算费用；支持按需开启自治循环与费用/轮次/时长预算上限，兼容 MCP、LSP 及可选 OS Bash 沙箱。
+
+### 2. `mtty` — AI 原生终端、轻量 ADE 与远程终端底座
+
+- **高性能 GPU 终端 + 强化 SSH 远程终端**：基于 Rust（`wgpu` + `glyphon`）打造，支持多标签、递归分屏、Kitty 键盘协议、中日韩宽字符排版、SSH `ControlMaster` 会话复用与远程 `terminfo` 自动引导。
+- **多 Agent 窗格状态编排**：原生感知每个窗格里运行的 `miao`、`agy`（Antigravity）、`claude`（Claude Code）、`codex`、`gemini` 等 AI 状态（工作中 / 等待你确认 / 已完成 / 出错），需要输入时主动提醒，并支持任务执行中预先排队下一条提示。
+- **带一点轻量 ADE 能力，不臃肿**：内置带行号和跳转高亮的源码阅读器、Markdown 预览与链接跳转、命令面板里的文件/内容全文检索、最近文件快速跳转，以及右侧工作区/代理状态/命令历史面板。
+- **原生打通手机远程控制**：通过可脚本化的 MTP 控制面（`mtty-cli`）与内置 Remote Control 入口，把电脑上的每一个终端窗格无缝暴露给手机端实时接管。
+
+### 3. `MiaoDesktop` — 原生三栏 AI 开发工作室
+
+- **下载即用，免配环境**：独立 Tauri 2 桌面应用（提供 macOS Apple Silicon / Intel `.dmg`、Windows 安装包 `.exe` 与免安装便携版 `.zip`），直接内置原生 Rust `miao` 引擎，无需手动装 CLI。
+- **经典三栏协作界面**：
+  - **左栏**：多项目文件夹切换（每个工作区独立 SQLite 会话账本与 Git 分支标识）、会话置顶与分组、Goal 长任务续跑与子代理面板。
+  - **中栏**：流式思考过程与可折叠工具调用、行内**权限审批卡片**（单次允许 / 始终允许 / 拒绝）和**交互式提问卡片**、拖拽/粘贴截图、`@` 引用文件、`/` 快捷指令，以及 **Build / Plan** 模式与 **Ask / Auto** 权限一键切换。
+  - **右栏（Inspector）**：实时执行步骤、文档预览弹窗、内嵌工作区终端，以及 API 余额与 24 小时消费统计。
+- **完整 Git 工作流 & AI 热挂载工具箱（Creator Widgets）**：在对话旁直接审阅语法高亮 Unified Diff，一键 Commit / Push / 创建 PR、在 VS Code 中打开、切换隔离的 Git Worktree；还能让 AI 生成纯原生 HTML/CSS/JS 小工具并自动热挂载到右侧工具箱里直接使用。
+
+### 4. `Miao Remote` — iOS / Android 远程控制与随身 AI 工具箱
+
+- **免公网 IP、端到端加密的远程电脑控制**：电脑与手机登录同一个 GitHub 账号即可通过 `mhub` 自动发现并加密直连/中继多台 Windows / macOS / Linux 电脑（亦支持完全自建中继）。
+- **随时接管电脑终端与各类 AI CLI**：手机端直接操控电脑上的 `mtty` 终端与 `miao` / `agy` / `claude` / `codex` / `gemini` 会话——支持 AI 模式与终端 `exit` 瞬时状态同步、权限审批与多选题交互、`/usage` 等快捷斜杠指令，以及局域网高速直传 / 加密中继双向文件传输与原生预览（图片、PDF、SVG、超长 Markdown 虚拟化渲染）。
+- **不连电脑也是全能手机 AI 工作台**：
+  - 支持国内版 `miao.biz` 钱包免配 Key 开箱即用（含谷时半价计费与消费明细），也支持自带 OpenAI（含 ChatGPT OAuth）、DeepSeek、Anthropic、火山引擎及自定义 API。
+  - 对话内原生集成高频效率工具：**拍照/图片转 PDF、PDF 合并拆分、OCR 识字**、**原生 LaTeX 数学公式渲染**、**前端卡片/图表生图（`render_image`）**、**原生 SVG 渲染与源码切换预览**、**语音输入**，以及**多会话后台独立并发与断点续传**。
+  - **iOS ↔ Android 跨设备云同步**：同账号自动同步本地对话、自定义分组以及最大 **25 MB** 的对话文件与图片。
 
 ## 看看实际界面
 
@@ -156,9 +198,9 @@ miao 起步于 opencode 的代码。此后，决定智能体如何运行、在�
 | 会话引擎：会话、工具、权限、供应商、上下文 | `crates/miao-engine`                                                     | Rust                                       | 随 `miao` 发布                 |
 | 终端界面与 CLI                             | `crates/miao-tui`、`crates/miao-cli`                                     | Rust                                       | 随 `miao` 发布                 |
 | OS 沙箱、凭据守护进程、代码图谱            | `crates/miao-sandbox`、`crates/miao-credential`、`crates/miao-codegraph` | Rust                                       | 链接进引擎                     |
-| 桌面端                                     | `apps/desktop`                                                           | Tauri 2 外壳（Rust），内含共享的网页渲染层 | 开发中，尚未随版本打包发布     |
-| iOS                                        | `apps/ios`                                                               | Swift、SwiftUI                             | 由 `main` 发布 TestFlight 构建 |
-| Android                                    | `apps/android`                                                           | Kotlin、Jetpack Compose                    | 每个版本附带 debug APK         |
+| 桌面端（`MiaoDesktop`）                    | `apps/desktop`                                                           | Tauri 2 外壳（Rust）+ 内置 Rust `miao` Sidecar | 每个版本附带 macOS `.dmg` 与 Windows `.exe`/`.zip` |
+| iOS（`Miao Remote`）                       | `apps/ios`                                                               | Swift、SwiftUI                                 | 由 `main` 自动发布 TestFlight 构建                 |
+| Android（`Miao Remote`）                   | `apps/android`                                                           | Kotlin、Jetpack Compose                        | 每个版本附带 `miao-android.apk`                    |
 | 鸿蒙                                       | `apps/harmonyos`                                                         | ArkTS                                      | 开发中，CI 运行 core 测试      |
 
 浏览器与桌面端的渲染层，以及共享的 protocol、schema、client 包仍然使用 TypeScript；终端产品已不再由它构成：发布版里的引擎和 TUI 不需要 Node 或 Bun 运行时。
@@ -203,11 +245,13 @@ miao 无需项目账号即可本地运行；连接模型时使用你选择的供
 
 ## 相关项目
 
-| 项目             | 是什么                                                                                                | 链接                                                                                                                                  |
-| ---------------- | ----------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| **miao**(本仓库) | 在终端中与你协作的 AI 智能体                                                                            | [mtty.dev/miao](https://mtty.dev/zh/miao) · [文档](https://mtty.dev/zh/docs/miao) · [mttydev/miao](https://github.com/mttydev/miao) |
-| **mtty**         | 用 Rust 编写、GPU 渲染的终端(macOS、Linux、Windows),能看出每个窗格里的代理正在工作、在等你,还是已完成 | [mtty.dev/mtty](https://mtty.dev/zh/mtty) · [mttydev/mtty](https://github.com/mttydev/mtty)                                         |
-| **mtty.dev**     | 两者的官网与文档站                                                                                    | [mtty.dev](https://mtty.dev/zh/)                                                                                                      |
+| 项目 | 是什么 | 链接 |
+| --- | --- | --- |
+| **miao**（本仓库） | 原生 Rust AI 终端智能体（CLI / TUI），并包含 `MiaoDesktop` 与 `Miao Remote` 客户端源码 | [mtty.dev/zh/miao](https://mtty.dev/zh/miao) · [文档](https://mtty.dev/zh/docs/miao) · [mttydev/miao](https://github.com/mttydev/miao) |
+| **mtty** | Rust GPU 渲染的 AI 原生终端、轻量 ADE 与远程终端桥接（macOS、Linux、Windows） | [mtty.dev/zh/mtty](https://mtty.dev/zh/mtty) · [mttydev/mtty](https://github.com/mttydev/mtty) |
+| **MiaoDesktop** | 基于 Tauri 2 + 内置 Rust `miao` 引擎的原生三栏图形化开发工作室 | [mtty.dev/zh/desktop](https://mtty.dev/zh/desktop) · [下载最新版](https://github.com/mttydev/miao/releases/latest) |
+| **Miao Remote** | 原生 iOS / Android 端到端加密远程控制与随身 AI 工具箱 | [mtty.dev/zh/remote](https://mtty.dev/zh/remote) · [下载页](https://mtty.dev/zh/downloads) |
+| **mtty.dev / miao.biz** | 官网、新手手册、客户端下载与云端中继/算力平台 | [mtty.dev](https://mtty.dev/zh/) · [miao.biz](https://miao.biz) |
 
 miao 与 mtty 是两个独立项目,任意一个都可以单独使用。在 mtty 的窗格里运行 miao 时,miao 会把自己的状态(工作中、等待你、已完成、出错)上报给 mtty;mtty 据此给窗格加徽章、在代理需要你时通知你,并在它空闲时发出你排队的提示。离开 mtty,上报不产生任何作用。`miaotty` 是这个终端的个人 macOS 原型,已由 mtty 取代。
 
