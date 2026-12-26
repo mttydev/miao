@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { chmod, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { MttyBridge } from "../src/mtty-bridge"
@@ -1253,5 +1253,136 @@ PY
     expect(snapshot?.id).toBe(convID)
     expect(snapshot?.title).toBe("测试")
     expect(snapshot?.turns.length).toBe(2)
+  })
+
+  test("readTranscript skips internal subagent transcripts so older user agy sessions past index 10 still match", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "mtty-subagent-skip-"))
+    tempDirs.push(dir)
+    const agyRoot = path.join(dir, "agy")
+    const userConvID = "4fcf4967-e458-4624-8dc6-e7f9018a9d2b"
+    const conversations: Record<string, unknown> = {
+      [userConvID]: {
+        is_internal: false,
+        summary: { ID: userConvID, Title: "Resume Memory Check", Internal: false },
+      },
+    }
+
+    const writeConv = async (id: string, prompt: string, reply: string, mtimeSec: number) => {
+      const logDir = path.join(agyRoot, "brain", id, ".system_generated", "logs")
+      await mkdir(logDir, { recursive: true })
+      const file = path.join(logDir, "transcript.jsonl")
+      await writeFile(
+        file,
+        [
+          JSON.stringify({
+            step_index: 1,
+            source: "USER_EXPLICIT",
+            type: "USER_INPUT",
+            status: "DONE",
+            content: `<USER_REQUEST>\n${prompt}\n</USER_REQUEST>`,
+          }),
+          JSON.stringify({
+            step_index: 2,
+            type: "PLANNER_RESPONSE",
+            status: "DONE",
+            content: reply,
+          }),
+        ].join("\n"),
+      )
+      await utimes(file, mtimeSec, mtimeSec)
+    }
+
+    // User conversation is older than 14 newer internal subagent conversations.
+    await writeConv(userConvID, "我有没有resume啊 我不确定 但我看到了别的页面的内容 你有记忆吗", "这是新的独立会话，我只有当前对话上下文。", 1_700_000_000)
+    for (let i = 0; i < 14; i++) {
+      const subID = `00000000-0000-4000-8000-${String(i + 1).padStart(12, "0")}`
+      conversations[subID] = { is_internal: true, summary: { ID: subID, Title: "" } }
+      await writeConv(subID, `Subagent task ${i}`, `Subagent reply ${i}`, 1_700_001_000 + i * 10)
+    }
+    await mkdir(path.join(agyRoot, "cache"), { recursive: true })
+    await writeFile(path.join(agyRoot, "cache", "conversation_metadata.json"), JSON.stringify({ conversations }))
+
+    const screenText = [
+      "Antigravity CLI 1.5.28",
+      "> 我有没有resume啊 我不确定 但我看到了别的页面的内容 你有记忆吗",
+      "这是新的独立会话，我只有当前对话上下文。",
+      "? for shortcuts                                         Gemini 4 Neon · high",
+    ].join("\n")
+    const { cliPath } = await createFakeCli({ screenText })
+    const bridge = MttyBridge.make({ cli: cliPath, agyRoot })
+
+    const snapshot = await bridge.readTranscript?.({
+      sessionID: "mtty:pane5",
+      paneID: "pane5",
+      title: "[终端] dingzg@host: ~",
+      rawTitle: "dingzg@host: ~",
+    })
+    expect(snapshot?.id).toBe(userConvID)
+    expect(snapshot?.title).toBe("Resume Memory Check")
+    expect(snapshot?.turns.length).toBe(2)
+  })
+
+  test("readTranscript scans older user transcript beyond top 40 when its UUID appears on screen", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "mtty-uuid-screen-"))
+    tempDirs.push(dir)
+    const agyRoot = path.join(dir, "agy")
+    const targetID = "9a8b7c6d-1234-4567-89ab-cdef01234567"
+    const conversations: Record<string, unknown> = {
+      [targetID]: {
+        is_internal: false,
+        summary: { ID: targetID, Title: "Archived Long Session", Internal: false },
+      },
+    }
+
+    const writeConv = async (id: string, prompt: string, reply: string, mtimeSec: number) => {
+      const logDir = path.join(agyRoot, "brain", id, ".system_generated", "logs")
+      await mkdir(logDir, { recursive: true })
+      const file = path.join(logDir, "transcript.jsonl")
+      await writeFile(
+        file,
+        [
+          JSON.stringify({
+            step_index: 1,
+            source: "USER_EXPLICIT",
+            type: "USER_INPUT",
+            status: "DONE",
+            content: `<USER_REQUEST>\n${prompt}\n</USER_REQUEST>`,
+          }),
+          JSON.stringify({
+            step_index: 2,
+            type: "PLANNER_RESPONSE",
+            status: "DONE",
+            content: reply,
+          }),
+        ].join("\n"),
+      )
+      await utimes(file, mtimeSec, mtimeSec)
+    }
+
+    await writeConv(targetID, "检查这个旧对话能不能正确挂载", "可以正常识别并恢复结构化消息。", 1_700_000_000)
+    for (let i = 0; i < 45; i++) {
+      const newerID = `11111111-1111-4111-8111-${String(i + 1).padStart(12, "0")}`
+      conversations[newerID] = { is_internal: false, summary: { ID: newerID, Title: `Newer ${i}`, Internal: false } }
+      await writeConv(newerID, `Other prompt ${i}`, `Other reply ${i}`, 1_700_001_000 + i * 10)
+    }
+    await mkdir(path.join(agyRoot, "cache"), { recursive: true })
+    await writeFile(path.join(agyRoot, "cache", "conversation_metadata.json"), JSON.stringify({ conversations }))
+
+    const screenText = [
+      `Antigravity CLI 1.5.28 · conversation ${targetID}`,
+      "> 检查这个旧对话能不能正确挂载",
+      "可以正常识别并恢复结构化消息。",
+    ].join("\n")
+    const { cliPath } = await createFakeCli({ screenText })
+    const bridge = MttyBridge.make({ cli: cliPath, agyRoot })
+
+    const snapshot = await bridge.readTranscript?.({
+      sessionID: "mtty:pane5",
+      paneID: "pane5",
+      title: "[终端] dingzg@host: ~",
+      rawTitle: "dingzg@host: ~",
+    })
+    expect(snapshot?.id).toBe(targetID)
+    expect(snapshot?.title).toBe("Archived Long Session")
   })
 })

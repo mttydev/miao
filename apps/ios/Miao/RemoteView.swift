@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import AVFoundation
+import ImageIO
 import Photos
 import PhotosUI
 import QuickLook
@@ -4114,7 +4115,7 @@ private struct MessageView: View, Equatable {
                                 .foregroundStyle(.primary)
                                 .textSelection(.enabled)
                         } else {
-                            ScrollView(.horizontal, showsIndicators: false) {
+                            ScrollView(.horizontal, showsIndicators: true) {
                                 Text(text)
                                     .font(.system(size: 12, design: .monospaced))
                                     .foregroundStyle(.primary)
@@ -6889,12 +6890,47 @@ private func stripSentAttachmentTags(from text: String) -> String {
     return collapsed.trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
+private nonisolated func downsampleImage(atPath path: String, maxPixelSize: CGFloat) -> UIImage? {
+    let url = URL(fileURLWithPath: path)
+    let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+    if let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) {
+        let thumbOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(64, Int(maxPixelSize.rounded())),
+        ]
+        if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) {
+            return UIImage(cgImage: cgImage)
+        }
+    }
+    return UIImage(contentsOfFile: path)
+}
+
 @MainActor
 private final class RemoteSentThumbnailCache {
     static let shared = RemoteSentThumbnailCache()
     private var images: [String: UIImage] = [:]
     private var order: [String] = []
-    private let capacity = 80
+    private let capacity = 40
+    private var memoryObserver: NSObjectProtocol?
+
+    private init() {
+        memoryObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.removeAll()
+            }
+        }
+    }
+
+    func removeAll() {
+        images.removeAll()
+        order.removeAll()
+    }
 
     func image(for path: String) -> UIImage? {
         images[path]
@@ -6964,10 +7000,6 @@ private struct RemoteSentImageThumbnail: View {
     private var cachedImage: UIImage? {
         if let thumbnail { return thumbnail }
         if let mem = RemoteSentThumbnailCache.shared.image(for: thumbnailCacheKey) { return mem }
-        if let cached = client.cachedDownloadedFile(path: reference.path),
-           let img = UIImage(contentsOfFile: cached.localURL.path) {
-            return img
-        }
         return nil
     }
 
@@ -7038,7 +7070,7 @@ private struct RemoteSentImageThumbnail: View {
                 } else {
                     let localPath = cached.localURL.path
                     if let decoded = await Task.detached(priority: .userInitiated, operation: {
-                        UIImage(contentsOfFile: localPath)
+                        downsampleImage(atPath: localPath, maxPixelSize: 480)
                     }).value {
                         RemoteSentThumbnailCache.shared.store(decoded, for: key)
                         thumbnail = decoded
@@ -7056,7 +7088,7 @@ private struct RemoteSentImageThumbnail: View {
             downloadedFile = file
             let localPath = file.localURL.path
             if let decoded = await Task.detached(priority: .userInitiated, operation: {
-                UIImage(contentsOfFile: localPath)
+                downsampleImage(atPath: localPath, maxPixelSize: 480)
             }).value {
                 RemoteSentThumbnailCache.shared.store(decoded, for: key)
                 thumbnail = decoded
@@ -7093,7 +7125,7 @@ private struct RemoteSentImageThumbnail: View {
                 downloadedFile = file
                 let localPath = file.localURL.path
                 if let decoded = await Task.detached(priority: .userInitiated, operation: {
-                    UIImage(contentsOfFile: localPath)
+                    downsampleImage(atPath: localPath, maxPixelSize: 480)
                 }).value {
                     RemoteSentThumbnailCache.shared.store(decoded, for: key)
                     thumbnail = decoded
@@ -7561,7 +7593,7 @@ struct RemoteFilePreviewSheet: View {
                 } else if wantImage {
                     let path = targetURL.path
                     loadedImage = await Task.detached(priority: .userInitiated) {
-                        UIImage(contentsOfFile: path)
+                        downsampleImage(atPath: path, maxPixelSize: 2400)
                     }.value
                 }
                 contentLoaded = true

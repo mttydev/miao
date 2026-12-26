@@ -1330,17 +1330,43 @@ export function make(
     const plainScreen = stripAnsi(rawScreen)
     if (!plainScreen.trim() && !isAgyTitle) return undefined
 
-    const titles = await readAgyTitles(agyRoot)
+    const { titles, internalIds } = await readAgyMetadata(agyRoot)
     const currentPickerMatch = plainScreen.match(/\[CURRENT\]\s+([^\n]+?)(?:\s{2,}\d+\s+steps?.*)?$/m)
     const currentPickerTitle = currentPickerMatch?.[1]?.replace(/…$/, "").trim()
+
+    // Prioritize top-level user conversations over internal subagent brains so
+    // spawning 10+ subagents never pushes an active agy pane out of the scan window.
+    const screenUUIDs = new Set(
+      Array.from(
+        plainScreen.matchAll(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi),
+        (match) => match[0].toLowerCase(),
+      ),
+    )
+    const primaryCandidates = candidates.filter((entry) => !internalIds.has(entry.id))
+    const scanOrder: typeof candidates = []
+    const queued = new Set<string>()
+    const enqueue = (entry: (typeof candidates)[number]) => {
+      if (queued.has(entry.id)) return
+      queued.add(entry.id)
+      scanOrder.push(entry)
+    }
+    for (const entry of primaryCandidates) {
+      if (screenUUIDs.has(entry.id.toLowerCase())) enqueue(entry)
+    }
+    for (const entry of primaryCandidates.slice(0, 40)) {
+      enqueue(entry)
+    }
+    for (const entry of candidates) {
+      if (screenUUIDs.has(entry.id.toLowerCase())) enqueue(entry)
+    }
 
     let best: { id: string; score: number; parsed: ReturnType<typeof parseAgyTranscript> } | undefined
     let fallback: { id: string; parsed: ReturnType<typeof parseAgyTranscript> } | undefined
 
-    for (const candidate of candidates.slice(0, 10)) {
+    for (const candidate of scanOrder) {
       const parsed = await readCachedTranscript(candidate)
       if (!parsed || parsed.turns.length === 0) continue
-      if (!fallback && isAgyTitle) fallback = { id: candidate.id, parsed }
+      if (!fallback && isAgyTitle && !internalIds.has(candidate.id)) fallback = { id: candidate.id, parsed }
       const candidateTitle = titles.get(candidate.id)?.trim()
       if (
         currentPickerTitle &&
@@ -2352,8 +2378,9 @@ function parseAnnotationTitle(raw: string): string | undefined {
   }
 }
 
-async function readAgyTitles(root: string): Promise<Map<string, string>> {
-  const map = new Map<string, string>()
+async function readAgyMetadata(root: string): Promise<{ titles: Map<string, string>; internalIds: Set<string> }> {
+  const titles = new Map<string, string>()
+  const internalIds = new Set<string>()
   const raw = await readFile(path.join(root, "cache", "conversation_metadata.json"), "utf8").catch(() => "")
   const parsed = raw ? parseJson(raw) : undefined
   const conversations =
@@ -2363,10 +2390,13 @@ async function readAgyTitles(root: string): Promise<Map<string, string>> {
   if (conversations) {
     for (const [id, value] of Object.entries(conversations)) {
       if (typeof value !== "object" || value === null) continue
-      const summary = (value as Record<string, unknown>).summary
-      if (typeof summary !== "object" || summary === null) continue
-      const title = (summary as Record<string, unknown>).Title
-      if (typeof title === "string" && title.trim()) map.set(id, title.trim())
+      const row = value as Record<string, unknown>
+      const summary = typeof row.summary === "object" && row.summary !== null ? (row.summary as Record<string, unknown>) : undefined
+      if (row.is_internal === true || summary?.Internal === true) {
+        internalIds.add(id)
+      }
+      const title = summary?.Title
+      if (typeof title === "string" && title.trim()) titles.set(id, title.trim())
     }
   }
   // User-renamed titles in `annotations/<id>.pbtxt` take precedence over cached summaries.
@@ -2378,9 +2408,9 @@ async function readAgyTitles(root: string): Promise<Map<string, string>> {
     if (!id) continue
     const content = await readFile(path.join(annDir, entry.name), "utf8").catch(() => "")
     const title = content ? parseAnnotationTitle(content) : undefined
-    if (title) map.set(id, title)
+    if (title) titles.set(id, title)
   }
-  return map
+  return { titles, internalIds }
 }
 
 async function readTailUtf8(file: string, maxBytes: number): Promise<string> {
