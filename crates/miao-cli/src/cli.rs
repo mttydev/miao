@@ -8896,7 +8896,7 @@ mod tests {
 
     #[test]
     fn agent_manifest_omits_permission_mode_so_runtime_ask_gate_works() {
-        let path = agent_manifest("follow repo rules").expect("write manifest");
+        let path = super::agent_manifest("follow repo rules").expect("write manifest");
         let parsed: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).expect("read manifest"))
                 .expect("parse manifest");
