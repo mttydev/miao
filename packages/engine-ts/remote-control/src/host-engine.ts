@@ -1169,7 +1169,8 @@ export function methods(engine: Engine, options: Options = {}) {
 
               let activeRecord = liveRecords.find((entry) => entry.endBaseSeq === undefined)
               if (activeStep !== undefined && !activeRecord) {
-                const baseID = `agy_live_${activeStep}`
+                const livePrefix = snapshot.source === "miao" ? "miao" : "agy"
+                const baseID = `${livePrefix}_live_${activeStep}`
                 const usedIDs = new Set(liveRecords.map((entry) => entry.id))
                 const id = usedIDs.has(baseID) ? `${baseID}_${nextSeqBase}` : baseID
                 activeRecord = {
@@ -1232,6 +1233,8 @@ export function methods(engine: Engine, options: Options = {}) {
                   data: { sessionID: request.sessionID!, title },
                 },
               ]
+              const transcriptAgent = snapshot.source === "miao" ? "miao" : "agy"
+              const transcriptModel = snapshot.source === "miao" ? "miao" : "antigravity"
               for (const turn of snapshot.turns) {
                 const base = turnSeqByKey.get(`${turn.role}:${turn.step}`)!
                 if (turn.role === "user") {
@@ -1240,14 +1243,14 @@ export function methods(engine: Engine, options: Options = {}) {
                     durable: { seq: base + 1, aggregateID: request.sessionID!, version: 1 },
                     data: {
                       sessionID: request.sessionID!,
-                      messageID: `agy_u_${turn.step}`,
+                      messageID: `${transcriptAgent}_u_${turn.step}`,
                       prompt: { text: turn.text },
                       timestamp: turn.timestamp,
                     },
                   })
                   continue
                 }
-                const messageID = `agy_a_${turn.step}`
+                const messageID = `${transcriptAgent}_a_${turn.step}`
                 const textID = `t_${turn.step}`
                 events.push(
                   {
@@ -1256,8 +1259,8 @@ export function methods(engine: Engine, options: Options = {}) {
                     data: {
                       sessionID: request.sessionID!,
                       assistantMessageID: messageID,
-                      agent: snapshot.source === "miao" ? "miao" : "agy",
-                      model: snapshot.source === "miao" ? "miao" : "antigravity",
+                      agent: transcriptAgent,
+                      model: transcriptModel,
                       timestamp: turn.timestamp,
                     },
                   },
@@ -1302,8 +1305,8 @@ export function methods(engine: Engine, options: Options = {}) {
                     data: {
                       sessionID: request.sessionID!,
                       assistantMessageID: entry.id,
-                      agent: "agy",
-                      model: "antigravity",
+                      agent: transcriptAgent,
+                      model: transcriptModel,
                       timestamp: entry.startedAt,
                     },
                   },
