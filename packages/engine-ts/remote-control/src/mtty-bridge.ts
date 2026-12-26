@@ -1616,6 +1616,9 @@ export function make(
       const row = entry as Record<string, unknown>
       if (typeof row.pane_id === "string" && row.pane_id.length > 0 && typeof row.agent === "string") {
         activeAgentByPane.set(row.pane_id, row.agent)
+        if (row.agent === "miao" && typeof row.session_id === "string" && row.session_id.length > 0) {
+          miaoByPane.set(row.pane_id, row.session_id)
+        }
       }
     }
     const parsedSessions = sessionsOutput ? parseJson(sessionsOutput) : undefined
@@ -2520,7 +2523,11 @@ function screenMatchScore(plainScreen: string, turns: readonly TranscriptTurn[])
           matchedLine = true
           break
         }
-      } else if (turn.role === "user" && line.length >= 4 && compactScreen.includes(`> ${line}`)) {
+      } else if (
+        turn.role === "user" &&
+        (line.length >= 4 || (CJK_CHAR_RE.test(line) && line.length >= 2)) &&
+        (compactScreen.includes(`> ${line}`) || compactScreen.includes(`❯ ${line}`))
+      ) {
         score += 2
         matchedLine = true
         break
@@ -2841,9 +2848,13 @@ export async function resolveMiaoTranscriptFromStorage(
   for (const entry of entries) {
     if (!entry.isFile() || !entry.name.endsWith(".db")) continue
     const file = path.join(storageDir, entry.name)
-    const info = await stat(file).catch(() => undefined)
+    const [info, walInfo] = await Promise.all([
+      stat(file).catch(() => undefined),
+      stat(`${file}-wal`).catch(() => undefined),
+    ])
     if (!info || info.size < 4096) continue
-    dbFiles.push({ file, mtimeMs: info.mtimeMs })
+    const effectiveMtime = Math.max(info.mtimeMs, walInfo?.mtimeMs ?? 0)
+    dbFiles.push({ file, mtimeMs: effectiveMtime })
   }
   dbFiles.sort((a, b) => b.mtimeMs - a.mtimeMs)
 
@@ -2851,7 +2862,7 @@ export async function resolveMiaoTranscriptFromStorage(
   const nonGenericTitle = trimmedTitle.length >= 2 && trimmedTitle.toLowerCase() !== "miao" ? trimmedTitle : undefined
   let best: { snapshot: TranscriptSnapshot; score: number; updatedAt: number } | undefined
 
-  for (const candidate of dbFiles.slice(0, 15)) {
+  for (const candidate of dbFiles.slice(0, 30)) {
     let db: Database | undefined
     let sessionRows: Array<{ id: string; title: string | null; updated_at_ms: number | null }> = []
     try {

@@ -1256,8 +1256,8 @@ export function methods(engine: Engine, options: Options = {}) {
                     data: {
                       sessionID: request.sessionID!,
                       assistantMessageID: messageID,
-                      agent: "agy",
-                      model: "antigravity",
+                      agent: snapshot.source === "miao" ? "miao" : "agy",
+                      model: snapshot.source === "miao" ? "miao" : "antigravity",
                       timestamp: turn.timestamp,
                     },
                   },
@@ -2020,7 +2020,7 @@ async function assertPathAllowedForGrant(
   }
   if (!grant) return
   // Full-host grants (mtty terminal or Desktop "default" workspace sentinel) allow
-  // downloading user workspace files (sensitive paths are still strictly blocked above),
+  // browsing and downloading user workspaces (sensitive paths are strictly blocked above),
   // while narrow project-scoped grants confine downloads/listings to granted projects + uploads/.
   if (grant.projectIDs.includes(MttyBridge.PROJECT_ID) || grant.projectIDs.includes("default")) return
   if (!isDownload && grant.projectIDs.length === 0) return
