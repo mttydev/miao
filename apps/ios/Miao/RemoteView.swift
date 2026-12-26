@@ -6027,6 +6027,12 @@ private struct ArchivedSessionsView: View {
         var id: UUID { hostID }
     }
 
+    private struct ArchivedRowItem: Identifiable {
+        let hostID: UUID
+        let summary: SessionSummary
+        var id: String { "\(hostID.uuidString):\(summary.id)" }
+    }
+
     private var filteredRemoteSections: [ArchivedHostSection] {
         guard let remote else { return [] }
         var sections: [ArchivedHostSection] = []
@@ -6095,8 +6101,8 @@ private struct ArchivedSessionsView: View {
 
                     ForEach(filteredRemoteSections) { section in
                         Section {
-                            ForEach(section.sessions) { summary in
-                                remoteRow(summary, hostID: section.hostID, client: section.client)
+                            ForEach(section.sessions.map { ArchivedRowItem(hostID: section.hostID, summary: $0) }) { item in
+                                remoteRow(item.summary, hostID: item.hostID, client: section.client)
                             }
                         } header: {
                             HStack(spacing: 6) {
