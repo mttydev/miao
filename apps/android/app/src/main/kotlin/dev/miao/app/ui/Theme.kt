@@ -157,6 +157,7 @@ object ThemePrefs {
     private const val KEY_FONT_SCALE = "ui_font_scale"
     private const val KEY_KEEP_AWAKE = "ui_keep_awake"
     private const val KEY_HAPTICS = "ui_haptics"
+    private const val KEY_TASK_NOTIFICATIONS = "ui_task_notifications"
     private const val KEY_REMOTE_ENABLED = "ui_remote_enabled"
     private const val KEY_LOCAL_SORT_ORDER = "ui_local_sort_order"
 
@@ -170,6 +171,8 @@ object ThemePrefs {
         private set
     var haptics by mutableStateOf(true)
         private set
+    var taskNotifications by mutableStateOf(true)
+        private set
     var remoteEnabled by mutableStateOf(false)
         private set
     var localSessionSortOrder by mutableStateOf(LocalSessionSortOrder.LAST_INPUT)
@@ -182,6 +185,7 @@ object ThemePrefs {
         fontScale = p.getInt(KEY_FONT_SCALE, 0).coerceIn(-1, 2)
         keepAwake = p.getBoolean(KEY_KEEP_AWAKE, false)
         haptics = p.getBoolean(KEY_HAPTICS, true)
+        taskNotifications = p.getBoolean(KEY_TASK_NOTIFICATIONS, true)
         remoteEnabled = p.getBoolean(KEY_REMOTE_ENABLED, false)
         localSessionSortOrder = LocalSessionSortOrder.fromKey(
             p.getString(KEY_LOCAL_SORT_ORDER, LocalSessionSortOrder.LAST_INPUT.key),
@@ -211,6 +215,11 @@ object ThemePrefs {
     fun setHaptics(context: Context, value: Boolean) {
         haptics = value
         prefs(context).edit().putBoolean(KEY_HAPTICS, value).apply()
+    }
+
+    fun setTaskNotifications(context: Context, value: Boolean) {
+        taskNotifications = value
+        prefs(context).edit().putBoolean(KEY_TASK_NOTIFICATIONS, value).apply()
     }
 
     fun setRemoteEnabled(context: Context, value: Boolean) {

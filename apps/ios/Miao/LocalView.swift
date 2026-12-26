@@ -79,6 +79,22 @@ struct LocalView: View {
         reduceMotion ? nil : .timingCurve(0.22, 1, 0.36, 1, duration: 0.3)
     }
 
+    private func consumePendingTaskNotification() {
+        guard let target = AppNotifications.shared.pendingTaskTarget else { return }
+        AppNotifications.shared.pendingTaskTarget = nil
+        if let localID = target.localSessionID {
+            activeRemote = nil
+            agent.selectSession(localID)
+            sidebarVisible = false
+            return
+        }
+        if let hostID = target.remoteHostID, let sessionID = target.remoteSessionID {
+            remoteEnabled = true
+            activeRemote = RemoteSelection(hostID: hostID, sessionID: sessionID)
+            sidebarVisible = false
+        }
+    }
+
     private func handleIncomingURL(_ url: URL) {
         if url.host?.lowercased() == "auth" { return }
         let raw = url.absoluteString
@@ -329,15 +345,24 @@ struct LocalView: View {
             .onChange(of: activeRemote) { _, _ in
                 previewingLocalFile = nil
             }
-            .onChange(of: agent.currentID) { _, _ in
+            .onChange(of: agent.currentID) { _, newID in
                 previewingLocalFile = nil
+                AppNotifications.shared.setActiveLocalSession(newID)
+            }
+            .onChange(of: activeRemote) { _, selection in
+                AppNotifications.shared.setActiveRemoteSession(
+                    hostID: selection?.hostID,
+                    sessionID: selection?.sessionID
+                )
             }
             .onChange(of: phase) { _, value in
+                AppNotifications.shared.setForeground(value == .active)
                 if value == .active {
                     agent.reloadProtectedDataIfNeeded()
                     if remote.accountSignedIn {
                         Task { await agent.syncAccountChats(forceFull: false) }
                     }
+                    consumePendingTaskNotification()
                 }
                 if value == .background { dismissComposerToken &+= 1 }
                 Task { await updateRemotePhase(value) }
@@ -380,7 +405,17 @@ struct LocalView: View {
                     activeRemote = RemoteSelection(hostID: destination.hostID, sessionID: destination.summary.id)
                 }
             }
+            .onChange(of: AppNotifications.shared.pendingTaskTarget?.id) { _, _ in
+                consumePendingTaskNotification()
+            }
             .task {
+                AppNotifications.shared.setForeground(phase == .active)
+                AppNotifications.shared.setActiveLocalSession(agent.currentID)
+                AppNotifications.shared.setActiveRemoteSession(
+                    hostID: activeRemote?.hostID,
+                    sessionID: activeRemote?.sessionID
+                )
+                consumePendingTaskNotification()
                 await remote.load()
                 if let snap = remote.walletSnapshot {
                     agent.applyManagedMiaoWallet(snap)

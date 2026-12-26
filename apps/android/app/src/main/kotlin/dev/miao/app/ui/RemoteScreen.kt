@@ -96,6 +96,7 @@ import dev.miao.app.AppModel
 import dev.miao.app.HostClient
 import dev.miao.app.KeepAlive
 import dev.miao.app.SessionSummary
+import dev.miao.app.TaskNotifier
 import dev.miao.app.local.LocalAgent
 import dev.miao.app.local.LocalSession
 import dev.miao.app.local.LocalSessionGroup
@@ -129,6 +130,42 @@ fun MiaoRoot(model: AppModel) {
         pairingLink = link
         showPairing = true
         model.incomingPairLink = null
+    }
+
+    LaunchedEffect(openSession, agent.currentID) {
+        TaskNotifier.activeLocalSessionId = agent.currentID
+        TaskNotifier.activeRemoteHostId = openSession?.first?.record?.id?.toString()
+        TaskNotifier.activeRemoteSessionId = openSession?.second?.id
+    }
+
+    LaunchedEffect(model.incomingLocalSessionID) {
+        val targetId = model.incomingLocalSessionID ?: return@LaunchedEffect
+        model.incomingLocalSessionID = null
+        showSettings = false
+        showGuide = false
+        openSession = null
+        agent.selectSession(targetId)
+        scope.launch { drawerState.close() }
+    }
+
+    LaunchedEffect(model.incomingRemoteSession, model.hosts.size) {
+        val target = model.incomingRemoteSession ?: return@LaunchedEffect
+        val (hostIdStr, sessionId) = target
+        val client = model.clients.entries.firstOrNull { it.key.toString() == hostIdStr }?.value ?: return@LaunchedEffect
+        val summary = client.lists.values.flatten().firstOrNull { it.id == sessionId }
+            ?: SessionSummary(
+                id = sessionId,
+                title = sessionId,
+                projectID = "mtty",
+                archived = false,
+                pinned = false,
+                active = true,
+            )
+        model.incomingRemoteSession = null
+        showSettings = false
+        showGuide = false
+        openSession = client to summary
+        scope.launch { drawerState.close() }
     }
 
     var hadAccountSignedIn by remember { mutableStateOf(false) }

@@ -1201,6 +1201,16 @@ final class LocalAgent {
                 self.sessionTransientStatuses.removeValue(forKey: sessionID)
                 self.runningSessionIDs.remove(sessionID)
                 self.sessionTasks.removeValue(forKey: sessionID)
+                if !Task.isCancelled, self.sessionErrors[sessionID] == nil,
+                   let finished = self.sessions.first(where: { $0.id == sessionID }),
+                   let lastAssistant = finished.messages.last,
+                   lastAssistant.role == .assistant {
+                    AppNotifications.shared.notifyLocalTaskCompleted(
+                        sessionID: sessionID,
+                        title: finished.title,
+                        preview: lastAssistant.text
+                    )
+                }
                 self.endBackgroundRunIfIdle()
                 self.markSessionDirty(sessionID)
                 self.scheduleChatSync(delayMs: 800)

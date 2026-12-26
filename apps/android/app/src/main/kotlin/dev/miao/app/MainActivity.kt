@@ -1,13 +1,17 @@
 package dev.miao.app
 
+import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.graphics.Color
+import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -22,11 +26,19 @@ import dev.miao.core.ClientScenePhase
 
 class MainActivity : ComponentActivity() {
     private val model: AppModel by lazy { AppModel(applicationContext) }
+    private val notificationPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (!granted) {
+                ThemePrefs.setTaskNotifications(applicationContext, false)
+            }
+        }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         ThemePrefs.load(applicationContext)
+        TaskNotifier.init(applicationContext)
+        requestNotificationPermissionOnceIfNeeded()
         setContent {
             val isDark = when (ThemePrefs.appearance) {
                 AppearanceMode.SYSTEM -> isSystemInDarkTheme()
@@ -49,8 +61,14 @@ class MainActivity : ComponentActivity() {
                 DisposableEffect(lifecycle) {
                     val observer = LifecycleEventObserver { _, event ->
                         when (event) {
-                            Lifecycle.Event.ON_START -> model.scenePhase(ClientScenePhase.ACTIVE)
-                            Lifecycle.Event.ON_STOP -> model.scenePhase(ClientScenePhase.BACKGROUND)
+                            Lifecycle.Event.ON_START -> {
+                                TaskNotifier.isAppForeground = true
+                                model.scenePhase(ClientScenePhase.ACTIVE)
+                            }
+                            Lifecycle.Event.ON_STOP -> {
+                                TaskNotifier.isAppForeground = false
+                                model.scenePhase(ClientScenePhase.BACKGROUND)
+                            }
                             else -> Unit
                         }
                     }
@@ -64,13 +82,37 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun requestNotificationPermissionOnceIfNeeded() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (!ThemePrefs.taskNotifications || TaskNotifier.hasSystemPermission(applicationContext)) return
+        val prefs = getSharedPreferences("miao", Context.MODE_PRIVATE)
+        if (prefs.getBoolean("ui_task_notifications_prompted", false)) return
+        prefs.edit().putBoolean("ui_task_notifications_prompted", true).apply()
+        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleLink(intent)
     }
 
     private fun handleLink(intent: Intent?) {
-        val uri = intent?.data ?: return
+        if (intent == null) return
+        val localSessionId = intent.getStringExtra(TaskNotifier.EXTRA_LOCAL_SESSION_ID)
+        if (!localSessionId.isNullOrBlank()) {
+            intent.removeExtra(TaskNotifier.EXTRA_LOCAL_SESSION_ID)
+            model.incomingLocalSessionID = localSessionId
+            return
+        }
+        val remoteHostId = intent.getStringExtra(TaskNotifier.EXTRA_REMOTE_HOST_ID)
+        val remoteSessionId = intent.getStringExtra(TaskNotifier.EXTRA_REMOTE_SESSION_ID)
+        if (!remoteHostId.isNullOrBlank() && !remoteSessionId.isNullOrBlank()) {
+            intent.removeExtra(TaskNotifier.EXTRA_REMOTE_HOST_ID)
+            intent.removeExtra(TaskNotifier.EXTRA_REMOTE_SESSION_ID)
+            model.incomingRemoteSession = remoteHostId to remoteSessionId
+            return
+        }
+        val uri = intent.data ?: return
         val raw = uri.toString()
         when {
             raw.startsWith("miao://pair") -> {

@@ -1996,6 +1996,9 @@ final class RemoteSession {
     private(set) var settledOutboxIDs = Set<String>()
     private var initialHistoryLoaded = false
     private var knownAssistantIDs = Set<String>()
+    private var wasRunning = false
+    private var lastNotifiedPermissionID: String?
+    private var lastNotifiedQuestionID: String?
     var pending: JSONValue = .object([:])
     /// Question IDs already answered or skipped on this device; suppresses
     /// stale terminal-screen re-detection while scrollback catches up.
@@ -2036,6 +2039,7 @@ final class RemoteSession {
         // arrives so reconnecting never flashes blank or replays from earliest.
         timeline = SessionTimeline()
         initialHistoryLoaded = false
+        wasRunning = false
         earliestSeq = nil
         hasEarlierHistory = false
         loadingEarlier = false
@@ -2409,6 +2413,7 @@ final class RemoteSession {
                             guard epoch == generation else { return }
                             pending = filteringAnsweredQuestions(from: value)
                             reconcileSlashOutbox(with: pending)
+                            emitTaskNotificationsIfNeeded()
                             if pending["execution"]?["type"]?.string != "running",
                                let failMsg = pending["lastError"]?["message"]?.string,
                                !failMsg.isEmpty {
@@ -2438,6 +2443,64 @@ final class RemoteSession {
                 }
             }
         }
+    }
+
+    private func latestAssistantPreview() -> String? {
+        for message in displayed.reversed() {
+            guard message["info"]?["role"]?.string == "assistant" else { continue }
+            guard let parts = message["parts"]?.array else { continue }
+            let combined = parts
+                .filter { $0["type"]?.string == "text" }
+                .compactMap { $0["text"]?.string }
+                .joined(separator: "\n")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !combined.isEmpty { return combined }
+        }
+        return nil
+    }
+
+    private func emitTaskNotificationsIfNeeded() {
+        let isRunning = pending["execution"]?["type"]?.string == "running"
+        let permissions = pending["permissions"]?.array ?? []
+        let questions = pending["questions"]?.array ?? []
+        if let permID = permissions.first?["id"]?.string, !permID.isEmpty, permID != lastNotifiedPermissionID {
+            lastNotifiedPermissionID = permID
+            if initialHistoryLoaded {
+                AppNotifications.shared.notifyRemoteTaskEvent(
+                    hostID: client.record.id,
+                    hostLabel: client.record.host.label,
+                    sessionID: summary.id,
+                    sessionTitle: summary.title,
+                    kind: .approval
+                )
+            }
+        } else if permissions.isEmpty {
+            lastNotifiedPermissionID = nil
+        }
+        if let qID = questions.first?["id"]?.string, !qID.isEmpty, qID != lastNotifiedQuestionID {
+            lastNotifiedQuestionID = qID
+            if initialHistoryLoaded {
+                AppNotifications.shared.notifyRemoteTaskEvent(
+                    hostID: client.record.id,
+                    hostLabel: client.record.host.label,
+                    sessionID: summary.id,
+                    sessionTitle: summary.title,
+                    kind: .question
+                )
+            }
+        } else if questions.isEmpty {
+            lastNotifiedQuestionID = nil
+        }
+        if wasRunning && !isRunning && initialHistoryLoaded && error == nil {
+            AppNotifications.shared.notifyRemoteTaskEvent(
+                hostID: client.record.id,
+                hostLabel: client.record.host.label,
+                sessionID: summary.id,
+                sessionTitle: summary.title,
+                kind: .completed(preview: latestAssistantPreview())
+            )
+        }
+        wasRunning = isRunning
     }
 
     /// Loads one bounded earlier history page (`before: earliestSeq`) on demand
