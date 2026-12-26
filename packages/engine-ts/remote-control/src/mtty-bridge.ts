@@ -1,5 +1,6 @@
 export * as MttyBridge from "./mtty-bridge"
 
+import { Database } from "bun:sqlite"
 import { createHash } from "node:crypto"
 import { existsSync } from "node:fs"
 import { open, readdir, readFile, readlink, stat } from "node:fs/promises"
@@ -86,6 +87,7 @@ export type TerminalScreenQuestion = {
 export type TranscriptSnapshot = {
   readonly id: string
   readonly title?: string
+  readonly source?: "agy" | "miao"
   readonly turns: readonly TranscriptTurn[]
   readonly activity?: string
   readonly activityStep?: number
@@ -1285,12 +1287,14 @@ export function make(
     scrollbackDir?: string
     agyRoot?: string
     agyCli?: string
+    miaoStorageDir?: string
     detectPaneSkipPermissions?: (pane: Pane) => Promise<boolean>
   } = {},
 ): Client {
   const cli = options.cli ?? resolveCli()
   const scrollback = options.scrollbackDir ?? defaultScrollbackDir()
   const agyRoot = options.agyRoot ?? defaultAgyRoot()
+  const miaoStorageDir = options.miaoStorageDir ?? defaultMiaoStorageDir()
   let paneCache: { at: number; panes: Pane[] } | undefined
   let agyCatalogCache: { at: number; entries: readonly AgyModelCatalogEntry[] } | undefined
   let agyCatalogRefreshInFlight: Promise<readonly AgyModelCatalogEntry[]> | undefined
@@ -1431,19 +1435,41 @@ export function make(
     pane: Pane,
     hint?: { activeAgent?: string; isAltScreen?: boolean },
   ): Promise<TranscriptSnapshot | undefined> => {
-    if (!agyRoot || pane.miaoSessionID) return undefined
     const rawTitle = pane.rawTitle ?? pane.title
     const isAgyTitle = /\bagy\b|antigravity/i.test(rawTitle)
-    const candidates = await listAgyTranscripts(agyRoot)
-    if (candidates.length === 0) return undefined
 
     const [rawScreen, hostSnap] = await Promise.all([
       readRawScreen(pane.paneID),
       hint?.isAltScreen === undefined ? readHostSnapshot(pane.paneID) : Promise.resolve(undefined),
     ])
     const plainScreen = stripAnsi(rawScreen)
-    if (!plainScreen.trim() && !isAgyTitle) return undefined
+    if (!plainScreen.trim() && !isAgyTitle && !pane.miaoSessionID) return undefined
     const isAltScreen = hint?.isAltScreen ?? hostSnap?.isAlt
+
+    const detectedRuntime = detectTerminalRuntime({
+      title: rawTitle,
+      plainScreen,
+      activeAgent: hint?.activeAgent,
+      isAltScreen,
+    })
+    if (pane.miaoSessionID || detectedRuntime.id === "miao") {
+      if (!miaoStorageDir) return undefined
+      const matched = await resolveMiaoTranscriptFromStorage(miaoStorageDir, {
+        plainScreen,
+        miaoSessionID: pane.miaoSessionID,
+        rawTitle,
+      })
+      if (!matched) return undefined
+      const screenQuestion = activeScreenQuestion(rawScreen, pane.paneID)
+      return {
+        ...matched,
+        ...(screenQuestion ? { pendingQuestion: screenQuestion.request } : {}),
+      }
+    }
+
+    if (!agyRoot) return undefined
+    const candidates = await listAgyTranscripts(agyRoot)
+    if (candidates.length === 0) return undefined
 
     let paneAgyArgs: readonly string[] | undefined
     let paneAgyChecked = false
@@ -1480,9 +1506,12 @@ export function make(
 
     // Prioritize top-level user conversations over internal subagent brains so
     // spawning 10+ subagents never pushes an active agy pane out of the scan window.
+    // Rejoin hyphen-wrapped UUIDs (e.g. `4fcf4967-e458-4624-8dc6-\ne7f9018a9d2b`)
+    // that narrow terminal panes split across two lines.
+    const unwrappedForUuid = plainScreen.replace(/-\s*\r?\n\s*/g, "-")
     const screenUUIDs = new Set(
       Array.from(
-        plainScreen.matchAll(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi),
+        unwrappedForUuid.matchAll(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi),
         (match) => match[0].toLowerCase(),
       ),
     )
@@ -1558,6 +1587,7 @@ export function make(
     const liveStep = liveActivity ? (chosen.parsed.activityStep ?? lastTurnStep + 1) : undefined
     return {
       id: chosen.id,
+      source: "agy",
       ...(title ? { title } : {}),
       turns: chosen.parsed.turns,
       ...(liveActivity ? { activity: liveActivity, activityStep: liveStep } : {}),
@@ -1627,7 +1657,7 @@ export function make(
         if (screenMiaoID) {
           return { ...pane, miaoSessionID: screenMiaoID }
         }
-        if (!agyRoot) return pane
+        if (!agyRoot && !miaoStorageDir) return pane
         const snapshot = await resolveTranscript(pane, { activeAgent: activeAgentByPane.get(pane.paneID) })
         if (!snapshot?.title) return pane
         return { ...pane, title: `[终端] ${snapshot.title}` }
@@ -1713,7 +1743,9 @@ export function make(
       }
       const pane = paneCache?.panes.find((entry) => entry.paneID === paneID)
       const rawTitle = pane?.rawTitle ?? pane?.title ?? ""
-      const hasAgyTranscript = pane ? Boolean(await resolveTranscript(pane).catch(() => undefined)) : false
+      const hasAgyTranscript = pane
+        ? (await resolveTranscript(pane).catch(() => undefined))?.source === "agy"
+        : false
       const runtime = detectTerminalRuntime({ title: rawTitle, plainScreen, hasAgyTranscript })
       const trimmed = text.trim()
       if (runtime.id === "agy") {
@@ -2007,7 +2039,7 @@ export function make(
       const runtime = detectTerminalRuntime({
         title: rawTitle,
         plainScreen: beforePlain,
-        hasAgyTranscript: Boolean(transcript),
+        hasAgyTranscript: transcript?.source === "agy",
       })
       const agent =
         runtime.id === "agy" ? { id: "agy", label: "Antigravity" } : detectAgentFromPane(rawTitle, beforePlain)
@@ -2147,7 +2179,8 @@ export function make(
         }
       }
       const hasAgyTranscript = pane
-        ? Boolean(await resolveTranscript(pane, { activeAgent, isAltScreen: hostSnap?.isAlt }).catch(() => undefined))
+        ? (await resolveTranscript(pane, { activeAgent, isAltScreen: hostSnap?.isAlt }).catch(() => undefined))
+            ?.source === "agy"
         : false
       const runtime = detectTerminalRuntime({
         title: rawTitle,
@@ -2228,7 +2261,9 @@ export function make(
         throw new Error("terminal_busy")
       }
       const rawTitle = pane?.rawTitle ?? pane?.title ?? ""
-      const hasAgyTranscript = pane ? Boolean(await resolveTranscript(pane).catch(() => undefined)) : false
+      const hasAgyTranscript = pane
+        ? (await resolveTranscript(pane).catch(() => undefined))?.source === "agy"
+        : false
       const runtime = detectTerminalRuntime({ title: rawTitle, plainScreen, hasAgyTranscript })
       if (runtime.id === "terminal") {
         throw new Error("unsupported_runtime")
@@ -2289,7 +2324,7 @@ export function make(
       }
       const rawTitle = pane?.rawTitle ?? pane?.title ?? ""
       const transcript = pane ? await resolveTranscript(pane).catch(() => undefined) : undefined
-      const hasAgyTranscript = Boolean(transcript)
+      const hasAgyTranscript = transcript?.source === "agy"
       const runtime = detectTerminalRuntime({ title: rawTitle, plainScreen, hasAgyTranscript })
       if (runtime.id !== "agy") {
         throw new Error("unsupported_runtime")
@@ -2700,6 +2735,160 @@ export function parseMttySnippetsToml(raw: string): SnippetEntry[] {
 async function loadMttySnippets(): Promise<SnippetEntry[]> {
   const raw = await readFile(defaultMttySnippetsPath(), "utf8").catch(() => "")
   return raw ? parseMttySnippetsToml(raw) : []
+}
+
+function defaultMiaoStorageDir(): string | undefined {
+  const xdg = process.env.XDG_DATA_HOME?.trim()
+  const primary = xdg ? path.join(xdg, "miao-engine", "storage") : path.join(os.homedir(), ".local", "share", "miao-engine", "storage")
+  if (existsSync(primary)) return primary
+  const localAppData = process.env.LOCALAPPDATA?.trim()
+  if (localAppData) {
+    const winFallback = path.join(localAppData, "miao-engine", "storage")
+    if (existsSync(winFallback)) return winFallback
+  }
+  return undefined
+}
+
+export function readMiaoEngineTranscript(dbPath: string, sessionID: string): TranscriptSnapshot | undefined {
+  let db: Database | undefined
+  try {
+    db = new Database(dbPath, { readonly: true })
+    const sessionRow = db
+      .query("SELECT id, title, updated_at_ms FROM engine_session WHERE id = ? LIMIT 1")
+      .get(sessionID) as { id?: string; title?: string | null; updated_at_ms?: number | null } | null
+    if (!sessionRow?.id) return undefined
+
+    const eventRows = db
+      .query(
+        "SELECT seq, kind, data, recorded_at_ms FROM engine_event WHERE session_id = ? AND kind IN ('input.promoted','message.committed','run.started','run.finished','stop','tool.planned','session.renamed') ORDER BY seq ASC",
+      )
+      .all(sessionID) as Array<{ seq: number; kind: string; data: string; recorded_at_ms: number }>
+
+    let title = typeof sessionRow.title === "string" && sessionRow.title.trim() ? sessionRow.title.trim() : undefined
+    const turns: TranscriptTurn[] = []
+    let running = false
+    let latestTool: string | undefined
+    let lastRunSeq = 0
+
+    for (const row of eventRows) {
+      const payload = parseJson(row.data)
+      if (!payload) continue
+      const ts = typeof row.recorded_at_ms === "number" ? row.recorded_at_ms : 0
+      if (row.kind === "session.renamed" && typeof payload.title === "string" && payload.title.trim()) {
+        title = payload.title.trim()
+        continue
+      }
+      if (row.kind === "input.promoted") {
+        const prompt = typeof payload.prompt === "string" ? payload.prompt.trim() : ""
+        if (prompt) turns.push({ step: row.seq, role: "user", text: prompt, timestamp: ts })
+        continue
+      }
+      if (row.kind === "message.committed") {
+        const content = Array.isArray(payload.content) ? payload.content : []
+        const textParts: string[] = []
+        for (const item of content) {
+          if (typeof item !== "object" || item === null) continue
+          const part = item as Record<string, unknown>
+          if (part.type === "reasoning" || part.type === "tool_use" || part.type === "tool_result") continue
+          if (typeof part.text === "string" && part.text.trim()) {
+            textParts.push(part.text.trim())
+          }
+        }
+        const combined = textParts.join("\n\n").trim()
+        if (combined) turns.push({ step: row.seq, role: "assistant", text: combined, timestamp: ts })
+        continue
+      }
+      if (row.kind === "run.started") {
+        running = true
+        latestTool = undefined
+        lastRunSeq = row.seq
+        continue
+      }
+      if (row.kind === "tool.planned") {
+        if (typeof payload.name === "string" && payload.name.trim()) latestTool = payload.name.trim()
+        continue
+      }
+      if (row.kind === "run.finished" || row.kind === "stop") {
+        running = false
+        latestTool = undefined
+      }
+    }
+
+    if (turns.length === 0) return undefined
+    const sliced = turns.length > MAX_TRANSCRIPT_TURNS ? turns.slice(-MAX_TRANSCRIPT_TURNS) : turns
+    const activity = running ? (latestTool ? `正在调用 ${latestTool}…` : "正在思考…") : undefined
+    return {
+      id: sessionID,
+      source: "miao",
+      ...(title ? { title } : {}),
+      turns: sliced,
+      ...(activity ? { activity, activityStep: lastRunSeq } : {}),
+      settled: !running,
+    }
+  } catch {
+    return undefined
+  } finally {
+    db?.close()
+  }
+}
+
+export async function resolveMiaoTranscriptFromStorage(
+  storageDir: string,
+  input: { plainScreen: string; miaoSessionID?: string; rawTitle?: string },
+): Promise<TranscriptSnapshot | undefined> {
+  const entries = await readdir(storageDir, { withFileTypes: true }).catch(() => [])
+  const dbFiles: Array<{ file: string; mtimeMs: number }> = []
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith(".db")) continue
+    const file = path.join(storageDir, entry.name)
+    const info = await stat(file).catch(() => undefined)
+    if (!info || info.size < 4096) continue
+    dbFiles.push({ file, mtimeMs: info.mtimeMs })
+  }
+  dbFiles.sort((a, b) => b.mtimeMs - a.mtimeMs)
+
+  const trimmedTitle = (input.rawTitle ?? "").replace(/[….]+$/, "").trim()
+  const nonGenericTitle = trimmedTitle.length >= 2 && trimmedTitle.toLowerCase() !== "miao" ? trimmedTitle : undefined
+  let best: { snapshot: TranscriptSnapshot; score: number; updatedAt: number } | undefined
+
+  for (const candidate of dbFiles.slice(0, 15)) {
+    let db: Database | undefined
+    let sessionRows: Array<{ id: string; title: string | null; updated_at_ms: number | null }> = []
+    try {
+      db = new Database(candidate.file, { readonly: true })
+      if (input.miaoSessionID) {
+        const direct = readMiaoEngineTranscript(candidate.file, input.miaoSessionID)
+        if (direct) return direct
+      }
+      sessionRows = db
+        .query("SELECT id, title, updated_at_ms FROM engine_session ORDER BY updated_at_ms DESC LIMIT 8")
+        .all() as Array<{ id: string; title: string | null; updated_at_ms: number | null }>
+    } catch {
+      continue
+    } finally {
+      db?.close()
+    }
+
+    for (const row of sessionRows) {
+      if (!row?.id) continue
+      const parsed = readMiaoEngineTranscript(candidate.file, row.id)
+      if (!parsed || parsed.turns.length === 0) continue
+      let score = screenMatchScore(input.plainScreen, parsed.turns)
+      if (
+        score > 0 &&
+        nonGenericTitle &&
+        parsed.title &&
+        (parsed.title === nonGenericTitle || parsed.title.startsWith(nonGenericTitle))
+      ) {
+        score += 10
+      }
+      const updatedAt = typeof row.updated_at_ms === "number" ? row.updated_at_ms : 0
+      if (score > 0 && (!best || score > best.score || (score === best.score && updatedAt > best.updatedAt))) {
+        best = { snapshot: parsed, score, updatedAt }
+      }
+    }
+  }
+  return best?.snapshot
 }
 
 function parseJson(text: string): Record<string, unknown> | undefined {
