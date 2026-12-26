@@ -1491,6 +1491,7 @@ struct SessionView: View {
     @State private var streamingPinTask: Task<Void, Never>?
     @State private var lastStreamingPinAt: CFAbsoluteTime = 0
     @State private var didInitialPin = false
+    @State private var autoLoadEarlierCooldownUntil: Date = .distantPast
     @State private var searchPresented = false
     @State private var jumpTarget: String?
     @State private var commandInspection: CommandInspectionState?
@@ -1730,6 +1731,24 @@ struct SessionView: View {
         return result
     }
 
+    private func loadEarlierPreservingAnchor(proxy: ScrollViewProxy, anchorID: String?, autoTriggered: Bool) async {
+        guard session.hasEarlierHistory, !session.loadingEarlier, client.ready else { return }
+        followsLatest = false
+        let loaded = await session.loadEarlier()
+        if !loaded && autoTriggered {
+            autoLoadEarlierCooldownUntil = Date().addingTimeInterval(3)
+            return
+        }
+        if loaded, let anchorID {
+            try? await Task.sleep(for: .milliseconds(40))
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                proxy.scrollTo(anchorID, anchor: .top)
+            }
+        }
+    }
+
     var body: some View {
         let visibleMessages = session.displayed.filter(MessageView.isVisible)
         let trailingLiveMessage: JSONValue? = {
@@ -1775,17 +1794,8 @@ struct SessionView: View {
                         Spacer()
                         Button {
                             let anchorID = transcriptRows.first?.id
-                            followsLatest = false
                             Task {
-                                await session.loadEarlier()
-                                if let anchorID {
-                                    try? await Task.sleep(for: .milliseconds(40))
-                                    var transaction = Transaction()
-                                    transaction.disablesAnimations = true
-                                    withTransaction(transaction) {
-                                        proxy.scrollTo(anchorID, anchor: .top)
-                                    }
-                                }
+                                await loadEarlierPreservingAnchor(proxy: proxy, anchorID: anchorID, autoTriggered: false)
                             }
                         } label: {
                             Label("加载更早记录", systemImage: "clock.arrow.circlepath")
@@ -1797,6 +1807,17 @@ struct SessionView: View {
                         .buttonStyle(.borderless)
                         .disabled(!client.ready)
                         Spacer()
+                    }
+                    .onAppear {
+                        guard !followsLatest,
+                              !session.loading,
+                              !session.loadingEarlier,
+                              client.ready,
+                              Date() >= autoLoadEarlierCooldownUntil else { return }
+                        let anchorID = transcriptRows.first?.id
+                        Task {
+                            await loadEarlierPreservingAnchor(proxy: proxy, anchorID: anchorID, autoTriggered: true)
+                        }
                     }
                     .listRowSeparator(.hidden)
                     .listRowBackground(Color.clear)
@@ -1980,9 +2001,16 @@ struct SessionView: View {
                     }
                 )
             )
-            .refreshable { await session.refresh() }
+            .refreshable {
+                if session.hasEarlierHistory && client.ready {
+                    await loadEarlierPreservingAnchor(proxy: proxy, anchorID: transcriptRows.first?.id, autoTriggered: false)
+                } else {
+                    await session.refresh()
+                }
+            }
             .onChange(of: session.summary.id) { _, _ in
                 didInitialPin = false
+                autoLoadEarlierCooldownUntil = .distantPast
                 streamingPinTask?.cancel()
                 streamingPinTask = nil
                 hasOverflowBelow = false
@@ -2811,7 +2839,7 @@ struct SessionView: View {
                 }
             case .assistantFooter(let fullText, let message):
                 VStack(alignment: .leading, spacing: 6) {
-                    let fileRefs = extractRemoteFileReferences(from: fullText)
+                    let fileRefs = extractRemoteFileReferences(from: fullText, message: message)
                     if !fileRefs.isEmpty {
                         HStack(alignment: .top, spacing: 0) {
                             RemoteFileCardList(
@@ -3931,7 +3959,7 @@ private struct MessageView: View, Equatable {
                         .padding(.leading, 14)
                     }
                     if message["type"]?.string == "assistant", !isRunning, let client, let onPreviewFile {
-                        let fileRefs = extractRemoteFileReferences(from: plainText)
+                        let fileRefs = extractRemoteFileReferences(from: plainText, message: message)
                         if !fileRefs.isEmpty {
                             HStack(alignment: .top, spacing: 0) {
                                 RemoteFileCardList(
@@ -6872,6 +6900,45 @@ private func extractRemoteFileReferences(from text: String) -> [RemoteFileRefere
     return results
 }
 
+private func extractStructuredGeneratedFilePaths(from message: JSONValue) -> [String] {
+    var paths: [String] = []
+    var seen = Set<String>()
+    func add(_ raw: String?) {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              trimmed.hasPrefix("/") || trimmed.hasPrefix("~/") || trimmed.range(of: #"^[A-Za-z]:[/\\]"#, options: .regularExpression) != nil else {
+            return
+        }
+        let key = trimmed.replacingOccurrences(of: "\\", with: "/").lowercased()
+        if seen.insert(key).inserted {
+            paths.append(trimmed)
+        }
+    }
+    for entry in message["snapshot"]?["files"]?.array ?? [] {
+        add(entry.string)
+    }
+    for part in message["content"]?.array ?? [] {
+        guard part["type"]?.string == "tool" else { continue }
+        for entry in part["state"]?["outputPaths"]?.array ?? [] {
+            add(entry.string)
+        }
+    }
+    return paths
+}
+
+private func extractRemoteFileReferences(from text: String, message: JSONValue) -> [RemoteFileReference] {
+    var results = extractRemoteFileReferences(from: text)
+    var seen = Set(results.map { $0.path.replacingOccurrences(of: "\\", with: "/").lowercased() })
+    for rawPath in extractStructuredGeneratedFilePaths(from: message) {
+        guard results.count < 8 else { break }
+        let key = rawPath.replacingOccurrences(of: "\\", with: "/").lowercased()
+        guard seen.insert(key).inserted else { continue }
+        let name = (rawPath.replacingOccurrences(of: "\\", with: "/") as NSString).lastPathComponent
+        results.append(RemoteFileReference(path: rawPath, label: name.isEmpty ? rawPath : name, explicit: false))
+    }
+    return results
+}
+
 private let sentImageExtensions: Set<String> = [
     "png", "jpg", "jpeg", "webp", "gif", "heic", "heif",
 ]
@@ -7209,7 +7276,7 @@ private struct RemoteFileCard: View {
     }
 
     private var displayName: String {
-        metadata?.name ?? (reference.path as NSString).lastPathComponent
+        metadata?.name ?? (reference.path.replacingOccurrences(of: "\\", with: "/") as NSString).lastPathComponent
     }
 
     private var fileExtension: String {

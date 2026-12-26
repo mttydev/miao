@@ -205,6 +205,27 @@ class SessionTimelineTest {
         assertEquals(24L, merged.cursor)
         assertEquals("Recovered Title", merged.title)
         assertEquals(listOf("user-1", "user-2", "assistant-2"), merged.messages.map { it["id"]?.string })
+
+        val bounded = tail.withHistoryBounds(hasEarlier = true, earliestSeq = 20L)
+        val restored = SessionTimeline.fromJson(CanonicalJson.parse(CanonicalJson.encode(bounded.toJson())))
+        assertEquals(true, restored.hasEarlier)
+        assertEquals(20L, restored.earliestSeq)
+
+        val complete = merged.withHistoryBounds(hasEarlier = false, earliestSeq = null)
+        val restoredComplete = SessionTimeline.fromJson(CanonicalJson.parse(CanonicalJson.encode(complete.toJson())))
+        assertEquals(false, restoredComplete.hasEarlier)
+        assertNull(restoredComplete.earliestSeq)
+
+        val legacy = SessionTimeline.fromJson(
+            JsonValue.obj(
+                "messages" to JsonValue.Arr(emptyList()),
+                "cursor" to JsonValue.of(42L),
+                "title" to JsonValue.of("Legacy"),
+            ),
+        )
+        assertEquals(42L, legacy.cursor)
+        assertNull(legacy.hasEarlier)
+        assertNull(legacy.earliestSeq)
     }
 
     @Test
@@ -226,6 +247,32 @@ class SessionTimelineTest {
         assertNotNull(parsed)
         assertTrue(parsed.isTerminalScreen)
         assertEquals(rawSnapshot, parsed.text)
+    }
+
+    @Test
+    fun assistantDisplaySurfacesSnapshotGeneratedFiles() {
+        val timeline = SessionTimeline().apply(
+            page(
+                listOf(
+                    event("session.next.step.started", 1, listOf("assistantMessageID" to JsonValue.of("assistant-file"))),
+                    event("session.next.text.started", 2, listOf("assistantMessageID" to JsonValue.of("assistant-file"), "textID" to JsonValue.of("t-1"))),
+                    event("session.next.text.ended", 3, listOf("assistantMessageID" to JsonValue.of("assistant-file"), "textID" to JsonValue.of("t-1"), "text" to JsonValue.of("文件已生成：测试文档.md"))),
+                    event(
+                        "session.next.step.ended",
+                        4,
+                        listOf(
+                            "assistantMessageID" to JsonValue.of("assistant-file"),
+                            "finish" to JsonValue.of("stop"),
+                            "files" to JsonValue.Arr(listOf(JsonValue.of("D:\\workspace\\测试文档.md"))),
+                        ),
+                    ),
+                ),
+            ),
+            sessionID,
+        )
+        val rendered = SessionMessageDisplay.parse(timeline.messages.single())
+        assertNotNull(rendered)
+        assertEquals(listOf("D:\\workspace\\测试文档.md"), rendered.generatedFiles)
     }
 }
 

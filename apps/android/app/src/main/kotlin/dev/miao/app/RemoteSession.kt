@@ -190,8 +190,19 @@ class RemoteSession(
                         SessionTimeline.fromJson(CanonicalJson.parse(exact.state))
                     }
                     if (generation != epoch) return@launch
-                    if (restored.messages.isNotEmpty() || restored.cursor > 0L) {
+                    if (restored.hasEarlier == null && restored.cursor > 0L) {
+                        // Legacy checkpoint saved before reverse-pagination bounds were persisted:
+                        // keep cached messages visible as a warm placeholder while `tail: true`
+                        // recovers authoritative `hasEarlier` / `oldestSeq` without flashing blank.
+                        if (restored.messages.isNotEmpty()) {
+                            displayedTimeline = restored
+                            historyRevision += 1
+                        }
+                    } else if (restored.messages.isNotEmpty() || restored.cursor > 0L) {
                         install(restored, nextLive = null)
+                        val restoredHasEarlier = restored.hasEarlier == true && (restored.earliestSeq ?: 0L) > 1L
+                        earliestSeq = if (restoredHasEarlier) restored.earliestSeq else null
+                        hasEarlierHistory = restoredHasEarlier
                     }
                 } else if (timeline.cursor == 0L && visibleMessages.isEmpty()) {
                     val fallback = snapshot.sessions
@@ -301,7 +312,26 @@ class RemoteSession(
                         lastLiveRevision = liveRev
                         lastLiveMessageID = liveMsgID
                         val inTerminalScreen = isTerminalScreenTimeline(next.messages, liveMsgID)
-                        install(next, projection)
+                        var boundedNext = next
+                        var shouldStartBackfill = false
+                        if (requestingTail) {
+                            val oldest = page["oldestSeq"]?.long
+                            if (page["hasEarlier"]?.bool == true && oldest != null && oldest > 1L) {
+                                boundedNext = next.withHistoryBounds(hasEarlier = true, earliestSeq = oldest)
+                                earliestSeq = oldest
+                                hasEarlierHistory = true
+                                shouldStartBackfill = true
+                            } else if (!moreForward) {
+                                boundedNext = next.withHistoryBounds(hasEarlier = false, earliestSeq = null)
+                                earliestSeq = null
+                                hasEarlierHistory = false
+                            }
+                        } else if (!initialHistoryLoaded && !moreForward && boundedNext.hasEarlier == null) {
+                            boundedNext = next.withHistoryBounds(hasEarlier = false, earliestSeq = null)
+                            earliestSeq = null
+                            hasEarlierHistory = false
+                        }
+                        install(boundedNext, projection)
                         if (cursorAdvanced || (inTerminalScreen && liveChanged)) {
                             reconcileQueued()
                             reconcileAcceptedOutbox(terminalScreenUpdated = inTerminalScreen && liveChanged)
@@ -318,20 +348,12 @@ class RemoteSession(
                         }
                         loading = moreForward
                         if (!loading) initialHistoryLoaded = true
-                        if (requestingTail) {
-                            val oldest = page["oldestSeq"]?.long
-                            if (page["hasEarlier"]?.bool == true && oldest != null && oldest > 1L) {
-                                earliestSeq = oldest
-                                hasEarlierHistory = true
-                                startBackfillEarlier(generation, captured)
-                            } else {
-                                earliestSeq = null
-                                hasEarlierHistory = false
-                            }
+                        if (shouldStartBackfill) {
+                            startBackfillEarlier(generation, captured)
                         }
-                        if (cursorAdvanced) {
+                        if (cursorAdvanced || boundedNext.hasEarlier != base.hasEarlier || boundedNext.earliestSeq != base.earliestSeq) {
                             client.store.save(
-                                SessionCheckpoint(captured, CanonicalJson.encodeBytes(next.toJson()), next.cursor, System.currentTimeMillis()),
+                                SessionCheckpoint(captured, CanonicalJson.encodeBytes(boundedNext.toJson()), boundedNext.cursor, System.currentTimeMillis()),
                                 allowReset = summary.isTerminal,
                             )
                             if (generation != epoch) return@launch
@@ -378,6 +400,12 @@ class RemoteSession(
         if (viewers > 0 && client.ready) resume()
     }
 
+    fun loadEarlier() {
+        if (!client.ready || loadingEarlier || !hasEarlierHistory) return
+        if ((earliestSeq ?: 0L) <= 1L) return
+        startBackfillEarlier(epoch, address)
+    }
+
     /**
      * Backfills earlier turns from newest to oldest (`before: earliestSeq`)
      * after the latest tail is already on screen, without interrupting live polling.
@@ -409,20 +437,21 @@ class RemoteSession(
                         delay(120)
                     }
                     if (generation != epoch) return@launch
-                    val finalTimeline = if (timeline.cursor != current.cursor || timeline.messages.size != current.messages.size) {
+                    val mergedTimeline = if (timeline.cursor != current.cursor || timeline.messages.size != current.messages.size) {
                         timeline.prependEarlier(page, summary.id)
                     } else {
                         updated
                     }
-                    install(finalTimeline, live)
                     val nextOldest = page["oldestSeq"]?.long
-                    if (page["hasEarlier"]?.bool == true && nextOldest != null && nextOldest < before && nextOldest > 1L) {
-                        earliestSeq = nextOldest
-                        hasEarlierHistory = true
-                    } else {
-                        earliestSeq = null
-                        hasEarlierHistory = false
-                    }
+                    val nextHasEarlier = page["hasEarlier"]?.bool == true && nextOldest != null && nextOldest < before && nextOldest > 1L
+                    val nextEarliestSeq = if (nextHasEarlier) nextOldest else null
+                    val finalTimeline = mergedTimeline.withHistoryBounds(
+                        hasEarlier = nextHasEarlier,
+                        earliestSeq = nextEarliestSeq,
+                    )
+                    install(finalTimeline, live)
+                    earliestSeq = nextEarliestSeq
+                    hasEarlierHistory = nextHasEarlier
                     client.store.save(
                         SessionCheckpoint(captured, CanonicalJson.encodeBytes(finalTimeline.toJson()), finalTimeline.cursor, System.currentTimeMillis()),
                         allowReset = summary.isTerminal,

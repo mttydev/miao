@@ -287,6 +287,24 @@ fun extractRemoteFileReferences(text: String): List<RemoteFileReference> {
     return results
 }
 
+fun extractRemoteFileReferences(text: String, generatedFiles: List<String>): List<RemoteFileReference> {
+    val base = extractRemoteFileReferences(text).toMutableList()
+    if (generatedFiles.isEmpty()) return base
+    val seen = base.mapTo(HashSet()) { it.path.replace('\\', '/').lowercase(Locale.ROOT) }
+    for (raw in generatedFiles) {
+        if (base.size >= 8) break
+        val cleaned = raw.trim()
+        if (cleaned.isEmpty()) continue
+        val isAbsolute = cleaned.startsWith("/") || cleaned.startsWith("~/") || windowsDriveRegex.containsMatchIn(cleaned)
+        if (!isAbsolute) continue
+        val key = cleaned.replace('\\', '/').lowercase(Locale.ROOT)
+        if (!seen.add(key)) continue
+        val name = pathLastComponent(cleaned).ifEmpty { cleaned }
+        base += RemoteFileReference(path = cleaned, label = name, explicit = false)
+    }
+    return base
+}
+
 fun extractSentAttachmentRefs(text: String): List<RemoteFileReference> {
     if (text.isEmpty()) return emptyList()
     val seen = LinkedHashSet<String>()

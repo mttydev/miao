@@ -1496,6 +1496,123 @@ describe("ControlHostEngine writes", () => {
     expect(seenReplies.length).toBe(12)
   })
 
+  test("boundedTailPage preserves step.started when a single assistant turn exceeds event limit", async () => {
+    const toolParts = Array.from({ length: 30 }, (_, i) => ({
+      type: "tool_use",
+      id: `call_${i}`,
+      name: "bash",
+      input: { command: `echo ${i}` },
+    }))
+    const methods = ControlHostEngine.methods({
+      request: async (method) => {
+        if (method !== "snapshot") return {}
+        return {
+          title: "Heavy Turn Session",
+          messages: [
+            { seq: 1, role: "user", content: [{ type: "text", text: "earliest prompt" }] },
+            {
+              seq: 2,
+              role: "assistant",
+              content: [...toolParts, { type: "text", text: "final answer" }],
+            },
+          ],
+        }
+      },
+      command: async () => [],
+      admit: async () => ({}),
+    })
+
+    const tailPage = (await methods["session.events"]!(
+      request({ after: 0, limit: 20, tail: true }, { method: "session.events", sessionID: "ses_heavy" }),
+      context,
+    )) as {
+      data: Array<{ type: string; durable: { seq: number }; data: Record<string, unknown> }>
+      hasEarlier?: boolean
+      oldestSeq?: number
+    }
+    expect(tailPage.data.length).toBeLessThanOrEqual(20)
+    const bodyEvents = tailPage.data.filter(
+      (ev) => ev.type !== "session.next.created" && ev.type !== "session.next.info.updated",
+    )
+    expect(bodyEvents[0]?.type).toBe("session.next.step.started")
+    expect(tailPage.hasEarlier).toBe(true)
+    expect(tailPage.oldestSeq).toBe(bodyEvents[0]?.durable.seq)
+
+    const earlierPage = (await methods["session.events"]!(
+      request({ before: tailPage.oldestSeq, limit: 20 }, { method: "session.events", sessionID: "ses_heavy" }),
+      context,
+    )) as {
+      data: Array<{ type: string; durable: { seq: number }; data: Record<string, unknown> }>
+      hasEarlier?: boolean
+    }
+    expect(earlierPage.hasEarlier).toBe(false)
+    expect(earlierPage.data.some((ev) => ev.type === "session.next.prompted")).toBe(true)
+  })
+
+  test("projects Desktop write_file and relative backtick deliverables onto final assistant step.ended files", async () => {
+    const methods = ControlHostEngine.methods(
+      {
+        request: async (method) => {
+          if (method !== "snapshot") return {}
+          return {
+            title: "测试文件发送",
+            location: "D:\\workspace\\demo",
+            messages: [
+              { seq: 1, role: "user", content: [{ type: "text", text: "给我随便生成一个md文件发给我" }] },
+              {
+                seq: 2,
+                role: "assistant",
+                content: [
+                  {
+                    type: "tool_use",
+                    id: "call_write_1",
+                    name: "write_file",
+                    input: { path: "测试文档.md", content: "# Hello" },
+                  },
+                ],
+              },
+              {
+                seq: 3,
+                role: "user",
+                content: [{ type: "tool_result", tool_use_id: "call_write_1", content: "{\"ok\":true}" }],
+              },
+              {
+                seq: 4,
+                role: "assistant",
+                content: [
+                  {
+                    type: "text",
+                    text: "文件已生成：`测试文档.md`，并附带 `notes/summary.pdf`。",
+                  },
+                ],
+              },
+            ],
+          }
+        },
+        command: async () => [],
+        admit: async () => ({}),
+      },
+      { desktopMode: true },
+    )
+
+    const page = (await methods["session.events"]!(
+      request({ after: 0, limit: 100 }, { method: "session.events", sessionID: "ses_desktop_file" }),
+      context,
+    )) as {
+      data: Array<{ type: string; data: Record<string, unknown> }>
+    }
+    const toolSuccess = page.data.find((ev) => ev.type === "session.next.tool.success")
+    expect(toolSuccess?.data.outputPaths).toEqual(["D:\\workspace\\demo\\测试文档.md"])
+
+    const stepEnds = page.data.filter((ev) => ev.type === "session.next.step.ended")
+    expect(stepEnds.length).toBe(2)
+    expect(stepEnds[0]?.data.files).toBeUndefined()
+    expect(stepEnds[1]?.data.files).toEqual([
+      "D:\\workspace\\demo\\测试文档.md",
+      "D:\\workspace\\demo\\notes\\summary.pdf",
+    ])
+  })
+
   test("fs.download supports stat, E2EE chunk reads, and Bearer-protected LAN direct downloads", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "miao-download-test-"))
     const filePath = path.join(dir, "demo report.txt")

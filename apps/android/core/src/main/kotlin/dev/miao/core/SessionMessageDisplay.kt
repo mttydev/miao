@@ -20,6 +20,7 @@ data class RenderedSessionMessage(
     val liveActivity: String? = null,
     val isMetaNotice: Boolean = false,
     val isTerminalScreen: Boolean = false,
+    val generatedFiles: List<String> = emptyList(),
 ) {
     val isLiveOnly: Boolean
         get() = isRunning && text.isEmpty() && errorText == null && attachments.isEmpty()
@@ -74,6 +75,11 @@ object SessionMessageDisplay {
         val textParts = mutableListOf<String>()
         val reasoningParts = mutableListOf<String>()
         val toolParts = mutableListOf<ToolCallDisplay>()
+        val generatedFiles = LinkedHashSet<String>()
+
+        message["snapshot"]?.get("files")?.array?.forEach { entry ->
+            entry.string?.trim()?.takeIf { it.isNotEmpty() }?.let { generatedFiles.add(it) }
+        }
 
         message["text"]?.string?.trim()?.takeIf { it.isNotEmpty() }?.let { textParts.add(it) }
         message["summary"]?.string?.trim()?.takeIf { it.isNotEmpty() }?.let { textParts.add(it) }
@@ -97,6 +103,9 @@ object SessionMessageDisplay {
                     val status = state?.get("status")?.string ?: part["status"]?.string
                     val detail = extractToolDetail(part, state)
                     toolParts.add(ToolCallDisplay(name = name, detail = detail, status = status))
+                    state?.get("outputPaths")?.array?.forEach { entry ->
+                        entry.string?.trim()?.takeIf { it.isNotEmpty() }?.let { generatedFiles.add(it) }
+                    }
                 }
             }
         }
@@ -152,6 +161,7 @@ object SessionMessageDisplay {
             isRunning = running,
             liveActivity = liveActivity,
             isTerminalScreen = isTerminalScreen,
+            generatedFiles = generatedFiles.toList(),
         )
     }
 

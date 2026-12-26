@@ -36,7 +36,7 @@ const MAX_SCREEN_BYTES = 24 * 1024
 const MAX_SCREEN_LINES = 180
 const PANE_LIST_TTL_MS = 2_000
 const MAX_TRANSCRIPT_BYTES = 32 * 1024 * 1024
-const MAX_TRANSCRIPT_TURNS = 300
+const MAX_TRANSCRIPT_TURNS = 2000
 const AGY_USAGE_COMMANDS = new Set(["/usage", "/quota", "/limits"])
 
 export type Pane = {

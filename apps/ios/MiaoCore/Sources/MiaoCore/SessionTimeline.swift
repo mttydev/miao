@@ -6,13 +6,18 @@ public struct SessionTimeline: Codable, Sendable, Equatable {
     public private(set) var cursor: Int64 = 0
     public private(set) var title: String = ""
     public private(set) var revert: JSONValue?
+    /// Earliest durable body sequence present in `messages` when reverse-paginated (`tail`/`before`).
+    public private(set) var earliestSeq: Int64?
+    /// Explicit tri-state: `true` if earlier pages exist, `false` if history reaches the beginning,
+    /// `nil` for legacy checkpoints created before bounds were persisted.
+    public private(set) var hasEarlier: Bool?
     // The append guard runs once per replayed event; a linear membership scan
     // over up to 10k messages per event was measurable during backlog replay.
     private var knownIDs: Set<String> = []
 
     public init() {}
 
-    private enum CodingKeys: String, CodingKey { case messages, cursor, title, revert }
+    private enum CodingKeys: String, CodingKey { case messages, cursor, title, revert, earliestSeq, hasEarlier }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -20,6 +25,8 @@ public struct SessionTimeline: Codable, Sendable, Equatable {
         cursor = try container.decode(Int64.self, forKey: .cursor)
         title = try container.decode(String.self, forKey: .title)
         revert = try container.decodeIfPresent(JSONValue.self, forKey: .revert)
+        earliestSeq = try container.decodeIfPresent(Int64.self, forKey: .earliestSeq)
+        hasEarlier = try container.decodeIfPresent(Bool.self, forKey: .hasEarlier)
         knownIDs = Set(messages.compactMap { $0["id"]?.string })
     }
 
@@ -29,6 +36,13 @@ public struct SessionTimeline: Codable, Sendable, Equatable {
         try container.encode(cursor, forKey: .cursor)
         try container.encode(title, forKey: .title)
         try container.encodeIfPresent(revert, forKey: .revert)
+        try container.encodeIfPresent(earliestSeq, forKey: .earliestSeq)
+        try container.encodeIfPresent(hasEarlier, forKey: .hasEarlier)
+    }
+
+    public mutating func setHistoryBounds(hasEarlier: Bool, earliestSeq: Int64?) {
+        self.hasEarlier = hasEarlier
+        self.earliestSeq = hasEarlier ? earliestSeq : nil
     }
 
     public mutating func apply(_ page: JSONValue, sessionID: String) throws {

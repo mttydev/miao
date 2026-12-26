@@ -2269,7 +2269,25 @@ final class RemoteSession {
                     let value = try await offMain { try JSONDecoder().decode(SessionTimeline.self, from: saved.state) }
                     guard value.cursor == saved.cursor else { throw ClientStateError.invalidStorage }
                     guard epoch == generation else { return }
-                    install(value, live: nil)
+                    if value.hasEarlier == nil && value.cursor > 0 {
+                        // Legacy checkpoint saved before reverse-pagination bounds were persisted:
+                        // keep cached messages visible as a warm placeholder while `tail: true`
+                        // recovers authoritative `hasEarlier` / `oldestSeq` without flashing blank.
+                        for message in value.messages where message["type"]?.string == "assistant" {
+                            if let id = message["id"]?.string, !id.isEmpty {
+                                knownAssistantIDs.insert(id)
+                            }
+                        }
+                        displayed = value.messages
+                    } else {
+                        install(value, live: nil)
+                        let restoredHasEarlier = value.hasEarlier == true && (value.earliestSeq ?? 0) > 1
+                        earliestSeq = restoredHasEarlier ? value.earliestSeq : nil
+                        hasEarlierHistory = restoredHasEarlier
+                        if restoredHasEarlier {
+                            startBackfillEarlier(generation: generation)
+                        }
+                    }
                 } else if displayed.isEmpty,
                           let fallback = checkpoint.sessions.last(where: {
                               $0.address.hostID == address.hostID && $0.address.sessionID == address.sessionID
@@ -2358,21 +2376,33 @@ final class RemoteSession {
                         lastLiveRevision = liveRev
                         lastLiveMessageID = liveMsgID
                         let inTerminalScreen = isTerminalScreenTimeline(messages: merged.messages, liveMessageID: liveMsgID)
-                        install(merged, live: projection, terminalScreenUpdated: inTerminalScreen && liveChanged)
-                        loading = moreForward
-                        if !loading { initialHistoryLoaded = true }
+                        var boundedMerged = merged
+                        var shouldStartBackfill = false
                         if requestingTail,
                            page["hasEarlier"]?.bool == true,
                            let oldest = page["oldestSeq"]?.number,
                            oldest > 1 {
-                            earliestSeq = Int64(oldest)
+                            let oldestSeq = Int64(oldest)
+                            boundedMerged.setHistoryBounds(hasEarlier: true, earliestSeq: oldestSeq)
+                            earliestSeq = oldestSeq
                             hasEarlierHistory = true
-                            startBackfillEarlier(generation: generation)
-                        } else if requestingTail {
+                            shouldStartBackfill = true
+                        } else if requestingTail || (!initialHistoryLoaded && !moreForward && boundedMerged.hasEarlier == nil) {
+                            boundedMerged.setHistoryBounds(hasEarlier: false, earliestSeq: nil)
                             earliestSeq = nil
                             hasEarlierHistory = false
                         }
-                        if merged.cursor != base.cursor { enqueueCheckpoint(merged) }
+                        install(boundedMerged, live: projection, terminalScreenUpdated: inTerminalScreen && liveChanged)
+                        loading = moreForward
+                        if !loading { initialHistoryLoaded = true }
+                        if shouldStartBackfill {
+                            startBackfillEarlier(generation: generation)
+                        }
+                        if boundedMerged.cursor != base.cursor
+                            || boundedMerged.hasEarlier != base.hasEarlier
+                            || boundedMerged.earliestSeq != base.earliestSeq {
+                            enqueueCheckpoint(boundedMerged)
+                        }
                         if !loading {
                             let value = try await client.request(.sessionPending, sessionID: summary.id)
                             guard epoch == generation else { return }
@@ -2401,9 +2431,10 @@ final class RemoteSession {
     }
 
     /// Loads one bounded earlier history page (`before: earliestSeq`) on demand
-    /// without bumping `revision` (so SwiftUI `LazyVStack` never races `scrollTo(bottomID)`
+    /// without bumping `revision` (so SwiftUI `List` never races `scrollTo(bottomID)`
     /// against index-0 prepends, which caused blank white viewports).
-    func loadEarlier() async {
+    @discardableResult
+    func loadEarlier() async -> Bool {
         await fetchOneEarlierPage(generation: epoch)
     }
 
@@ -2481,17 +2512,22 @@ final class RemoteSession {
                     knownAssistantIDs.insert(id)
                 }
             }
-            install(finalTimeline, live: live, bumpRevision: false)
+            let nextHasEarlier: Bool
+            let nextEarliestSeq: Int64?
             if page["hasEarlier"]?.bool == true,
                let nextOldest = page["oldestSeq"]?.number,
                Int64(nextOldest) < before,
                nextOldest > 1 {
-                earliestSeq = Int64(nextOldest)
-                hasEarlierHistory = true
+                nextHasEarlier = true
+                nextEarliestSeq = Int64(nextOldest)
             } else {
-                earliestSeq = nil
-                hasEarlierHistory = false
+                nextHasEarlier = false
+                nextEarliestSeq = nil
             }
+            finalTimeline.setHistoryBounds(hasEarlier: nextHasEarlier, earliestSeq: nextEarliestSeq)
+            install(finalTimeline, live: live, bumpRevision: false)
+            earliestSeq = nextEarliestSeq
+            hasEarlierHistory = nextHasEarlier
             enqueueCheckpoint(finalTimeline)
             return true
         } catch {
