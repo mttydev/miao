@@ -107,8 +107,70 @@ export function methods(engine: Engine, options: Options = {}) {
   const mttyState = new Map<string, MttyPaneState>()
   const createdSessions = new Map<string, { projectID: string; createdAt: number }>()
   const sessionWorkspaceCache = new Map<string, string>()
+  let lastValidModelBinding: { protocol: string; model: string; route_id?: string; variant?: string } | undefined
   const mttyEpoch = options.runtimeID ?? "mtty-terminal"
   const uploadsRoot = options.uploadDir ?? path.join(os.homedir(), ".local", "share", "miao", "uploads")
+
+  const extractValidModelBinding = (
+    snap: Row | undefined,
+  ): { protocol: string; model: string; route_id?: string; variant?: string } | undefined => {
+    const raw = record(snap?.model_selection) ?? record(snap?.model_binding)
+    const protocol = text(raw?.protocol)?.trim()
+    const model = text(raw?.model)?.trim()
+    if (!protocol || !model || model === "model" || model === "unavailable/model") return undefined
+    const routeID = text(raw?.route_id)?.trim()
+    const variant = text(raw?.variant)?.trim()
+    return {
+      protocol,
+      model,
+      ...(routeID ? { route_id: routeID } : {}),
+      ...(variant ? { variant } : {}),
+    }
+  }
+
+  const ensureSessionModelSelected = async (sessionID: string): Promise<void> => {
+    const snap = record(
+      await engine.request("snapshot", { session_id: sessionID, metadata_only: true }).catch(() => undefined),
+    )
+    const current = extractValidModelBinding(snap)
+    if (current) {
+      lastValidModelBinding = current
+      return
+    }
+    let binding = lastValidModelBinding
+    if (!binding) {
+      const rows = catalog(await engine.command("session_catalog").catch(() => []))
+      const recent = [...rows]
+        .sort((a, b) => (number(b.updated_at_ms) ?? 0) - (number(a.updated_at_ms) ?? 0))
+        .slice(0, 6)
+      for (const row of recent) {
+        const sid = text(row.session_id)
+        if (!sid || sid === sessionID) continue
+        const otherSnap = record(
+          await engine.request("snapshot", { session_id: sid, metadata_only: true }).catch(() => undefined),
+        )
+        const found = extractValidModelBinding(otherSnap)
+        if (found) {
+          binding = found
+          break
+        }
+      }
+    }
+    if (!binding) {
+      const entries = parseModelCatalog(await engine.command("model_catalog").catch(() => []))
+      const first = entries.find((entry) => entry.protocol && entry.model && entry.model !== "unavailable/model")
+      if (first) {
+        binding = {
+          protocol: first.protocol,
+          model: first.model,
+          ...(first.routeID ? { route_id: first.routeID } : {}),
+        }
+      }
+    }
+    if (!binding) return
+    await engine.request("select_model", { session_id: sessionID, binding }).catch(() => {})
+    lastValidModelBinding = binding
+  }
 
   const resolveSessionWorkspace = async (sessionID: string, snapshot: Row): Promise<string | undefined> => {
     const direct = text(snapshot.location) ?? text(snapshot.workspace) ?? text(snapshot.cwd)
@@ -205,6 +267,7 @@ export function methods(engine: Engine, options: Options = {}) {
             sessionID: request.sessionID,
           }
         }
+        await ensureSessionModelSelected(request.sessionID!)
         const result = record(
           await engine.admit(
             {
@@ -705,6 +768,7 @@ export function methods(engine: Engine, options: Options = {}) {
         const folderLabel = projectID.replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean).at(-1)
         const title = text(payload.title)?.trim() || folderLabel || "新会话"
         await engine.request("rename", { session_id: id, title })
+        await ensureSessionModelSelected(id)
         const now = Date.now()
         const alreadyCreated = createdSessions.has(id)
         createdSessions.set(id, { projectID, createdAt: now })
@@ -873,7 +937,9 @@ export function methods(engine: Engine, options: Options = {}) {
         ])
         const snap = record(snapshot)
         const activeMode = text(snap?.mode)?.trim()
-        const binding = record(snap?.model_binding) ?? record(snap?.model)
+        const binding = record(snap?.model_selection) ?? record(snap?.model_binding) ?? record(snap?.model)
+        const validBinding = extractValidModelBinding(snap)
+        if (validBinding) lastValidModelBinding = validBinding
         const activeModelRaw =
           text(binding?.route_id)?.trim() ??
           text(binding?.model)?.trim() ??
@@ -1552,10 +1618,27 @@ export function methods(engine: Engine, options: Options = {}) {
         const questions = Array.isArray(snapshot.questions)
           ? snapshot.questions.filter(isRow).map(normalizePendingQuestion)
           : []
+        const permissions = Array.isArray(snapshot.approvals)
+          ? snapshot.approvals.filter(isRow).map(normalizePendingApproval)
+          : []
+        let lastError: { seq: number; message: string } | undefined
+        if (!active && permissions.length === 0 && questions.length === 0) {
+          const cursor = number(snapshot.cursor) ?? 0
+          if (cursor > 0) {
+            const recentAfter = Math.max(0, cursor - 20)
+            const recentEvents = await engine
+              .request("events", { session_id: request.sessionID, after: recentAfter })
+              .catch(() => [])
+            if (Array.isArray(recentEvents)) {
+              lastError = extractTrailingRunFailure(recentEvents.filter(isRow))
+            }
+          }
+        }
         return {
           execution: active ? { type: "running", executionID: active } : { type: "idle" },
-          permissions: Array.isArray(snapshot.approvals) ? snapshot.approvals : [],
+          permissions,
           questions,
+          ...(lastError ? { lastError } : {}),
           inputs: {
             data: Array.isArray(snapshot.pending)
               ? snapshot.pending.filter(isRow).map((input) => ({
@@ -1565,6 +1648,44 @@ export function methods(engine: Engine, options: Options = {}) {
               : [],
           },
         }
+      }),
+    "permission.reply": (request: ControlAgent.Request, _context: ControlAgent.Context) =>
+      guard(true, async () => {
+        const payload = record(request.payload) ?? {}
+        const requestID = text(payload.requestID)?.trim() ?? text(payload.id)?.trim()
+        const reply = text(payload.reply)?.trim()?.toLowerCase()
+        if (!requestID || !reply) throw new ControlAgent.RequestError("invalid_request")
+        const isDeny = reply === "reject" || reply === "deny"
+        const isPersistent = reply === "always"
+        const isAllow = reply === "once" || reply === "allow" || isPersistent
+        if (!isDeny && !isAllow) throw new ControlAgent.RequestError("invalid_request")
+        const snapshot =
+          record(await engine.request("snapshot", { session_id: request.sessionID, metadata_only: true })) ?? {}
+        const approvals = Array.isArray(snapshot.approvals) ? snapshot.approvals.filter(isRow) : []
+        const matched = approvals.find(
+          (entry) => text(entry.request_id) === requestID || text(entry.id) === requestID,
+        )
+        if (!matched) {
+          return { status: "completed" }
+        }
+        const inputHash = text(matched.input_hash)
+        const policyRevision = text(matched.policy_revision)
+        const resolvedRequestID = text(matched.request_id) ?? requestID
+        if (!inputHash || !policyRevision) {
+          throw new ControlAgent.RequestError("invalid_request")
+        }
+        const response: Record<string, unknown> = {
+          request_id: resolvedRequestID,
+          input_hash: inputHash,
+          policy_revision: policyRevision,
+          decision: isDeny ? "deny" : "allow",
+          ...(matched.matcher !== undefined ? { matcher: matched.matcher } : {}),
+        }
+        await engine.request(isPersistent && !isDeny ? "approve_persistent" : "approve", {
+          session_id: request.sessionID,
+          response,
+        })
+        return { status: "completed" }
       }),
     "question.reply": (request: ControlAgent.Request, _context: ControlAgent.Context) =>
       guard(true, async () => {
@@ -1748,15 +1869,17 @@ export function methods(engine: Engine, options: Options = {}) {
           entries.find((entry) => entry.id === id && (!providerID || entry.providerID === providerID)) ??
           entries.find((entry) => entry.model === id && (!providerID || entry.providerID === providerID))
         if (!matched) throw new ControlAgent.RequestError("not_found")
+        const binding = {
+          protocol: matched.protocol,
+          model: matched.model,
+          ...(matched.routeID ? { route_id: matched.routeID } : {}),
+          ...(variant ? { variant } : {}),
+        }
         await engine.request("select_model", {
           session_id: request.sessionID,
-          binding: {
-            protocol: matched.protocol,
-            model: matched.model,
-            ...(matched.routeID ? { route_id: matched.routeID } : {}),
-            ...(variant ? { variant } : {}),
-          },
+          binding,
         })
+        lastValidModelBinding = binding
         return { status: "completed" }
       }),
     "session.interrupt": (request: ControlAgent.Request, _context: ControlAgent.Context) =>
@@ -2372,6 +2495,64 @@ function normalizePendingQuestion(row: Row): Row {
     ...(row.id === undefined && id ? { id } : {}),
     ...(row.questions === undefined && nestedQuestions ? { questions: nestedQuestions } : {}),
   }
+}
+
+function normalizePendingApproval(row: Row): Row {
+  const id = text(row.id) ?? text(row.request_id)
+  const tool = text(row.action) ?? text(row.tool) ?? "权限请求"
+  const input = record(row.input)
+  const command = text(input?.command) ?? text(input?.cmd)
+  const resource = text(row.resource)
+  const existingResources = Array.isArray(row.resources)
+    ? row.resources.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+    : []
+  const resources =
+    existingResources.length > 0
+      ? existingResources
+      : [resource, command && command !== resource ? command : undefined].filter(
+          (entry): entry is string => Boolean(entry && entry.trim().length > 0),
+        )
+  return {
+    ...row,
+    ...(row.id === undefined && id ? { id } : {}),
+    ...(row.action === undefined ? { action: tool } : {}),
+    ...(row.resources === undefined ? { resources } : {}),
+  }
+}
+
+function extractTrailingRunFailure(events: ReadonlyArray<Row>): { seq: number; message: string } | undefined {
+  const sorted = [...events].sort((a, b) => (number(a.seq) ?? 0) - (number(b.seq) ?? 0))
+  let latestFailure: { seq: number; message: string } | undefined
+  for (const event of sorted) {
+    const kind = text(event.kind) ?? ""
+    const seq = number(event.seq) ?? 0
+    const data = record(event.data) ?? {}
+    if (kind === "run.started" || kind === "input.promoted") {
+      latestFailure = undefined
+      continue
+    }
+    if (kind === "message.committed" && text(data.role) === "assistant") {
+      latestFailure = undefined
+      continue
+    }
+    if (kind === "run.finished") {
+      const reason = text(data.reason) ?? ""
+      if (reason === "failed") {
+        const message = text(data.message)?.trim() || "电脑端模型调用失败"
+        latestFailure = { seq, message }
+      } else if (reason === "completed") {
+        latestFailure = undefined
+      }
+      continue
+    }
+    if (kind === "stop_failure") {
+      const message = text(data.message)?.trim()
+      if (message) {
+        latestFailure = { seq, message }
+      }
+    }
+  }
+  return latestFailure
 }
 
 function isRow(value: unknown): value is Row {
