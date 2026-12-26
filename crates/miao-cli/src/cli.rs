@@ -3216,10 +3216,11 @@ fn prepare_tui_engine(launch: &mut miao_tui::Launch) {
             }
         }
     }
-    // The TUI passes no agent manifest, so the engine keeps its `ask` default
-    // and every tool call blocks on an approval the UI then has to surface.
-    // Hand over the same auto-settling manifest `run` uses. The instructions
-    // stay a global-directory concern: AGENTS.md rides the global layer.
+    // The TUI passes no agent manifest unless instructions are staged here.
+    // Approval gating is controlled by `--auto-approve` (`launch.auto`) and
+    // runtime `set_auto_approve(bool)` — do not pin `"permission_mode": "auto"`
+    // here, because `Policy::for_agent` ORs it onto `policy.auto` and would
+    // prevent `--ask` and live approval-mode toggles from ever gating tools.
     if std::env::var_os("MIAO_ENGINE_AGENT_CONFIG").is_none() {
         let global = launch.config_dir.clone().or_else(|| {
             std::env::var_os("MIAO_CONFIG_DIR")
@@ -3234,7 +3235,6 @@ fn prepare_tui_engine(launch: &mut miao_tui::Launch) {
         let manifest = serde_json::json!({
             "name": "miao",
             "instructions": instructions,
-            "permission_mode": "auto",
         });
         let path = manifest_dir().join(format!("miao-tui-agent-{}.json", std::process::id()));
         if std::fs::write(&path, manifest.to_string()).is_ok() {
@@ -5866,13 +5866,14 @@ fn resolve_reference_path(
 /// Write the assembled instructions as the agent manifest the engine reads.
 fn agent_manifest(instructions: &str) -> Result<PathBuf, String> {
     let path = manifest_dir().join(format!("miao-agent-{}.json", std::process::id()));
-    // `auto` lets the engine's own classifier settle the asks it can prove
-    // safe (read-only bash, ordinary workspace edits); an operator rule still
-    // wins, and a deny is never consulted.
+    // Leave `permission_mode` unset so interactive hosts (`miao serve`,
+    // Desktop, Remote Control, ACP) control approval gating through the
+    // process policy (`--auto-approve` / `set_auto_approve`). Pinning `"auto"`
+    // here makes `Policy::for_agent` force `policy.auto = true` on every turn
+    // and silently bypasses "Ask before acting" mode.
     let manifest = serde_json::json!({
         "name": "miao",
         "instructions": instructions,
-        "permission_mode": "auto",
     });
     std::fs::write(&path, manifest.to_string())
         .map_err(|error| format!("{}: {error}", path.display()))?;
@@ -8891,6 +8892,21 @@ mod tests {
         )
         .expect("--ask");
         assert!(!ask.auto, "--ask restores the approval gate");
+    }
+
+    #[test]
+    fn agent_manifest_omits_permission_mode_so_runtime_ask_gate_works() {
+        let path = agent_manifest("follow repo rules").expect("write manifest");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read manifest"))
+                .expect("parse manifest");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(parsed["name"], "miao");
+        assert_eq!(parsed["instructions"], "follow repo rules");
+        assert!(
+            parsed.get("permission_mode").is_none(),
+            "interactive default manifest must not pin permission_mode=auto: {parsed}"
+        );
     }
     #[test]
     fn fork_requires_a_session_to_copy() {
