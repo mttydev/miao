@@ -138,7 +138,11 @@ fun FolderPickerDialog(
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
-                            text = if (isRoot) "选择打开 mtty 终端的目录" else currentPath,
+                            text = if (isRoot) {
+                                val lower = client.record.host.label.lowercase()
+                                if (lower.contains("(desktop)") || lower.contains("（desktop）")) "选择桌面会话的工作目录"
+                                else "选择打开 mtty 终端的目录"
+                            } else currentPath,
                             fontSize = 11.5.sp,
                             fontFamily = FontFamily.Monospace,
                             color = palette.secondaryText,

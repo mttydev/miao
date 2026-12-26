@@ -175,6 +175,8 @@ pub(crate) fn sync_remote_host_process(app: &AppHandle) {
         .env("MIAO_RUNTIME_ID", &runtime_id)
         .env("MIAO_REMOTE_CONTROL_CONFIG", &config)
         .env("MIAO_REMOTE_STORAGE", &runtime.db_path)
+        .env("MIAO_REMOTE_DISABLE_MTTY", "1")
+        .env("MIAO_REMOTE_HOST_MODE", "desktop")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());

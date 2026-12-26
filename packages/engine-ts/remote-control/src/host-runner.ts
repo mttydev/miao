@@ -59,6 +59,8 @@ export type Options = {
   readonly storage?: string
   /** Optional mtty terminal bridge; defaults to live auto-discovery when `publishAll` is set. */
   readonly mtty?: MttyBridge.Client | false
+  /** When true (MiaoDesktop host), disable mtty panes and expose actual Desktop sessions as active. */
+  readonly desktopMode?: boolean
 }
 
 export type Runner = {
@@ -83,7 +85,9 @@ export async function start(options: Options): Promise<Runner> {
   const grants = await DeviceGrants.load(options.grantFile)
   const published = new Set(options.sessionIDs ?? [])
   const publishAll = options.publishAll === true
-  const mtty = options.mtty === false ? undefined : options.mtty ?? (publishAll ? MttyBridge.make() : undefined)
+  const desktopMode = options.desktopMode === true
+  const mtty =
+    desktopMode || options.mtty === false ? undefined : options.mtty ?? (publishAll ? MttyBridge.make() : undefined)
   const visible = (sessionID: string) => publishAll || published.has(sessionID)
   const catalogRows = async () => {
     const rows = await options.engine.command("session_catalog")
@@ -113,6 +117,7 @@ export async function start(options: Options): Promise<Runner> {
     commands: options.commands,
     visible,
     mtty,
+    desktopMode,
     runtimeID: options.runtimeID,
     onSessionCreated: (sessionID, projectID) => {
       published.add(sessionID)
@@ -160,7 +165,7 @@ export async function start(options: Options): Promise<Runner> {
           const panes = await mtty.listPanes().catch(() => [])
           for (const pane of panes) sessionIDs.push(pane.sessionID)
         }
-        if (projectSet.size === 0 && sessionIDs.length === 0) {
+        if (desktopMode || (projectSet.size === 0 && sessionIDs.length === 0)) {
           projectSet.add("default")
         }
         return { projectIDs: [...projectSet], sessionIDs }

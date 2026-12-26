@@ -272,4 +272,141 @@ describe("ControlHostRunner", () => {
     expect(approval.grant.sessionIDs).toEqual(["ses_all_1"])
     expect(approval.grant.projectIDs).toEqual(["p_all"])
   })
+
+  test("desktopMode disables mtty, exposes Desktop sessions as active, and accepts legacy mtty session.create", async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), "miao-runner-desktop-"))
+    cleanup.push(() => rm(directory, { recursive: true, force: true }))
+    const grants = await DeviceGrants.load(path.join(directory, "devices.json"))
+    const token = "test-host-credential-desktop-000000000000000"
+    const runtimeID = crypto.randomUUID()
+    const accountID = "acct_desktop_mode_0001"
+    const hub = ControlHub.listen({
+      port: 0,
+      access: {
+        fetch: async () => undefined,
+        host: async () => ({ accountID, valid: () => true }),
+        client: async (request) =>
+          request.headers.get("authorization") === "Bearer desktop-token"
+            ? { accountID, valid: () => true }
+            : { accountID: "acct_other_0001", valid: () => true },
+      },
+    })
+    cleanup.push(() => hub.stop())
+    const base = `http://127.0.0.1:${hub.port}`
+    const runner = await ControlHostRunner.start({
+      engine: {
+        request: async (method) => {
+          if (method === "rename") return { ok: true }
+          return {}
+        },
+        command: async (method) => {
+          if (method === "session_catalog")
+            return [
+              { session_id: "ses_desk_1", title: "桌面会话 1", location: "/work/desk", updated_at_ms: 2000 },
+              { session_id: "ses_desk_2", title: "桌面会话 2", location: null, updated_at_ms: 3000 },
+            ]
+          if (method === "project_list") return [{ id: "/work/desk", name: "desk" }]
+          throw Object.assign(new Error("unexpected"), { code: "invalid_request" })
+        },
+        admit: async () => ({}),
+      },
+      hubURL: base,
+      hostToken: token,
+      runtimeID,
+      grantFile: path.join(directory, "devices.json"),
+      accountID,
+      publishAll: true,
+      desktopMode: true,
+      allowLoopbackHTTP: true,
+      push: false,
+    })
+    cleanup.push(() => runner.stop())
+    const deadline = Date.now() + 3000
+    while (!runner.connected() && Date.now() < deadline) await Bun.sleep(5)
+    expect(runner.connected()).toBe(true)
+
+    const ws = new WebSocket(`${base.replace("http:", "ws:")}/v1/client?hostID=${grants.hostID}`, {
+      headers: { authorization: "Bearer desktop-token" },
+    } as unknown as string[])
+    cleanup.push(() => ws.close())
+    const queue: string[] = []
+    const waiting: Array<(message: string) => void> = []
+    ws.addEventListener("message", (event) => {
+      const next = waiting.shift()
+      if (next) next(String(event.data))
+      else queue.push(String(event.data))
+    })
+    await new Promise<void>((resolve, reject) => {
+      ws.addEventListener("open", () => resolve(), { once: true })
+      ws.addEventListener("error", () => reject(new Error("WebSocket failed")), { once: true })
+    })
+    const receive = () =>
+      queue.length
+        ? Promise.resolve(queue.shift()!)
+        : new Promise<string>((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error("timeout")), 3000)
+            waiting.push((message) => {
+              clearTimeout(timer)
+              resolve(message)
+            })
+          })
+
+    const device = await SecureChannel.createIdentity()
+    const pending = await SecureChannel.startClient(device, { hostID: grants.hostID, runtimeID })
+    ws.send(
+      Buffer.from(JSON.stringify({ version: 1, type: "accountClaim", accountID, hello: pending.hello })).toString(
+        "base64url",
+      ),
+    )
+    const accepted = await pending.finish(
+      JSON.parse(Buffer.from(await receive(), "base64url").toString()),
+      grants.identity.publicKey,
+    )
+    const approval = JSON.parse(new TextDecoder().decode(await accepted.channel.open(await receive()))) as {
+      status: string
+      grant: { id: string; version: number; sessionIDs: string[]; projectIDs: string[] }
+    }
+    expect(approval.status).toBe("approved")
+    expect(approval.grant.projectIDs).toContain("default")
+    expect(approval.grant.projectIDs).not.toContain("mtty")
+
+    const call = async (extra: Partial<ControlAgent.Request>) => {
+      const req: ControlAgent.Request = {
+        version: 1,
+        requestID: crypto.randomUUID(),
+        hostID: grants.hostID,
+        runtimeID,
+        grantID: approval.grant.id,
+        grantVersion: approval.grant.version,
+        method: "session.list",
+        payload: {},
+        ...extra,
+      }
+      ws.send(await accepted.channel.seal(new TextEncoder().encode(JSON.stringify(req))))
+      return JSON.parse(new TextDecoder().decode(await accepted.channel.open(await receive()))) as {
+        type: string
+        data?: Record<string, unknown>
+      }
+    }
+
+    const listed = await call({ method: "session.list", payload: { limit: 100 } })
+    const sessions = (listed.data?.data ?? []) as Array<{ id: string; projectID: string; active: boolean }>
+    expect(sessions.map((s) => ({ id: s.id, projectID: s.projectID, active: s.active }))).toEqual([
+      { id: "ses_desk_2", projectID: "default", active: true },
+      { id: "ses_desk_1", projectID: "/work/desk", active: true },
+    ])
+
+    // Legacy mobile clients still sending projectID: "mtty" succeed by creating a native Desktop session.
+    const created = await call({
+      method: "session.create",
+      projectID: "mtty",
+      operationID: crypto.randomUUID(),
+      payload: { kind: "terminal", directoryID: "/work/desk" },
+    })
+    expect(created.type).toBe("result")
+    const createdData = created.data?.data as { id: string; projectID: string; active: boolean }
+    expect(createdData.id.startsWith("ses_")).toBe(true)
+    expect(createdData.projectID).toBe("/work/desk")
+    expect(createdData.active).toBe(true)
+  })
 })

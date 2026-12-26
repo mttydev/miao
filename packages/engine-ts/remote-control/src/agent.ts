@@ -670,7 +670,10 @@ async function authorize(options: Options, peer: Peer, request: Request): Promis
   )
     throw new RequestError("forbidden")
   if (sessionMethods.has(request.method) && !request.sessionID) throw new RequestError("invalid_request")
-  if (request.projectID && !grant.projectIDs.includes(request.projectID)) throw new RequestError("forbidden")
+  const legacyDesktopCreate =
+    request.method === "session.create" && request.projectID === "mtty" && grant.projectIDs.includes("default")
+  if (request.projectID && !grant.projectIDs.includes(request.projectID) && !legacyDesktopCreate)
+    throw new RequestError("forbidden")
   if (request.method === "session.create" && !request.projectID) throw new RequestError("invalid_request")
   if (request.sessionID) {
     const project = await options.projectForSession(request.sessionID)

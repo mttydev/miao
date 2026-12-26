@@ -35,6 +35,8 @@ export type Options = {
   readonly visible?: (sessionID: string) => boolean
   /** Optional bridge exposing live mtty terminal tabs as remote sessions. */
   readonly mtty?: MttyBridge.Client
+  /** When true (MiaoDesktop host), expose non-archived top-level Desktop sessions as active. */
+  readonly desktopMode?: boolean
   /** Runtime identity used as the live projection epoch for mtty terminal panes. */
   readonly runtimeID?: string
   /** Directory where chunked remote file uploads (up to 2 GB) are stored. */
@@ -640,7 +642,10 @@ export function methods(engine: Engine, options: Options = {}) {
         const rawDir = text(payload.directoryID)?.trim() ?? ""
         const normalizedDir = /^[A-Za-z]:$/.test(rawDir) ? `${rawDir}\\` : rawDir
         const targetCwd =
-          normalizedDir || (rawProjectID && rawProjectID !== MttyBridge.PROJECT_ID ? rawProjectID : undefined)
+          normalizedDir ||
+          (rawProjectID && rawProjectID !== MttyBridge.PROJECT_ID && rawProjectID !== "default"
+            ? rawProjectID
+            : undefined)
         const wantsTerminal = kind === "terminal" || rawProjectID === MttyBridge.PROJECT_ID
         if (options.mtty?.createPane && (wantsTerminal || kind !== "miao")) {
           const pane = await options.mtty.createPane(targetCwd)
@@ -667,7 +672,7 @@ export function methods(engine: Engine, options: Options = {}) {
             }
           }
         }
-        const projectID = targetCwd || (wantsTerminal ? os.homedir() : "")
+        const projectID = targetCwd || (wantsTerminal || options.desktopMode || rawProjectID === "default" ? os.homedir() : "")
         if (!projectID || projectID === MttyBridge.PROJECT_ID) {
           throw new ControlAgent.RequestError("invalid_request")
         }
@@ -967,7 +972,7 @@ export function methods(engine: Engine, options: Options = {}) {
           .filter((row) => visible(String(row.session_id)))
           .filter((row) => {
             const sid = String(row.session_id)
-            const project = text(row.location) ?? createdSessions.get(sid)?.projectID
+            const project = text(row.location) || createdSessions.get(sid)?.projectID || (options.desktopMode ? "default" : undefined)
             if (
               context?.grant &&
               !context.grant.sessionIDs.includes(sid) &&
@@ -985,12 +990,28 @@ export function methods(engine: Engine, options: Options = {}) {
                 text(record(row.preview)?.text)?.toLowerCase().includes(search) === true,
             )
           : scoped
-        const miaoInfos = matched.map((row) => {
-          const id = String(row.session_id)
-          const created = createdSessions.get(id)
-          return info(row, openMiaoSessionIDs.has(id) || created !== undefined, created?.projectID)
-        })
-        const openMiao = miaoInfos.filter((item) => item.active)
+        const miaoInfos = matched
+          .filter((row) => !options.desktopMode || !text(row.parent_session_id))
+          .map((row) => {
+            const id = String(row.session_id)
+            const created = createdSessions.get(id)
+            const desktopActive =
+              options.desktopMode === true &&
+              number(row.archived_at_ms) === undefined &&
+              !text(row.parent_session_id)
+            const fallbackProject = created?.projectID ?? (options.desktopMode ? "default" : undefined)
+            return info(row, desktopActive || openMiaoSessionIDs.has(id) || created !== undefined, fallbackProject)
+          })
+        const openMiao = miaoInfos
+          .filter((item) => item.active)
+          .sort((a, b) => {
+            const aPin = number(a.time.pinned) ?? 0
+            const bPin = number(b.time.pinned) ?? 0
+            if (aPin !== bPin) return bPin - aPin
+            const aUpd = number(a.time.updated) ?? number(a.time.created) ?? 0
+            const bUpd = number(b.time.updated) ?? number(b.time.created) ?? 0
+            return bUpd - aUpd
+          })
         const closedMiao = miaoInfos.filter((item) => !item.active)
         const all = [...openMiao, ...mttyInfos, ...closedMiao]
         return {
@@ -1020,7 +1041,12 @@ export function methods(engine: Engine, options: Options = {}) {
         if (row && (options.visible ?? (() => true))(String(row.session_id)) === false) throw new ControlAgent.RequestError("not_found")
         if (!row) throw new ControlAgent.RequestError("not_found")
         const created = createdSessions.get(String(row.session_id))
-        return info(row, created !== undefined, created?.projectID)
+        const desktopActive =
+          options.desktopMode === true &&
+          number(row.archived_at_ms) === undefined &&
+          !text(row.parent_session_id)
+        const fallbackProject = created?.projectID ?? (options.desktopMode ? "default" : undefined)
+        return info(row, desktopActive || created !== undefined, fallbackProject)
       }),
     "session.events": (request: ControlAgent.Request, _context: ControlAgent.Context) =>
       guard(false, async () => {
