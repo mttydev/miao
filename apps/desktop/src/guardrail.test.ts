@@ -3,6 +3,7 @@ import {
   buildResumeInCliCommand,
   formatWindowTitle,
   guardrailToEngineSettings,
+  parseGuardrailTier,
   resolveGuardrailTier,
 } from "./guardrail"
 
@@ -21,6 +22,22 @@ describe("guardrail tier mapping", () => {
     expect(guardrailToEngineSettings("ask")).toEqual({ mode: "build", autoApprove: false, sandbox: true })
     expect(guardrailToEngineSettings("assist")).toEqual({ mode: "build", autoApprove: true, sandbox: true })
     expect(guardrailToEngineSettings("full")).toEqual({ mode: "build", autoApprove: true, sandbox: false })
+  })
+
+  test("parses stored access tiers safely with ask fallback", () => {
+    expect(parseGuardrailTier("plan")).toBe("plan")
+    expect(parseGuardrailTier("ask")).toBe("ask")
+    expect(parseGuardrailTier("assist")).toBe("assist")
+    expect(parseGuardrailTier("full")).toBe("full")
+    expect(parseGuardrailTier(null)).toBe("ask")
+    expect(parseGuardrailTier("unknown")).toBe("ask")
+  })
+
+  test("round-trips every tier atomically without passing through ask", () => {
+    for (const tier of ["ask", "assist", "full", "plan"] as const) {
+      const cfg = guardrailToEngineSettings(tier)
+      expect(resolveGuardrailTier(cfg.mode, cfg.autoApprove, cfg.sandbox)).toBe(tier)
+    }
   })
 })
 
