@@ -180,10 +180,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
 
+      - name: Ensure rustup/cargo is on PATH (self-hosted runner)
+        run: |
+          if [ -d "$HOME/.cargo/bin" ]; then
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Ensure cargo is on PATH (self-hosted runner)
+      - name: Ensure cargo toolchain bin is on PATH (self-hosted runner)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           cargo_bin="$(dirname "$(rustup which --toolchain stable cargo)")"
