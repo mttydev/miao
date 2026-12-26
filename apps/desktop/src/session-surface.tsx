@@ -44,6 +44,7 @@ import {
   resolveGuardrailTier,
   type GuardrailTier,
 } from "./guardrail"
+import { isNearBottom, shouldFollowBottom } from "./scroll-follow"
 import { useDesktopText, type DesktopTextKey } from "./i18n"
 import {
   AlertCircleIcon,
@@ -1016,8 +1017,30 @@ export function SessionSurface(props: {
     })
   }
   let scroller: HTMLDivElement | undefined
+  let pinnedToBottom = true
+  let programmaticScroll = false
+  let transcriptResizeObserver: ResizeObserver | undefined
   let composer: HTMLTextAreaElement | undefined
   let fileInput: HTMLInputElement | undefined
+
+  const applyScrollBottom = () => {
+    const element = scroller
+    if (!element || !pinnedToBottom) return
+    programmaticScroll = true
+    element.scrollTop = element.scrollHeight
+    requestAnimationFrame(() => {
+      programmaticScroll = false
+    })
+  }
+
+  const scrollToBottom = (force = false) => {
+    if (force) pinnedToBottom = true
+    if (!pinnedToBottom) return
+    queueMicrotask(() => {
+      applyScrollBottom()
+      requestAnimationFrame(applyScrollBottom)
+    })
+  }
 
   const view = createMemo(() => deriveSessionView(events()))
   const fail = (cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause))
@@ -1360,16 +1383,16 @@ export function SessionSurface(props: {
     return false
   }
 
-  // Auto-scroll when near bottom
+  // Auto-scroll to latest message when pinned (e.g. switching sessions/pages or submitting) or near bottom
   createEffect(() => {
+    selected()
+    loadingSession()
     events()
     streamingText()
     streamingThinking()
     const element = scroller
-    if (element && element.scrollHeight - element.scrollTop - element.clientHeight < 180) {
-      queueMicrotask(() => {
-        if (scroller) scroller.scrollTop = scroller.scrollHeight
-      })
+    if (element && shouldFollowBottom(pinnedToBottom, element)) {
+      scrollToBottom(true)
     }
   })
 
@@ -1633,6 +1656,7 @@ export function SessionSurface(props: {
     setSelected(session.id)
     setState(undefined)
     setEvents(cached ?? [])
+    scrollToBottom(true)
     setStreamingText("")
     setStreamingThinking("")
     setLive(false)
@@ -1690,6 +1714,7 @@ export function SessionSurface(props: {
     }
     // Paint transcript immediately before attaching live SSE & background inspector RPCs.
     setLoadingSession(false)
+    scrollToBottom(true)
     const initialView = view()
     hydratedStateRev = initialView.stateRevision
     hydratedUsageRev = initialView.usageRevision
@@ -2511,6 +2536,7 @@ export function SessionSurface(props: {
         wasRunning ? { delivery: deliveryMode() } : undefined,
       )) as { admitted_seq?: number } | undefined
       touchSessionTimestamp(sessionID)
+      scrollToBottom(true)
       setDraft("")
       setCursorPos(0)
       setMentions([])
@@ -2764,6 +2790,7 @@ export function SessionSurface(props: {
   document.addEventListener("visibilitychange", syncSessionsOnVisible)
 
   onCleanup(() => {
+    transcriptResizeObserver?.disconnect()
     window.clearInterval(activityTimer)
     window.removeEventListener("focus", syncSessionsOnVisible)
     document.removeEventListener("visibilitychange", syncSessionsOnVisible)
@@ -4255,8 +4282,29 @@ export function SessionSurface(props: {
             }
           >
             {/* Scrollable Execution Timeline */}
-            <div ref={scroller} class="min-h-0 flex-1 overflow-y-auto">
-              <div class="mx-auto flex w-full max-w-[760px] flex-col gap-5 px-6 py-7">
+            <div
+              ref={(el) => {
+                scroller = el
+                scrollToBottom(true)
+              }}
+              onScroll={(event) => {
+                if (programmaticScroll) return
+                pinnedToBottom = isNearBottom(event.currentTarget)
+              }}
+              class="min-h-0 flex-1 overflow-y-auto"
+            >
+              <div
+                ref={(el) => {
+                  transcriptResizeObserver?.disconnect()
+                  if (typeof ResizeObserver !== "undefined") {
+                    transcriptResizeObserver = new ResizeObserver(() => {
+                      if (pinnedToBottom) applyScrollBottom()
+                    })
+                    transcriptResizeObserver.observe(el)
+                  }
+                }}
+                class="mx-auto flex w-full max-w-[760px] flex-col gap-5 px-6 py-7"
+              >
                 <Show when={(state()?.revertedCount ?? 0) > 0}>
                   <div class="miao-accent-surface flex items-center justify-between gap-3 rounded-xl border px-3.5 py-2 text-11-medium text-v2-text-text-base">
                     <span class="inline-flex items-center gap-2">
