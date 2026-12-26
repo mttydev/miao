@@ -248,6 +248,32 @@ class SessionTimelineTest {
         assertTrue(parsed.isTerminalScreen)
         assertEquals(rawSnapshot, parsed.text)
     }
+
+    @Test
+    fun assistantDisplaySurfacesSnapshotGeneratedFiles() {
+        val timeline = SessionTimeline().apply(
+            page(
+                listOf(
+                    event("session.next.step.started", 1, listOf("assistantMessageID" to JsonValue.of("assistant-file"))),
+                    event("session.next.text.started", 2, listOf("assistantMessageID" to JsonValue.of("assistant-file"), "textID" to JsonValue.of("t-1"))),
+                    event("session.next.text.ended", 3, listOf("assistantMessageID" to JsonValue.of("assistant-file"), "textID" to JsonValue.of("t-1"), "text" to JsonValue.of("文件已生成：测试文档.md"))),
+                    event(
+                        "session.next.step.ended",
+                        4,
+                        listOf(
+                            "assistantMessageID" to JsonValue.of("assistant-file"),
+                            "finish" to JsonValue.of("stop"),
+                            "files" to JsonValue.Arr(listOf(JsonValue.of("D:\\workspace\\测试文档.md"))),
+                        ),
+                    ),
+                ),
+            ),
+            sessionID,
+        )
+        val rendered = SessionMessageDisplay.parse(timeline.messages.single())
+        assertNotNull(rendered)
+        assertEquals(listOf("D:\\workspace\\测试文档.md"), rendered.generatedFiles)
+    }
 }
 
 class ConnectionCoordinatorTest {

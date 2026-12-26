@@ -973,8 +973,12 @@ private fun RemoteMessageBubble(
         item.reasoning.isNotEmpty() ||
         item.tools.isNotEmpty() ||
         item.errorText != null
-    val fileRefs = remember(item.text, item.isRunning, item.type) {
-        if (item.type == "assistant" && !item.isRunning) extractRemoteFileReferences(item.text) else emptyList()
+    val fileRefs = remember(item.text, item.generatedFiles, item.isRunning, item.type) {
+        if (item.type == "assistant" && !item.isRunning) {
+            extractRemoteFileReferences(item.text, item.generatedFiles)
+        } else {
+            emptyList()
+        }
     }
 
     Column(

@@ -106,8 +106,33 @@ export async function stop(methods: object): Promise<void> {
 export function methods(engine: Engine, options: Options = {}) {
   const mttyState = new Map<string, MttyPaneState>()
   const createdSessions = new Map<string, { projectID: string; createdAt: number }>()
+  const sessionWorkspaceCache = new Map<string, string>()
   const mttyEpoch = options.runtimeID ?? "mtty-terminal"
   const uploadsRoot = options.uploadDir ?? path.join(os.homedir(), ".local", "share", "miao", "uploads")
+
+  const resolveSessionWorkspace = async (sessionID: string, snapshot: Row): Promise<string | undefined> => {
+    const direct = text(snapshot.location) ?? text(snapshot.workspace) ?? text(snapshot.cwd)
+    if (direct && direct !== "default" && direct !== MttyBridge.PROJECT_ID) {
+      sessionWorkspaceCache.set(sessionID, direct)
+      return direct
+    }
+    const created = createdSessions.get(sessionID)?.projectID
+    if (created && created !== "default" && created !== MttyBridge.PROJECT_ID) {
+      sessionWorkspaceCache.set(sessionID, created)
+      return created
+    }
+    const cached = sessionWorkspaceCache.get(sessionID)
+    if (cached) return cached
+    const rows = catalog(await engine.command("session_catalog").catch(() => []))
+    for (const row of rows) {
+      const sid = text(row.session_id)
+      const loc = text(row.location)
+      if (sid && loc && loc !== "default" && loc !== MttyBridge.PROJECT_ID) {
+        sessionWorkspaceCache.set(sid, loc)
+      }
+    }
+    return sessionWorkspaceCache.get(sessionID)
+  }
   const host = ControlHost.methods({
     commands: options.commands,
     maxAttachmentBytes: options.maxAttachmentBytes,
@@ -1467,8 +1492,10 @@ export function methods(engine: Engine, options: Options = {}) {
         }
         for (;;) {
           const snapshot = record(await engine.request("snapshot", { session_id: request.sessionID })) ?? {}
+          const workspace = await resolveSessionWorkspace(request.sessionID!, snapshot)
           const projection = ControlProjection.history(request.sessionID!, messages(snapshot), {
             ...(text(snapshot.title) === undefined ? {} : { title: text(snapshot.title) }),
+            ...(workspace === undefined ? {} : { workspace }),
           })
           if (before !== undefined && before > 0) {
             const { page, hasEarlier, oldestSeq } = boundedEarlierPage(projection.data, before, limit)
@@ -1992,9 +2019,10 @@ async function assertPathAllowedForGrant(
     throw new ControlAgent.RequestError("forbidden")
   }
   if (!grant) return
-  // Full-host terminal grants (mtty) allow browsing user workspaces, while
-  // project-scoped grants confine downloads/listings to granted projects + uploads/.
-  if (grant.projectIDs.includes(MttyBridge.PROJECT_ID)) return
+  // Full-host grants (mtty terminal or Desktop "default" workspace sentinel) allow
+  // downloading user workspace files (sensitive paths are still strictly blocked above),
+  // while narrow project-scoped grants confine downloads/listings to granted projects + uploads/.
+  if (grant.projectIDs.includes(MttyBridge.PROJECT_ID) || grant.projectIDs.includes("default")) return
   if (!isDownload && grant.projectIDs.length === 0) return
   const allowedRoots: string[] = []
   const uploadsDir = path.join(os.homedir(), ".local", "share", "miao", "uploads")

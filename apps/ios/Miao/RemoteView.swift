@@ -2839,7 +2839,7 @@ struct SessionView: View {
                 }
             case .assistantFooter(let fullText, let message):
                 VStack(alignment: .leading, spacing: 6) {
-                    let fileRefs = extractRemoteFileReferences(from: fullText)
+                    let fileRefs = extractRemoteFileReferences(from: fullText, message: message)
                     if !fileRefs.isEmpty {
                         HStack(alignment: .top, spacing: 0) {
                             RemoteFileCardList(
@@ -3959,7 +3959,7 @@ private struct MessageView: View, Equatable {
                         .padding(.leading, 14)
                     }
                     if message["type"]?.string == "assistant", !isRunning, let client, let onPreviewFile {
-                        let fileRefs = extractRemoteFileReferences(from: plainText)
+                        let fileRefs = extractRemoteFileReferences(from: plainText, message: message)
                         if !fileRefs.isEmpty {
                             HStack(alignment: .top, spacing: 0) {
                                 RemoteFileCardList(
@@ -6900,6 +6900,45 @@ private func extractRemoteFileReferences(from text: String) -> [RemoteFileRefere
     return results
 }
 
+private func extractStructuredGeneratedFilePaths(from message: JSONValue) -> [String] {
+    var paths: [String] = []
+    var seen = Set<String>()
+    func add(_ raw: String?) {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              trimmed.hasPrefix("/") || trimmed.hasPrefix("~/") || trimmed.range(of: #"^[A-Za-z]:[/\\]"#, options: .regularExpression) != nil else {
+            return
+        }
+        let key = trimmed.replacingOccurrences(of: "\\", with: "/").lowercased()
+        if seen.insert(key).inserted {
+            paths.append(trimmed)
+        }
+    }
+    for entry in message["snapshot"]?["files"]?.array ?? [] {
+        add(entry.string)
+    }
+    for part in message["content"]?.array ?? [] {
+        guard part["type"]?.string == "tool" else { continue }
+        for entry in part["state"]?["outputPaths"]?.array ?? [] {
+            add(entry.string)
+        }
+    }
+    return paths
+}
+
+private func extractRemoteFileReferences(from text: String, message: JSONValue) -> [RemoteFileReference] {
+    var results = extractRemoteFileReferences(from: text)
+    var seen = Set(results.map { $0.path.replacingOccurrences(of: "\\", with: "/").lowercased() })
+    for rawPath in extractStructuredGeneratedFilePaths(from: message) {
+        guard results.count < 8 else { break }
+        let key = rawPath.replacingOccurrences(of: "\\", with: "/").lowercased()
+        guard seen.insert(key).inserted else { continue }
+        let name = (rawPath.replacingOccurrences(of: "\\", with: "/") as NSString).lastPathComponent
+        results.append(RemoteFileReference(path: rawPath, label: name.isEmpty ? rawPath : name, explicit: false))
+    }
+    return results
+}
+
 private let sentImageExtensions: Set<String> = [
     "png", "jpg", "jpeg", "webp", "gif", "heic", "heif",
 ]
@@ -7237,7 +7276,7 @@ private struct RemoteFileCard: View {
     }
 
     private var displayName: String {
-        metadata?.name ?? (reference.path as NSString).lastPathComponent
+        metadata?.name ?? (reference.path.replacingOccurrences(of: "\\", with: "/") as NSString).lastPathComponent
     }
 
     private var fileExtension: String {
