@@ -51,10 +51,7 @@
     "packages/schema/src/agent.ts",
     "packages/schema/src/session*.ts",
     "packages/protocol/src/groups/session.ts",
-    "packages/engine-ts/core/src/google-account*",
-    "packages/engine-ts/core/src/google-account/**",
     "packages/engine-ts/core/src/provider-gateway.ts",
-    "packages/engine-ts/core/src/plugin/provider/google-account.ts",
     "script/engine-test-shard.sh"
   ],
   "native": [
