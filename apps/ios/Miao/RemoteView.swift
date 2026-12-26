@@ -2397,6 +2397,15 @@ struct SessionView: View {
                 currentModelName: nil,
                 currentVariant: nil
             )
+        case "miao":
+            return SessionSelectionSummary(
+                runtimeID: "miao",
+                runtimeName: "miao",
+                runtimeKind: "terminal",
+                currentAgent: nil,
+                currentModelName: nil,
+                currentVariant: nil
+            )
         default:
             return nil
         }

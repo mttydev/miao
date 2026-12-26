@@ -2712,18 +2712,28 @@ export function SessionSurface(props: {
     }
   })
 
+  const syncSessionsOnVisible = () => {
+    if (document.visibilityState !== "visible") return
+    void refreshSessions().catch(() => {})
+  }
+
   const activityTimer = window.setInterval(() => {
     if (document.visibilityState !== "visible") return
-    if (!view().running && !sessions().some((item) => item.activeRun)) return
     void refreshSessions().catch(() => {})
+    if (!view().running && !sessions().some((item) => item.activeRun)) return
     const sid = selected()
     if (sid && inspectorOpen() && inspectorTab() === "activity") {
       void reader.jobs(sid).then(setJobsData).catch(() => {})
     }
-  }, 6000)
+  }, 3000)
+
+  window.addEventListener("focus", syncSessionsOnVisible)
+  document.addEventListener("visibilitychange", syncSessionsOnVisible)
 
   onCleanup(() => {
     window.clearInterval(activityTimer)
+    window.removeEventListener("focus", syncSessionsOnVisible)
+    document.removeEventListener("visibilitychange", syncSessionsOnVisible)
     detach?.()
     detachProgress?.()
     void reader.close()

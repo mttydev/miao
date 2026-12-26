@@ -1498,4 +1498,40 @@ PY
       }),
     ).toBeUndefined()
   })
+
+  test("resolves miao TUI transcript for short CJK ❯ prompts and respects WAL mtime", async () => {
+    const { Database } = await import("bun:sqlite")
+    const dir = await mkdtemp(path.join(os.tmpdir(), "miao-wal-storage-"))
+    const dbPath = path.join(dir, "active.db")
+    const db = new Database(dbPath)
+    db.exec(`
+      CREATE TABLE engine_session (id TEXT PRIMARY KEY, title TEXT, updated_at_ms INTEGER);
+      CREATE TABLE engine_event (session_id TEXT, seq INTEGER, kind TEXT, data TEXT, recorded_at_ms INTEGER);
+    `)
+    db.query("INSERT INTO engine_session VALUES (?, ?, ?)").run("ses_short_zh", "你好", 1000)
+    db.query("INSERT INTO engine_event VALUES (?, ?, ?, ?, ?)").run(
+      "ses_short_zh",
+      1,
+      "input.promoted",
+      JSON.stringify({ prompt: "你好" }),
+      1001,
+    )
+    db.query("INSERT INTO engine_event VALUES (?, ?, ?, ?, ?)").run(
+      "ses_short_zh",
+      2,
+      "message.committed",
+      JSON.stringify({ content: [{ type: "text", text: "好的。" }] }),
+      1002,
+    )
+    db.close()
+
+    const screen = ["miao v0.5.49", "❯ 你好", "● 好的。", "  ✓ assistant"].join("\n")
+    const matched = await MttyBridge.resolveMiaoTranscriptFromStorage(dir, {
+      plainScreen: screen,
+      rawTitle: "miao",
+    })
+    expect(matched?.id).toBe("ses_short_zh")
+    expect(matched?.source).toBe("miao")
+    expect(matched?.turns.map((t) => `${t.role}:${t.text}`)).toEqual(["user:你好", "assistant:好的。"])
+  })
 })
