@@ -58,23 +58,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - arch: arm64
-            target: aarch64-apple-darwin
-            sidecar_asset: miao-darwin-arm64.zip
-          - arch: x64
-            target: x86_64-apple-darwin
-            sidecar_asset: miao-darwin-x64.zip
+        include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"arch":"arm64","target":"aarch64-apple-darwin","sidecar_asset":"miao-darwin-arm64.zip"}]' || '[{"arch":"arm64","target":"aarch64-apple-darwin","sidecar_asset":"miao-darwin-arm64.zip"},{"arch":"x64","target":"x86_64-apple-darwin","sidecar_asset":"miao-darwin-x64.zip"}]') }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           ref: ${{ inputs.ref || '' }}
-
-      - name: Setup Node
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: "24"
 
       - name: Setup Bun
         uses: ./.github/actions/setup-bun
@@ -89,9 +78,6 @@ jobs:
         with:
           prefix-key: v1-desktop-macos-${{ matrix.arch }}
           workspaces: apps/desktop/src-tauri
-
-      - name: Install workspace dependencies
-        run: bun install --frozen-lockfile
 
       - name: Prepare macOS miao sidecar
         env:
