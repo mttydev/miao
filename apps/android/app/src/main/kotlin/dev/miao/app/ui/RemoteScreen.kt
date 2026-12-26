@@ -661,9 +661,18 @@ private fun IosAlignedSessionDrawer(
                         .distinctBy { it.id }
                         .filter { !it.archived && (trimmedQuery.isEmpty() || it.title.contains(trimmedQuery, ignoreCase = true)) }
                         .sortedWith(compareByDescending<SessionSummary> { it.pinned }.thenByDescending { it.updatedMs ?: it.createdMs ?: 0L })
-                    val openTerminals = allSessions.filter { it.isTerminal || it.active }
-                    val isMttyHost = allSessions.any { it.isTerminal } ||
-                        client.projects.any { it["id"]?.string == "mtty" }
+                    val labelLower = record.host.label.lowercase()
+                    val isDesktopHost = labelLower.contains("(desktop)") || labelLower.contains("（desktop）") ||
+                        (client.ready && !allSessions.any { it.isTerminal } && client.projects.none { it["id"]?.string == "mtty" })
+                    val openTerminals = if (isDesktopHost) {
+                        allSessions.filter { !it.isTerminal }
+                    } else {
+                        allSessions.filter { it.isTerminal || it.active }
+                    }
+                    val isMttyHost = !isDesktopHost && (
+                        allSessions.any { it.isTerminal } ||
+                            client.projects.any { it["id"]?.string == "mtty" }
+                        )
                     val hostDisplayLabel = record.host.label.let { raw ->
                         val lower = raw.lowercase()
                         if (isMttyHost && !lower.contains("(mtty)") && !lower.contains("（mtty）") && !lower.contains("(desktop)") && !lower.contains("（desktop）")) {
@@ -733,7 +742,7 @@ private fun IosAlignedSessionDrawer(
                         if (openTerminals.isNotEmpty()) {
                             item("$hostKey:open-hdr") {
                                 Text(
-                                    "打开中的终端 (${openTerminals.size})",
+                                    if (isDesktopHost) "桌面会话 (${openTerminals.size})" else "打开中的终端 (${openTerminals.size})",
                                     fontSize = 11.5.sp,
                                     fontWeight = FontWeight.Medium,
                                     color = palette.tertiaryText,
@@ -749,14 +758,25 @@ private fun IosAlignedSessionDrawer(
                                     onClose = { onRequestCloseRemote(client, s) },
                                 )
                             }
+                        } else if (isDesktopHost && client.ready) {
+                            item("$hostKey:desktop-empty") {
+                                Text(
+                                    "暂无桌面会话，点右上角 + 可新建",
+                                    fontSize = 11.5.sp,
+                                    color = palette.tertiaryText,
+                                    modifier = Modifier.padding(start = 26.dp, top = 4.dp, bottom = 6.dp, end = 12.dp),
+                                )
+                            }
                         }
-                        item("$hostKey:resume-hint") {
-                            Text(
-                                "在终端输入 /resume 可恢复历史会话",
-                                fontSize = 11.5.sp,
-                                color = palette.tertiaryText,
-                                modifier = Modifier.padding(start = 26.dp, top = 4.dp, bottom = 6.dp, end = 12.dp),
-                            )
+                        if (!isDesktopHost) {
+                            item("$hostKey:resume-hint") {
+                                Text(
+                                    "在终端输入 /resume 可恢复历史会话",
+                                    fontSize = 11.5.sp,
+                                    color = palette.tertiaryText,
+                                    modifier = Modifier.padding(start = 26.dp, top = 4.dp, bottom = 6.dp, end = 12.dp),
+                                )
+                            }
                         }
                     }
                 }

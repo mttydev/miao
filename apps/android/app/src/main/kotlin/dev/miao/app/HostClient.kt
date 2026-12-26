@@ -502,6 +502,20 @@ class HostClient(
     }
 
     suspend fun createTerminalOrSession(directoryID: String, fallbackProjectID: String? = null): String? {
+        val labelLower = record.host.label.lowercase()
+        val isDesktopHost = labelLower.contains("(desktop)") || labelLower.contains("（desktop）") ||
+            (ready && projects.none { it["id"]?.string == "mtty" } && lists.values.flatten().none { it.isTerminal })
+        if (isDesktopHost) {
+            val targetProjectID = fallbackProjectID ?: "default"
+            val created = mutate(
+                RemoteMethod.SessionCreate,
+                OperationKind.SessionCreate,
+                OperationTarget.ofProject(record.host.target.hostID, runtimeID, targetProjectID),
+                JsonValue.obj("kind" to JsonValue.of("miao"), "directoryID" to JsonValue.of(directoryID)),
+            )
+            refreshLists()
+            return created["data"]?.get("id")?.string
+        }
         try {
             val created = mutate(
                 RemoteMethod.SessionCreate,

@@ -17,10 +17,15 @@ if (!filename || !url || !token || !runtimeID)
   )
 
 const configuration = await ControlHostRunner.readConfiguration(filename)
+const desktopMode =
+  process.env.MIAO_REMOTE_HOST_MODE?.trim().toLowerCase() === "desktop" ||
+  process.env.MIAO_REMOTE_DISABLE_MTTY === "1" ||
+  /(?:^|\s)[(（]desktop[)）]\s*$/i.test(configuration.name?.trim() ?? "")
 const client = new EngineHttpClient({ url, token })
 const runner = await ControlHostRunner.start({
   ...configuration,
   runtimeID,
+  ...(desktopMode ? { mtty: false as const, desktopMode: true } : {}),
   ...(process.env.MIAO_REMOTE_STORAGE ? { storage: process.env.MIAO_REMOTE_STORAGE } : {}),
   engine: {
     request: (method, params) => client.request(method, params),

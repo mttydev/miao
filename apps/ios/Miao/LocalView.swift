@@ -3695,7 +3695,11 @@ private struct SessionDrawer: View {
 
         ForEach(remote.hosts) { record in
             if let client = remote.clients[record.id] {
-                let openItems = remoteSessions(for: client).filter { isRemoteSessionOpen(client, summary: $0) }
+                let desktopHost = isDesktopRemoteHost(client)
+                let allItems = remoteSessions(for: client)
+                let openItems = desktopHost
+                    ? allItems.filter { !$0.archived && $0.projectID != "mtty" }
+                    : allItems.filter { isRemoteSessionOpen(client, summary: $0) }
                 let isExpanded = !isHostCollapsed(record) || !trimmedQuery.isEmpty
                 let matchesHost = trimmedQuery.isEmpty
                     || !openItems.isEmpty
@@ -3704,7 +3708,9 @@ private struct SessionDrawer: View {
                     computerHeader(record: record, client: client, count: openItems.count, isExpanded: isExpanded)
                     if isExpanded {
                         if openItems.isEmpty {
-                            Text(client.ready ? "暂无打开的页面，可在终端输入 /resume 恢复会话" : client.connectionDescription)
+                            Text(client.ready
+                                 ? (desktopHost ? "暂无桌面会话，点右上角 + 可新建" : "暂无打开的页面，可在终端输入 /resume 恢复会话")
+                                 : client.connectionDescription)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .padding(.leading, 32)
@@ -3714,7 +3720,7 @@ private struct SessionDrawer: View {
                             ForEach(openItems) { summary in
                                 remoteSessionRow(hostID: record.id, summary: summary, open: true)
                             }
-                            if client.ready {
+                            if client.ready && !desktopHost {
                                 Text("历史会话可在终端输入 /resume 恢复")
                                     .font(.caption2)
                                     .foregroundStyle(.tertiary)
@@ -3900,6 +3906,17 @@ private struct SessionDrawer: View {
         }
         .padding(.horizontal, 12)
         .padding(.top, 6)
+    }
+
+    private func isDesktopRemoteHost(_ client: HostClient) -> Bool {
+        let lower = client.record.host.label.lowercased()
+        if lower.contains("(desktop)") || lower.contains("（desktop）") {
+            return true
+        }
+        guard client.ready else { return false }
+        let hasMtty = client.projects.contains { $0["id"]?.string == "mtty" }
+            || client.lists.values.contains { $0.contains { $0.projectID == "mtty" } }
+        return !hasMtty
     }
 
     private func isRemoteSessionOpen(_ client: HostClient, summary: SessionSummary) -> Bool {

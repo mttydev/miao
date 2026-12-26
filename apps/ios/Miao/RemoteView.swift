@@ -494,21 +494,26 @@ struct RemoteView: View {
                 }
             }
         }
+        let desktopHost = isDesktopHost(client)
         let allSessions = combinedSessions(client)
-        let openSessions = allSessions.filter { isSessionOpen(client, session: $0) }
+        let openSessions = desktopHost
+            ? allSessions.filter { !$0.archived && $0.projectID != "mtty" }
+            : allSessions.filter { isSessionOpen(client, session: $0) }
         if !openSessions.isEmpty {
             Section {
                 ForEach(openSessions) { session in
                     sessionRow(client, session: session, project: nil, open: true)
                 }
             } header: {
-                Text("已打开 · \(openSessions.count)")
+                Text(desktopHost ? "桌面会话 · \(openSessions.count)" : "已打开 · \(openSessions.count)")
             } footer: {
-                Text("历史会话可在终端输入 /resume 恢复")
+                if !desktopHost {
+                    Text("历史会话可在终端输入 /resume 恢复")
+                }
             }
         } else if client.ready {
             Section {
-                Text("暂无打开的页面，可在终端输入 /resume 恢复会话")
+                Text(desktopHost ? "暂无桌面会话，点右上角 + 可新建" : "暂无打开的页面，可在终端输入 /resume 恢复会话")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -524,6 +529,17 @@ struct RemoteView: View {
             }
         }
         return result
+    }
+
+    private func isDesktopHost(_ client: HostClient) -> Bool {
+        let lower = client.record.host.label.lowercased()
+        if lower.contains("(desktop)") || lower.contains("（desktop）") {
+            return true
+        }
+        guard client.ready else { return false }
+        let hasMtty = client.projects.contains { $0["id"]?.string == "mtty" }
+            || client.lists.values.contains { $0.contains { $0.projectID == "mtty" } }
+        return !hasMtty
     }
 
     private func isSessionOpen(_ client: HostClient, session: SessionSummary) -> Bool {
@@ -1409,6 +1425,13 @@ struct CreateSessionView: View {
     private func createTerminal(in directoryID: String) {
         creating = true
         createError = nil
+        let labelLower = client.record.host.label.lowercased()
+        let isDesktopHost = labelLower.contains("(desktop)") || labelLower.contains("（desktop）")
+            || (client.ready
+                && !client.projects.contains { $0["id"]?.string == "mtty" }
+                && !client.lists.values.contains { $0.contains { $0.projectID == "mtty" } })
+        let targetProjectID = isDesktopHost ? "default" : "mtty"
+        let targetKind = isDesktopHost ? "miao" : "terminal"
         Task {
             do {
                 let created = try await client.mutate(
@@ -1417,10 +1440,10 @@ struct CreateSessionView: View {
                     target: OperationTarget(
                         hostID: client.record.host.target.hostID,
                         runtimeID: client.runtimeID,
-                        projectID: "mtty"
+                        projectID: targetProjectID
                     ),
                     payload: .object([
-                        "kind": .string("terminal"),
+                        "kind": .string(targetKind),
                         "directoryID": .string(directoryID),
                     ])
                 )

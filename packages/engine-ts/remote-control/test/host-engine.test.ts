@@ -1764,4 +1764,66 @@ describe("ControlHostEngine writes", () => {
     )) as { live?: { parts: Array<{ text: string }> } }
     expect(doneEvents.live).toBeUndefined()
   })
+
+  test("desktopMode exposes actual Desktop sessions as active without mtty panes and supports session.create", async () => {
+    const renamed: Array<{ session_id: string; title: string }> = []
+    const methods = ControlHostEngine.methods(
+      {
+        request: async (method, params) => {
+          if (method === "rename" && params && typeof params === "object") {
+            const p = params as { session_id: string; title: string }
+            renamed.push(p)
+            return { ok: true }
+          }
+          return {}
+        },
+        command: async (method) => {
+          if (method === "session_catalog") {
+            return [
+              { session_id: "ses_older", title: "旧桌面会话", location: "/work/app", updated_at_ms: 1000, active_run: null },
+              { session_id: "ses_newer", title: "最新桌面会话", location: null, updated_at_ms: 3000, active_run: null },
+              { session_id: "ses_archived", title: "已归档会话", location: "/work/app", updated_at_ms: 4000, archived_at_ms: 4001 },
+              { session_id: "ses_subagent", title: "子代理", location: "/work/app", updated_at_ms: 5000, parent_session_id: "ses_newer" },
+            ]
+          }
+          return []
+        },
+        admit: async () => ({}),
+      },
+      {
+        desktopMode: true,
+        runtimeID: "desktop-runtime-01",
+      },
+    )
+
+    const desktopGrantContext = {
+      ...context,
+      grant: {
+        ...context.grant,
+        projectIDs: ["/work/app", "default"],
+        sessionIDs: [],
+      },
+    }
+
+    const listed = (await methods["session.list"]!(request({}), desktopGrantContext)) as {
+      data: Array<{ id: string; title: string; projectID: string; active: boolean }>
+    }
+    expect(listed.data.map((s) => ({ id: s.id, projectID: s.projectID, active: s.active }))).toEqual([
+      { id: "ses_newer", projectID: "default", active: true },
+      { id: "ses_older", projectID: "/work/app", active: true },
+      { id: "ses_archived", projectID: "/work/app", active: false },
+    ])
+
+    const created = (await methods["session.create"]!(
+      request(
+        { kind: "miao", directoryID: "" },
+        { method: "session.create", projectID: "default", operationID: "44444444-4444-4444-8444-444444444444" },
+      ),
+      desktopGrantContext,
+    )) as { status: string; data: { id: string; active: boolean } }
+    expect(created.status).toBe("completed")
+    expect(created.data.id.startsWith("ses_")).toBe(true)
+    expect(created.data.active).toBe(true)
+    expect(renamed).toHaveLength(1)
+  })
 })
