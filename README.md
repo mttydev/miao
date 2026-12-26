@@ -12,18 +12,60 @@
   <a href="README.md">English</a> | <a href="README.zh.md">简体中文</a> | <a href="README.tr.md">Türkçe</a>
 </p>
 <p align="center">
-  <a href="https://mtty.dev/miao">Website</a> · <a href="#quick-start">Quick start</a> · <a href="#why-miao">Why miao</a> · <a href="docs/guide.en.md">Guide</a> · <a href="https://github.com/mttydev/miao/releases">Releases</a> · <a href="#related-projects">Related projects</a>
+  <a href="https://mtty.dev/miao">Website</a> · <a href="#the-miao-ecosystem">Ecosystem</a> · <a href="#quick-start">Quick start</a> · <a href="#why-miao">Why miao</a> · <a href="docs/guide.en.md">Guide</a> · <a href="https://github.com/mttydev/miao/releases">Releases</a> · <a href="#related-projects">Related projects</a>
 </p>
 
 ---
 
-**miao is an open-source AI agent that works with you in the terminal.** Use the models you choose to write code, research topics, manage files, and automate tasks—with visible progress, context usage, and cost.
+**miao is an open-source Rust AI agent and full-stack workspace ecosystem** spanning the terminal (**miao**), an AI-native GPU terminal & lightweight ADE (**mtty**), a native three-pane coding studio (**MiaoDesktop**), and a native iOS/Android client for end-to-end encrypted computer control and mobile AI workflows (**Miao Remote**).
 
-For an integrated workspace, run miao inside [mtty](https://github.com/mttydev/mtty), the AI-native terminal and editor: see agent status per pane, get notified when input is needed, and queue your next prompt while it works.
+Every piece shares the same engineering focus: **your choice of models, context efficiency, durable sessions, visible cost, and seamless continuity across computers and phones.**
 
-miao focuses on the engineering around the model: **context efficiency, durable sessions, collaboration, and control over long-running work.** Its aim is the same useful result with less waiting and fewer wasted tokens.
+miao is derived from [opencode](https://github.com/anomalyco/opencode), but it has replaced the inherited runtime with a V2 core of its own, rewritten the engine, terminal UI and CLI in Rust, and built dedicated desktop and mobile clients. [More than a fork](#more-than-a-fork) lists what was rebuilt.
 
-miao is derived from [opencode](https://github.com/anomalyco/opencode), but it has replaced the inherited runtime with a core of its own, rewritten the engine, terminal UI and CLI in Rust, and added desktop and mobile clients. [More than a fork](#more-than-a-fork) lists what was rebuilt.
+## The miao Ecosystem
+
+Use any component on its own, or combine them into a single multi-device AI workflow:
+
+| Product | What it is | Stack & Platforms | Best for | Links |
+| --- | --- | --- | --- | --- |
+| **miao** | Open-source AI agent (CLI & TUI) | Rust (macOS, Linux, Windows) — zero Node/Bun runtime | Fast terminal coding, multi-model workflows, scripts & long-running tasks | [mtty.dev/miao](https://mtty.dev/miao) · [Releases](https://github.com/mttydev/miao/releases) |
+| **mtty** | AI-native GPU terminal, lightweight ADE & remote bridge | Rust, `wgpu` + `glyphon` (macOS, Linux, Windows) | Running multiple CLI agents (`miao`, `agy`, `claude`, `codex`, `gemini`) side by side with status, search & SSH | [mtty.dev/mtty](https://mtty.dev/mtty) · [mttydev/mtty](https://github.com/mttydev/mtty) |
+| **MiaoDesktop** | Native three-pane AI coding studio | Tauri 2 + bundled Rust `miao` sidecar (macOS `.dmg`, Windows `.exe` / `.zip`) | Visual studio workflow: multi-workspace tasks, inline approvals, Git diffs/PRs/worktrees & embedded shell | [mtty.dev/desktop](https://mtty.dev/desktop) · [Downloads](https://github.com/mttydev/miao/releases/latest) |
+| **Miao Remote** | Native mobile remote control + standalone mobile AI toolbox | Swift/SwiftUI (iOS TestFlight) · Kotlin/Compose (Android APK) | Controlling your computers' terminals & AI CLIs from anywhere, plus offline-capable mobile AI with cloud sync | [mtty.dev/remote](https://mtty.dev/remote) · [Downloads](https://mtty.dev/downloads) |
+
+### 1. `miao` — Native Rust AI Agent (CLI & TUI)
+
+- **Native Rust speed, zero runtime bloat**: Engine, TUI, and CLI compile to a standalone native binary—no Node.js or Bun required to run a release.
+- **Model freedom without vendor lock-in**: Connect OpenAI, Anthropic, DeepSeek, Command Code, or custom OpenAI-compatible/Anthropic providers; switch models and reasoning effort mid-session, or assign specialist models per agent.
+- **Steer & queue long tasks**: Durable V2 prompt admission lets you add requirements while the agent is working (delivered at the next safe provider-turn boundary) or explicitly queue follow-ups for when the current run settles.
+- **Multi-agent collaboration & durable sessions**: Delegate scoped work to specialist subagents, message sibling project sessions (`list_sessions` / `send_message`), and resume, fork, or export sessions anytime (`/resume`, `miao -c`, `miao export`).
+- **Context & cost control**: Context Epochs preserve reusable prompt-cache prefixes; per-turn token, TTFT, cache, and cost telemetry stay visible; opt-in autonomous loops enforce cost, token, turn, and wall-clock budgets alongside MCP, LSP, and an opt-in OS bash sandbox.
+
+### 2. `mtty` — AI-Native Terminal, Lightweight ADE & Remote Terminal
+
+- **GPU-rendered terminal with serious SSH support**: Built in Rust (`wgpu` + `glyphon`) with tabs, recursive split panes, Kitty keyboard protocol, CJK layout, SSH `ControlMaster` session reuse, and automatic remote `terminfo` bootstrap.
+- **Multi-agent pane awareness**: Automatically tracks agent state per pane (`working`, `waiting for you`, `done`, `error`) across `miao`, `agy` (Antigravity), `claude` (Claude Code), `codex`, and `gemini`, notifying you when input is needed and dispatching queued prompts when a pane goes idle.
+- **Lightweight ADE without heavy IDE overhead**: Includes a line-numbered source viewer with jump highlights, Markdown preview with clickable links, command-palette file & content search, recent-file jump, and a right-hand details panel for working directory, agent state, and command history.
+- **Native bridge to mobile**: Exposes a scriptable MTP control plane (`mtty-cli`) and built-in Remote Control entry so every terminal pane can be seamlessly taken over from your phone.
+
+### 3. `MiaoDesktop` — Native Three-Pane AI Coding Studio
+
+- **All-in-one desktop install**: Ships as a standalone Tauri 2 app (macOS Apple Silicon / Intel `.dmg`, Windows NSIS `.exe` and portable `.zip`) with the Rust `miao` engine bundled as a sidecar—download and start coding immediately.
+- **Three-pane visual workflow**:
+  - **Left**: Workspace switcher with isolated per-folder SQLite session ledgers, Git branch pills, pinned/grouped tasks, Goal Resume, and subagent panels.
+  - **Center**: Streaming reasoning and collapsible tool calls, interactive **Approval cards** (`Allow Once` / `Allow Always` / `Deny`) and **Question cards**, drag-and-drop/paste screenshots, `@` file mentions, `/` commands, plus instant **Build / Plan** and **Ask / Auto** toggles.
+  - **Right (Inspector)**: Live step timeline, document preview modal, embedded workspace shell, and live API balance / 24h spend tracking.
+- **First-class Git workflow & hot-mounted Creator Widgets**: Review syntax-colored unified diffs beside the chat, Commit / Push / Create PR in one click, open files in VS Code, switch isolated Git worktrees, and hot-mount AI-generated HTML/CSS/JS mini-tools straight into the right-hand toolbox.
+
+### 4. `Miao Remote` — Mobile Remote Control & Standalone AI Toolbox (iOS & Android)
+
+- **Zero-config, end-to-end encrypted computer control**: Sign in with the same GitHub account on desktop and mobile via `mhub` (or run your own self-hosted relay) to auto-discover multiple Windows / macOS / Linux machines with no public IP or manual tunneling required.
+- **Full terminal & multi-CLI takeover on the go**: Control live `mtty` panes and active `miao` / `agy` / `claude` / `codex` / `gemini` sessions from your phone—including real-time runtime switching (`miao` ↔ shell `exit`), permission & multi-select question cards, `/usage` & slash commands, and high-speed LAN direct transfer or E2EE relay file upload/download with native preview (images, PDF, SVG, and virtualized long Markdown).
+- **Powerful standalone mobile AI workbench (even without a computer)**:
+  - Works out of the box with account models or BYOK (OpenAI / ChatGPT OAuth, DeepSeek, Anthropic, Volcano Engine, custom APIs).
+  - Native mobile utilities built right into chat: **photo-to-PDF, PDF merge/split, OCR**, **native LaTeX math rendering**, **inline card/chart image rendering (`render_image`)**, **native SVG preview (render/source toggle)**, **voice dictation**, and **concurrent background sessions with auto-resume**.
+  - **Cross-device iOS ↔ Android cloud sync**: Automatically syncs local conversations, custom groups, and chat files/images up to **25 MB** across your devices.
 
 ## See it in action
 
@@ -178,9 +220,9 @@ miao started from opencode's code. Since then it has replaced what decides how t
 | Session engine: sessions, tools, permissions, providers, context | `crates/miao-engine`                                                     | Rust                                                  | Ships in the `miao` release                  |
 | Terminal UI and CLI                                              | `crates/miao-tui`, `crates/miao-cli`                                     | Rust                                                  | Ships in the `miao` release                  |
 | OS sandbox, credential daemon, code graph                        | `crates/miao-sandbox`, `crates/miao-credential`, `crates/miao-codegraph` | Rust                                                  | Linked into the engine                       |
-| Desktop                                                          | `apps/desktop`                                                           | Tauri 2 shell in Rust, around the shared web renderer | In development; not yet packaged in releases |
-| iOS                                                              | `apps/ios`                                                               | Swift, SwiftUI                                        | TestFlight builds from `main`                |
-| Android                                                          | `apps/android`                                                           | Kotlin, Jetpack Compose                               | Debug APK attached to each release           |
+| Desktop app (`MiaoDesktop`)                                      | `apps/desktop`                                                           | Tauri 2 shell in Rust + bundled Rust `miao` sidecar   | macOS `.dmg` & Windows `.exe`/`.zip` in releases |
+| iOS (`Miao Remote`)                                              | `apps/ios`                                                               | Swift, SwiftUI                                        | TestFlight builds from `main`                    |
+| Android (`Miao Remote`)                                          | `apps/android`                                                           | Kotlin, Jetpack Compose                               | `miao-android.apk` attached to each release      |
 | HarmonyOS                                                        | `apps/harmonyos`                                                         | ArkTS                                                 | In development; core tests run in CI         |
 
 TypeScript is still used for the browser and desktop renderer and for the shared protocol, schema and client packages. It no longer forms the terminal product: the engine and TUI in a release need no Node or Bun runtime.
@@ -228,11 +270,13 @@ miao runs locally without a miao or OpenCode account. Connect your chosen model 
 - MIAO has no Console account or organization support. `MIAO_CONSOLE_URL` only exposes Console OAuth for the OpenCode provider integration; a custom server can specify `MIAO_CONSOLE_CLIENT_ID`.
 - OpenCode Zen / Go remain optional third-party model providers, with their actual OpenCode service names and endpoints.
 
-| Project                    | What it is                                                                                                                         | Links                                                                                                                           |
-| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| **miao** (this repository) | AI agent that works with you in the terminal                                                                                                   | [mtty.dev/miao](https://mtty.dev/miao) · [docs](https://mtty.dev/docs/miao) · [mttydev/miao](https://github.com/mttydev/miao) |
-| **mtty**                   | GPU-rendered terminal written in Rust (macOS, Linux, Windows) that shows which agent in a pane is working, waiting on you, or done | [mtty.dev/mtty](https://mtty.dev/mtty) · [mttydev/mtty](https://github.com/mttydev/mtty)                                      |
-| **mtty.dev**               | The website and documentation for both                                                                                             | [mtty.dev](https://mtty.dev)                                                                                                    |
+| Project | What it is | Links |
+| --- | --- | --- |
+| **miao** (this repository) | Native Rust AI agent (CLI & TUI), plus `MiaoDesktop` and `Miao Remote` clients | [mtty.dev/miao](https://mtty.dev/miao) · [docs](https://mtty.dev/docs/miao) · [mttydev/miao](https://github.com/mttydev/miao) |
+| **mtty** | GPU-rendered Rust terminal, lightweight ADE, and remote terminal bridge (macOS, Linux, Windows) | [mtty.dev/mtty](https://mtty.dev/mtty) · [mttydev/mtty](https://github.com/mttydev/mtty) |
+| **MiaoDesktop** | Native Tauri 2 three-pane coding studio with bundled Rust `miao` engine | [mtty.dev/desktop](https://mtty.dev/desktop) · [Releases](https://github.com/mttydev/miao/releases/latest) |
+| **Miao Remote** | Native iOS & Android remote control and standalone mobile AI toolbox | [mtty.dev/remote](https://mtty.dev/remote) · [Downloads](https://mtty.dev/downloads) |
+| **mtty.dev / miao.biz** | Official websites, guides, downloads, and cloud relay / wallet services | [mtty.dev](https://mtty.dev) · [miao.biz](https://miao.biz) |
 
 miao and mtty are separate projects, and each works without the other. Run miao inside an mtty pane and it reports its state (working, waiting for you, done, error) to mtty, which badges the pane, notifies you when the agent needs you, and sends your queued prompt when it goes idle. Outside mtty the report does nothing. `miaotty` was a personal macOS prototype of that terminal and has been replaced by mtty.
 
