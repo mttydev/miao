@@ -2263,10 +2263,10 @@ export function SessionSurface(props: {
         const sessionID = selected()
         if (sessionID) await reader.setMode(sessionID, target.mode)
       }
-      if (target.autoApprove !== autoApprove()) {
-        await reader.setAutoApprove(target.autoApprove)
-        setAutoApprove(target.autoApprove)
-      }
+      // Always push autoApprove to the engine (do not skip on local equality) so
+      // startup sync and explicit clicks on "ask" cannot drift from the engine state.
+      await reader.setAutoApprove(target.autoApprove)
+      setAutoApprove(target.autoApprove)
       // Apply sandbox after setAutoApprove because set_auto_approve reloads policy from disk.
       // On Windows, AppContainer cannot access \Device\Null (breaking MSYS/git-bash), so keep OS sandbox off on Windows.
       const isWindows = props.appInfo?.platform === "windows"
@@ -2702,11 +2702,13 @@ export function SessionSurface(props: {
     if (initial) await open(initial, { skipWorkspaceSync: true })
     try {
       const savedTier = localStorage.getItem("miao.desktop.accessTier")
-      if (savedTier === "ask" || savedTier === "assist" || savedTier === "full" || savedTier === "plan") {
-        void selectGuardrailTier(savedTier)
-      }
+      const initialTier: GuardrailTier =
+        savedTier === "ask" || savedTier === "assist" || savedTier === "full" || savedTier === "plan"
+          ? savedTier
+          : "ask"
+      void selectGuardrailTier(initialTier)
     } catch {
-      // Ignore storage read errors in restricted webviews.
+      void selectGuardrailTier("ask")
     }
   })
 
