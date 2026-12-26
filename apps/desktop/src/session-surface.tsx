@@ -23,7 +23,7 @@ import { Markdown } from "@miao/session-ui/markdown"
 import { useTheme } from "@miao/ui/theme/context"
 import { Icon } from "@miao/ui/v2/icon"
 import { MenuV2 } from "@miao/ui/v2/menu-v2"
-import { For, Index, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js"
+import { For, Index, Show, batch, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js"
 import {
   deriveSessionView,
   type AttachmentPreview,
@@ -40,6 +40,7 @@ import {
   buildResumeInCliCommand,
   formatWindowTitle,
   guardrailToEngineSettings,
+  parseGuardrailTier,
   resolveGuardrailTier,
   type GuardrailTier,
 } from "./guardrail"
@@ -540,9 +541,18 @@ export function SessionSurface(props: {
   onCleanup(() => window.clearInterval(pricingTimer))
   const [preferredModel, setPreferredModel] = createSignal<StoredModelBinding | undefined>(loadLastModel())
   const [modelHistory, setModelHistory] = createSignal<StoredModelBinding[]>(loadModelHistory())
-  const [mode, setMode] = createSignal<"build" | "plan">("build")
-  const [autoApprove, setAutoApprove] = createSignal(false)
-  const [sandboxEnabled, setSandboxEnabled] = createSignal(true)
+  const initialGuardrail = (() => {
+    try {
+      return guardrailToEngineSettings(parseGuardrailTier(localStorage.getItem("miao.desktop.accessTier")))
+    } catch {
+      return guardrailToEngineSettings("ask")
+    }
+  })()
+  const [mode, setMode] = createSignal<"build" | "plan">(initialGuardrail.mode)
+  const [autoApprove, setAutoApprove] = createSignal(initialGuardrail.autoApprove)
+  const [sandboxEnabled, setSandboxEnabled] = createSignal(initialGuardrail.sandbox)
+  let guardrailSeq = 0
+  let syncedAutoApprove: boolean | undefined
   const [guardrailMenuOpen, setGuardrailMenuOpen] = createSignal(false)
   const [ecosystemMenuOpen, setEcosystemMenuOpen] = createSignal(false)
   const [copiedCliCmd, setCopiedCliCmd] = createSignal(false)
@@ -2254,31 +2264,54 @@ export function SessionSurface(props: {
     }
   }
 
-  const selectGuardrailTier = async (tier: GuardrailTier) => {
+  const selectGuardrailTier = async (tier: GuardrailTier, options?: { forceSync?: boolean }) => {
     setGuardrailMenuOpen(false)
+    const seq = ++guardrailSeq
+    const prev = {
+      mode: mode(),
+      autoApprove: autoApprove(),
+      sandbox: sandboxEnabled(),
+    }
     const target = guardrailToEngineSettings(tier)
+    // Apply all three signals atomically so switching (e.g. plan -> assist/full or
+    // ask -> full) never flickers through intermediate tiers like "ask".
+    batch(() => {
+      setMode(target.mode)
+      setAutoApprove(target.autoApprove)
+      setSandboxEnabled(target.sandbox)
+    })
     try {
-      if (target.mode !== mode()) {
-        setMode(target.mode)
+      localStorage.setItem("miao.desktop.accessTier", tier)
+    } catch {
+      // Ignore storage write errors in restricted webviews.
+    }
+    try {
+      if (target.mode !== prev.mode) {
         const sessionID = selected()
         if (sessionID) await reader.setMode(sessionID, target.mode)
       }
-      // Always push autoApprove to the engine (do not skip on local equality) so
-      // startup sync and explicit clicks on "ask" cannot drift from the engine state.
-      await reader.setAutoApprove(target.autoApprove)
-      setAutoApprove(target.autoApprove)
+      if (seq !== guardrailSeq) return
+      // Always push autoApprove until engine state matches target.autoApprove so
+      // startup sync and rapid clicks cannot drift, while avoiding redundant full
+      // config reloads when toggling sandbox-only tiers (assist <-> full).
+      if (options?.forceSync || syncedAutoApprove !== target.autoApprove) {
+        await reader.setAutoApprove(target.autoApprove)
+        syncedAutoApprove = target.autoApprove
+        if (seq !== guardrailSeq) return
+      }
       // Apply sandbox after setAutoApprove because set_auto_approve reloads policy from disk.
       // On Windows, AppContainer cannot access \Device\Null (breaking MSYS/git-bash), so keep OS sandbox off on Windows.
       const isWindows = props.appInfo?.platform === "windows"
       await reader.setSandbox(isWindows ? false : target.sandbox).catch(() => {})
-      setSandboxEnabled(target.sandbox)
-      try {
-        localStorage.setItem("miao.desktop.accessTier", tier)
-      } catch {
-        // Ignore storage write errors in restricted webviews.
-      }
     } catch (cause) {
-      fail(cause)
+      if (seq === guardrailSeq) {
+        batch(() => {
+          setMode(prev.mode)
+          setAutoApprove(prev.autoApprove)
+          setSandboxEnabled(prev.sandbox)
+        })
+        fail(cause)
+      }
     }
   }
 
@@ -2701,14 +2734,10 @@ export function SessionSurface(props: {
       : undefined
     if (initial) await open(initial, { skipWorkspaceSync: true })
     try {
-      const savedTier = localStorage.getItem("miao.desktop.accessTier")
-      const initialTier: GuardrailTier =
-        savedTier === "ask" || savedTier === "assist" || savedTier === "full" || savedTier === "plan"
-          ? savedTier
-          : "ask"
-      void selectGuardrailTier(initialTier)
+      const initialTier = parseGuardrailTier(localStorage.getItem("miao.desktop.accessTier"))
+      void selectGuardrailTier(initialTier, { forceSync: true })
     } catch {
-      void selectGuardrailTier("ask")
+      void selectGuardrailTier("ask", { forceSync: true })
     }
   })
 

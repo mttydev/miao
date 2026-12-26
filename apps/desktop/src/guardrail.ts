@@ -1,5 +1,10 @@
 export type GuardrailTier = "ask" | "assist" | "full" | "plan"
 
+export function parseGuardrailTier(raw: string | null | undefined): GuardrailTier {
+  if (raw === "ask" || raw === "assist" || raw === "full" || raw === "plan") return raw
+  return "ask"
+}
+
 export type GuardrailConfig = {
   mode: "build" | "plan"
   autoApprove: boolean
