@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import {
   buildTerminalSelection,
+  canPaneBindAgyTranscript,
   detectTerminalRuntime,
   parseAgyModelsOutput,
   parseTerminalStatusLine,
@@ -257,5 +258,73 @@ describe("terminal-selection", () => {
         activeAgent: "agy",
       }),
     ).toEqual({ id: "agy", name: "Antigravity (agy)" })
+  })
+
+  test("canPaneBindAgyTranscript rejects bare shells, plain commands, and non-agy AI CLIs", () => {
+    // Bare cmd.exe / PowerShell with overlapping error & npm command text from another agy tab
+    const cmdScreen = [
+      "D:\\>codex",
+      "Error: spawn EFTYPE",
+      "PS D:\\> npm install -g @openai/codex@latest",
+      "changed 2 packages in 22s",
+      "PS D:\\> exit",
+      "D:\\>",
+    ].join("\n")
+    expect(
+      canPaneBindAgyTranscript({
+        title: "C:\\Windows\\system32\\cmd.exe",
+        plainScreen: cmdScreen,
+      }),
+    ).toBe(false)
+
+    // Plain shell mid-command (no prompt line yet)
+    expect(
+      canPaneBindAgyTranscript({
+        title: "C:\\Windows\\system32\\cmd.exe",
+        plainScreen: "npm install -g @openai/codex@latest\nchanged 2 packages in 22s\nnpm notice New major version",
+      }),
+    ).toBe(false)
+
+    // Active Codex, Claude Code, and miao TUI panes must never bind agy transcripts
+    expect(
+      canPaneBindAgyTranscript({
+        title: "shell 2",
+        plainScreen: "OpenAI Codex v0.180.0\ngpt-5.4-codex · medium\n? for shortcuts · 85% context left",
+      }),
+    ).toBe(false)
+    expect(
+      canPaneBindAgyTranscript({
+        title: "shell 3",
+        plainScreen: "Claude Code v1.0\nbypass permissions on\n? for shortcuts",
+      }),
+    ).toBe(false)
+    expect(
+      canPaneBindAgyTranscript({
+        title: "shell 4",
+        plainScreen: "miao v0.5.48\nctrl+x b 隐藏侧栏\n24H · 工作区",
+      }),
+    ).toBe(false)
+    expect(
+      canPaneBindAgyTranscript({
+        title: "shell 5",
+        plainScreen: "Working on task...",
+        activeAgent: "codex",
+      }),
+    ).toBe(false)
+
+    // Real agy panes (even with Windows cmd.exe title) are allowed
+    expect(
+      canPaneBindAgyTranscript({
+        title: "C:\\Windows\\system32\\cmd.exe",
+        plainScreen: "● Ran 2 commands\n>\nesc to cancel   Gemini 4 Neon · high",
+      }),
+    ).toBe(true)
+    expect(
+      canPaneBindAgyTranscript({
+        title: "shell 1",
+        plainScreen: "思考中...",
+        activeAgent: "agy",
+      }),
+    ).toBe(true)
   })
 })
