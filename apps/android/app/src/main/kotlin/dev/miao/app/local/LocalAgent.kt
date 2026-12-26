@@ -9,6 +9,7 @@ import dev.miao.app.InteractiveQuestion
 import dev.miao.app.KeystoreBox
 import dev.miao.app.R
 import dev.miao.app.RemoteDownloadedFile
+import dev.miao.app.TaskNotifier
 import dev.miao.app.guessMimeType
 import dev.miao.core.CanonicalJson
 import dev.miao.core.HubChatGroupSync
@@ -782,18 +783,32 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         sessionWrittenFiles[sessionID] = initialWrittenFiles.toMutableList()
         sessionGeneratedImages[sessionID] = mutableListOf()
         sessionTasks[sessionID] = scope.launch {
+            var completedNormally = false
             try {
                 run(
                     generation = generation,
                     sessionID = sessionID,
                     initialContinuationPrefix = initialContinuationPrefix,
                 )
+                completedNormally = true
             } finally {
                 if (isGenerationActive(sessionID, generation)) {
                     sessionTransientStatuses = sessionTransientStatuses - sessionID
                     runningSessionIDs = runningSessionIDs - sessionID
                     sessionTasks.remove(sessionID)
                     sessionCalls.remove(sessionID)
+                    if (completedNormally && sessionErrors[sessionID].isNullOrBlank()) {
+                        val finished = sessions.firstOrNull { it.id == sessionID }
+                        val lastAssistant = finished?.messages?.lastOrNull()
+                        if (finished != null && lastAssistant?.role == LocalMessage.Role.Assistant) {
+                            TaskNotifier.notifyLocalCompleted(
+                                context = context,
+                                sessionId = sessionID,
+                                title = finished.title,
+                                preview = lastAssistant.text,
+                            )
+                        }
+                    }
                     markSessionDirty(sessionID)
                     scheduleChatSync(delayMs = 800L)
                 }

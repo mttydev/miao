@@ -1,7 +1,10 @@
 package dev.miao.app.ui
 
+import android.Manifest
 import android.os.Build
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material.icons.rounded.Archive
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Delete
@@ -40,6 +43,7 @@ import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.MenuBook
+import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.QrCodeScanner
@@ -77,6 +81,7 @@ import dev.miao.app.AppModel
 import dev.miao.app.BuildConfig
 import dev.miao.app.HostClient
 import dev.miao.app.KeepAlive
+import dev.miao.app.TaskNotifier
 import dev.miao.app.local.LocalAgent
 import kotlinx.coroutines.delay
 
@@ -96,6 +101,11 @@ fun SettingsScreen(
     val context = LocalContext.current
     var showClearConfirm by rememberSaveable { mutableStateOf(false) }
     var showArchivedDialog by rememberSaveable { mutableStateOf(false) }
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        ThemePrefs.setTaskNotifications(context, granted)
+    }
 
     Surface(color = palette.groupedBackground, modifier = Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
@@ -201,6 +211,20 @@ fun SettingsScreen(
 
                 // 3. Interaction & Keep-Alive
                 SettingsSection("交互与后台") {
+                    SettingsToggleRow(
+                        icon = Icons.Rounded.NotificationsActive,
+                        badgeColor = MiaoOrange,
+                        title = "任务完成通知（AI 回复/远程审批）",
+                        checked = ThemePrefs.taskNotifications && TaskNotifier.hasSystemPermission(context),
+                        onCheckedChange = { enabled ->
+                            if (enabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !TaskNotifier.hasSystemPermission(context)) {
+                                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            } else {
+                                ThemePrefs.setTaskNotifications(context, enabled)
+                            }
+                        },
+                    )
+                    SettingsDivider()
                     SettingsToggleRow(
                         icon = Icons.Rounded.LightMode,
                         badgeColor = MiaoOrange,

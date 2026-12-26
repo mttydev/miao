@@ -49,6 +49,8 @@ class AppModel(private val context: Context) {
         private set
     var error by mutableStateOf<String?>(null)
     var incomingPairLink by mutableStateOf<String?>(null)
+    var incomingLocalSessionID by mutableStateOf<String?>(null)
+    var incomingRemoteSession by mutableStateOf<Pair<String, String>?>(null)
     var pairing by mutableStateOf<String?>(null)
         private set
     var fingerprint by mutableStateOf<String?>(null)

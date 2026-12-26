@@ -78,6 +78,9 @@ class RemoteSession(
     private var epoch = 0
     private var draftRevision = 0
     private var initialHistoryLoaded = false
+    private var wasRunning = false
+    private var lastNotifiedPermissionId: String? = null
+    private var lastNotifiedQuestionId: String? = null
     private var earliestSeq: Long? = null
     private var poll: Job? = null
     private var backfill: Job? = null
@@ -364,6 +367,7 @@ class RemoteSession(
                             if (generation != epoch) return@launch
                             pending = filteringAnsweredQuestions(value)
                             reconcileSlashOutbox(pending)
+                            emitTaskNotificationsIfNeeded()
                             if (pending["execution"]?.get("type")?.string != "running") {
                                 val failMsg = pending["lastError"]?.get("message")?.string
                                 val failSeq = pending["lastError"]?.get("seq")?.long ?: 0L
@@ -401,6 +405,72 @@ class RemoteSession(
                 if (generation != epoch && viewers > 0 && client.ready) resume()
             }
         }
+    }
+
+    private fun latestAssistantPreview(): String? {
+        for (message in displayedTimeline.messages.asReversed()) {
+            if (message["info"]?.get("role")?.string != "assistant") continue
+            val parts = message["parts"]?.array ?: continue
+            val combined = parts
+                .filter { it["type"]?.string == "text" }
+                .mapNotNull { it["text"]?.string }
+                .joinToString("\n")
+                .trim()
+            if (combined.isNotEmpty()) return combined
+        }
+        return null
+    }
+
+    private fun emitTaskNotificationsIfNeeded() {
+        val isRunning = pending["execution"]?.get("type")?.string == "running"
+        val permissions = pendingPermissions()
+        val questions = pendingQuestions()
+        val hostId = client.record.id.toString()
+        val hostLabel = client.record.host.label
+
+        val permId = permissions.firstOrNull()?.get("id")?.string
+        if (!permId.isNullOrEmpty() && permId != lastNotifiedPermissionId) {
+            lastNotifiedPermissionId = permId
+            if (initialHistoryLoaded) {
+                TaskNotifier.notifyRemoteEvent(
+                    hostId = hostId,
+                    hostLabel = hostLabel,
+                    sessionId = summary.id,
+                    sessionTitle = summary.title,
+                    kind = RemoteNoticeKind.APPROVAL,
+                )
+            }
+        } else if (permissions.isEmpty()) {
+            lastNotifiedPermissionId = null
+        }
+
+        val questionId = questions.firstOrNull()?.get("id")?.string
+        if (!questionId.isNullOrEmpty() && questionId != lastNotifiedQuestionId) {
+            lastNotifiedQuestionId = questionId
+            if (initialHistoryLoaded) {
+                TaskNotifier.notifyRemoteEvent(
+                    hostId = hostId,
+                    hostLabel = hostLabel,
+                    sessionId = summary.id,
+                    sessionTitle = summary.title,
+                    kind = RemoteNoticeKind.QUESTION,
+                )
+            }
+        } else if (questions.isEmpty()) {
+            lastNotifiedQuestionId = null
+        }
+
+        if (wasRunning && !isRunning && initialHistoryLoaded && error == null) {
+            TaskNotifier.notifyRemoteEvent(
+                hostId = hostId,
+                hostLabel = hostLabel,
+                sessionId = summary.id,
+                sessionTitle = summary.title,
+                kind = RemoteNoticeKind.COMPLETED,
+                preview = latestAssistantPreview(),
+            )
+        }
+        wasRunning = isRunning
     }
 
     fun retrySync() {

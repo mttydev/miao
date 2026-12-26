@@ -5834,7 +5834,36 @@ struct MiaoSettingsView: View {
     }
 
     private var interactionSection: some View {
-        Section {
+        let taskNotifyBinding = Binding<Bool>(
+            get: { AppNotifications.shared.taskNotificationsEnabled },
+            set: { enabled in
+                Task {
+                    await AppNotifications.shared.setTaskNotificationsEnabled(enabled)
+                }
+            }
+        )
+        return Section {
+            Toggle(isOn: taskNotifyBinding) {
+                VStack(alignment: .leading, spacing: 2) {
+                    settingsRowLabel("任务完成通知", icon: "bell.badge.fill", color: .red)
+                    Text("AI 回复完成或远程电脑需要审批时推送提醒")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.leading, 38)
+                }
+            }
+            .accessibilityIdentifier("taskNotificationsToggle")
+
+            if AppNotifications.shared.isTaskNotificationPermissionDenied {
+                Button {
+                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                        openURL(url)
+                    }
+                } label: {
+                    settingsRowLabel("前往系统设置开启通知权限", icon: "gearshape.fill", color: .orange)
+                }
+            }
+
             Toggle(isOn: $keepAwake) {
                 settingsRowLabel("对话时防止自动锁屏", icon: "sun.max.fill", color: .yellow)
             }
