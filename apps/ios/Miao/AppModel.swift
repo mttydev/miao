@@ -2120,6 +2120,7 @@ final class RemoteSession {
 
     private var lastLiveRevision: Int64?
     private var lastLiveMessageID: String?
+    private var lastSurfacedFailureSeq: Int64 = 0
 
     private var isTerminalSession: Bool {
         summary.projectID == "mtty"
@@ -2408,6 +2409,15 @@ final class RemoteSession {
                             guard epoch == generation else { return }
                             pending = filteringAnsweredQuestions(from: value)
                             reconcileSlashOutbox(with: pending)
+                            if pending["execution"]?["type"]?.string != "running",
+                               let failMsg = pending["lastError"]?["message"]?.string,
+                               !failMsg.isEmpty {
+                                let failSeq = Int64(pending["lastError"]?["seq"]?.number ?? 0)
+                                if failSeq > lastSurfacedFailureSeq {
+                                    lastSurfacedFailureSeq = failSeq
+                                    self.error = failMsg
+                                }
+                            }
                         }
                     } catch is CancellationError {
                         throw CancellationError()

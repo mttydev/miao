@@ -85,6 +85,7 @@ class RemoteSession(
     private var lastLiveRevision: Long? = null
     private var lastLiveMessageID: String? = null
     private var lastSelectionRefreshAtMs: Long = 0L
+    private var lastSurfacedFailureSeq: Long = 0L
 
     val visibleMessages: List<Map<String, JsonValue>>
         get() = live?.displaying(displayedTimeline.messages) ?: displayedTimeline.messages
@@ -363,6 +364,14 @@ class RemoteSession(
                             if (generation != epoch) return@launch
                             pending = filteringAnsweredQuestions(value)
                             reconcileSlashOutbox(pending)
+                            if (pending["execution"]?.get("type")?.string != "running") {
+                                val failMsg = pending["lastError"]?.get("message")?.string
+                                val failSeq = pending["lastError"]?.get("seq")?.long ?: 0L
+                                if (!failMsg.isNullOrBlank() && failSeq > lastSurfacedFailureSeq) {
+                                    lastSurfacedFailureSeq = failSeq
+                                    this@RemoteSession.error = failMsg
+                                }
+                            }
                         }
                     } catch (cancel: CancellationException) {
                         throw cancel

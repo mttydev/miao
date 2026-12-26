@@ -1902,7 +1902,7 @@ struct SessionView: View {
                     .listRowSeparator(.hidden)
                     .listRowBackground(Color.clear)
                     .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
-                } else if (hasActiveOutgoingPrompt || running) && !hasLiveAssistantBubble && activePendingQuestion == nil {
+                } else if (hasActiveOutgoingPrompt || running) && !hasLiveAssistantBubble && activePendingQuestion == nil && permissionCount == 0 {
                     HStack(alignment: .top, spacing: 0) {
                         HStack(alignment: .center, spacing: 8) {
                             TypingDotsView()
@@ -4770,13 +4770,26 @@ private struct PendingView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             ForEach(Array((session.pending["permissions"]?.array ?? []).enumerated()), id: \.offset) { _, request in
-                if let id = request["id"]?.string {
+                if let id = request["id"]?.string ?? request["request_id"]?.string {
+                    let actionLabel = request["action"]?.string ?? request["tool"]?.string ?? "权限请求"
+                    let resourceLines: [String] = {
+                        let list = (request["resources"]?.array ?? []).compactMap(\.string).filter { !$0.isEmpty }
+                        if !list.isEmpty { return list }
+                        if let single = request["resource"]?.string, !single.isEmpty { return [single] }
+                        return []
+                    }()
                     VStack(alignment: .leading, spacing: 8) {
-                        Text(request["action"]?.string ?? "权限请求").font(.headline)
-                        Text((request["resources"]?.array ?? []).compactMap(\.string).joined(separator: "\n")).font(.footnote).textSelection(.enabled)
+                        Text(actionLabel).font(.headline)
+                        if !resourceLines.isEmpty {
+                            Text(resourceLines.joined(separator: "\n")).font(.footnote).textSelection(.enabled)
+                        }
                         if client.record.grant.permissions.contains(.permissionReply) {
-                            HStack { reply("允许一次", id: id, value: "once"); reply("拒绝", id: id, value: "reject") }
-                                .disabled(!client.ready || client.sending(session.summary.id))
+                            HStack(spacing: 8) {
+                                reply("允许一次", id: id, value: "once")
+                                reply("始终允许", id: id, value: "always")
+                                reply("拒绝", id: id, value: "reject")
+                            }
+                            .disabled(!client.ready || client.sending(session.summary.id))
                         }
                     }.padding().background(.thinMaterial, in: RoundedRectangle(cornerRadius: 12))
                 }

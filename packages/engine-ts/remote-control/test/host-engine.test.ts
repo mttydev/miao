@@ -1613,6 +1613,130 @@ describe("ControlHostEngine writes", () => {
     ])
   })
 
+  test("normalizes pending approvals, handles permission.reply, auto-selects Desktop model, and surfaces run failures", async () => {
+    const engineCalls: Array<{ method: string; params: unknown }> = []
+    let approvalResolved = false
+    const pendingApproval = {
+      request_id: "apr_1",
+      session_id: "ses_desk",
+      run_id: "run_1",
+      call_id: "call_1",
+      tool: "bash",
+      resource: "D:\\workspace",
+      input: { command: "rm test.txt" },
+      input_hash: "hash_1",
+      policy_revision: "rev_1",
+      matcher: { kind: "tool", value: "bash" },
+    }
+    const methods = ControlHostEngine.methods(
+      {
+        request: async (method, params) => {
+          engineCalls.push({ method, params })
+          if (method === "snapshot") {
+            const p = params as { session_id?: string }
+            if (p.session_id === "ses_existing") {
+              return {
+                model_selection: { protocol: "openai", model: "deepseek-chat", route_id: "miao/deepseek-chat" },
+              }
+            }
+            if (p.session_id === "ses_failed") {
+              return {
+                cursor: 5,
+                active_run: null,
+                approvals: [],
+                questions: [],
+                pending: [],
+              }
+            }
+            return {
+              cursor: 3,
+              active_run: approvalResolved ? null : "run_1",
+              approvals: approvalResolved ? [] : [pendingApproval],
+              questions: [],
+              pending: [],
+            }
+          }
+          if (method === "events") {
+            return [
+              { seq: 3, kind: "input.promoted", data: { prompt: "hello" } },
+              { seq: 4, kind: "run.started", data: {} },
+              { seq: 5, kind: "run.finished", data: { reason: "failed", message: "API quota exceeded" } },
+            ]
+          }
+          if (method === "approve" || method === "approve_persistent") {
+            approvalResolved = true
+            return { accepted: true }
+          }
+          return { accepted: true }
+        },
+        command: async (method) => {
+          if (method === "session_catalog") {
+            return [{ session_id: "ses_existing", updated_at_ms: 9999, location: "D:\\workspace" }]
+          }
+          if (method === "model_catalog") {
+            return [{ id: "miao/deepseek-chat", protocol: "openai", model: "deepseek-chat", name: "DeepSeek" }]
+          }
+          return []
+        },
+        admit: async (input) => {
+          engineCalls.push({ method: "admit", params: input })
+          return { admitted_seq: 1 }
+        },
+      },
+      { desktopMode: true },
+    )
+
+    // 1. session.pending normalizes request_id/tool/resource into id/action/resources for mobile UI.
+    const pendingRes = (await methods["session.pending"]!(
+      request({}, { method: "session.pending", sessionID: "ses_desk" }),
+      context,
+    )) as { permissions: Array<Record<string, unknown>> }
+    expect(pendingRes.permissions).toHaveLength(1)
+    expect(pendingRes.permissions[0]).toMatchObject({
+      id: "apr_1",
+      action: "bash",
+      resources: ["D:\\workspace", "rm test.txt"],
+    })
+
+    // 2. permission.reply forwards approve_persistent on "always" with exact approval binding.
+    await methods["permission.reply"]!(
+      request({ requestID: "apr_1", reply: "always" }, { method: "permission.reply", sessionID: "ses_desk" }),
+      context,
+    )
+    const approveCall = engineCalls.find((c) => c.method === "approve_persistent")
+    expect(approveCall?.params).toEqual({
+      session_id: "ses_desk",
+      response: {
+        request_id: "apr_1",
+        input_hash: "hash_1",
+        policy_revision: "rev_1",
+        decision: "allow",
+        matcher: { kind: "tool", value: "bash" },
+      },
+    })
+
+    // 3. session.prompt auto-selects a valid Desktop model before calling admit on an unbound session.
+    await methods["session.prompt"]!(
+      request({ text: "hello" }, { method: "session.prompt", sessionID: "ses_desk" }),
+      context,
+    )
+    const selectIdx = engineCalls.findIndex((c) => c.method === "select_model")
+    const admitIdx = engineCalls.findIndex((c) => c.method === "admit")
+    expect(selectIdx).toBeGreaterThanOrEqual(0)
+    expect(admitIdx).toBeGreaterThan(selectIdx)
+    expect(engineCalls[selectIdx]?.params).toEqual({
+      session_id: "ses_desk",
+      binding: { protocol: "openai", model: "deepseek-chat", route_id: "miao/deepseek-chat" },
+    })
+
+    // 4. session.pending surfaces trailing run failure message so mobile never silently drops errors.
+    const failedPending = (await methods["session.pending"]!(
+      request({}, { method: "session.pending", sessionID: "ses_failed" }),
+      context,
+    )) as { lastError?: { seq: number; message: string } }
+    expect(failedPending.lastError).toEqual({ seq: 5, message: "API quota exceeded" })
+  })
+
   test("fs.download supports stat, E2EE chunk reads, and Bearer-protected LAN direct downloads", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "miao-download-test-"))
     const filePath = path.join(dir, "demo report.txt")

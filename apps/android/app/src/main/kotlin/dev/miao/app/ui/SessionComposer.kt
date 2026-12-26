@@ -724,9 +724,12 @@ internal fun PendingCard(remote: RemoteSession) {
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         for (item in permissions) {
-            val id = item["id"]?.string ?: item["permissionID"]?.string ?: continue
-            val desc = item["action"]?.string ?: item["permission"]?.string ?: item["title"]?.string ?: "等待权限确认"
-            val resources = (item["resources"]?.array ?: emptyList()).mapNotNull { it.string }.joinToString("\n")
+            val id = item["id"]?.string ?: item["request_id"]?.string ?: item["permissionID"]?.string ?: continue
+            val desc = item["action"]?.string ?: item["tool"]?.string ?: item["permission"]?.string ?: item["title"]?.string ?: "等待权限确认"
+            val resources = (item["resources"]?.array ?: emptyList())
+                .mapNotNull { it.string }
+                .ifEmpty { listOfNotNull(item["resource"]?.string?.takeIf { it.isNotBlank() }) }
+                .joinToString("\n")
             Surface(
                 shape = RoundedCornerShape(16.dp),
                 color = MiaoOrange.copy(alpha = 0.12f),

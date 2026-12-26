@@ -1685,7 +1685,11 @@ export function SessionSurface(props: {
     hydratedUsageRev = initialView.usageRevision
     hydratedVcsRev = initialView.vcsDirtySignal
 
-    const tailSeq = Math.max(after, opened?.cursor ?? 0, hydrated.at(-1)?.seq ?? 0)
+    // Never advance the SSE resume cursor past the highest event we actually
+    // hydrated; otherwise events committed between the parallel `events()` and
+    // `snapshot()` responses (such as `message.committed` / `run.finished`)
+    // would be skipped and leave the session stuck in "thinking".
+    const tailSeq = Math.max(after, hydrated.at(-1)?.seq ?? 0)
     const merge = (incoming: EngineEvent[]) =>
       setEvents((current) => {
         const seen = new Set(current.map((event) => event.seq))
