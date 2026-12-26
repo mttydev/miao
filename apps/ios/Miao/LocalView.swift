@@ -3700,37 +3700,41 @@ private struct SessionDrawer: View {
                 let openItems = desktopHost
                     ? allItems.filter { !$0.archived && $0.projectID != "mtty" }
                     : allItems.filter { isRemoteSessionOpen(client, summary: $0) }
+                let scopedItems = openItems.map { ScopedRemoteSessionItem(hostID: record.id, summary: $0) }
                 let isExpanded = !isHostCollapsed(record) || !trimmedQuery.isEmpty
                 let matchesHost = trimmedQuery.isEmpty
                     || !openItems.isEmpty
                     || record.host.label.localizedCaseInsensitiveContains(trimmedQuery)
                 if matchesHost {
-                    computerHeader(record: record, client: client, count: openItems.count, isExpanded: isExpanded)
-                    if isExpanded {
-                        if openItems.isEmpty {
-                            Text(client.ready
-                                 ? (desktopHost ? "暂无桌面会话，点右上角 + 可新建" : "暂无打开的页面，可在终端输入 /resume 恢复会话")
-                                 : client.connectionDescription)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .padding(.leading, 32)
-                                .padding(.trailing, 12)
-                                .padding(.vertical, 6)
-                        } else {
-                            ForEach(openItems) { summary in
-                                remoteSessionRow(hostID: record.id, summary: summary, open: true)
-                            }
-                            if client.ready && !desktopHost {
-                                Text("历史会话可在终端输入 /resume 恢复")
-                                    .font(.caption2)
-                                    .foregroundStyle(.tertiary)
-                                    .padding(.leading, 28)
+                    VStack(alignment: .leading, spacing: 2) {
+                        computerHeader(record: record, client: client, count: openItems.count, isExpanded: isExpanded)
+                        if isExpanded {
+                            if scopedItems.isEmpty {
+                                Text(client.ready
+                                     ? (desktopHost ? "暂无桌面会话，点右上角 + 可新建" : "暂无打开的页面，可在终端输入 /resume 恢复会话")
+                                     : client.connectionDescription)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.leading, 32)
                                     .padding(.trailing, 12)
-                                    .padding(.top, 2)
-                                    .padding(.bottom, 4)
+                                    .padding(.vertical, 6)
+                            } else {
+                                ForEach(scopedItems) { item in
+                                    remoteSessionRow(hostID: item.hostID, summary: item.summary, open: true)
+                                }
+                                if client.ready && !desktopHost {
+                                    Text("历史会话可在终端输入 /resume 恢复")
+                                        .font(.caption2)
+                                        .foregroundStyle(.tertiary)
+                                        .padding(.leading, 28)
+                                        .padding(.trailing, 12)
+                                        .padding(.top, 2)
+                                        .padding(.bottom, 4)
+                                }
                             }
                         }
                     }
+                    .id("remote-host:\(record.id.uuidString)")
                 }
             }
         }
@@ -3748,9 +3752,14 @@ private struct SessionDrawer: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
+            .id("pending-host:\(host.id)")
         }
 
         ForEach(offlineDiscoveredHosts) { host in
+            let lower = host.name.lowercased()
+            let offlineHint = (lower.contains("(desktop)") || lower.contains("（desktop）"))
+                ? "离线 · 请在电脑端 MiaoDesktop 开启远程控制"
+                : "离线 · 请在电脑端 mtty 开启远程控制"
             HStack(spacing: 8) {
                 Image(systemName: "desktopcomputer")
                     .font(.subheadline)
@@ -3760,7 +3769,7 @@ private struct SessionDrawer: View {
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
-                    Text("离线 · 请在电脑端 mtty 开启远程控制")
+                    Text(offlineHint)
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
                 }
@@ -3787,6 +3796,7 @@ private struct SessionDrawer: View {
                     Label("从账号中删除", systemImage: "trash")
                 }
             }
+            .id("offline-host:\(host.id)")
         }
 
         if remote.hosts.isEmpty && pendingDiscoveredHosts.isEmpty && offlineDiscoveredHosts.isEmpty {
@@ -3906,6 +3916,12 @@ private struct SessionDrawer: View {
         }
         .padding(.horizontal, 12)
         .padding(.top, 6)
+    }
+
+    private struct ScopedRemoteSessionItem: Identifiable {
+        let hostID: UUID
+        let summary: SessionSummary
+        var id: String { "\(hostID.uuidString):\(summary.id)" }
     }
 
     private func isDesktopRemoteHost(_ client: HostClient) -> Bool {
