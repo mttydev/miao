@@ -6587,6 +6587,7 @@ impl Store {
                     "SELECT (recorded_at_ms/3600000)*3600000 AS bucket, COUNT(*)
                      FROM engine_event
                      WHERE kind='usage' AND recorded_at_ms >= ?1
+                       AND lower(COALESCE(json_extract(data,'$.cost.currency'),'usd'))='usd'
                        AND json_extract(data,'$.cost.amount') IS NOT NULL
                      GROUP BY bucket",
                 )?;
@@ -7745,6 +7746,39 @@ mod usage_hourly_tests {
         assert_eq!(report["totals"]["tokens"], 165);
         assert_eq!(report["peak"]["tokens"], 165);
         assert_eq!(report["truncated"], false);
+    }
+
+    /// Non-USD turns (such as CNY gateway billing) report their native spend
+    /// under `providers` and must not inflate USD `cost_turns`, otherwise
+    /// callers that format `cost_micros` as `$` render `$0.000` beside real
+    /// CNY spend.
+    #[tokio::test]
+    async fn non_usd_turns_do_not_count_as_usd_cost_turns() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Store::open(dir.path().join("engine.db"))
+            .await
+            .expect("store");
+        rusqlite::Connection::open(dir.path().join("engine.db"))
+            .expect("open")
+            .execute("INSERT INTO engine_session(id) VALUES('s')", [])
+            .expect("session");
+        store
+            .record(
+                "s",
+                "usage",
+                json!({
+                    "route": "miao-cn/deepseek-v4-1-flash-261214",
+                    "model": "deepseek-v4-1-flash-261214",
+                    "usage": {"inputTokens": 1000, "outputTokens": 200},
+                    "cost": {"amount": 0.092, "currency": "CNY"}
+                }),
+            )
+            .await
+            .expect("usage");
+        let report = store.usage_hourly(24).await.expect("report");
+        assert_eq!(report["totals"]["cost_micros"], 0);
+        assert_eq!(report["totals"]["cost_turns"], 0);
+        assert_eq!(report["totals"]["turns"], 1);
     }
 
     /// Retention inside the window is a fact about the answer, not a silent
