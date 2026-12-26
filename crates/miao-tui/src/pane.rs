@@ -4842,7 +4842,10 @@ fn hourly_lines(
         lines.push(Line::from(Span::styled(row, muted)));
     }
     let mut money = Vec::new();
-    if usage.cost_turns > 0 {
+    // Only render the USD figure when USD-billed turns actually contributed
+    // non-zero spend; CNY/other-currency gateways report their native total in
+    // the dedicated `24H · COST` section and must not paint a bogus `$0.000`.
+    if usage.cost_turns > 0 && usage.cost_usd > 0.0 {
         // `~` marks turns that carried no figure at all, so a partial answer
         // is never read as the day's whole price.
         let suffix = match usage.cost_turns >= usage.turns && !usage.truncated {
@@ -11160,6 +11163,31 @@ mod tests {
             "retention is stated: {rendered}"
         );
         assert!(rendered.contains('~'), "partial cost coverage is marked");
+
+        // Zero-USD totals (e.g. CNY-billed providers or older engines that
+        // counted non-USD turns in `cost_turns`) must not paint `$0.000`.
+        let zero_usd = crate::status::HourlyUsage {
+            cost_usd: 0.0,
+            cost_turns: 11,
+            turns: 11,
+            ..sidebar.usage_hourly.clone().expect("usage_hourly")
+        };
+        let (lines, _) = hourly_lines(Some(&zero_usd), 40, Lang::Zh, &palette);
+        let text: String = lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("$0.000"),
+            "zero-USD hourly total must not show $0.000: {text}"
+        );
+        assert!(text.contains("11 轮"), "turn count still renders: {text}");
     }
 
     /// A day spread across providers reads as groups: the provider heads its
