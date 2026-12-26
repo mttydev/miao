@@ -386,6 +386,75 @@ const CLAUDE_TUI_CHROME_RE =
 const AGY_TUI_CHROME_RE =
   /antigravity\s+cli|\?\s*all\s+keys\s*·\s*alt\+\[\s*list|alt\+\[\s+agents/i
 
+const AGY_TURN_CHROME_RE =
+  /^[○●]\s+(?:Thought for|Ran\b|Read\b|Edit\b|Write\b|Working on\b)/m
+
+/**
+ * Decides whether a terminal pane has positive evidence of running Antigravity
+ * (`agy`) and may bind a structured `~/.gemini/antigravity-cli/brain` transcript.
+ *
+ * Bare shells (`D:\>`, `PS ...>`, `user@host:~$ `), running non-agy commands
+ * (`npm`, `python`, `cargo`), and other AI CLIs (`codex`, `claude`, `miao`,
+ * `gemini`) must return `false` so overlapping error/command text never hijacks
+ * a non-agy pane into showing another tab's agy conversation.
+ */
+export function canPaneBindAgyTranscript(input: {
+  title: string
+  plainScreen: string
+  activeAgent?: string
+  isAltScreen?: boolean
+  hasAgyProcess?: boolean
+}): boolean {
+  const cleaned = input.plainScreen.replace(ANSI_RE, "")
+  const hasScreenText = cleaned.trim().length > 0
+  if (hasScreenText && !input.isAltScreen && isAtBareShellPrompt(cleaned)) {
+    return false
+  }
+  const reported = input.activeAgent?.trim().toLowerCase()
+  if (
+    reported &&
+    reported !== "agy" &&
+    (reported === "miao" || reported === "codex" || reported === "claude" || reported === "gemini")
+  ) {
+    return false
+  }
+  const nonEmptyLines = cleaned
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+  const bottomChunk = nonEmptyLines.slice(-6).join("\n")
+  const recentChunk = nonEmptyLines.slice(-20).join("\n")
+  const hasAgyChrome = AGY_MODEL_NAME_RE.test(recentChunk) || AGY_TUI_CHROME_RE.test(recentChunk)
+
+  if (MIAO_TUI_FOOTER_RE.test(bottomChunk) || /\bmiao\s+v\d+\.\d+/i.test(recentChunk)) {
+    return false
+  }
+  if (!hasAgyChrome && (CODEX_TUI_CHROME_RE.test(bottomChunk) || CLAUDE_TUI_CHROME_RE.test(bottomChunk))) {
+    return false
+  }
+  if (/gemini\s+cli/i.test(bottomChunk) && !/antigravity/i.test(recentChunk) && !hasAgyChrome) {
+    return false
+  }
+
+  if (input.hasAgyProcess || reported === "agy" || /\bagy\b|antigravity/i.test(input.title)) {
+    return true
+  }
+  if (hasAgyChrome) return true
+  if (
+    !CODEX_TUI_CHROME_RE.test(recentChunk) &&
+    !CLAUDE_TUI_CHROME_RE.test(recentChunk) &&
+    (/^\?\s*for\s+shortcuts\b/im.test(bottomChunk) || /^esc\s+to\s+(?:cancel|interrupt)\b/im.test(bottomChunk))
+  ) {
+    return true
+  }
+  if (/\[CURRENT\]\s+\S+.*\d+\s+steps?/i.test(recentChunk)) return true
+  if (/^Requesting permission for:\s*$/im.test(recentChunk) && /^Run this command\?/im.test(recentChunk)) {
+    return true
+  }
+  if (AGY_TURN_CHROME_RE.test(recentChunk)) return true
+  return false
+}
+
 export function detectTerminalRuntime(input: {
   title: string
   plainScreen: string

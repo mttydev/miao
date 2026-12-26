@@ -1436,4 +1436,66 @@ PY
       { label: "Current Session — hello", description: "/repo · ● running" },
     ])
   })
+
+  test("readTranscript returns undefined for bare shells and non-agy CLIs even when screen text matches an agy transcript", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "mtty-no-hijack-"))
+    tempDirs.push(dir)
+    const agyRoot = path.join(dir, "agy")
+    const convID = "c8ce7a91-4edd-4c79-81eb-46e76c39f4f1"
+    const logDir = path.join(agyRoot, "brain", convID, ".system_generated", "logs")
+    await mkdir(logDir, { recursive: true })
+    await writeFile(
+      path.join(logDir, "transcript.jsonl"),
+      [
+        JSON.stringify({
+          step_index: 1,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          status: "DONE",
+          content: "<USER_REQUEST>\nError: spawn EFTYPE\n</USER_REQUEST>",
+        }),
+        JSON.stringify({
+          step_index: 2,
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          content: "重新安装即可：\nnpm install -g @openai/codex@latest\nchanged 2 packages in 22s",
+        }),
+      ].join("\n"),
+    )
+
+    const shellScreen = [
+      "D:\\>codex",
+      "Error: spawn EFTYPE",
+      "PS D:\\> npm install -g @openai/codex@latest",
+      "changed 2 packages in 22s",
+      "D:\\>",
+    ].join("\n")
+    const { cliPath: shellCli } = await createFakeCli({ screenText: shellScreen })
+    const shellBridge = MttyBridge.make({ cli: shellCli, agyRoot })
+    expect(
+      await shellBridge.readTranscript?.({
+        sessionID: "mtty:pane6",
+        paneID: "pane6",
+        title: "[终端] cmd.exe",
+        rawTitle: "C:\\Windows\\system32\\cmd.exe",
+      }),
+    ).toBeUndefined()
+
+    const codexScreen = [
+      "OpenAI Codex v0.180.0",
+      "Error: spawn EFTYPE",
+      "npm install -g @openai/codex@latest",
+      "gpt-5.4-codex · medium · 90% context left",
+    ].join("\n")
+    const { cliPath: codexCli } = await createFakeCli({ screenText: codexScreen })
+    const codexBridge = MttyBridge.make({ cli: codexCli, agyRoot })
+    expect(
+      await codexBridge.readTranscript?.({
+        sessionID: "mtty:pane7",
+        paneID: "pane7",
+        title: "[终端] shell 7",
+        rawTitle: "shell 7",
+      }),
+    ).toBeUndefined()
+  })
 })

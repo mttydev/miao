@@ -8,6 +8,7 @@ import path from "node:path"
 import {
   type AgyModelCatalogEntry,
   buildTerminalSelection,
+  canPaneBindAgyTranscript,
   detectTerminalRuntime,
   fallbackAgyCatalog,
   isAtBareShellPrompt,
@@ -1426,16 +1427,52 @@ export function make(
     return readFile(path.join(scrollback, `${paneID}.ansi`), "utf8").catch(() => "")
   }
 
-  const resolveTranscript = async (pane: Pane): Promise<TranscriptSnapshot | undefined> => {
-    if (!agyRoot) return undefined
+  const resolveTranscript = async (
+    pane: Pane,
+    hint?: { activeAgent?: string; isAltScreen?: boolean },
+  ): Promise<TranscriptSnapshot | undefined> => {
+    if (!agyRoot || pane.miaoSessionID) return undefined
     const rawTitle = pane.rawTitle ?? pane.title
     const isAgyTitle = /\bagy\b|antigravity/i.test(rawTitle)
     const candidates = await listAgyTranscripts(agyRoot)
     if (candidates.length === 0) return undefined
 
-    const rawScreen = await readRawScreen(pane.paneID)
+    const [rawScreen, hostSnap] = await Promise.all([
+      readRawScreen(pane.paneID),
+      hint?.isAltScreen === undefined ? readHostSnapshot(pane.paneID) : Promise.resolve(undefined),
+    ])
     const plainScreen = stripAnsi(rawScreen)
     if (!plainScreen.trim() && !isAgyTitle) return undefined
+    const isAltScreen = hint?.isAltScreen ?? hostSnap?.isAlt
+
+    let paneAgyArgs: readonly string[] | undefined
+    let paneAgyChecked = false
+    const loadPaneAgyArgs = async () => {
+      if (paneAgyChecked) return paneAgyArgs
+      paneAgyChecked = true
+      paneAgyArgs = await findLinuxPaneAgyArgs(pane, scrollback).catch(() => undefined)
+      return paneAgyArgs
+    }
+
+    let mayBind = canPaneBindAgyTranscript({
+      title: rawTitle,
+      plainScreen,
+      activeAgent: hint?.activeAgent,
+      isAltScreen,
+    })
+    if (!mayBind) {
+      const args = await loadPaneAgyArgs()
+      if (args && args.length > 0) {
+        mayBind = canPaneBindAgyTranscript({
+          title: rawTitle,
+          plainScreen,
+          activeAgent: hint?.activeAgent,
+          isAltScreen,
+          hasAgyProcess: true,
+        })
+      }
+    }
+    if (!mayBind) return undefined
 
     const { titles, internalIds } = await readAgyMetadata(agyRoot)
     const currentPickerMatch = plainScreen.match(/\[CURRENT\]\s+([^\n]+?)(?:\s{2,}\d+\s+steps?.*)?$/m)
@@ -1490,8 +1527,8 @@ export function make(
     }
     let chosen: { id: string; parsed: ReturnType<typeof parseAgyTranscript> } | undefined = best
     if (!chosen) {
-      const paneAgyArgs = await findLinuxPaneAgyArgs(pane, scrollback).catch(() => undefined)
-      const resumeID = extractAgyResumeConversationID(paneAgyArgs)
+      const paneArgs = await loadPaneAgyArgs()
+      const resumeID = extractAgyResumeConversationID(paneArgs)
       if (resumeID) {
         const resumeCandidate = candidates.find((entry) => entry.id === resumeID)
         if (resumeCandidate) {
@@ -1532,14 +1569,25 @@ export function make(
     if (!cli) return []
     const now = Date.now()
     if (paneCache && now - paneCache.at < PANE_LIST_TTL_MS) return paneCache.panes
-    const [output, sessionsOutput] = await Promise.all([
+    const [output, sessionsOutput, statesOutput] = await Promise.all([
       runCli(cli, ["pane", "list"], 1500),
       runCli(cli, ["agent", "sessions"], 1500),
+      runCli(cli, ["state", "list"], 1500),
     ])
     if (!output) return paneCache?.panes ?? []
     const parsed = parseJson(output)
     const list = parsed && Array.isArray(parsed.panes) ? parsed.panes : []
     const miaoByPane = new Map<string, string>()
+    const activeAgentByPane = new Map<string, string>()
+    const parsedStates = statesOutput ? parseJson(statesOutput) : undefined
+    const stateEntries = Array.isArray(parsedStates?.states) ? parsedStates.states : []
+    for (const entry of stateEntries) {
+      if (typeof entry !== "object" || entry === null) continue
+      const row = entry as Record<string, unknown>
+      if (typeof row.pane_id === "string" && row.pane_id.length > 0 && typeof row.agent === "string") {
+        activeAgentByPane.set(row.pane_id, row.agent)
+      }
+    }
     const parsedSessions = sessionsOutput ? parseJson(sessionsOutput) : undefined
     const agentSessions = parsedSessions && Array.isArray(parsedSessions.sessions) ? parsedSessions.sessions : []
     for (const entry of agentSessions) {
@@ -1580,7 +1628,7 @@ export function make(
           return { ...pane, miaoSessionID: screenMiaoID }
         }
         if (!agyRoot) return pane
-        const snapshot = await resolveTranscript(pane)
+        const snapshot = await resolveTranscript(pane, { activeAgent: activeAgentByPane.get(pane.paneID) })
         if (!snapshot?.title) return pane
         return { ...pane, title: `[终端] ${snapshot.title}` }
       }),
@@ -2083,7 +2131,6 @@ export function make(
       const pane = panes.find((entry) => entry.paneID === paneID)
       const plainScreen = stripAnsi(rawScreen)
       const rawTitle = pane?.rawTitle ?? pane?.title ?? ""
-      const hasAgyTranscript = pane ? Boolean(await resolveTranscript(pane).catch(() => undefined)) : false
       let activeAgent: string | undefined
       if (rawStates) {
         const parsed = parseJson(rawStates)
@@ -2099,6 +2146,9 @@ export function make(
           activeAgent = matched.agent
         }
       }
+      const hasAgyTranscript = pane
+        ? Boolean(await resolveTranscript(pane, { activeAgent, isAltScreen: hostSnap?.isAlt }).catch(() => undefined))
+        : false
       const runtime = detectTerminalRuntime({
         title: rawTitle,
         plainScreen,
