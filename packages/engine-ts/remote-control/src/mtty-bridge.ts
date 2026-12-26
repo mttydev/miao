@@ -1445,7 +1445,7 @@ export function make(
     if (!plainScreen.trim() && !isAgyTitle) return undefined
     const isAltScreen = hint?.isAltScreen ?? hostSnap?.isAlt
 
-    let paneAgyArgs: string | undefined
+    let paneAgyArgs: readonly string[] | undefined
     let paneAgyChecked = false
     const loadPaneAgyArgs = async () => {
       if (paneAgyChecked) return paneAgyArgs
@@ -1462,7 +1462,7 @@ export function make(
     })
     if (!mayBind) {
       const args = await loadPaneAgyArgs()
-      if (args) {
+      if (args && args.length > 0) {
         mayBind = canPaneBindAgyTranscript({
           title: rawTitle,
           plainScreen,
