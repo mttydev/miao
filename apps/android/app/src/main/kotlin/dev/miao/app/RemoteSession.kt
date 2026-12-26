@@ -444,7 +444,7 @@ class RemoteSession(
             lastNotifiedPermissionId = null
         }
 
-        val questionId = questions.firstOrNull()?.get("id")?.string
+        val questionId = questions.firstOrNull()?.requestID?.trim()
         if (!questionId.isNullOrEmpty() && questionId != lastNotifiedQuestionId) {
             lastNotifiedQuestionId = questionId
             if (initialHistoryLoaded) {
