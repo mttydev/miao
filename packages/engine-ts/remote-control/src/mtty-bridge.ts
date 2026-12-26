@@ -177,7 +177,11 @@ export function detectTerminalScreenQuestion(rawScreen: string, paneID: string):
     }
   }
   if (headingIdx < 0) {
-    return detectTerminalPermissionQuestion(viewport, paneID) ?? detectTerminalConversationPicker(viewport, paneID)
+    return (
+      detectTerminalPermissionQuestion(viewport, paneID) ??
+      detectTerminalConversationPicker(viewport, paneID) ??
+      detectTerminalMiaoSessionPicker(viewport, paneID)
+    )
   }
   const heading = viewport[headingIdx]!
 
@@ -482,6 +486,109 @@ function detectTerminalConversationPicker(
         {
           header: "切换历史会话 (/resume)",
           question: "选择要恢复的历史对话（或取消以关闭面板）",
+          multiSelect: false,
+          custom: false,
+          options,
+        },
+      ],
+    },
+  }
+}
+
+const MIAO_SESSION_PICKER_FOOTER_OPEN_RE = /(?:^|[·•]\s*)enter\s+(?:打开|open\b)/i
+const MIAO_SESSION_PICKER_FOOTER_ACTIONS_RE =
+  /(?:1-9\s*(?:固定槽|pinned)|\/\s*(?:搜索|search)|r\s*(?:重命名|rename)|p\s*(?:置顶|pin)|a\s*(?:归档|archive)|d\s*(?:删除|delete))/i
+const MIAO_SESSION_PICKER_HEADING_RE =
+  /^[┌╭─━═\s]*(?:会话|sessions)(?:\s*\([^)]*\))?[─━═┐╮\s]*$|(?:^|\s)[┌╭][─━═\s]*(?:会话|sessions)(?:\s*\([^)]*\))?[─━═┐╮\s]*$/i
+const MIAO_SESSION_PICKER_SKIP_RE =
+  /^(?:暂无会话|no\s+sessions?|没有匹配|no\s+matches?|\/\s*\S*|filter\s*:|搜索\s*:|esc\s+(?:关闭|close)|[└╰─━═┘╯]+)$/i
+
+function detectTerminalMiaoSessionPicker(
+  viewport: readonly string[],
+  paneID: string,
+): TerminalScreenQuestion | undefined {
+  let footerIdx = -1
+  for (let i = viewport.length - 1; i >= Math.max(0, viewport.length - 15); i -= 1) {
+    const line = viewport[i]!
+    if (MIAO_SESSION_PICKER_FOOTER_OPEN_RE.test(line) && MIAO_SESSION_PICKER_FOOTER_ACTIONS_RE.test(line)) {
+      footerIdx = i
+      break
+    }
+  }
+  if (footerIdx < 1) return undefined
+
+  let headingIdx = -1
+  for (let i = footerIdx - 1; i >= Math.max(0, footerIdx - 24); i -= 1) {
+    if (MIAO_SESSION_PICKER_HEADING_RE.test(viewport[i]!)) {
+      headingIdx = i
+      break
+    }
+  }
+
+  let startIdx = headingIdx >= 0 ? headingIdx + 1 : Math.max(0, footerIdx - 12)
+  if (headingIdx < 0) {
+    // Without an explicit box header (e.g., scrolled off top), anchor to the
+    // contiguous block of rows directly above the footer containing a cursor.
+    let cursorIdx = -1
+    for (let i = footerIdx - 1; i >= startIdx; i -= 1) {
+      if (/^[▸>❯›]\s+\S/.test(viewport[i]!)) {
+        cursorIdx = i
+        break
+      }
+    }
+    if (cursorIdx < 0) return undefined
+    startIdx = cursorIdx
+    while (startIdx > Math.max(0, footerIdx - 12)) {
+      const prev = viewport[startIdx - 1]!
+      if (!prev || MIAO_SESSION_PICKER_SKIP_RE.test(prev) || /^miao\s+v\d/i.test(prev) || /^[A-Za-z]:\\/.test(prev)) {
+        break
+      }
+      startIdx -= 1
+    }
+  }
+
+  const options: PendingQuestionOption[] = []
+  let selectedIndex = 0
+  let sawSelected = false
+
+  for (let i = startIdx; i < footerIdx && options.length < 16; i += 1) {
+    let line = viewport[i]!.replace(/[│┃║┘╯┐╮]+$/, "").trim()
+    if (!line || MIAO_SESSION_PICKER_SKIP_RE.test(line)) continue
+    const selectedMatch = line.match(/^[▸>❯›]\s*(.+)$/)
+    if (selectedMatch?.[1]) {
+      if (!sawSelected) {
+        selectedIndex = options.length
+        sawSelected = true
+      }
+      line = selectedMatch[1].trim()
+    }
+    let label = line
+    let description: string | undefined
+    const detailMatch = line.match(/\s{2,}(.+)$/)
+    if (detailMatch && typeof detailMatch.index === "number" && detailMatch.index > 0) {
+      label = line.slice(0, detailMatch.index).trim()
+      description = detailMatch[1]?.trim() || undefined
+    }
+    if (!label || MIAO_SESSION_PICKER_SKIP_RE.test(label)) continue
+    options.push(description ? { label, description } : { label })
+  }
+
+  if (options.length === 0) return undefined
+
+  const digest = createHash("sha256")
+    .update(JSON.stringify([paneID, "miao-sessions", options.map((opt) => opt.label)]))
+    .digest("hex")
+    .slice(0, 10)
+
+  return {
+    selectedIndex,
+    request: {
+      id: `term_picker_${digest}`,
+      step: 0,
+      questions: [
+        {
+          header: "切换历史会话 (/resume)",
+          question: "选择要恢复的 miao 会话（或取消以关闭面板）",
           multiSelect: false,
           custom: false,
           options,
@@ -1495,19 +1602,20 @@ export function make(
       const rawScreen = await readRawScreen(paneID)
       const plainScreen = stripAnsi(rawScreen)
       const trimmed = text.trim()
-      // If the user runs `/resume` while the Conversations picker is already open,
+      // If the user runs `/resume` or `/sessions` while the picker is already open,
       // keep the picker open and bump its generation so mobile surfaces it cleanly
       // instead of sending Escape (which would close the picker).
-      if (trimmed.toLowerCase() === "/resume") {
-        const existing = detectTerminalScreenQuestion(rawScreen, paneID)
-        if (existing?.request.id.startsWith("term_picker_")) {
+      const lowerCmd = trimmed.toLowerCase()
+      const existingPicker = detectTerminalScreenQuestion(rawScreen, paneID)
+      if (lowerCmd === "/resume" || lowerCmd === "/sessions") {
+        if (existingPicker?.request.id.startsWith("term_picker_")) {
           bumpScreenQuestionGen(paneID)
           return
         }
       }
-      // Dismiss any leftover modal overlay (e.g. agy Models & Quota) so typed
-      // prompts reach the input box instead of being swallowed by the overlay.
-      if (hasModalDismissHint(plainScreen)) {
+      // Dismiss any leftover modal overlay (e.g. agy Models & Quota or open picker)
+      // so typed prompts reach the input box instead of being swallowed by the overlay.
+      if (hasModalDismissHint(plainScreen) || existingPicker?.request.id.startsWith("term_picker_")) {
         await runCli(cli, ["pane", "send", "--pane", paneID, "--data", "\x1b"], 2000).catch(() => {})
         await new Promise((resolve) => setTimeout(resolve, 200))
       }
