@@ -1,6 +1,6 @@
 {
   "$schema": "https://json.schemastore.org/package.json",
-  "version": "0.5.47",
+  "version": "0.5.48",
   "name": "@miao/llm",
   "type": "module",
   "license": "MIT",
