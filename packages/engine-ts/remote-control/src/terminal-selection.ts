@@ -377,6 +377,15 @@ function runtimeForID(id: TerminalRuntimeID): { id: TerminalRuntimeID; name: str
   }
 }
 
+const CODEX_TUI_CHROME_RE =
+  /openai\s+codex|gpt-[56]\.\d+-codex|\bcodex-cli\s+\d+\.\d+|context\s+left\b/i
+
+const CLAUDE_TUI_CHROME_RE =
+  /claude\s+code|bypass\s+permissions|shift\+tab\s+to\s+cycle/i
+
+const AGY_TUI_CHROME_RE =
+  /antigravity\s+cli|\?\s*all\s+keys\s*·\s*alt\+\[\s*list|alt\+\[\s+agents/i
+
 export function detectTerminalRuntime(input: {
   title: string
   plainScreen: string
@@ -397,7 +406,7 @@ export function detectTerminalRuntime(input: {
   const recentChunk = nonEmptyLines.slice(-20).join("\n")
   if (
     AGY_MODEL_NAME_RE.test(bottomChunk) ||
-    /antigravity|\bagy\b/i.test(bottomChunk) ||
+    AGY_TUI_CHROME_RE.test(bottomChunk) ||
     /antigravity\s+cli/i.test(recentChunk)
   ) {
     return runtimeForID("agy")
@@ -405,29 +414,25 @@ export function detectTerminalRuntime(input: {
   if (MIAO_TUI_FOOTER_RE.test(bottomChunk) || /\bmiao\s+v\d+\.\d+/i.test(recentChunk)) {
     return runtimeForID("miao")
   }
-  if (/\bcodex\b|openai codex|gpt-5\.\d+-codex/i.test(bottomChunk)) {
+  if (CODEX_TUI_CHROME_RE.test(bottomChunk)) {
     return runtimeForID("codex")
   }
-  if (/claude code|bypass permissions|\bclaude\b/i.test(bottomChunk)) {
+  if (CLAUDE_TUI_CHROME_RE.test(bottomChunk)) {
     return runtimeForID("claude")
   }
   if (
-    /gemini cli|\bgemini\b/i.test(bottomChunk) &&
+    /gemini\s+cli/i.test(bottomChunk) &&
     !/antigravity/i.test(recentChunk) &&
     !AGY_MODEL_NAME_RE.test(recentChunk) &&
     !input.hasAgyTranscript
   ) {
     return runtimeForID("gemini")
   }
+  // Authoritative session/host signals come before loose text scraping so an
+  // AI reply merely mentioning "codex" or "claude" never hijacks an active agy
+  // or miao session, and transient screen redraws never drop back to "terminal".
   if (input.hasAgyTranscript) {
     return runtimeForID("agy")
-  }
-  const recentLines = nonEmptyLines.slice(-15)
-  for (let i = recentLines.length - 1; i >= 0; i -= 1) {
-    const launch = recentLines[i]!.match(/(?:[$#%>]\s*|^)(agy|codex|claude|gemini|miao)(?:\s|$)/i)
-    if (launch?.[1]) {
-      return runtimeForID(launch[1].toLowerCase() as TerminalRuntimeID)
-    }
   }
   const reported = input.activeAgent?.trim().toLowerCase()
   if (
@@ -439,18 +444,27 @@ export function detectTerminalRuntime(input: {
   ) {
     return runtimeForID(reported)
   }
+  // Match explicit shell launch lines only when preceded by a real shell prompt
+  // so markdown/code lines starting with `codex --version` do not false-match.
+  const recentLines = nonEmptyLines.slice(-15)
+  for (let i = recentLines.length - 1; i >= 0; i -= 1) {
+    const launch = recentLines[i]!.match(/(?:[$#%]\s+|[A-Za-z]:\\[^>]*>\s*)(agy|codex|claude|gemini|miao)(?:\s|$)/i)
+    if (launch?.[1]) {
+      return runtimeForID(launch[1].toLowerCase() as TerminalRuntimeID)
+    }
+  }
   const tail = cleaned.slice(-4000)
   const combined = `${input.title}\n${tail}`
   if (/\bagy\b|antigravity/i.test(combined) || AGY_MODEL_NAME_RE.test(tail)) {
     return runtimeForID("agy")
   }
-  if (/\bcodex\b|openai codex/i.test(combined)) {
+  if (CODEX_TUI_CHROME_RE.test(combined) || /\bcodex\b/i.test(input.title)) {
     return runtimeForID("codex")
   }
-  if (/\bclaude\b/i.test(combined)) {
+  if (CLAUDE_TUI_CHROME_RE.test(combined) || /\bclaude\b/i.test(input.title)) {
     return runtimeForID("claude")
   }
-  if (/\bgemini\b/i.test(combined)) {
+  if (/gemini\s+cli/i.test(combined) || /\bgemini\b/i.test(input.title)) {
     return runtimeForID("gemini")
   }
   return runtimeForID("terminal")

@@ -223,4 +223,39 @@ describe("terminal-selection", () => {
       name: "miao",
     })
   })
+
+  test("does not hijack an active agy session to codex or claude when reply prose mentions them", () => {
+    const screenWithCodexReply = [
+      "解决办法：重新安装一遍全局 @openai/codex 覆盖损坏文件即可：",
+      "npm install -g @openai/codex@latest",
+      "codex --version",
+      "要不要我现在直接在这台电脑上帮你重装并验证 codex --version？",
+      ">",
+    ].join("\n")
+
+    expect(
+      detectTerminalRuntime({
+        title: "[终端] Mtty...",
+        plainScreen: screenWithCodexReply,
+        hasAgyTranscript: true,
+        activeAgent: "agy",
+      }),
+    ).toEqual({ id: "agy", name: "Antigravity (agy)" })
+
+    expect(
+      detectTerminalRuntime({
+        title: "[终端] Mtty...",
+        plainScreen: "这里说一下 claude 和 codex 的区别\n>",
+        hasAgyTranscript: true,
+      }),
+    ).toEqual({ id: "agy", name: "Antigravity (agy)" })
+
+    expect(
+      detectTerminalRuntime({
+        title: "[终端] Mtty...",
+        plainScreen: "你是什么模型 我现在在哪\n思考中...",
+        activeAgent: "agy",
+      }),
+    ).toEqual({ id: "agy", name: "Antigravity (agy)" })
+  })
 })
