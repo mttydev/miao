@@ -246,9 +246,31 @@ impl OpenAIChat {
         if let Some(headers) = copilot {
             crate::copilot::apply(&mut request, &headers, false)?;
         }
-        let response =
-            request_with_retry("openai-chat", &self.client, request, &progress, &cancel).await?;
-        read_stream(response, progress, cancel, ChatState::default()).await
+        let request_template = &request;
+        let progress = &progress;
+        let cancel = &cancel;
+        crate::provider::stream_with_midstream_retry(
+            || {
+                Box::pin(async move {
+                    let request = request_template.try_clone().ok_or_else(|| {
+                        ProviderError::Stream("request cannot be replayed".into())
+                    })?;
+                    let response =
+                        request_with_retry("openai-chat", &self.client, request, progress, cancel)
+                            .await?;
+                    read_stream(
+                        response,
+                        progress.clone(),
+                        cancel.clone(),
+                        ChatState::default(),
+                    )
+                    .await
+                })
+            },
+            progress,
+            cancel,
+        )
+        .await
     }
 }
 

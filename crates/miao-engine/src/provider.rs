@@ -198,7 +198,69 @@ fn transport_reason(error: &reqwest::Error) -> String {
 /// Separate short retry cap for pre-connection network-unreachable failures
 /// (DNS resolution failure, no route to host, connection refused, offline).
 /// Survives brief VPN/Wi-Fi flaps without burning the full turn retry window.
-const MAX_UNREACHABLE_RETRIES: u32 = 3;
+/// A reachable host with nothing listening is a config error; this is how
+/// many refused connections one turn tolerates before naming the problem.
+const MAX_REFUSED_RETRIES: u32 = 3;
+
+/// An outage of the network itself: DNS, no route, host down. This is the
+/// class that deserves patience -- a Wi-Fi blip or a proxy restart recovers
+/// within seconds, and failing the turn over it is what made offline recovery
+/// feel broken next to agents that simply wait (agy's RetryableError class).
+/// `connection refused` is deliberately NOT here: that is a reachable host
+/// with nothing listening, i.e. a config error that deserves a fast failure.
+pub(crate) fn is_infrastructure_outage(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    lower.contains("dns error")
+        || lower.contains("failed to lookup address")
+        || lower.contains("network is unreachable")
+        || lower.contains("no route to host")
+        || lower.contains("host is down")
+        || lower.contains("enetunreach")
+        || lower.contains("ehostunreach")
+}
+
+/// How long a fully unreachable network may be waited out before the turn
+/// gives up. A Wi-Fi blip or proxy restart recovers well inside this; the
+/// backoff stretches up to 30s per attempt so the outage is slept through,
+/// not hammered.
+fn unreachable_patience() -> Duration {
+    std::env::var("MIAO_LLM_UNREACHABLE_PATIENCE_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .and_then(|value| Duration::try_from_secs_f64(value / 1000.0).ok())
+        .unwrap_or(Duration::from_secs(180))
+}
+
+/// A stream that broke in transit rather than delivering a verdict. These
+/// replay safely: the failed attempt's deltas were never committed, and
+/// clients discard the draft when the retry is announced (miao-tui does
+/// exactly that on `provider.retry`). A refusal is its own verdict and never
+/// counts as a break.
+pub(crate) fn is_transport_break(reason: &str) -> bool {
+    if reason == REFUSAL {
+        return false;
+    }
+    let lower = reason.to_ascii_lowercase();
+    [
+        "connection reset",
+        "broken pipe",
+        "connection closed",
+        "stream closed",
+        "channel closed",
+        "timed out",
+        "unexpected eof",
+        "incomplete",
+        "io error",
+        "socket",
+        "closed before",
+        "body read failed",
+    ]
+    .iter()
+    .any(|sig| lower.contains(sig))
+        || is_infrastructure_outage(&lower)
+        || is_network_unreachable(&lower)
+}
 
 pub(crate) fn is_network_unreachable(reason: &str) -> bool {
     let lower = reason.to_ascii_lowercase();
@@ -1196,13 +1258,27 @@ impl Anthropic {
         if let Some(headers) = copilot {
             crate::copilot::apply(&mut request, &headers, true)?;
         }
-        let response =
-            request_with_retry("anthropic", &self.client, request, progress, cancel).await?;
-        read_stream(
-            response,
-            progress.clone(),
-            cancel.clone(),
-            StreamState::default(),
+        stream_with_midstream_retry(
+            || {
+                let request_template = &request;
+                Box::pin(async move {
+                    let request = request_template.try_clone().ok_or_else(|| {
+                        ProviderError::Stream("request cannot be replayed".into())
+                    })?;
+                    let response =
+                        request_with_retry("anthropic", &self.client, request, progress, cancel)
+                            .await?;
+                    read_stream(
+                        response,
+                        progress.clone(),
+                        cancel.clone(),
+                        StreamState::default(),
+                    )
+                    .await
+                })
+            },
+            progress,
+            cancel,
         )
         .await
     }
@@ -1533,6 +1609,54 @@ fn announce(
     }));
 }
 
+/// How many times one streamed reply may be replayed after a mid-stream
+/// transport break before the turn fails.
+const MID_STREAM_RETRIES: usize = 3;
+
+/// Drive one streamed reply, replaying the whole request when the stream
+/// breaks in transit. The failed attempt's deltas were never committed and
+/// clients discard the draft when the retry is announced, so a replay
+/// regenerates the reply from the same full context instead of failing the
+/// turn -- the same fix agy shipped for models that failed a turn on 429/5xx
+/// instead of retrying them. Refusals and protocol errors still fail through.
+pub(crate) async fn stream_with_midstream_retry<T, F, Fut>(
+    mut dispatch: F,
+    progress: &mpsc::Sender<Value>,
+    cancel: &CancellationToken,
+) -> Result<T, ProviderError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, ProviderError>>,
+{
+    for attempt in 0..MID_STREAM_RETRIES {
+        match dispatch().await {
+            Err(ProviderError::Stream(reason)) if is_transport_break(&reason) => {
+                if attempt + 1 >= MID_STREAM_RETRIES {
+                    return Err(ProviderError::Stream(reason));
+                }
+                let pause = retry_pause(attempt, None).min(Duration::from_secs(10));
+                announce_retry(
+                    progress,
+                    cancel,
+                    RetryNotice {
+                        attempt: attempt + 1,
+                        reason: reason.clone(),
+                        status: None,
+                        cause: "midstream break",
+                        source: "midstream",
+                        pause,
+                        extended: false,
+                    },
+                )
+                .await?;
+                tokio::time::sleep(pause).await;
+            }
+            other => return other,
+        }
+    }
+    unreachable!("attempts are bounded by MID_STREAM_RETRIES")
+}
+
 pub(crate) async fn request_with_retry(
     protocol: &str,
     client: &reqwest::Client,
@@ -1552,7 +1676,8 @@ pub(crate) async fn request_with_retry(
     // other decision below is bounded by the turn's retry window, so the
     // attempt cap is only a runaway guard that the window normally wins.
     let mut self_healed = false;
-    let mut unreachable_attempts = 0u32;
+    let mut outage_since: Option<std::time::Instant> = None;
+    let mut refused_attempts = 0u32;
     for attempt in 0..scope.requests {
         if scope.budget.expired() || !scope.budget.take(scope.cap) {
             return Err(scope.budget.spent());
@@ -1708,12 +1833,43 @@ pub(crate) async fn request_with_retry(
             }
             return Err(error);
         }
+        let mut outage_pause = Duration::ZERO;
         if let ProviderError::Transport(ref msg) = error {
-            if is_network_unreachable(msg) {
-                unreachable_attempts += 1;
-                if unreachable_attempts > MAX_UNREACHABLE_RETRIES {
+            if is_infrastructure_outage(msg) {
+                // An outage is waited out, not failed fast: the patience
+                // window is far wider than the usual blip, and the backoff
+                // stretches to 30s so the outage is slept through.
+                let started = *outage_since.get_or_insert(std::time::Instant::now());
+                outage_pause = Duration::from_secs(3)
+                    .saturating_mul(2u32.saturating_pow(attempt.min(4) as u32))
+                    .min(Duration::from_secs(30));
+                if started.elapsed() > unreachable_patience() {
+                    let _ = progress
+                        .send(json!({
+                            "kind": "provider.window",
+                            "attempt": attempt + 1,
+                            "reason": reason,
+                            "status": status,
+                            "cause": cause,
+                            "requested_ms": 0,
+                            "remaining_ms": 0,
+                            "note": format!(
+                                "no retry: the network stayed unreachable for {:?}",
+                                started.elapsed()
+                            ),
+                        }))
+                        .await;
                     return Err(error);
                 }
+            } else if is_network_unreachable(msg) {
+                // A reachable host with nothing listening is a config error;
+                // fail fast after a few tries instead of burning the window.
+                refused_attempts += 1;
+                if refused_attempts > MAX_REFUSED_RETRIES {
+                    return Err(error);
+                }
+            } else {
+                outage_since = None;
             }
         }
         if scope.budget.expired()
@@ -1722,7 +1878,11 @@ pub(crate) async fn request_with_retry(
         {
             return Err(error);
         }
-        let pause = retry_pause(attempt, requested);
+        let pause = if outage_pause.is_zero() {
+            retry_pause(attempt, requested)
+        } else {
+            retry_pause(attempt, requested).max(outage_pause)
+        };
         // The loop re-checks the window before dispatching, so a pause the window
         // cannot outlast never produces another attempt: sleeping through it only
         // delays this failure, and a 15-minute `Retry-After` used to be waited out
@@ -3318,6 +3478,37 @@ mod stop_reason_tests {
 
     /// Drive the Anthropic parser to a complete message carrying `reason` and,
     /// when `call` is set, one streamed tool call.
+    #[test]
+    fn transport_breaks_are_classified_not_guessed() {
+        for reason in [
+            "connection reset by peer",
+            "broken pipe",
+            "the stream closed before the message completed",
+            "request timed out",
+            "unexpected eof while reading chunk",
+            "dns error: no addresses",
+            "network is unreachable",
+        ] {
+            assert!(is_transport_break(reason), "should break: {reason}");
+        }
+        for reason in [
+            REFUSAL,
+            "history cannot be lowered to Chat Completions",
+            "unsupported Chat route auth style",
+            "session header requires a Session-scoped request",
+        ] {
+            assert!(!is_transport_break(reason), "should not break: {reason}");
+        }
+    }
+
+    #[test]
+    fn outages_and_refused_endpoints_are_distinct_classes() {
+        assert!(is_infrastructure_outage("dns error: no addresses"));
+        assert!(is_infrastructure_outage("no route to host"));
+        assert!(!is_infrastructure_outage("connection refused"));
+        assert!(is_network_unreachable("connection refused"));
+    }
+
     fn parsed(reason: Option<&str>, call: bool) -> Result<Reply, ProviderError> {
         let mut state = StreamState::default();
         feed(
