@@ -3596,6 +3596,15 @@ impl Runtime {
         Ok(stopped)
     }
 
+    pub async fn create_cron(
+        &self,
+        session: &str,
+        name: Option<String>,
+        input: crate::cron::Input,
+    ) -> Result<Value, Error> {
+        create_operator_cron(&self.inner, session, name, input).await
+    }
+
     pub async fn cancel_cron(&self, session: &str, id: &str) -> Result<bool, Error> {
         cancel_cron(&self.inner, session, id).await
     }
@@ -8357,6 +8366,90 @@ fn spawn_cron_task(
 /// history survive; only the definition moves. The armed loop is swapped
 /// through the rearm token, so the old loop exits without resolving the
 /// schedule it no longer defines.
+async fn create_operator_cron(
+    inner: &Arc<Inner>,
+    session: &str,
+    name: Option<String>,
+    input: crate::cron::Input,
+) -> Result<Value, Error> {
+    let input = crate::cron::Input::parse(serde_json::to_value(input)?)
+        .map_err(|_| Error::Invalid("cron input is invalid".into()))?;
+    let name = match name {
+        Some(raw) => {
+            let trimmed = raw.trim().to_owned();
+            if trimmed.len() > 160 {
+                return Err(Error::Invalid("cron name is too long".into()));
+            }
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        }
+        None => None,
+    };
+    let anchor = chrono::Local::now();
+    let anchor_ms = anchor.timestamp_millis() as u64;
+    let first = crate::cron::next(input.cron.clone(), anchor)
+        .await?
+        .timestamp_millis() as u64;
+    let expires = anchor_ms.saturating_add(crate::cron::LIFETIME_MS);
+    if first >= expires {
+        return Err(Error::Invalid(
+            "cron has no occurrence within seven-day lifetime".into(),
+        ));
+    }
+    let mut timers = inner.timers.lock().await;
+    timers.retain(|_, timer| !timer.join.is_finished());
+    let mut crons = inner.crons.lock().await;
+    crons.retain(|_, cron| !cron.join.is_finished());
+    if timers.len() + crons.len() >= 64
+        || timers
+            .values()
+            .chain(crons.values())
+            .filter(|timer| timer.session == session)
+            .count()
+            >= 8
+    {
+        return Err(Error::Invalid("schedule capacity exceeded".into()));
+    }
+    drop(crons);
+    drop(timers);
+    let pattern = input.cron.clone();
+    let recurring = input.recurring;
+    let data = inner
+        .store
+        .create_operator_cron(session, inner.tools.location(), name, input, first..expires)
+        .await?;
+    let id = data["cron_id"]
+        .as_str()
+        .ok_or_else(|| Error::Invalid("cron id missing".into()))?
+        .to_owned();
+    let next = data["first_occurrence_ms"]
+        .as_u64()
+        .ok_or_else(|| Error::Invalid("cron occurrence missing".into()))?;
+    let expires = data["expires_at_ms"]
+        .as_u64()
+        .ok_or_else(|| Error::Invalid("cron lifetime missing".into()))?;
+    let background = spawn_cron_task(
+        inner,
+        session.to_owned(),
+        id.clone(),
+        pattern,
+        recurring,
+        next,
+        expires,
+    );
+    inner.crons.lock().await.insert(id.clone(), background);
+    Ok(inner
+        .store
+        .crons(session)
+        .await?
+        .into_iter()
+        .find(|row| row["cron_id"].as_str() == Some(id.as_str()))
+        .unwrap_or(data))
+}
+
 async fn edit_cron(
     inner: &Arc<Inner>,
     session: &str,

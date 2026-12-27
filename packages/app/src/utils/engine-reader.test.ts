@@ -388,4 +388,42 @@ describe("engine reader events", () => {
       await reader.close()
     }
   })
+
+  test("routes workspace and session cron RPCs cleanly", async () => {
+    const calls: Array<{ method: string; params: unknown }> = []
+    const fake: EngineTransport = {
+      request: async (method, params) => {
+        calls.push({ method, params })
+        if (method === "all_crons" || method === "crons") return []
+        if (method === "cancel_cron") return { accepted: true }
+        return { cron_id: "c1", session_id: "ses_1", cron: "0 9 * * 1-5", state: "scheduled" }
+      },
+      subscribe: async () => {},
+      onEvent: () => {},
+      onProgress: () => {},
+      close: async () => {},
+    }
+    const reader = createEngineReader({ url: "http://127.0.0.1:4096", token: "t", transport: fake })
+    try {
+      await reader.crons(undefined, "/repo")
+      await reader.crons("ses_1")
+      await reader.createCron("ses_1", { prompt: "check", cron: "0 9 * * 1-5" }, "Morning")
+      await reader.cancelCron("ses_1", "c1")
+      expect(calls).toEqual([
+        { method: "all_crons", params: { location: "/repo" } },
+        { method: "crons", params: { session_id: "ses_1" } },
+        {
+          method: "create_cron",
+          params: {
+            session_id: "ses_1",
+            name: "Morning",
+            input: { prompt: "check", cron: "0 9 * * 1-5", recurring: true, delivery: "queue" },
+          },
+        },
+        { method: "cancel_cron", params: { session_id: "ses_1", cron_id: "c1" } },
+      ])
+    } finally {
+      await reader.close()
+    }
+  })
 })

@@ -1,6 +1,7 @@
 import {
   createEngineReader,
   type EngineChildSession,
+  type EngineCronRow,
   type EngineEvent,
   type EngineHourlyUsage,
   type EngineModelRow,
@@ -39,10 +40,13 @@ import {
 } from "./live-activity"
 import {
   automationPresets,
+  clearLegacyAutomations,
+  formatCronHumanLabel,
+  formatNextOccurrence,
   formatScheduleLabel,
-  isAutomationDue,
+  isValidFiveFieldCron,
   loadAutomations,
-  saveAutomations,
+  scheduleToCronExpression,
   type AutomationSchedule,
   type WorkspaceAutomation,
 } from "./automations"
@@ -654,71 +658,167 @@ export function SessionSurface(props: {
   const [providersOpen, setProvidersOpen] = createSignal(Boolean(props.initialProvidersOpen))
   const [modelPickerOpen, setModelPickerOpen] = createSignal(false)
   const [automationsOpen, setAutomationsOpen] = createSignal(false)
-  const [allAutomations, setAllAutomations] = createSignal<WorkspaceAutomation[]>(loadAutomations())
+  const [engineCrons, setEngineCrons] = createSignal<EngineCronRow[]>([])
+  const [cronsLoading, setCronsLoading] = createSignal(false)
+  const [cronsBusy, setCronsBusy] = createSignal(false)
+  const [cronError, setCronError] = createSignal<string | undefined>()
+  const [legacyAutomations, setLegacyAutomations] = createSignal<WorkspaceAutomation[]>(
+    loadAutomations().filter((item) => item.workspace === (props.workspace ?? "")),
+  )
   const [autoNameDraft, setAutoNameDraft] = createSignal("")
   const [autoPromptDraft, setAutoPromptDraft] = createSignal("")
-  const [autoKindDraft, setAutoKindDraft] = createSignal<"interval" | "daily" | "weekdays">("daily")
+  const [autoKindDraft, setAutoKindDraft] = createSignal<"interval" | "daily" | "weekdays" | "custom">("daily")
   const [autoMinutesDraft, setAutoMinutesDraft] = createSignal(60)
   const [autoTimeDraft, setAutoTimeDraft] = createSignal("09:00")
+  const [autoCustomCronDraft, setAutoCustomCronDraft] = createSignal("0 9 * * 1-5")
 
-  const workspaceAutomations = createMemo(() =>
-    allAutomations().filter((item) => item.workspace === (props.workspace ?? "")),
-  )
   const enabledAutomationCount = createMemo(
-    () => workspaceAutomations().filter((item) => item.enabled).length,
+    () => engineCrons().filter((item) => item.state === "scheduled").length,
   )
 
-  const updateAutomations = (updater: (prev: WorkspaceAutomation[]) => WorkspaceAutomation[]) => {
-    setAllAutomations((prev) => {
-      const next = updater(prev)
-      saveAutomations(next)
-      return next
-    })
+  const refreshWorkspaceCrons = async () => {
+    setCronsLoading(true)
+    try {
+      const list = await reader.crons(undefined, props.workspace)
+      setEngineCrons(list)
+      setCronError(undefined)
+    } catch {
+      // Older sidecar builds without `all_crons` fall back gracefully to empty list
+    } finally {
+      setCronsLoading(false)
+    }
   }
 
-  const addAutomation = (input: { name: string; prompt: string; schedule: AutomationSchedule }) => {
+  createEffect(() => {
+    if (!automationsOpen()) return
+    void refreshWorkspaceCrons()
+  })
+
+  const addAutomation = async (input: { name: string; prompt: string; schedule: AutomationSchedule }) => {
     const name = input.name.trim()
     const prompt = input.prompt.trim()
-    if (!name || !prompt) return
-    const item: WorkspaceAutomation = {
-      id: `auto_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
-      workspace: props.workspace ?? "",
-      name,
-      prompt,
-      schedule: input.schedule,
-      enabled: true,
-      createdAt: Date.now(),
+    if (!name || !prompt || cronsBusy()) return
+    const cronExpr = scheduleToCronExpression(input.schedule)
+    if (!isValidFiveFieldCron(cronExpr)) {
+      setCronError(desktop.t("automations.invalidCron"))
+      return
     }
-    updateAutomations((prev) => [item, ...prev])
-  }
-
-  const triggerAutomation = async (task: WorkspaceAutomation, openInForeground: boolean) => {
-    const now = Date.now()
-    updateAutomations((prev) =>
-      prev.map((item) => (item.id === task.id ? { ...item, lastRunAt: now } : item)),
-    )
+    setCronsBusy(true)
+    setCronError(undefined)
     try {
       const sessionID = `ses_${crypto.randomUUID().replaceAll("-", "").slice(0, 24)}`
-      await reader.initialize(sessionID, `[Auto] ${task.name}`)
+      await reader.initialize(sessionID, `[Auto] ${name}`)
       await applyRememberedModelIfNeeded(sessionID, undefined)
-      await reader.admit(sessionID, task.prompt)
-      updateAutomations((prev) =>
-        prev.map((item) => (item.id === task.id ? { ...item, lastRunAt: now, lastSessionId: sessionID } : item)),
+      await reader.createCron(
+        sessionID,
+        { prompt, cron: cronExpr, recurring: true, delivery: "queue" },
+        name,
       )
+      await Promise.all([refreshWorkspaceCrons(), refreshSessions().catch(() => [])])
+    } catch (cause) {
+      setCronError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setCronsBusy(false)
+    }
+  }
+
+  const migrateLegacyAutomations = async () => {
+    const items = legacyAutomations()
+    if (items.length === 0 || cronsBusy()) return
+    setCronsBusy(true)
+    setCronError(undefined)
+    try {
+      for (const task of items) {
+        if (!task.enabled) continue
+        const sessionID = `ses_${crypto.randomUUID().replaceAll("-", "").slice(0, 24)}`
+        await reader.initialize(sessionID, `[Auto] ${task.name}`)
+        await applyRememberedModelIfNeeded(sessionID, undefined)
+        await reader.createCron(
+          sessionID,
+          {
+            prompt: task.prompt,
+            cron: scheduleToCronExpression(task.schedule),
+            recurring: true,
+            delivery: "queue",
+          },
+          task.name,
+        )
+      }
+      clearLegacyAutomations()
+      setLegacyAutomations([])
+      await Promise.all([refreshWorkspaceCrons(), refreshSessions().catch(() => [])])
+    } catch (cause) {
+      setCronError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setCronsBusy(false)
+    }
+  }
+
+  const runCronNow = async (row: EngineCronRow) => {
+    if (cronsBusy()) return
+    setCronsBusy(true)
+    setCronError(undefined)
+    try {
+      await reader.admit(row.session_id, row.input.prompt, [], { delivery: "queue" })
       if (notifyEnabled()) {
-        props.onNotify?.("miao", desktop.t("automations.triggeredNotify", { name: task.name }))
+        props.onNotify?.("miao", desktop.t("automations.triggeredNotify", { name: row.name || row.input.prompt.slice(0, 32) }))
       }
       const list = await refreshSessions().catch(() => [] as EngineSessionSummary[])
-      if (openInForeground) {
-        const match = list.find((s) => s.id === sessionID)
-        if (match) {
-          setAutomationsOpen(false)
-          void open(match, { skipWorkspaceSync: true })
-        }
+      const match = list.find((s) => s.id === row.session_id)
+      if (match) {
+        setAutomationsOpen(false)
+        void open(match, { skipWorkspaceSync: true })
       }
     } catch (cause) {
-      fail(cause)
+      setCronError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setCronsBusy(false)
     }
+  }
+
+  const cancelWorkspaceCron = async (row: EngineCronRow) => {
+    if (cronsBusy()) return
+    setCronsBusy(true)
+    setCronError(undefined)
+    try {
+      await reader.cancelCron(row.session_id, row.cron_id)
+      await refreshWorkspaceCrons()
+    } catch (cause) {
+      setCronError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setCronsBusy(false)
+    }
+  }
+
+  const rearmWorkspaceCron = async (row: EngineCronRow) => {
+    if (cronsBusy()) return
+    setCronsBusy(true)
+    setCronError(undefined)
+    try {
+      await reader.createCron(
+        row.session_id,
+        {
+          prompt: row.input.prompt,
+          cron: row.cron,
+          recurring: row.input.recurring,
+          delivery: row.input.delivery,
+        },
+        row.name,
+      )
+      await refreshWorkspaceCrons()
+    } catch (cause) {
+      setCronError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setCronsBusy(false)
+    }
+  }
+
+  const openCronSession = async (sessionID: string) => {
+    const list = await refreshSessions().catch(() => sessions())
+    const match = list.find((s) => s.id === sessionID)
+    if (!match) return
+    setAutomationsOpen(false)
+    void open(match, { skipWorkspaceSync: true })
   }
   const [memoryModalOpen, setMemoryModalOpen] = createSignal(false)
   const [memoryDocKind, setMemoryDocKind] = createSignal<WorkspaceDocKind>("memory")
@@ -3105,6 +3205,7 @@ export function SessionSurface(props: {
     })
     void refreshProviderAndModelCatalog()
     void refreshUsageMetrics(undefined)
+    void refreshWorkspaceCrons()
     // Quietly run incremental sync for opted-in external tools on startup (never runs if none enabled)
     void reader
       .externalSyncStatus(props.workspace)
@@ -3132,10 +3233,6 @@ export function SessionSurface(props: {
   }
 
   const activityTimer = window.setInterval(() => {
-    const due = workspaceAutomations().filter((task) => isAutomationDue(task))
-    for (const task of due) {
-      void triggerAutomation(task, false)
-    }
     if (document.visibilityState !== "visible") return
     void refreshSessions().catch(() => {})
     if (!view().running && !sessions().some((item) => item.activeRun)) return
@@ -6057,6 +6154,28 @@ export function SessionSurface(props: {
               </button>
             </div>
 
+            <Show when={legacyAutomations().length > 0}>
+              <div class="mt-3 flex items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200">
+                <span>{desktop.t("automations.migrateBanner", { count: legacyAutomations().length })}</span>
+                <button
+                  type="button"
+                  disabled={cronsBusy()}
+                  class="miao-press shrink-0 rounded-lg bg-amber-600 px-2.5 py-1 text-[11px] font-medium text-white hover:opacity-90 disabled:opacity-50"
+                  onClick={() => void migrateLegacyAutomations()}
+                >
+                  {desktop.t("automations.migrateButton")}
+                </button>
+              </div>
+            </Show>
+
+            <Show when={cronError()}>
+              {(msg) => (
+                <div class="mt-2 rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-1.5 text-[11px] text-red-700 dark:text-red-300">
+                  {msg()}
+                </div>
+              )}
+            </Show>
+
             {/* Starter Templates */}
             <div class="mt-3">
               <div class="mb-1.5 text-[10.5px] font-medium text-v2-text-text-faint">
@@ -6067,8 +6186,9 @@ export function SessionSurface(props: {
                   {(preset) => (
                     <button
                       type="button"
-                      class="miao-press inline-flex items-center gap-1.5 rounded-xl border border-v2-border-border-muted bg-v2-background-bg-deep/75 px-2.5 py-1.5 text-[11px] text-v2-text-text-base hover:border-v2-border-border-strong"
-                      onClick={() => addAutomation(preset)}
+                      disabled={cronsBusy()}
+                      class="miao-press inline-flex items-center gap-1.5 rounded-xl border border-v2-border-border-muted bg-v2-background-bg-deep/75 px-2.5 py-1.5 text-[11px] text-v2-text-text-base hover:border-v2-border-border-strong disabled:opacity-50"
+                      onClick={() => void addAutomation(preset)}
                     >
                       <SparklesIcon class="size-3 shrink-0 miao-accent-text" />
                       <span>{preset.name}</span>
@@ -6092,7 +6212,7 @@ export function SessionSurface(props: {
                   onInput={(event) => setAutoNameDraft(event.currentTarget.value)}
                 />
                 <div class="inline-flex items-center rounded-lg border border-v2-border-border-muted bg-v2-background-bg-base p-0.5 text-[11px]">
-                  {(["daily", "weekdays", "interval"] as const).map((kind) => (
+                  {(["daily", "weekdays", "interval", "custom"] as const).map((kind) => (
                     <button
                       type="button"
                       class="rounded-md px-2 py-0.5 font-medium"
@@ -6106,21 +6226,13 @@ export function SessionSurface(props: {
                         ? desktop.t("automations.scheduleInterval")
                         : kind === "weekdays"
                           ? desktop.t("automations.scheduleWeekdays")
-                          : desktop.t("automations.scheduleDaily")}
+                          : kind === "custom"
+                            ? desktop.t("automations.scheduleCustom")
+                            : desktop.t("automations.scheduleDaily")}
                     </button>
                   ))}
                 </div>
-                <Show
-                  when={autoKindDraft() === "interval"}
-                  fallback={
-                    <input
-                      type="time"
-                      class="rounded-lg border border-v2-border-border-muted bg-v2-background-bg-base px-2 py-1 font-mono text-[11px] outline-none"
-                      value={autoTimeDraft()}
-                      onInput={(event) => setAutoTimeDraft(event.currentTarget.value)}
-                    />
-                  }
-                >
+                <Show when={autoKindDraft() === "interval"}>
                   <div class="inline-flex items-center gap-1">
                     <input
                       type="number"
@@ -6133,6 +6245,23 @@ export function SessionSurface(props: {
                     <span class="text-[11px] text-v2-text-text-faint">{desktop.t("automations.minutesUnit")}</span>
                   </div>
                 </Show>
+                <Show when={autoKindDraft() === "daily" || autoKindDraft() === "weekdays"}>
+                  <input
+                    type="time"
+                    class="rounded-lg border border-v2-border-border-muted bg-v2-background-bg-base px-2 py-1 font-mono text-[11px] outline-none"
+                    value={autoTimeDraft()}
+                    onInput={(event) => setAutoTimeDraft(event.currentTarget.value)}
+                  />
+                </Show>
+                <Show when={autoKindDraft() === "custom"}>
+                  <input
+                    type="text"
+                    class="w-36 rounded-lg border border-v2-border-border-muted bg-v2-background-bg-base px-2 py-1 font-mono text-[11px] outline-none"
+                    placeholder={desktop.t("automations.customCronPlaceholder")}
+                    value={autoCustomCronDraft()}
+                    onInput={(event) => setAutoCustomCronDraft(event.currentTarget.value)}
+                  />
+                </Show>
               </div>
               <div class="flex items-center gap-2">
                 <input
@@ -6144,7 +6273,7 @@ export function SessionSurface(props: {
                 />
                 <button
                   type="button"
-                  disabled={!autoNameDraft().trim() || !autoPromptDraft().trim()}
+                  disabled={cronsBusy() || !autoNameDraft().trim() || !autoPromptDraft().trim()}
                   class="miao-press shrink-0 rounded-xl miao-accent-bg px-3 py-1.5 text-11-medium text-white hover:opacity-90 disabled:opacity-40"
                   onClick={() => {
                     const kind = autoKindDraft()
@@ -6153,80 +6282,129 @@ export function SessionSurface(props: {
                         ? { kind: "interval", minutes: autoMinutesDraft() }
                         : kind === "weekdays"
                           ? { kind: "weekdays", time: autoTimeDraft() }
-                          : { kind: "daily", time: autoTimeDraft() }
-                    addAutomation({ name: autoNameDraft(), prompt: autoPromptDraft(), schedule })
-                    setAutoNameDraft("")
-                    setAutoPromptDraft("")
+                          : kind === "custom"
+                            ? { kind: "custom", cron: autoCustomCronDraft() }
+                            : { kind: "daily", time: autoTimeDraft() }
+                    void addAutomation({ name: autoNameDraft(), prompt: autoPromptDraft(), schedule }).then(() => {
+                      if (!cronError()) {
+                        setAutoNameDraft("")
+                        setAutoPromptDraft("")
+                      }
+                    })
                   }}
                 >
-                  {desktop.t("automations.add")}
+                  {cronsBusy() ? desktop.t("automations.saving") : desktop.t("automations.add")}
                 </button>
               </div>
             </div>
 
-            {/* Active Automations List */}
+            {/* Durable Engine Schedules List */}
             <div class="mt-3 flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto">
               <Show
-                when={workspaceAutomations().length > 0}
+                when={engineCrons().length > 0}
                 fallback={
                   <div class="rounded-xl border border-dashed border-v2-border-border-muted px-4 py-8 text-center text-11-regular text-v2-text-text-faint">
-                    {desktop.t("automations.empty")}
+                    {cronsLoading() ? "…" : desktop.t("automations.empty")}
                   </div>
                 }
               >
-                <For each={workspaceAutomations()}>
-                  {(task) => (
-                    <div class="flex items-start justify-between gap-3 rounded-xl border border-v2-border-border-muted/75 bg-v2-background-bg-deep/45 p-3">
-                      <div class="min-w-0 flex-1">
-                        <div class="flex flex-wrap items-center gap-1.5">
-                          <span class="text-12-medium text-v2-text-text-base">{task.name}</span>
-                          <span class="miao-accent-pill rounded-full px-2 py-0.5 font-mono text-[10px]">
-                            {formatScheduleLabel(task.schedule, desktop.isZh())}
-                          </span>
-                          <span class="text-[10.5px] text-v2-text-text-faint">
-                            {task.lastRunAt
-                              ? desktop.t("automations.lastRun", {
-                                  time: formatSessionTimestamp(task.lastRunAt, desktop.isZh() ? "刚刚" : "Just now", desktop.isZh()),
-                                })
-                              : desktop.t("automations.neverRun")}
-                          </span>
+                <For each={engineCrons()}>
+                  {(row) => {
+                    const active = () => row.state === "scheduled"
+                    const stateLabel = () => {
+                      if (row.state === "scheduled") return desktop.t("automations.stateScheduled")
+                      if (row.state === "cancelled") return desktop.t("automations.stateCancelled")
+                      if (row.state === "expired") return desktop.t("automations.stateExpired")
+                      if (row.state === "completed") return desktop.t("automations.stateCompleted")
+                      return desktop.t("automations.stateFailed")
+                    }
+                    return (
+                      <div class="flex items-start justify-between gap-3 rounded-xl border border-v2-border-border-muted/75 bg-v2-background-bg-deep/45 p-3">
+                        <div class="min-w-0 flex-1">
+                          <div class="flex flex-wrap items-center gap-1.5">
+                            <span class="text-12-medium text-v2-text-text-base">
+                              {row.name || row.input.prompt.slice(0, 48)}
+                            </span>
+                            <span
+                              class="rounded-full px-2 py-0.5 text-[10px] font-medium"
+                              classList={{
+                                "miao-accent-pill": active(),
+                                "bg-v2-background-bg-layer-02 text-v2-text-text-faint": !active(),
+                              }}
+                            >
+                              {stateLabel()}
+                            </span>
+                            <span class="rounded-full border border-v2-border-border-muted px-1.5 py-0.5 text-[10px] text-v2-text-text-faint">
+                              {row.source === "operator"
+                                ? desktop.t("automations.sourceOperator")
+                                : desktop.t("automations.sourceAgent")}
+                            </span>
+                            <span class="font-mono text-[10.5px] text-v2-text-text-muted">
+                              {formatCronHumanLabel(row.cron, desktop.isZh())} ({row.cron})
+                            </span>
+                          </div>
+                          <p class="mt-1 line-clamp-2 text-[11px] text-v2-text-text-muted">{row.input.prompt}</p>
+                          <div class="mt-1.5 flex flex-wrap items-center gap-3 text-[10.5px] text-v2-text-text-faint">
+                            <Show when={active() && row.next_occurrence_ms}>
+                              <span>
+                                {desktop.t("automations.nextRun", {
+                                  time: formatNextOccurrence(row.next_occurrence_ms, desktop.isZh()),
+                                })}
+                              </span>
+                            </Show>
+                            <span>
+                              {desktop.t("automations.stats", {
+                                fired: row.fired_count,
+                                skipped: row.skipped_count,
+                              })}
+                            </span>
+                            <Show when={row.timezone}>
+                              <span class="font-mono">{row.timezone}</span>
+                            </Show>
+                          </div>
                         </div>
-                        <p class="mt-1 line-clamp-2 text-[11px] text-v2-text-text-muted">{task.prompt}</p>
+                        <div class="flex shrink-0 flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={cronsBusy()}
+                            class="miao-press rounded-lg border border-v2-border-border-muted px-2 py-1 text-[11px] text-v2-text-text-base hover:bg-v2-background-bg-layer-01 disabled:opacity-40"
+                            onClick={() => void runCronNow(row)}
+                          >
+                            {desktop.t("automations.runNow")}
+                          </button>
+                          <button
+                            type="button"
+                            class="miao-press rounded-lg border border-v2-border-border-muted px-2 py-1 text-[11px] text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                            onClick={() => void openCronSession(row.session_id)}
+                          >
+                            {desktop.t("automations.openSession")}
+                          </button>
+                          <Show
+                            when={active()}
+                            fallback={
+                              <button
+                                type="button"
+                                disabled={cronsBusy()}
+                                class="miao-press rounded-lg miao-accent-pill px-2 py-1 text-[11px] font-medium hover:opacity-90 disabled:opacity-40"
+                                onClick={() => void rearmWorkspaceCron(row)}
+                              >
+                                {desktop.t("automations.rearm")}
+                              </button>
+                            }
+                          >
+                            <button
+                              type="button"
+                              disabled={cronsBusy()}
+                              class="miao-press rounded-lg border border-v2-border-border-muted px-2 py-1 text-[11px] text-v2-text-text-faint hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base disabled:opacity-40"
+                              onClick={() => void cancelWorkspaceCron(row)}
+                            >
+                              {desktop.t("automations.stop")}
+                            </button>
+                          </Show>
+                        </div>
                       </div>
-                      <div class="flex shrink-0 items-center gap-1.5">
-                        <button
-                          type="button"
-                          class="miao-press rounded-lg border border-v2-border-border-muted px-2 py-1 text-[11px] text-v2-text-text-base hover:bg-v2-background-bg-layer-01"
-                          onClick={() => void triggerAutomation(task, true)}
-                        >
-                          {desktop.t("automations.runNow")}
-                        </button>
-                        <button
-                          type="button"
-                          class="miao-press rounded-full px-2 py-1 text-[10.5px] font-medium"
-                          classList={{
-                            "miao-accent-pill": task.enabled,
-                            "bg-v2-background-bg-layer-02 text-v2-text-text-faint": !task.enabled,
-                          }}
-                          onClick={() =>
-                            updateAutomations((prev) =>
-                              prev.map((item) => (item.id === task.id ? { ...item, enabled: !item.enabled } : item)),
-                            )
-                          }
-                        >
-                          {task.enabled ? "ON" : "OFF"}
-                        </button>
-                        <button
-                          type="button"
-                          class="miao-press rounded-lg p-1 text-v2-text-text-faint hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
-                          title={desktop.t("automations.delete")}
-                          onClick={() => updateAutomations((prev) => prev.filter((item) => item.id !== task.id))}
-                        >
-                          <TrashIcon class="size-3.5" />
-                        </button>
-                      </div>
-                    </div>
-                  )}
+                    )
+                  }}
                 </For>
               </Show>
             </div>

@@ -194,6 +194,29 @@ export type EngineHourlyBucket = {
   cost_micros?: number
 }
 
+export type EngineCronRow = {
+  cron_id: string
+  session_id: string
+  name?: string
+  source?: string
+  location?: string
+  cron: string
+  pattern?: string
+  timezone?: string
+  state: string
+  fired_count: number
+  skipped_count: number
+  next_occurrence_ms: number | null
+  first_occurrence_ms: number
+  expires_at_ms: number
+  input: {
+    prompt: string
+    cron: string
+    recurring: boolean
+    delivery: "steer" | "queue"
+  }
+}
+
 export type EngineHourlyModel = {
   provider?: string | null
   model?: string
@@ -689,6 +712,43 @@ export function createEngineReader(input: {
     /** Stop the Session's active run. Idle is a no-op the engine accepts. */
     async cancel(sessionID: string) {
       return transport.request("cancel", { session_id: sessionID })
+    },
+    /** List durable schedules for one Session or across the entire workspace. */
+    async crons(sessionID?: string, location?: string) {
+      const raw = sessionID
+        ? await transport.request("crons", { session_id: sessionID })
+        : await transport.request("all_crons", location ? { location } : {})
+      return Array.isArray(raw) ? (raw as EngineCronRow[]) : []
+    },
+    /** Schedule a durable operator-managed cron directly on an initialized Session. */
+    async createCron(
+      sessionID: string,
+      input: { prompt: string; cron: string; recurring?: boolean; delivery?: "steer" | "queue" },
+      name?: string,
+    ) {
+      return (await transport.request("create_cron", {
+        session_id: sessionID,
+        ...(name ? { name } : {}),
+        input: {
+          prompt: input.prompt,
+          cron: input.cron,
+          recurring: input.recurring ?? true,
+          delivery: input.delivery ?? "queue",
+        },
+      })) as EngineCronRow
+    },
+    /** Edit a scheduled durable cron in place. */
+    async changeCron(
+      sessionID: string,
+      change: { id: string; prompt?: string; cron?: string; recurring?: boolean; delivery?: "steer" | "queue" },
+    ) {
+      return (await transport.request("change_cron", { session_id: sessionID, change })) as EngineCronRow
+    },
+    /** Cancel a durable cron on its owning Session. */
+    async cancelCron(sessionID: string, cronID: string) {
+      return (await transport.request("cancel_cron", { session_id: sessionID, cron_id: cronID })) as {
+        accepted?: boolean
+      }
     },
     /** Admit one durable prompt. The answer arrives as events on the
      * Session's stream; `resume` lets the runner promote it at the next safe

@@ -39,6 +39,7 @@ export {
   createEngineReader,
   type EngineAccountBalance,
   type EngineChildSession,
+  type EngineCronRow,
   type EngineEvent,
   type EngineExternalSyncRunReport,
   type EngineExternalSyncSource,
