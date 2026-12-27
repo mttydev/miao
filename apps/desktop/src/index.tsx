@@ -7,7 +7,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window"
 import { open } from "@tauri-apps/plugin-dialog"
 import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification"
 import { openUrl } from "@tauri-apps/plugin-opener"
-import { relaunch } from "@tauri-apps/plugin-process"
+import { exit, relaunch } from "@tauri-apps/plugin-process"
 import { createEffect, createResource, createSignal, ErrorBoundary, onCleanup, onMount, Show } from "solid-js"
 import { render } from "solid-js/web"
 import { SessionSurface } from "./session-surface"
@@ -104,6 +104,20 @@ function Desktop() {
     await win.minimize()
   }
 
+  const quitDesktopWindow = async (win: ReturnType<typeof getCurrentWindow>) => {
+    allowWindowClose = true
+    try {
+      await win.destroy()
+      return
+    } catch {
+      // Fallback for WebView2 / platform edge cases where destroy() rejects.
+    }
+    await invoke("kill_sidecar").catch(() => {})
+    await exit(0).catch(() => {
+      allowWindowClose = false
+    })
+  }
+
   const runCloseAction = async (action: CloseAction, remember: boolean) => {
     if (remember) updateCloseBehavior(action)
     setClosePromptOpen(false)
@@ -113,12 +127,7 @@ function Desktop() {
       await hideOrMinimizeWindow(win)
       return
     }
-    allowWindowClose = true
-    try {
-      await win.close()
-    } catch {
-      allowWindowClose = false
-    }
+    await quitDesktopWindow(win)
   }
 
   onMount(() => {
@@ -130,8 +139,11 @@ function Desktop() {
       .onCloseRequested(async (event) => {
         if (allowWindowClose) return
         const decision = resolveCloseDecision(closeBehavior())
-        if (decision === "quit") return
         event.preventDefault()
+        if (decision === "quit") {
+          await quitDesktopWindow(win)
+          return
+        }
         if (decision === "minimize") {
           await hideOrMinimizeWindow(win)
           return
