@@ -3,14 +3,25 @@ import "@miao/app/index.css"
 import "./desktop.css"
 import { ThemeProvider } from "@miao/ui/theme/context"
 import { Channel, invoke } from "@tauri-apps/api/core"
+import { getCurrentWindow } from "@tauri-apps/api/window"
 import { open } from "@tauri-apps/plugin-dialog"
 import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification"
 import { openUrl } from "@tauri-apps/plugin-opener"
 import { relaunch } from "@tauri-apps/plugin-process"
-import { createEffect, createResource, createSignal, ErrorBoundary, Show } from "solid-js"
+import { createEffect, createResource, createSignal, ErrorBoundary, onCleanup, onMount, Show } from "solid-js"
 import { render } from "solid-js/web"
 import { SessionSurface } from "./session-surface"
 import type { DesktopAttachment } from "./attachments"
+import {
+  isMacPlatform,
+  readCloseBehavior,
+  recommendedCloseAction,
+  resolveCloseDecision,
+  writeCloseBehavior,
+  type CloseAction,
+  type CloseBehavior,
+} from "./close-behavior"
+import { useDesktopText } from "./i18n"
 import type {
   CustomProviderConfig,
   MiaoAccountStatus,
@@ -73,6 +84,75 @@ function Desktop() {
   const [reopenProviders, setReopenProviders] = createSignal(false)
   const [switching, setSwitching] = createSignal(false)
   const [switchError, setSwitchError] = createSignal<string>()
+  const [closeBehavior, setCloseBehaviorState] = createSignal<CloseBehavior>(readCloseBehavior())
+  const [closePromptOpen, setClosePromptOpen] = createSignal(false)
+  const [rememberCloseChoice, setRememberCloseChoice] = createSignal(true)
+  let allowWindowClose = false
+
+  const updateCloseBehavior = (next: CloseBehavior) => {
+    setCloseBehaviorState(next)
+    writeCloseBehavior(next)
+  }
+
+  const macPlatform = () => isMacPlatform(appInfo()?.platform)
+
+  const hideOrMinimizeWindow = async (win: ReturnType<typeof getCurrentWindow>) => {
+    if (macPlatform()) {
+      await win.hide()
+      return
+    }
+    await win.minimize()
+  }
+
+  const runCloseAction = async (action: CloseAction, remember: boolean) => {
+    if (remember) updateCloseBehavior(action)
+    setClosePromptOpen(false)
+    if (!isTauri) return
+    const win = getCurrentWindow()
+    if (action === "minimize") {
+      await hideOrMinimizeWindow(win)
+      return
+    }
+    allowWindowClose = true
+    try {
+      await win.close()
+    } catch {
+      allowWindowClose = false
+    }
+  }
+
+  onMount(() => {
+    if (!isTauri) return
+    let unlisten: (() => void) | undefined
+    let disposed = false
+    const win = getCurrentWindow()
+    void win
+      .onCloseRequested(async (event) => {
+        if (allowWindowClose) return
+        const decision = resolveCloseDecision(closeBehavior())
+        if (decision === "quit") return
+        event.preventDefault()
+        if (decision === "minimize") {
+          await hideOrMinimizeWindow(win)
+          return
+        }
+        setRememberCloseChoice(true)
+        setClosePromptOpen(true)
+        void win.setFocus().catch(() => {})
+      })
+      .then((fn) => {
+        if (disposed) {
+          fn()
+          return
+        }
+        unlisten = fn
+      })
+      .catch(() => {})
+    onCleanup(() => {
+      disposed = true
+      unlisten?.()
+    })
+  })
 
   const active = () => override() ?? ready.latest
 
@@ -299,8 +379,9 @@ function Desktop() {
   })
 
   return (
-    <Show
-      when={active()}
+    <>
+      <Show
+        when={active()}
       fallback={
         <Show when={!ready.error && !switchError()} fallback={<StartupError message={failure()} onRetry={() => void refetch()} />}>
           <div class="flex h-dvh items-center justify-center bg-v2-background-bg-deep text-12-regular text-v2-text-text-faint">
@@ -350,11 +431,116 @@ function Desktop() {
                 onGetRemoteControlStatus={getRemoteControlStatus}
                 onSetRemoteControlEnabled={setRemoteControlEnabled}
                 onNotify={(title, body) => void platform.notify?.(title, body)}
+                closeBehavior={closeBehavior()}
+                onChangeCloseBehavior={updateCloseBehavior}
               />
             </ErrorBoundary>
           )}
         </Show>
       )}
+    </Show>
+      <CloseConfirmDialog
+        open={closePromptOpen()}
+        isMac={macPlatform()}
+        remember={rememberCloseChoice()}
+        onToggleRemember={setRememberCloseChoice}
+        onChoose={(action) => void runCloseAction(action, rememberCloseChoice())}
+        onCancel={() => setClosePromptOpen(false)}
+      />
+    </>
+  )
+}
+
+function CloseConfirmDialog(props: {
+  open: boolean
+  isMac: boolean
+  remember: boolean
+  onToggleRemember: (next: boolean) => void
+  onChoose: (action: CloseAction) => void
+  onCancel: () => void
+}) {
+  const desktop = useDesktopText()
+  const recommended = () => recommendedCloseAction(props.isMac ? "macos" : "other")
+
+  createEffect(() => {
+    if (!props.open) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault()
+        props.onCancel()
+      }
+    }
+    window.addEventListener("keydown", onKeyDown)
+    onCleanup(() => window.removeEventListener("keydown", onKeyDown))
+  })
+
+  return (
+    <Show when={props.open}>
+      <div
+        class="miao-backdrop-enter fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[4px]"
+        onClick={props.onCancel}
+      >
+        <div
+          class="miao-modal-enter miao-modal-card w-[420px] max-w-[calc(100vw-2rem)] rounded-2xl border border-v2-border-border-muted bg-v2-background-bg-base p-5 shadow-2xl"
+          onClick={(event) => event.stopPropagation()}
+        >
+          <h2 class="text-15-medium text-v2-text-text-base">{desktop.t("closeDialog.title")}</h2>
+          <p class="mt-2 text-12-regular leading-relaxed text-v2-text-text-muted">
+            {props.isMac ? desktop.t("closeDialog.descMac") : desktop.t("closeDialog.descOther")}
+          </p>
+
+          <label class="mt-4 flex cursor-pointer select-none items-center gap-2 text-12-regular text-v2-text-text-muted">
+            <input
+              type="checkbox"
+              class="size-3.5 rounded accent-current"
+              checked={props.remember}
+              onChange={(event) => props.onToggleRemember(event.currentTarget.checked)}
+            />
+            <span>{desktop.t("closeDialog.remember")}</span>
+          </label>
+
+          <div class="mt-5 flex flex-wrap items-center justify-end gap-2">
+            <button
+              type="button"
+              class="miao-press rounded-xl border border-v2-border-border-muted px-3 py-1.5 text-12-medium text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+              onClick={props.onCancel}
+            >
+              {desktop.t("closeDialog.cancel")}
+            </button>
+            <button
+              type="button"
+              class="miao-press rounded-xl px-3.5 py-1.5 text-12-medium"
+              classList={{
+                "miao-accent-bg text-white hover:opacity-90": recommended() === "quit",
+                "border border-v2-border-border-muted bg-v2-background-bg-layer-01 text-v2-text-text-base hover:border-v2-border-border-strong":
+                  recommended() !== "quit",
+              }}
+              onClick={() => props.onChoose("quit")}
+            >
+              {desktop.t("closeDialog.quit")}
+            </button>
+            <button
+              type="button"
+              class="miao-press inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-12-medium"
+              classList={{
+                "miao-accent-bg text-white hover:opacity-90": recommended() === "minimize",
+                "border border-v2-border-border-muted bg-v2-background-bg-layer-01 text-v2-text-text-base hover:border-v2-border-border-strong":
+                  recommended() !== "minimize",
+              }}
+              onClick={() => props.onChoose("minimize")}
+            >
+              <span>
+                {props.isMac ? desktop.t("closeDialog.minimizeMac") : desktop.t("closeDialog.minimizeOther")}
+              </span>
+              <Show when={recommended() === "minimize"}>
+                <span class="rounded-full bg-white/20 px-1.5 py-0.5 text-[10px]">
+                  {desktop.t("closeDialog.recommended")}
+                </span>
+              </Show>
+            </button>
+          </div>
+        </div>
+      </div>
     </Show>
   )
 }

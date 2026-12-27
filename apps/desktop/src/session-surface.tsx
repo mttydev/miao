@@ -106,6 +106,7 @@ import {
 } from "./attachments"
 import { normalizeImageAttachment } from "./image-attachment"
 import { createImeGuard } from "./ime"
+import type { CloseBehavior } from "./close-behavior"
 import { InspectorPanel, type InspectorTab, type ShellExecutionResult } from "./inspector"
 import { countOpenTodos, extractSessionTodos } from "./inspector-usage"
 import {
@@ -511,6 +512,8 @@ export function SessionSurface(props: {
   onGetRemoteControlStatus?: () => Promise<DesktopRemoteControlStatus>
   onSetRemoteControlEnabled?: (enabled: boolean) => Promise<DesktopRemoteControlStatus>
   onNotify?: (title: string, body?: string) => void
+  closeBehavior?: CloseBehavior
+  onChangeCloseBehavior?: (next: CloseBehavior) => void
 }) {
   const reader = createEngineReader({ url: props.url, token: props.token })
   const language = useLanguage()
@@ -1020,6 +1023,22 @@ export function SessionSurface(props: {
 
   const welcomeIme = createImeGuard()
   const composerIme = createImeGuard()
+  const resetImeGuards = () => {
+    welcomeIme.reset()
+    composerIme.reset()
+  }
+  onMount(() => {
+    const onWindowBlur = () => resetImeGuards()
+    const onVisibility = () => {
+      if (document.hidden) resetImeGuards()
+    }
+    window.addEventListener("blur", onWindowBlur)
+    document.addEventListener("visibilitychange", onVisibility)
+    onCleanup(() => {
+      window.removeEventListener("blur", onWindowBlur)
+      document.removeEventListener("visibilitychange", onVisibility)
+    })
+  })
   const insertNewlineAtCursor = (el: HTMLTextAreaElement) => {
     const value = el.value
     const start = el.selectionStart ?? value.length
@@ -2030,9 +2049,11 @@ export function SessionSurface(props: {
   }
 
   const openAttachmentPicker = async () => {
+    resetImeGuards()
     if (props.onPickAttachments) {
       try {
         const picked = await props.onPickAttachments()
+        resetImeGuards()
         if (attached().length + picked.length > MAX_ATTACHMENTS) throw new AttachmentError("too_many")
         const prepared = await Promise.all(picked.map(prepareAttachment))
         addAttachments(prepared)
@@ -2045,6 +2066,7 @@ export function SessionSurface(props: {
   }
 
   const attach = async (files: FileList) => {
+    resetImeGuards()
     try {
       if (attached().length + files.length > MAX_ATTACHMENTS) throw new AttachmentError("too_many")
       const next: DesktopAttachment[] = []
@@ -4138,7 +4160,11 @@ export function SessionSurface(props: {
                       onKeyUp={(event) => setCursorPos(event.currentTarget.selectionStart ?? event.currentTarget.value.length)}
                       onCompositionStart={welcomeIme.onCompositionStart}
                       onCompositionUpdate={welcomeIme.onCompositionUpdate}
-                      onCompositionEnd={welcomeIme.onCompositionEnd}
+                      onCompositionEnd={(event) => {
+                        welcomeIme.onCompositionEnd()
+                        setDraft(event.currentTarget.value)
+                        setCursorPos(event.currentTarget.selectionStart ?? event.currentTarget.value.length)
+                      }}
                       onBlur={welcomeIme.onBlur}
                       onPaste={(event) => {
                         if (event.clipboardData?.files.length) {
@@ -4157,10 +4183,10 @@ export function SessionSurface(props: {
                             insertNewlineAtCursor(event.currentTarget)
                             return
                           }
-                          if (!event.ctrlKey && !event.metaKey) {
-                            event.preventDefault()
-                            void submit(draft())
-                          }
+                          event.preventDefault()
+                          const live = event.currentTarget.value
+                          if (live !== draft()) setDraft(live)
+                          void submit(live)
                         }
                       }}
                     />
@@ -4897,7 +4923,11 @@ export function SessionSurface(props: {
                   onKeyUp={(event) => setCursorPos(event.currentTarget.selectionStart ?? event.currentTarget.value.length)}
                   onCompositionStart={composerIme.onCompositionStart}
                   onCompositionUpdate={composerIme.onCompositionUpdate}
-                  onCompositionEnd={composerIme.onCompositionEnd}
+                  onCompositionEnd={(event) => {
+                    composerIme.onCompositionEnd()
+                    setDraft(event.currentTarget.value)
+                    setCursorPos(event.currentTarget.selectionStart ?? event.currentTarget.value.length)
+                  }}
                   onBlur={composerIme.onBlur}
                   onPaste={(event) => {
                     if (event.clipboardData?.files.length) {
@@ -4921,10 +4951,10 @@ export function SessionSurface(props: {
                         insertNewlineAtCursor(event.currentTarget)
                         return
                       }
-                      if (!event.ctrlKey && !event.metaKey) {
-                        event.preventDefault()
-                        void submit(draft())
-                      }
+                      event.preventDefault()
+                      const live = event.currentTarget.value
+                      if (live !== draft()) setDraft(live)
+                      void submit(live)
                     }
                   }}
                 />
@@ -5372,6 +5402,8 @@ export function SessionSurface(props: {
         autoApprove={autoApprove()}
         autoResume={autoResume()}
         onToggleAutoResume={() => setAutoResume(!autoResume())}
+        closeBehavior={props.closeBehavior}
+        onChangeCloseBehavior={props.onChangeCloseBehavior}
         remoteControl={remoteControl()}
         remoteControlBusy={remoteControlBusy()}
         onToggleRemoteControl={props.onSetRemoteControlEnabled ? () => void toggleRemoteControl() : undefined}

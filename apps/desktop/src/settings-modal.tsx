@@ -27,6 +27,7 @@ import {
   type StoredModelBinding,
 } from "./model-store"
 import { ProvidersPanel, type MiaoAccountStatus, type ProviderBridge } from "./providers-modal"
+import type { CloseBehavior } from "./close-behavior"
 
 export type DesktopAppInfo = {
   version: string
@@ -66,6 +67,8 @@ export function SettingsModal(props: {
   autoApprove: boolean
   autoResume?: boolean
   onToggleAutoResume?: () => void
+  closeBehavior?: CloseBehavior
+  onChangeCloseBehavior?: (next: CloseBehavior) => void
   remoteControl?: DesktopRemoteControlStatus
   remoteControlBusy?: boolean
   onToggleRemoteControl?: () => void
@@ -414,6 +417,36 @@ export function SettingsModal(props: {
                       </button>
                     </div>
                   </div>
+
+                  <Show when={props.onChangeCloseBehavior}>
+                    <div class="flex items-center justify-between gap-4">
+                      <div class="min-w-0">
+                        <div class="text-12-medium text-v2-text-text-base">{desktop.t("settings.closeBehavior")}</div>
+                        <div class="mt-0.5 text-[11px] text-v2-text-text-faint">
+                          {desktop.t("settings.closeBehaviorHint")}
+                        </div>
+                      </div>
+                      <div class="flex shrink-0 items-center rounded-xl border border-v2-border-border-muted/80 bg-v2-background-bg-layer-01 p-0.5 text-11-medium">
+                        {(["ask", "minimize", "quit"] as const).map((choice) => (
+                          <button
+                            type="button"
+                            class="miao-press rounded-lg px-2.5 py-1"
+                            classList={{
+                              "bg-v2-background-bg-base text-v2-text-text-base shadow-xs": (props.closeBehavior ?? "ask") === choice,
+                              "text-v2-text-text-muted hover:text-v2-text-text-base": (props.closeBehavior ?? "ask") !== choice,
+                            }}
+                            onClick={() => props.onChangeCloseBehavior?.(choice)}
+                          >
+                            {choice === "ask"
+                              ? desktop.t("settings.closeAsk")
+                              : choice === "minimize"
+                                ? desktop.t("settings.closeMinimize")
+                                : desktop.t("settings.closeQuit")}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </Show>
 
                   <Show when={props.onToggleRemoteControl}>
                     <div class="flex items-center justify-between gap-4">
