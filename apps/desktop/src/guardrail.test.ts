@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import {
   buildResumeInCliCommand,
+  buildResumeInMttyCommand,
   formatWindowTitle,
   guardrailToEngineSettings,
   parseGuardrailTier,
@@ -53,5 +54,10 @@ describe("buildResumeInCliCommand", () => {
   test("sanitizes session ID and builds CLI resume command", () => {
     expect(buildResumeInCliCommand("ses_abc123")).toBe("miao --session ses_abc123")
     expect(buildResumeInCliCommand(undefined)).toBe("miao")
+  })
+
+  test("builds safe mtty session handoff command", () => {
+    expect(buildResumeInMttyCommand("/tmp/my repo", "ses_123")).toBe('mtty --cwd "/tmp/my repo" -- miao --session ses_123')
+    expect(buildResumeInMttyCommand("/tmp/bad;rm -rf /", "ses_123")).toBe("mtty -- miao --session ses_123")
   })
 })

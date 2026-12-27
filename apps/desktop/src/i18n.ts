@@ -479,6 +479,21 @@ const zh = {
   "automations.lastRun": "上次运行：{{time}}",
   "automations.neverRun": "尚未运行",
   "automations.triggeredNotify": "已自动触发定时任务：{{name}}",
+  "memory.button": "规范记忆",
+  "memory.title": "项目规范与长期记忆",
+  "memory.subtitle": "透明的纯 Markdown 文件，所有对话自动遵守，无黑盒状态",
+  "memory.tabMemory": "项目记忆 (.miao/MEMORY.md)",
+  "memory.tabAgents": "AI 规范 (AGENTS.md)",
+  "memory.exists": "已生效",
+  "memory.notCreated": "尚未创建",
+  "memory.insertTemplate": "插入模板",
+  "memory.generateWithAi": "让 AI 扫描生成",
+  "memory.save": "保存文件",
+  "memory.saving": "保存中…",
+  "memory.saved": "已保存到工作区",
+  "memory.placeholder": "写下这个项目的目录入口、测试命令、代码规范或避坑要点…",
+  "ecosystem.mttyResumeTitle": "在 mtty 中接管当前会话",
+  "ecosystem.mttyResumeDesc": "用 GPU 终端无缝继续当前对话与终端工作",
 } as const
 
 const en: Record<keyof typeof zh, string> = {
@@ -960,6 +975,21 @@ const en: Record<keyof typeof zh, string> = {
   "automations.lastRun": "Last run: {{time}}",
   "automations.neverRun": "Never run",
   "automations.triggeredNotify": "Triggered automation: {{name}}",
+  "memory.button": "Memory",
+  "memory.title": "Workspace Memory & Rules",
+  "memory.subtitle": "Transparent Markdown files read by every session — zero blackbox state",
+  "memory.tabMemory": "Memory (.miao/MEMORY.md)",
+  "memory.tabAgents": "Rules (AGENTS.md)",
+  "memory.exists": "Active",
+  "memory.notCreated": "Not created",
+  "memory.insertTemplate": "Insert Template",
+  "memory.generateWithAi": "Scan & Generate with AI",
+  "memory.save": "Save File",
+  "memory.saving": "Saving…",
+  "memory.saved": "Saved to workspace",
+  "memory.placeholder": "Document architecture entry points, test commands, conventions, or pitfalls…",
+  "ecosystem.mttyResumeTitle": "Hand off Session to mtty",
+  "ecosystem.mttyResumeDesc": "Continue this exact thread inside mtty GPU terminal",
 }
 
 export type DesktopTextKey = keyof typeof zh

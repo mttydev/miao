@@ -274,6 +274,29 @@ function Desktop() {
     return invoke<string[]>("list_workspace_widgets", { workspace })
   }
 
+  const readWorkspaceDoc = async (
+    workspace: string,
+    kind: "memory" | "agents",
+  ): Promise<{ exists: boolean; path: string; content: string }> => {
+    if (!isTauri) {
+      return { exists: false, path: kind === "memory" ? ".miao/MEMORY.md" : "AGENTS.md", content: "" }
+    }
+    return invoke<{ exists: boolean; path: string; content: string }>("read_workspace_doc", { workspace, kind })
+  }
+
+  const writeWorkspaceDoc = async (
+    workspace: string,
+    kind: "memory" | "agents",
+    content: string,
+  ): Promise<{ exists: boolean; path: string; content: string }> => {
+    if (!isTauri) throw new Error("Workspace document editing requires MiaoDesktop native shell")
+    return invoke<{ exists: boolean; path: string; content: string }>("write_workspace_doc", {
+      workspace,
+      kind,
+      content,
+    })
+  }
+
   const getRemoteControlStatus = async (): Promise<DesktopRemoteControlStatus> => {
     if (!isTauri) {
       return {
@@ -424,6 +447,8 @@ function Desktop() {
                 onSaveAttachment={saveAttachment}
                 onReadFileBase64={readFileBase64}
                 onLoadWorkspaceWidgets={loadWorkspaceWidgets}
+                onReadWorkspaceDoc={readWorkspaceDoc}
+                onWriteWorkspaceDoc={writeWorkspaceDoc}
                 onOpenConfigDir={openConfigDir}
                 onCheckUpdate={checkUpdate}
                 onInstallUpdate={installUpdate}
