@@ -58,6 +58,7 @@ import {
 import type { MiaoAccountStatus } from "./providers-modal"
 import { getMiaoPricingWindow, summarizeMiaoWallet } from "./wallet"
 import { buildSavingsCardSvg, renderSavingsCardPngBlob, svgToDataUrl } from "./savings-card"
+import { analyzeContextCompiler } from "./context-compiler"
 import {
   evaluateBudgetStatus,
   loadSessionBudgetGuard,
@@ -638,6 +639,11 @@ export function InspectorPanel(props: InspectorProps) {
     return Math.min(100, (ctx.tokens / ctx.window) * 100)
   })
 
+  const [compilerDiagOpen, setCompilerDiagOpen] = createSignal(false)
+  const contextCompiler = createMemo(() =>
+    analyzeContextCompiler(props.usage, effectiveContext(), desktop.isZh()),
+  )
+
   // Session Billing & Usage
   const sessionBilling = createMemo(() => {
     const raw = props.usage
@@ -1124,8 +1130,23 @@ export function InspectorPanel(props: InspectorProps) {
                       </Show>
                       <div class="flex flex-wrap items-center gap-1.5 pt-0.5 text-[11px] text-v2-text-text-faint">
                         <Show when={ctx().cacheHitRatio !== undefined}>
-                          <span class="miao-accent-pill rounded-md px-1.5 py-0.5 font-mono font-medium">
+                          <span
+                            class="rounded-md px-1.5 py-0.5 font-mono font-medium"
+                            classList={{
+                              "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300":
+                                contextCompiler().grade === "optimal",
+                              "miao-accent-pill": contextCompiler().grade === "healthy",
+                              "miao-rust-pill": contextCompiler().grade === "degraded",
+                              "bg-v2-background-bg-layer-01 text-v2-text-text-muted":
+                                contextCompiler().grade === "cold",
+                            }}
+                          >
                             {desktop.t("inspector.cacheHit")} {Math.round(ctx().cacheHitRatio! * 100)}%
+                          </span>
+                        </Show>
+                        <Show when={contextCompiler().toolBloatWarning}>
+                          <span class="miao-rust-pill rounded-md px-1.5 py-0.5 text-[10px] font-medium">
+                            {desktop.t("compiler.toolBloatBadge")}
                           </span>
                         </Show>
                         <For each={ctx().parts.slice(0, 4)}>
@@ -1136,6 +1157,131 @@ export function InspectorPanel(props: InspectorProps) {
                           )}
                         </For>
                       </div>
+
+                      {/* Cache-Aware Context Compiler Prefix Split & Diagnostics */}
+                      <Show when={contextCompiler().hasDiagnostics}>
+                        <div class="mt-1 flex flex-col gap-1.5 rounded-xl border border-v2-border-border-muted/65 bg-v2-background-bg-deep/65 p-2.5">
+                          <Show when={contextCompiler().totalPartTokens > 0}>
+                            <div class="flex flex-col gap-1">
+                              <div class="flex items-center justify-between gap-2 text-[10px] text-v2-text-text-faint">
+                                <span>
+                                  {desktop.t("compiler.stablePrefix")} {contextCompiler().stablePct}% (
+                                  {compactTokens(contextCompiler().stableTokens)})
+                                </span>
+                                <span>
+                                  {desktop.t("compiler.volatileTail")} {contextCompiler().volatilePct}% (
+                                  {compactTokens(contextCompiler().volatileTokens)})
+                                </span>
+                              </div>
+                              <div class="flex h-1.5 w-full overflow-hidden rounded-full bg-v2-background-bg-layer-02">
+                                <div
+                                  class="h-full bg-emerald-500/75"
+                                  style={{ width: `${contextCompiler().stablePct}%` }}
+                                />
+                                <div
+                                  class="h-full bg-amber-500/75"
+                                  style={{ width: `${contextCompiler().volatilePct}%` }}
+                                />
+                              </div>
+                            </div>
+                          </Show>
+
+                          <button
+                            type="button"
+                            class="flex items-center justify-between gap-2 text-[10.5px] font-medium text-v2-text-text-muted hover:text-v2-text-text-base"
+                            onClick={() => setCompilerDiagOpen((v) => !v)}
+                          >
+                            <span class="inline-flex items-center gap-1.5">
+                              <span>{desktop.t("compiler.diagnosticsToggle")}</span>
+                              <Show when={contextCompiler().grade !== "cold"}>
+                                <span
+                                  class="rounded-full px-1.5 py-0.5 text-[9.5px]"
+                                  classList={{
+                                    "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300":
+                                      contextCompiler().grade === "optimal",
+                                    "miao-accent-pill": contextCompiler().grade === "healthy",
+                                    "miao-rust-pill": contextCompiler().grade === "degraded",
+                                  }}
+                                >
+                                  {contextCompiler().grade === "optimal"
+                                    ? desktop.t("compiler.gradeOptimal")
+                                    : contextCompiler().grade === "healthy"
+                                      ? desktop.t("compiler.gradeHealthy")
+                                      : desktop.t("compiler.gradeDegraded")}
+                                </span>
+                              </Show>
+                            </span>
+                            <span class="font-mono text-[10px] text-v2-text-text-faint">
+                              {compilerDiagOpen() ? "−" : "+"}
+                            </span>
+                          </button>
+
+                          <Show when={compilerDiagOpen() || contextCompiler().grade === "degraded"}>
+                            <div class="flex flex-col gap-1.5 border-t border-v2-border-border-muted/60 pt-1.5 text-[10.5px] text-v2-text-text-muted">
+                              <div class="flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
+                                <span class="rounded bg-v2-background-bg-base px-1.5 py-0.5">
+                                  {desktop.t("compiler.warmTurns", { count: contextCompiler().warmTurns })}
+                                </span>
+                                <Show when={contextCompiler().expectedRebuilds > 0}>
+                                  <span class="rounded bg-v2-background-bg-base px-1.5 py-0.5">
+                                    {desktop.t("compiler.rebuilds", { count: contextCompiler().expectedRebuilds })}
+                                  </span>
+                                </Show>
+                                <Show when={contextCompiler().missTurns > 0}>
+                                  <span class="miao-rust-pill rounded px-1.5 py-0.5">
+                                    {desktop.t("compiler.misses", {
+                                      turns: contextCompiler().missTurns,
+                                      tokens: compactTokens(contextCompiler().missTokens),
+                                    })}
+                                  </span>
+                                </Show>
+                                <Show when={contextCompiler().coldMedianMinutes !== undefined}>
+                                  <span class="rounded bg-v2-background-bg-base px-1.5 py-0.5">
+                                    {desktop.t("compiler.coldGap", {
+                                      mins: Math.round(contextCompiler().coldMedianMinutes!),
+                                    })}
+                                  </span>
+                                </Show>
+                              </div>
+
+                              <Show when={contextCompiler().lastInvalidation}>
+                                {(inv) => (
+                                  <div class="text-[10.5px] text-v2-text-text-faint">
+                                    {desktop.t("compiler.lastBreak")}:{" "}
+                                    <span class="font-medium text-v2-text-text-base">{inv().label}</span>
+                                  </div>
+                                )}
+                              </Show>
+
+                              <Show when={contextCompiler().missCauses.length > 0}>
+                                <div class="flex flex-wrap items-center gap-1">
+                                  <span class="text-[10px] text-v2-text-text-faint">
+                                    {desktop.t("compiler.missCausesTitle")}:
+                                  </span>
+                                  <For each={contextCompiler().missCauses.slice(0, 4)}>
+                                    {(item) => (
+                                      <span class="rounded bg-v2-background-bg-base px-1.5 py-0.5 text-[10px] text-v2-text-text-base">
+                                        {item.label} ×{item.count}
+                                      </span>
+                                    )}
+                                  </For>
+                                </div>
+                              </Show>
+
+                              <Show when={contextCompiler().recommendations.length > 0}>
+                                <div class="flex flex-col gap-1 rounded-lg bg-v2-background-bg-base/80 p-2 text-[10.5px] leading-snug text-v2-text-text-base">
+                                  <span class="text-[9.5px] font-semibold uppercase tracking-wide text-v2-text-text-faint">
+                                    {desktop.t("compiler.adviceTitle")}
+                                  </span>
+                                  <For each={contextCompiler().recommendations}>
+                                    {(tip) => <div>• {tip}</div>}
+                                  </For>
+                                </div>
+                              </Show>
+                            </div>
+                          </Show>
+                        </div>
+                      </Show>
                     </div>
                   )}
                 </Show>
