@@ -106,6 +106,7 @@ import {
 } from "./attachments"
 import { normalizeImageAttachment } from "./image-attachment"
 import { createImeGuard } from "./ime"
+import { collectNeedsYouItems } from "./needs-you"
 import type { CloseBehavior } from "./close-behavior"
 import { InspectorPanel, type InspectorTab, type ShellExecutionResult } from "./inspector"
 import { countOpenTodos, extractSessionTodos } from "./inspector-usage"
@@ -1013,6 +1014,15 @@ export function SessionSurface(props: {
       })
       .sort((a, b) => b.updatedAt - a.updatedAt)
   })
+  const needsYouItems = createMemo(() =>
+    collectNeedsYouItems({
+      sessions: visibleSessions(),
+      selectedId: selected(),
+      selectedStatus: view().status,
+      finishedIds: finishedSessions(),
+      fallbackTitle: desktop.t("sidebar.newTask"),
+    }),
+  )
   const touchSessionTimestamp = (sessionId: string, at = Date.now()) => {
     setLiveUpdatedAt((prev) => ((prev[sessionId] ?? 0) >= at ? prev : { ...prev, [sessionId]: at }))
   }
@@ -3664,6 +3674,79 @@ export function SessionSurface(props: {
             </div>
 
             <div class="min-h-0 flex-1 overflow-y-auto px-2.5 pb-2">
+              <Show
+                when={needsYouItems().length > 0}
+                fallback={
+                  <div class="mb-2 flex items-center justify-between gap-2 rounded-xl border border-v2-border-border-muted/60 bg-v2-background-bg-base/60 px-2.5 py-1.5">
+                    <div class="flex items-center gap-1.5">
+                      <span class="size-1.5 rounded-full bg-emerald-500/75" />
+                      <span class="text-[11px] font-medium text-v2-text-text-muted">
+                        {desktop.t("needsYou.title")}
+                      </span>
+                    </div>
+                    <span class="text-[10.5px] text-v2-text-text-faint">{desktop.t("needsYou.empty")}</span>
+                  </div>
+                }
+              >
+                <div class="mb-2 rounded-xl border miao-accent-border bg-v2-background-bg-base/85 p-2">
+                  <div class="mb-1.5 flex items-center justify-between gap-1.5 px-1">
+                    <div class="flex items-center gap-1.5">
+                      <span class="size-2 rounded-full miao-accent-bg" />
+                      <span class="text-[11px] font-semibold text-v2-text-text-base">
+                        {desktop.t("needsYou.title")}
+                      </span>
+                      <span class="miao-accent-pill rounded-full px-1.5 py-0.5 font-mono text-[10px] leading-none">
+                        {needsYouItems().length}
+                      </span>
+                    </div>
+                    <Show when={finishedSessions().size > 0}>
+                      <button
+                        type="button"
+                        class="text-[10.5px] text-v2-text-text-faint hover:text-v2-text-text-base"
+                        onClick={() => setFinishedSessions(new Set<string>())}
+                      >
+                        {desktop.t("needsYou.markAllRead")}
+                      </button>
+                    </Show>
+                  </div>
+                  <div class="flex flex-col gap-1">
+                    <For each={needsYouItems()}>
+                      {(item) => (
+                        <button
+                          type="button"
+                          class="miao-press flex w-full items-center justify-between gap-1.5 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-v2-background-bg-layer-01"
+                          classList={{
+                            "bg-v2-background-bg-layer-01": selected() === item.sessionId,
+                          }}
+                          onClick={() => {
+                            setFinishedSessions((prev) => {
+                              if (!prev.has(item.sessionId)) return prev
+                              const next = new Set(prev)
+                              next.delete(item.sessionId)
+                              return next
+                            })
+                            void open(item.session)
+                          }}
+                        >
+                          <span class="min-w-0 flex-1 truncate text-11-medium text-v2-text-text-base">
+                            {item.title}
+                          </span>
+                          <span
+                            class="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium leading-none"
+                            classList={{
+                              "miao-accent-pill": item.kind === "approval" || item.kind === "question",
+                              "miao-rust-pill": item.kind === "failed",
+                              "bg-v2-background-bg-layer-02 text-v2-text-text-muted": item.kind === "finished",
+                            }}
+                          >
+                            {desktop.t(`needsYou.${item.kind}`)}
+                          </span>
+                        </button>
+                      )}
+                    </For>
+                  </div>
+                </div>
+              </Show>
               <For each={groups()}>
                 {(group) => (
                   <Show when={group.rows.length > 0 || group.showWhenEmpty}>
