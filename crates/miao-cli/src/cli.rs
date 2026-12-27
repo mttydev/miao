@@ -5589,6 +5589,10 @@ fn serve_forever(rest: &[String]) -> Result<(), String> {
     let mut model: Option<String> = None;
     let mut idle_ms: Option<u64> = None;
     let mut remote_host: Option<PathBuf> = None;
+    let mut service_mode = false;
+    let mut status_only = false;
+    let mut minibot_interval_secs: Option<u64> = None;
+    let mut minibot_label: Option<String> = None;
     let mut index = 0;
     while index < rest.len() {
         let value = |offset: usize| rest.get(offset + 1).cloned();
@@ -5626,12 +5630,49 @@ fn serve_forever(rest: &[String]) -> Result<(), String> {
                 ));
                 index += 2;
             }
+            "--service" => {
+                service_mode = true;
+                index += 1;
+            }
+            "--status" => {
+                status_only = true;
+                index += 1;
+            }
+            "--minibot-interval-secs" => {
+                minibot_interval_secs = Some(
+                    value(index)
+                        .ok_or("--minibot-interval-secs needs a value")?
+                        .parse()
+                        .map_err(|_| "--minibot-interval-secs must be a number")?,
+                );
+                index += 2;
+            }
+            "--minibot-label" => {
+                minibot_label = Some(value(index).ok_or("--minibot-label needs a value")?);
+                index += 2;
+            }
             _ => index += 1,
         }
     }
     let workspace =
         workspace.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let db = serve_database(db, &workspace);
+    if status_only {
+        let probe = miao_engine::service_mode::probe_service(&db);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&probe).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    let mut service_lock = if service_mode {
+        Some(
+            miao_engine::service_mode::ServiceLock::acquire(&db, None, Some(&workspace))
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
     let model = model
         .or_else(|| std::env::var("MIAO_ENGINE_MODEL").ok())
         .unwrap_or_else(|| "unavailable/model".into());
@@ -5658,20 +5699,62 @@ fn serve_forever(rest: &[String]) -> Result<(), String> {
             .await
             .map_err(|error| error.to_string())?;
         let address = listener.local_addr().map_err(|error| error.to_string())?;
+        if let Some(lock) = service_lock.as_mut() {
+            lock.update_address(format!("http://{address}"));
+        }
         let token = std::env::var("MIAO_SERVER_PASSWORD")
             .unwrap_or_else(|_| uuid::Uuid::new_v4().to_string());
         let remote = match remote_host {
             Some(config) => Some(spawn_remote_host(&config, &db, address, &token)?),
             None => None,
         };
-        println!("miao serve listening on http://{address} token={token}");
+        let minibot_handle = if service_mode {
+            minibot_interval_secs.map(|secs| {
+                let store = configured.runtime.store().clone();
+                let ws = workspace.clone();
+                let label = minibot_label.clone();
+                let interval = Duration::from_secs(secs.clamp(30, 86_400));
+                tokio::spawn(async move {
+                    let mut ticker = tokio::time::interval(interval);
+                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    loop {
+                        ticker.tick().await;
+                        let _ = miao_engine::mini_bot::poll_and_dispatch(
+                            &store,
+                            &ws,
+                            label.as_deref(),
+                            None,
+                            false,
+                        )
+                        .await;
+                    }
+                })
+            })
+        } else {
+            None
+        };
+        if service_mode {
+            println!(
+                "miao serve --service listening on http://{address} token={token} service_mode=true system_service_registered=false"
+            );
+        } else {
+            println!("miao serve listening on http://{address} token={token}");
+        }
         let served = miao_engine::http::serve_with_idle_timeout(
             configured.runtime,
             listener,
             token,
-            idle_ms.map(Duration::from_millis),
+            if service_mode {
+                None
+            } else {
+                idle_ms.map(Duration::from_millis)
+            },
         )
         .await;
+        if let Some(handle) = minibot_handle {
+            handle.abort();
+        }
+        drop(service_lock);
         if let Some(mut child) = remote {
             #[cfg(unix)]
             {

@@ -809,6 +809,26 @@ pub enum Command {
         #[serde(default)]
         workspace: Option<String>,
     },
+    /// Inspect explicit opt-in `miao serve --service` ownership, single-home
+    /// lock status, active Sessions, and recent Mini Bot trigger records.
+    ServiceStatus,
+    /// Poll GitHub PR check failures and labeled issues and launch isolated
+    /// worktree Sessions (deduplicated durably in SQLite).
+    MiniBotPoll {
+        #[serde(default)]
+        workspace: Option<String>,
+        #[serde(default)]
+        issue_label: Option<String>,
+        #[serde(default)]
+        max_triggers: Option<usize>,
+        #[serde(default)]
+        dry_run: bool,
+    },
+    /// List persisted Mini Bot trigger records across service restarts.
+    MiniBotHistory {
+        #[serde(default)]
+        limit: Option<usize>,
+    },
     /// Persist which external agent sources the operator opted into syncing.
     ExternalSyncConfigure {
         enabled: Vec<String>,
