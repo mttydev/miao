@@ -309,6 +309,30 @@ pub(crate) async fn shutdown(session: &mut Session) {
     }
 }
 
+/// Shape the page's accessibility skeleton: drop empty names, cap the list.
+/// The page collects `role` + `name` pairs; this is the model- and human-
+/// readable structure of the page without its prose.
+fn ax_summary(raw: Option<&Value>, limit: usize) -> Vec<Value> {
+    let Some(items) = raw.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let name = item.get("name")?.as_str()?.trim();
+            if name.is_empty() {
+                return None;
+            }
+            let role = item.get("role")?.as_str()?;
+            Some(json!({
+                "role": role,
+                "name": name.chars().take(120).collect::<String>(),
+            }))
+        })
+        .take(limit.clamp(1, 80))
+        .collect()
+}
+
 pub(crate) async fn drive(
     session: &mut Session,
     action: Action,
@@ -354,11 +378,16 @@ pub(crate) async fn drive(
       visible: rect.width > 0 && rect.height > 0
     }};
   }}).filter(x => x.visible || x.text);
+  const ax = Array.from(document.querySelectorAll('h1,h2,h3,h4,h5,h6,nav,header,footer,main,aside,[role="banner"],[role="main"],[role="navigation"],[role="contentinfo"],[role="search"],[role="form"]')).slice(0, 80).map(el => ({{
+    role: el.getAttribute('role') || el.tagName.toLowerCase(),
+    name: (el.getAttribute('aria-label') || el.innerText || '').trim().slice(0, 120)
+  }});
   return JSON.stringify({{
     title: document.title,
     url: location.href,
     text: (document.body ? document.body.innerText : '').slice(0, 8000),
-    elements: items
+    elements: items,
+    ax: ax
   }});
 }})()"#
             );
@@ -370,7 +399,11 @@ pub(crate) async fn drive(
                 )
                 .await?;
             let text = value["result"]["value"].as_str().unwrap_or("{}");
-            Ok(serde_json::from_str(text).unwrap_or_else(|_| json!({"title": "", "text": text})))
+            let mut snapshot: Value =
+                serde_json::from_str(text).unwrap_or_else(|_| json!({"title": "", "text": text}));
+            let accessibility = ax_summary(snapshot.get("ax"), limit);
+            snapshot["accessibility"] = Value::Array(accessibility);
+            Ok(snapshot)
         }
         Action::Click { selector, .. } => {
             let sel_json = serde_json::to_string(&selector).map_err(|e| e.to_string())?;
@@ -863,6 +896,29 @@ mod tests {
         std::env::remove_var("MIAO_BROWSER_EVAL");
         assert!(!eval_opted_in());
         let _ = input; // the refusal above already exercised the real path
+    }
+
+    #[test]
+    fn the_accessibility_summary_drops_empty_names_and_caps() {
+        let raw = serde_json::json!([
+            {"role": "h1", "name": "  Title  "},
+            {"role": "nav", "name": ""},
+            {"role": "main", "name": "content"},
+            {"role": "footer", "name": "   "}
+        ]);
+        let summary = ax_summary(Some(&raw), 80);
+        assert_eq!(summary.len(), 2);
+        assert_eq!(summary[0]["role"], "h1");
+        assert_eq!(summary[0]["name"], "Title");
+        assert_eq!(summary[1]["role"], "main");
+
+        let cap = serde_json::json!([
+            {"role": "h1", "name": "a"},
+            {"role": "h2", "name": "b"},
+            {"role": "h3", "name": "c"}
+        ]);
+        assert_eq!(ax_summary(Some(&cap), 2).len(), 2);
+        assert!(ax_summary(None, 80).is_empty());
     }
 
     #[test]
