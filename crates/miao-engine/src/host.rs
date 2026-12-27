@@ -439,6 +439,7 @@ impl Host {
                     .execute_operator_terminal(&session_id, "terminal_stop", json!({ "id": id }))
                     .await
             }
+            Command::DeliveryProof { session_id } => runtime.delivery_proof(&session_id).await,
             Command::WorktreeRemove { root, name, force } => {
                 let checkout = std::path::Path::new(&root);
                 let tree = checkout.join(crate::worktree::DIRECTORY).join(&name);

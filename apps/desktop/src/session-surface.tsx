@@ -54,6 +54,7 @@ import { buildHandoffPrompt, rankHandoffCandidates, type HandoffCandidate } from
 import { parseDocumentPreviewFromBase64, type DocumentPreview } from "./doc-preview"
 import { DocumentPreviewModal } from "./doc-preview-modal"
 import { TerminalDrawer } from "./terminal-drawer"
+import { DeliveryProofModal } from "./delivery-proof-modal"
 import { normalizeWorktreeName } from "./git-workflow"
 import {
   buildResumeInCliCommand,
@@ -941,6 +942,7 @@ export function SessionSurface(props: {
   const [hourlyUsage, setHourlyUsage] = createSignal<EngineHourlyUsage>()
   const [planQuota, setPlanQuota] = createSignal<EnginePlanQuota>()
   const [forking, setForking] = createSignal(false)
+  const [proofModalOpen, setProofModalOpen] = createSignal(false)
   const [groupState, setGroupStateRaw] = createSignal<SessionGroupState>(loadSessionGroupState())
   const [draftGroupId, setDraftGroupId] = createSignal<string | undefined>()
   const [groupDialog, setGroupDialog] = createSignal<
@@ -5748,8 +5750,10 @@ export function SessionSurface(props: {
                         type="button"
                         class="miao-press inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-11-medium transition-colors"
                         classList={{
+                          "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300": activeGuardrail() === "assist",
                           "miao-accent-border miao-accent-pill": activeGuardrail() === "full",
-                          "border-v2-border-border-muted/70 bg-v2-background-bg-deep/60 text-v2-text-text-muted hover:border-v2-border-border-strong hover:text-v2-text-text-base": activeGuardrail() !== "full",
+                          "border-v2-border-border-muted/70 bg-v2-background-bg-deep/60 text-v2-text-text-muted hover:border-v2-border-border-strong hover:text-v2-text-text-base":
+                            activeGuardrail() !== "full" && activeGuardrail() !== "assist",
                         }}
                         title={desktop.t("guardrail.title")}
                         onClick={() => setGuardrailMenuOpen((v) => !v)}
@@ -5951,6 +5955,7 @@ export function SessionSurface(props: {
             if (!sid) return undefined
             return reader.prList(sid, { state: "open", limit: 12 })
           }}
+          onOpenDeliveryProof={() => setProofModalOpen(true)}
         />
       </div>
 
@@ -6573,6 +6578,16 @@ export function SessionSurface(props: {
           </div>
         </div>
       </Show>
+
+      <DeliveryProofModal
+        open={proofModalOpen()}
+        onClose={() => setProofModalOpen(false)}
+        onLoadProof={async () => {
+          const sid = selected()
+          if (!sid) throw new Error("No active session")
+          return reader.deliveryProof(sid)
+        }}
+      />
     </div>
   )
 }

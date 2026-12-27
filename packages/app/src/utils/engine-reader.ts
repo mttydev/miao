@@ -292,6 +292,62 @@ export type EngineTerminalInfo = {
   exit?: Record<string, unknown> | null
 }
 
+export type EngineDeliverySandboxAttestation = {
+  enabled: boolean
+  backend: "seatbelt" | "landlock" | "appcontainer" | "confined" | "none" | string
+  network_allowed: boolean
+  mode: string
+  auto_approve: boolean
+  safe_autopilot: boolean
+  zero_secret_env: boolean
+  writable_root: string
+  approvals_count: number
+  auto_allowed_count: number
+  denied_escalations: number
+}
+
+export type EngineDeliveryVerificationReceipt = {
+  source: string
+  command: string
+  ok: boolean
+  exit_code?: number | null
+}
+
+export type EngineDeliveryChanges = {
+  repository: boolean
+  branch?: string | null
+  head_sha?: string | null
+  file_count: number
+  additions: number
+  deletions: number
+  files: string[]
+}
+
+export type EngineDeliveryEfficiency = {
+  turns: number
+  tool_calls: number
+  input_tokens: number
+  output_tokens: number
+  cache_read_tokens: number
+  cache_hit_ratio?: number | null
+  cost_amount: number
+  currency: string
+}
+
+export type EngineDeliveryProof = {
+  session_id: string
+  title: string
+  generated_at_ms: number
+  verified_status: "verified" | "failed" | "unverified" | string
+  proof_sha256: string
+  proof_short_id: string
+  sandbox: EngineDeliverySandboxAttestation
+  verifications: EngineDeliveryVerificationReceipt[]
+  changes: EngineDeliveryChanges
+  efficiency: EngineDeliveryEfficiency
+  markdown: string
+}
+
 export type EngineTerminalStartResult = {
   id: string
   rows: number
@@ -913,6 +969,12 @@ export function createEngineReader(input: {
         session_id: sessionID,
         id,
       })) as EngineTerminalReadResult
+    },
+    /** Build a deterministic Proof-Carrying Delivery card for this Session. */
+    async deliveryProof(sessionID: string) {
+      return (await transport.request("delivery_proof", {
+        session_id: sessionID,
+      })) as EngineDeliveryProof
     },
     /** Admit one durable prompt. The answer arrives as events on the
      * Session's stream; `resume` lets the runner promote it at the next safe

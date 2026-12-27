@@ -156,6 +156,7 @@ export type InspectorProps = {
   onOpenExternal?: (url: string) => void
   onFetchPrDetail?: (number?: number) => Promise<EnginePrDetailResponse | undefined>
   onFetchPrList?: () => Promise<EnginePrListResponse | undefined>
+  onOpenDeliveryProof?: () => void
 }
 
 const QUICK_SCRIPTS = ["git status", "git diff --stat", "bun test", "bun typecheck", "bun run build"] as const
@@ -2102,11 +2103,24 @@ export function InspectorPanel(props: InspectorProps) {
                       <GitBranchIcon class="size-3.5 shrink-0 miao-accent-text" />
                       <span class="miao-kicker text-v2-text-text-faint">{desktop.t("git.actionsTitle")}</span>
                     </div>
-                    <Show when={files().length > 0}>
-                      <span class="miao-accent-pill rounded-full px-1.5 py-0.5 font-mono text-[11px]">
-                        {files().length}
-                      </span>
-                    </Show>
+                    <div class="flex items-center gap-1.5">
+                      <Show when={props.onOpenDeliveryProof && props.hasActiveSession}>
+                        <button
+                          type="button"
+                          class="miao-press inline-flex items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-[10.5px] font-medium text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300"
+                          title={desktop.t("proof.title")}
+                          onClick={() => props.onOpenDeliveryProof?.()}
+                        >
+                          <CheckCircleIcon class="size-2.5 shrink-0" />
+                          <span>{desktop.t("proof.button")}</span>
+                        </button>
+                      </Show>
+                      <Show when={files().length > 0}>
+                        <span class="miao-accent-pill rounded-full px-1.5 py-0.5 font-mono text-[11px]">
+                          {files().length}
+                        </span>
+                      </Show>
+                    </div>
                   </div>
                   <Show when={files().length > 0}>
                     <div class="flex items-center gap-1.5">
