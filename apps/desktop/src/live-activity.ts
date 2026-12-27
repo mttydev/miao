@@ -1,5 +1,9 @@
-import type { EngineProgress } from "@miao/client/engine"
 import type { ToolCallEntry } from "./events"
+
+export type LiveProgressEventLike = {
+  kind?: string
+  [key: string]: unknown
+}
 
 export type LiveProgressPhase = "idle" | "submitting" | "waiting" | "thinking" | "text" | "tool_args"
 
@@ -72,8 +76,8 @@ export function describeToolActivity(
   return { title: isZh ? `正在执行 ${tool}` : `Running ${tool}`, detail }
 }
 
-export function extractLiveProgressUpdate(event: EngineProgress): LiveProgressUpdate | undefined {
-  const rec = event as Record<string, unknown>
+export function extractLiveProgressUpdate(event: LiveProgressEventLike): LiveProgressUpdate | undefined {
+  const rec = event
 
   if (event.kind === "tool.progress") {
     const raw =
