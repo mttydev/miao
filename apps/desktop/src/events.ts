@@ -101,6 +101,7 @@ export type DerivedSessionView = {
   timeline: TimelineItem[]
   pendingApprovals: PendingApproval[]
   pendingQuestions: PendingQuestion[]
+  activeTools: ToolCallEntry[]
   artifacts: SessionArtifact[]
   running: boolean
   status: "running" | "approval" | "question" | "failed" | "idle"
@@ -434,6 +435,7 @@ export function deriveSessionView(events: EngineEvent[]): DerivedSessionView {
       const toolKind = classifyTool(toolName)
       const existing = callById.get(callId)
       if (existing) {
+        existing.status = "running"
         if (!existing.resource && resource) existing.resource = resource
         if (existing.input === undefined && data.input !== undefined) existing.input = data.input
       } else {
@@ -482,6 +484,19 @@ export function deriveSessionView(events: EngineEvent[]): DerivedSessionView {
           last.attachments = attachments
         }
       }
+      for (const part of parts) {
+        if (typeof part !== "object" || part === null) continue
+        const rec = part as Record<string, unknown>
+        if (rec.type !== "tool_result") continue
+        const callId = String(rec.tool_use_id ?? rec.call_id ?? "")
+        const matched = callId ? callById.get(callId) : undefined
+        if (!matched) continue
+        const text = extractToolResultText(rec.content)
+        const isError = rec.is_error === true
+        if (text) matched.output = text
+        matched.isError = isError
+        matched.status = isError ? "error" : "done"
+      }
       continue
     }
 
@@ -517,7 +532,7 @@ export function deriveSessionView(events: EngineEvent[]): DerivedSessionView {
               resource,
               input: rec.input,
               isError: false,
-              status: "done",
+              status: isRunning ? "running" : "done",
               kind: toolKind,
             }
             callById.set(callId, entry)
@@ -627,10 +642,13 @@ export function deriveSessionView(events: EngineEvent[]): DerivedSessionView {
             ? "failed"
             : "idle"
 
+  const activeTools = Array.from(callById.values()).filter((entry) => entry.status === "running")
+
   return {
     timeline,
     pendingApprovals,
     pendingQuestions,
+    activeTools,
     artifacts: Array.from(artifacts.values()).sort((a, b) => b.lastSeq - a.lastSeq),
     running: isRunning,
     status,

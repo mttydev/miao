@@ -167,4 +167,30 @@ describe("deriveSessionView", () => {
     ])
     expect(afterToolStart.retryNotice).toBeUndefined()
   })
+
+  test("keeps committed tool_use running in activeTools until user/tool result settles it", () => {
+    const runningView = deriveSessionView([
+      ev(1, "run.started"),
+      ev(2, "message.committed", {
+        role: "assistant",
+        content: [{ type: "tool_use", id: "call_render", name: "render_image", input: { path: "card.png" } }],
+      }),
+    ])
+    expect(runningView.activeTools).toHaveLength(1)
+    expect(runningView.activeTools[0]?.tool).toBe("render_image")
+    expect(runningView.activeTools[0]?.status).toBe("running")
+
+    const settledView = deriveSessionView([
+      ev(1, "run.started"),
+      ev(2, "message.committed", {
+        role: "assistant",
+        content: [{ type: "tool_use", id: "call_render", name: "render_image", input: { path: "card.png" } }],
+      }),
+      ev(3, "message.committed", {
+        role: "user",
+        content: [{ type: "tool_result", tool_use_id: "call_render", content: "ok" }],
+      }),
+    ])
+    expect(settledView.activeTools).toHaveLength(0)
+  })
 })

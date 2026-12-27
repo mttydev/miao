@@ -33,6 +33,11 @@ import {
 } from "./events"
 import { buildCreatorModePrompt } from "./creator-widgets"
 import {
+  deriveLiveActivityBanner,
+  extractLiveProgressUpdate,
+  type LiveProgressPhase,
+} from "./live-activity"
+import {
   automationPresets,
   formatScheduleLabel,
   isAutomationDue,
@@ -555,6 +560,18 @@ export function SessionSurface(props: {
   const [loadingSession, setLoadingSession] = createSignal(false)
   const [streamingText, setStreamingText] = createSignal("")
   const [streamingThinking, setStreamingThinking] = createSignal("")
+  const [livePhase, setLivePhase] = createSignal<LiveProgressPhase>("idle")
+  const [liveToolName, setLiveToolName] = createSignal<string | undefined>()
+  const [liveToolArgBytes, setLiveToolArgBytes] = createSignal(0)
+  const [liveToolOutputLine, setLiveToolOutputLine] = createSignal<string | undefined>()
+  const [activityStartedAt, setActivityStartedAt] = createSignal<number | undefined>()
+  const [activityNow, setActivityNow] = createSignal(Date.now())
+  const resetLiveProgress = () => {
+    setLivePhase("idle")
+    setLiveToolName(undefined)
+    setLiveToolArgBytes(0)
+    setLiveToolOutputLine(undefined)
+  }
   const [live, setLive] = createSignal(false)
   const [error, setError] = createSignal<string>()
   const [draft, setDraft] = createSignal("")
@@ -1892,6 +1909,7 @@ export function SessionSurface(props: {
     scrollToBottom(true)
     setStreamingText("")
     setStreamingThinking("")
+    resetLiveProgress()
     setLive(false)
     setError(undefined)
     setSessionStateDoc(undefined)
@@ -1980,6 +1998,17 @@ export function SessionSurface(props: {
             acceptingStream = true
             setStreamingText("")
             setStreamingThinking("")
+            setLivePhase("waiting")
+            setLiveToolName(undefined)
+            setLiveToolArgBytes(0)
+            setLiveToolOutputLine(undefined)
+          } else if (event.kind === "tool.started" || event.kind === "tool.dispatched") {
+            setLivePhase("waiting")
+            setLiveToolName(undefined)
+            setLiveToolArgBytes(0)
+            setLiveToolOutputLine(undefined)
+          } else if (event.kind === "tool.completed") {
+            setLiveToolOutputLine(undefined)
           } else if (
             event.kind === "run.finished" ||
             event.kind === "stop" ||
@@ -1991,6 +2020,7 @@ export function SessionSurface(props: {
             acceptingStream = false
             setStreamingText("")
             setStreamingThinking("")
+            resetLiveProgress()
           }
           if (
             event.kind === "input.admitted" ||
@@ -2024,6 +2054,12 @@ export function SessionSurface(props: {
       if (delta) setStreamingText((current) => current + delta)
       const reasoning = progressReasoningDeltaText(event)
       if (reasoning) setStreamingThinking((current) => current + reasoning)
+      const update = extractLiveProgressUpdate(event)
+      if (!update) return
+      if (update.phase) setLivePhase(update.phase)
+      if (update.toolName) setLiveToolName(update.toolName)
+      if (update.toolArgBytes) setLiveToolArgBytes((prev) => prev + update.toolArgBytes!)
+      if (update.toolOutputLine) setLiveToolOutputLine(update.toolOutputLine)
     })
     setLive(Boolean(unsubscribe))
     void refreshInspectorAux(session.id, { includeGlobal: false })
@@ -3159,6 +3195,40 @@ export function SessionSurface(props: {
     if (current === "failed") return { label: desktop.t("status.failed"), cls: "miao-rust-pill" }
     return { label: live() ? desktop.t("status.live") : desktop.t("status.idle"), cls: "bg-v2-background-bg-layer-01 text-v2-text-text-muted" }
   }
+
+  createEffect(() => {
+    const active = view().running || busy()
+    if (!active) {
+      setActivityStartedAt(undefined)
+      return
+    }
+    if (!activityStartedAt()) {
+      const now = Date.now()
+      setActivityStartedAt(now)
+      setActivityNow(now)
+    }
+    const timer = window.setInterval(() => setActivityNow(Date.now()), 1000)
+    onCleanup(() => window.clearInterval(timer))
+  })
+
+  const liveActivityBanner = createMemo(() => {
+    const started = activityStartedAt()
+    const elapsedSec = started ? Math.max(0, Math.floor((activityNow() - started) / 1000)) : 0
+    return deriveLiveActivityBanner({
+      running: view().running,
+      submitting: busy(),
+      activeTools: view().activeTools,
+      retryNotice: view().retryNotice,
+      livePhase: livePhase(),
+      liveToolName: liveToolName(),
+      liveToolArgBytes: liveToolArgBytes(),
+      liveToolOutputLine: liveToolOutputLine(),
+      streamingText: streamingText(),
+      streamingThinking: streamingThinking(),
+      elapsedSec,
+      isZh: desktop.isZh(),
+    })
+  })
 
   const handleInspectPath = (path: string) => {
     setInspectorOpen(true)
@@ -4916,18 +4986,68 @@ export function SessionSurface(props: {
                   )}
                 </For>
 
-                {/* Running Pulse Indicator */}
-                <Show when={view().running && !streamingText() && !streamingThinking() && view().pendingApprovals.length === 0 && view().pendingQuestions.length === 0}>
-                  <div class="flex items-center gap-2 py-2 text-12-regular text-v2-text-text-faint">
-                    <span class="size-2 shrink-0 animate-pulse rounded-full miao-accent-bg" />
-                    <Show when={view().retryNotice} fallback={desktop.t("timeline.thinkingLive")}>
-                      {(retry) => (
-                        <span class="min-w-0 break-words text-v2-text-text-muted">
-                          {`${desktop.t("timeline.thinkingLive")} · #${retry().attempt}: ${retry().reason}`}
+                {/* Always-Visible Live Activity Card (keeps users informed during rendering, long tools, and turns) */}
+                <Show
+                  when={
+                    view().pendingApprovals.length === 0 &&
+                    view().pendingQuestions.length === 0 &&
+                    liveActivityBanner()
+                      ? liveActivityBanner()
+                      : undefined
+                  }
+                >
+                  {(banner) => (
+                    <div class="miao-accent-surface flex items-start justify-between gap-3 rounded-2xl border px-3.5 py-2.5">
+                      <div class="flex min-w-0 flex-1 items-start gap-2.5">
+                        <span class="relative mt-1.5 flex size-2.5 shrink-0">
+                          <span class="absolute inline-flex h-full w-full animate-ping rounded-full miao-accent-bg opacity-60" />
+                          <span class="relative inline-flex size-2.5 rounded-full miao-accent-bg" />
                         </span>
-                      )}
-                    </Show>
-                  </div>
+                        <div class="min-w-0 flex-1">
+                          <div class="flex flex-wrap items-center gap-1.5 text-12-medium text-v2-text-text-base">
+                            <span>{banner().title}</span>
+                            <Show when={banner().toolCount}>
+                              {(count) => (
+                                <span class="miao-accent-pill rounded-full px-1.5 py-0.5 font-mono text-[10px] leading-none">
+                                  ×{count()}
+                                </span>
+                              )}
+                            </Show>
+                            <Show when={banner().elapsedLabel}>
+                              {(elapsed) => (
+                                <span class="rounded-full bg-v2-background-bg-base/80 px-1.5 py-0.5 font-mono text-[10.5px] text-v2-text-text-muted">
+                                  {desktop.isZh() ? `已用 ${elapsed()}` : elapsed()}
+                                </span>
+                              )}
+                            </Show>
+                          </div>
+                          <Show when={banner().detail}>
+                            {(detail) => (
+                              <div class="mt-0.5 truncate font-mono text-[11px] text-v2-text-text-muted" title={detail()}>
+                                {detail()}
+                              </div>
+                            )}
+                          </Show>
+                          <Show when={banner().outputLine}>
+                            {(line) => (
+                              <div class="mt-1 truncate rounded-md bg-v2-background-bg-base/75 px-2 py-1 font-mono text-[10.5px] text-v2-text-text-faint" title={line()}>
+                                ▸ {line()}
+                              </div>
+                            )}
+                          </Show>
+                        </div>
+                      </div>
+                      <Show when={view().running && selected()}>
+                        <button
+                          type="button"
+                          class="miao-press shrink-0 rounded-lg border border-v2-border-border-muted bg-v2-background-bg-base/80 px-2 py-1 text-[11px] font-medium text-v2-text-text-muted hover:border-v2-border-border-strong hover:text-v2-text-text-base"
+                          onClick={() => selected() && void reader.cancel(selected()!).catch(fail)}
+                        >
+                          {language.t("desktop.surface.action.stop")}
+                        </button>
+                      </Show>
+                    </div>
+                  )}
                 </Show>
               </div>
             </div>
