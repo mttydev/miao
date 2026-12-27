@@ -58,6 +58,13 @@ import { TerminalDrawer } from "./terminal-drawer"
 import { DeliveryProofModal } from "./delivery-proof-modal"
 import { BranchRaceModal } from "./branch-race-modal"
 import { loadWorkspaceVerifyCommand } from "./verify-loop"
+import { SessionHandoffModal } from "./session-handoff-modal"
+import {
+  buildRestoredSessionPrompt,
+  clampHandoffPayload,
+  sealHandoffBundle,
+  type HandoffMessage,
+} from "./session-handoff"
 import { normalizeWorktreeName } from "./git-workflow"
 import {
   buildResumeInCliCommand,
@@ -949,6 +956,7 @@ export function SessionSurface(props: {
   const [proofModalOpen, setProofModalOpen] = createSignal(false)
   const [raceModalOpen, setRaceModalOpen] = createSignal(false)
   const [activeRace, setActiveRace] = createSignal<EngineRaceInfo | undefined>()
+  const [handoffModalOpen, setHandoffModalOpen] = createSignal(false)
   const [groupState, setGroupStateRaw] = createSignal<SessionGroupState>(loadSessionGroupState())
   const [draftGroupId, setDraftGroupId] = createSignal<string | undefined>()
   const [groupDialog, setGroupDialog] = createSignal<
@@ -3158,6 +3166,12 @@ export function SessionSurface(props: {
       run: () => void runShell(buildResumeInMttyCommand(props.workspace, selected())),
     },
     {
+      id: "session-handoff",
+      label: desktop.t("handoff.menuTitle"),
+      hint: "QR · .miao-handoff.json",
+      run: () => setHandoffModalOpen(true),
+    },
+    {
       id: "workspace-memory",
       label: desktop.t("memory.title"),
       hint: ".miao/MEMORY.md · AGENTS.md",
@@ -3835,6 +3849,21 @@ export function SessionSurface(props: {
                       </span>
                     </span>
                     <span class="block text-[10.5px] text-v2-text-text-faint">{desktop.t("ecosystem.remoteDesc")}</span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="flex w-full items-start gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-v2-background-bg-layer-01"
+                  onClick={() => {
+                    setEcosystemMenuOpen(false)
+                    setHandoffModalOpen(true)
+                  }}
+                >
+                  <SparklesIcon class="mt-0.5 size-3.5 shrink-0 miao-accent-text" />
+                  <span class="min-w-0 flex-1">
+                    <span class="block text-12-medium text-v2-text-text-base">{desktop.t("handoff.menuTitle")}</span>
+                    <span class="block text-[10.5px] text-v2-text-text-faint">{desktop.t("handoff.menuDesc")}</span>
                   </span>
                 </button>
                 <button
@@ -6660,6 +6689,72 @@ export function SessionSurface(props: {
         }}
         onOpenBranchSession={(sessionId) => {
           setSelected(sessionId)
+        }}
+      />
+
+      <SessionHandoffModal
+        open={handoffModalOpen()}
+        onClose={() => setHandoffModalOpen(false)}
+        sessionId={selected()}
+        sessionTitle={displayTitle(state()?.title, sessions().find((s) => s.id === selected())?.preview)}
+        workspace={props.workspace}
+        remoteControl={remoteControl()}
+        remoteControlBusy={remoteControlBusy()}
+        onToggleRemoteControl={props.onSetRemoteControlEnabled ? () => void toggleRemoteControl() : undefined}
+        cliResumeCommand={buildResumeInCliCommand(selected())}
+        onOpenInMtty={() => void runShell(buildResumeInMttyCommand(props.workspace, selected()))}
+        onExportBundle={async () => {
+          const sid = selected()
+          if (!sid) throw new Error("No active session")
+          const [recapRes, headRes, diffRes] = await Promise.all([
+            reader.recap(sid).catch(() => undefined),
+            vcsStatus()?.repository ? runShell("git rev-parse --short=12 HEAD").catch(() => undefined) : Promise.resolve(undefined),
+            vcsStatus()?.repository ? runShell("git diff HEAD").catch(() => undefined) : Promise.resolve(undefined),
+          ])
+          const messages: HandoffMessage[] = []
+          for (const item of view().timeline) {
+            if ((item.kind === "user" || item.kind === "assistant") && item.text.trim()) {
+              messages.push({ role: item.kind, text: item.text.trim() })
+            }
+          }
+          const vcs = vcsStatus()
+          const payload = clampHandoffPayload({
+            sessionId: sid,
+            title: displayTitle(state()?.title, sessions().find((s) => s.id === sid)?.preview),
+            workspace: props.workspace,
+            sourceHost: remoteControl()?.host_name ?? undefined,
+            recap: recapRes?.text,
+            messages,
+            branch: vcs?.branch ?? undefined,
+            headSha: headRes?.exitCode === 0 ? headRes.output.trim() : undefined,
+            changedFiles: (vcs?.files ?? []).map((f) => f.path),
+            dirtyPatch: diffRes?.exitCode === 0 && diffRes.output.trim() ? diffRes.output : undefined,
+          })
+          return sealHandoffBundle(payload)
+        }}
+        onRestoreBundle={async (bundle, shouldApplyPatch) => {
+          const newId = `ses_${crypto.randomUUID().replaceAll("-", "").slice(0, 24)}`
+          await reader.initialize(newId, `[Migrated] ${bundle.title}`)
+          await applyRememberedModelIfNeeded(newId, undefined)
+          let patchApplied = false
+          if (shouldApplyPatch && bundle.git?.dirtyPatch && vcsStatus()?.repository) {
+            const bytes = new TextEncoder().encode(bundle.git.dirtyPatch)
+            let bin = ""
+            for (const b of bytes) bin += String.fromCharCode(b)
+            const b64 = btoa(bin)
+            const isWin = typeof navigator !== "undefined" && /windows/i.test(navigator.userAgent)
+            const cmd = isWin
+              ? `powershell -NoProfile -Command "[System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64}')) | git apply --3way"`
+              : `printf '%s' '${b64}' | base64 -d | git apply --3way`
+            const res = await runShell(cmd).catch(() => ({ exitCode: 1, output: "" }))
+            patchApplied = res.exitCode === 0
+          }
+          const prompt = buildRestoredSessionPrompt(bundle, patchApplied, desktop.isZh())
+          await reader.admit(newId, prompt)
+          setSelected(newId)
+          void refreshSessions()
+          void refreshVcs(newId)
+          return { patchApplied }
         }}
       />
     </div>
