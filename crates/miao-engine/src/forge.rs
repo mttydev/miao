@@ -215,6 +215,120 @@ impl Store {
             "pr": detail,
         }))
     }
+
+    /// The forge credentials this engine resolved for the Session's host:
+    /// source, login and nothing else. Token material never leaves this
+    /// module, so the answer is safe for every client.
+    pub async fn repo_accounts(&self, session: &str) -> Result<Value, Error> {
+        let Some(root) = self.location(session).await? else {
+            return Err(Error::Invalid("Session does not exist".into()));
+        };
+        let info = detect_repo(&root).await?;
+        let host = info.host.as_deref().unwrap_or("github.com");
+        let base = github_api_base(host);
+        let mut accounts = Vec::new();
+        if let Some(token) = forge_env_token(host) {
+            let login = forge_login(&base, Some(token)).await;
+            accounts.push(json!({ "source": "env", "login": login }));
+        }
+        if let Some(token) = forge_gh_cli_token(host).await {
+            let login = forge_login(&base, Some(token)).await;
+            accounts.push(json!({ "source": "gh_cli", "login": login }));
+        }
+        Ok(json!({
+            "host": host,
+            "active": accounts.first().and_then(|a| a.get("source")).cloned(),
+            "credential_store": "pending",
+            "accounts": accounts,
+        }))
+    }
+
+    /// Open one pull request. Writes never run without a resolved credential:
+    /// GitHub rejects them anyway, and an explicit answer beats a doomed
+    /// request that reads like a network failure.
+    pub async fn pr_create(
+        &self,
+        session: &str,
+        title: &str,
+        head: &str,
+        base_branch: &str,
+        body: Option<&str>,
+    ) -> Result<Value, Error> {
+        let Some(root) = self.location(session).await? else {
+            return Err(Error::Invalid("Session does not exist".into()));
+        };
+        let info = detect_repo(&root).await?;
+        let host = info.host.as_deref().unwrap_or("github.com");
+        let owner = info.owner.as_deref().unwrap_or_default();
+        let repo = info.repo.as_deref().unwrap_or_default();
+        let token = require_write_token(host).await?;
+        let base = github_api_base(host);
+        let input = NewPr {
+            title: title.to_owned(),
+            head: head.to_owned(),
+            base_branch: base_branch.to_owned(),
+            body: body.map(str::to_owned),
+        };
+        github_create_pull(&base, owner, repo, &input, Some(&token)).await
+    }
+
+    /// Comment on one pull request. The caller confirms; this executes.
+    pub async fn pr_comment(&self, session: &str, number: u64, body: &str) -> Result<Value, Error> {
+        let Some(root) = self.location(session).await? else {
+            return Err(Error::Invalid("Session does not exist".into()));
+        };
+        let info = detect_repo(&root).await?;
+        let host = info.host.as_deref().unwrap_or("github.com");
+        let owner = info.owner.as_deref().unwrap_or_default();
+        let repo = info.repo.as_deref().unwrap_or_default();
+        let token = require_write_token(host).await?;
+        let base = github_api_base(host);
+        github_comment(&base, owner, repo, number, body, Some(&token)).await
+    }
+
+    /// Merge one pull request. A refused merge carries the forge's own
+    /// reason, so the operator sees "branch protection" instead of "error".
+    pub async fn pr_merge(
+        &self,
+        session: &str,
+        number: u64,
+        method: Option<&str>,
+    ) -> Result<Value, Error> {
+        let method = match method.unwrap_or("squash") {
+            "merge" => "merge",
+            "rebase" => "rebase",
+            "squash" => "squash",
+            other => {
+                return Err(Error::Invalid(format!(
+                    "unsupported merge method {other:?}: use merge, squash or rebase"
+                )))
+            }
+        };
+        let Some(root) = self.location(session).await? else {
+            return Err(Error::Invalid("Session does not exist".into()));
+        };
+        let info = detect_repo(&root).await?;
+        let host = info.host.as_deref().unwrap_or("github.com");
+        let owner = info.owner.as_deref().unwrap_or_default();
+        let repo = info.repo.as_deref().unwrap_or_default();
+        let token = require_write_token(host).await?;
+        let base = github_api_base(host);
+        github_merge(&base, owner, repo, number, method, Some(&token)).await
+    }
+
+    /// Close one pull request without merging.
+    pub async fn pr_close(&self, session: &str, number: u64) -> Result<Value, Error> {
+        let Some(root) = self.location(session).await? else {
+            return Err(Error::Invalid("Session does not exist".into()));
+        };
+        let info = detect_repo(&root).await?;
+        let host = info.host.as_deref().unwrap_or("github.com");
+        let owner = info.owner.as_deref().unwrap_or_default();
+        let repo = info.repo.as_deref().unwrap_or_default();
+        let token = require_write_token(host).await?;
+        let base = github_api_base(host);
+        github_close(&base, owner, repo, number, Some(&token)).await
+    }
 }
 
 pub fn parse_remote_url(raw: &str) -> Option<ParsedRemote> {
@@ -308,6 +422,215 @@ fn github_api_base(host: &str) -> String {
     } else {
         format!("https://{host}/api/v3")
     }
+}
+
+/// The env tier alone, so `repo_accounts` can name each credential's source.
+/// `resolve_github_token` chains the tiers; this answers "what does env hold".
+fn forge_env_token(host: &str) -> Option<String> {
+    let keys: &[&str] = if host.eq_ignore_ascii_case("github.com") {
+        &["GH_TOKEN", "GITHUB_TOKEN"]
+    } else {
+        &["GH_ENTERPRISE_TOKEN"]
+    };
+    for key in keys {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// The `gh` CLI tier alone. One bounded probe; a missing or failing `gh` is
+/// just an absent tier, not an error.
+async fn forge_gh_cli_token(host: &str) -> Option<String> {
+    let output = tokio::time::timeout(
+        GH_TOKEN_TIMEOUT,
+        Command::new("gh")
+            .args(["auth", "token", "--hostname", host])
+            .stdin(Stdio::null())
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let token = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token)
+    }
+}
+
+/// The login a token belongs to, for the accounts answer. The /user lookup
+/// rides the shared ETag cache, so repeated account panels cost nothing.
+async fn forge_login(base: &str, token: Option<String>) -> Option<String> {
+    let url = format!("{base}/user");
+    let (value, _) = github_get_json(&url, token.as_deref()).await.ok()?;
+    value["login"].as_str().map(str::to_owned)
+}
+
+/// Writes need a credential. Reads may serve a public repo anonymously, but a
+/// write without a token is refused here with the fix in the message rather
+/// than sent to a 401 the UI would read as "GitHub is down".
+async fn require_write_token(host: &str) -> Result<String, Error> {
+    resolve_github_token(host).await.ok_or_else(|| {
+        Error::Invalid(format!(
+            "GitHub write requires a credential: set {} or run `gh auth login`",
+            if host.eq_ignore_ascii_case("github.com") {
+                "GH_TOKEN"
+            } else {
+                "GH_ENTERPRISE_TOKEN"
+            }
+        ))
+    })
+}
+
+/// One non-idempotent forge call: no cache, no retries. Errors follow
+/// [`github_get_json`]: the forge's own message, redacted, with a hint that
+/// names the fix. A refused merge surfaces "not mergeable", not "HTTP 405".
+async fn github_send_json(
+    method: &str,
+    url: &str,
+    token: Option<&str>,
+    body: &Value,
+) -> Result<Value, Error> {
+    let mut req = http_client()
+        .request(
+            reqwest::Method::from_bytes(method.as_bytes())
+                .map_err(|_| Error::Invalid(format!("invalid HTTP method {method:?}")))?,
+            url,
+        )
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .json(body);
+    if let Some(secret) = token {
+        req = req.bearer_auth(secret);
+    }
+    let resp = req.send().await.map_err(|error| {
+        Error::Invalid(redact_secret(
+            &format!("GitHub API request failed: {error}"),
+            token,
+        ))
+    })?;
+    let status = resp.status();
+    let body_text = resp.text().await.map_err(|error| {
+        Error::Invalid(redact_secret(
+            &format!("GitHub API body read failed: {error}"),
+            token,
+        ))
+    })?;
+    if !status.is_success() {
+        let message = serde_json::from_str::<Value>(&body_text)
+            .ok()
+            .and_then(|v| v["message"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
+        let hint = match status.as_u16() {
+            401 => "GitHub authentication failed; refresh GH_TOKEN or `gh auth login`",
+            403 => "GitHub refused the write (permissions, branch protection, or rate limit)",
+            404 => "GitHub repository or PR not found",
+            405 => "GitHub refused the merge",
+            422 => "GitHub rejected the request payload",
+            _ => "GitHub API returned an error",
+        };
+        return Err(Error::Invalid(redact_secret(
+            &format!("{hint}: {message}"),
+            token,
+        )));
+    }
+    if body_text.is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_str(&body_text).map_err(|error| {
+        Error::Invalid(redact_secret(
+            &format!("GitHub API returned invalid JSON: {error}"),
+            token,
+        ))
+    })
+}
+
+/// The writable fields of a new pull request, kept together so the wire call
+/// stays under clippy's argument ceiling and callers read like the form.
+struct NewPr {
+    title: String,
+    head: String,
+    base_branch: String,
+    body: Option<String>,
+}
+
+async fn github_create_pull(
+    base: &str,
+    owner: &str,
+    repo: &str,
+    input: &NewPr,
+    token: Option<&str>,
+) -> Result<Value, Error> {
+    let url = format!("{base}/repos/{owner}/{repo}/pulls");
+    let payload = json!({
+        "title": input.title,
+        "head": input.head,
+        "base": input.base_branch,
+        "body": input.body,
+    });
+    let value = github_send_json("POST", &url, token, &payload).await?;
+    Ok(json!({
+        "number": value["number"],
+        "title": value["title"],
+        "state": value["state"],
+        "html_url": value["html_url"],
+        "head": value["head"]["ref"],
+        "base": value["base"]["ref"],
+    }))
+}
+
+async fn github_comment(
+    base: &str,
+    owner: &str,
+    repo: &str,
+    number: u64,
+    body: &str,
+    token: Option<&str>,
+) -> Result<Value, Error> {
+    let url = format!("{base}/repos/{owner}/{repo}/issues/{number}/comments");
+    let value = github_send_json("POST", &url, token, &json!({ "body": body })).await?;
+    Ok(json!({ "id": value["id"], "html_url": value["html_url"] }))
+}
+
+async fn github_merge(
+    base: &str,
+    owner: &str,
+    repo: &str,
+    number: u64,
+    method: &str,
+    token: Option<&str>,
+) -> Result<Value, Error> {
+    let url = format!("{base}/repos/{owner}/{repo}/pulls/{number}/merge");
+    let value = github_send_json("PUT", &url, token, &json!({ "merge_method": method })).await?;
+    Ok(json!({
+        "merged": value["merged"].as_bool().unwrap_or(true),
+        "sha": value["sha"],
+    }))
+}
+
+async fn github_close(
+    base: &str,
+    owner: &str,
+    repo: &str,
+    number: u64,
+    token: Option<&str>,
+) -> Result<Value, Error> {
+    let url = format!("{base}/repos/{owner}/{repo}/pulls/{number}");
+    let value = github_send_json("PATCH", &url, token, &json!({ "state": "closed" })).await?;
+    Ok(json!({
+        "number": value["number"],
+        "state": value["state"],
+        "html_url": value["html_url"],
+    }))
 }
 
 async fn run_git(root: &str, args: &[&str]) -> Result<Option<String>, Error> {
@@ -998,5 +1321,148 @@ mod tests {
             .to_string();
         assert!(err.contains("authentication failed"));
         assert!(!err.contains("tok_secret"));
+    }
+
+    /// A mock that answers the four write endpoints and records every
+    /// request line, so tests assert on the exact method and path sent.
+    async fn spawn_mock_forge_writes() -> (String, std::sync::Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen: std::sync::Arc<Mutex<Vec<String>>> = Default::default();
+        let seen_for_task = seen.clone();
+        tokio::spawn(async move {
+            for _ in 0..12 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("").to_owned();
+                let method = first_line
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_owned();
+                let path = first_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .to_owned();
+                seen_for_task.lock().unwrap().push(first_line);
+                let is_merge = path.ends_with("/merge");
+                let (status, body) = if path.ends_with("/comments") && method == "POST" {
+                    ("201 Created", json!({ "id": 777, "html_url": "https://github.com/mttydev/miao/pull/42#issuecomment-777" }).to_string())
+                } else if is_merge {
+                    // One scripted refusal, then success; the refusal test
+                    // consumes this first. This request is already logged, so
+                    // the second merge in the log means the refusal fired.
+                    let refused = seen_for_task
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|l| l.starts_with("PUT") && l.contains("/pulls/42/merge"))
+                        .count()
+                        == 1;
+                    if refused {
+                        (
+                            "405 Method Not Allowed",
+                            json!({ "message": "Pull Request is not mergeable" }).to_string(),
+                        )
+                    } else {
+                        (
+                            "200 OK",
+                            json!({ "merged": true, "sha": "deadbeef" }).to_string(),
+                        )
+                    }
+                } else if path.ends_with("/pulls/42") && method == "PATCH" {
+                    ("200 OK", json!({ "number": 42, "state": "closed", "html_url": "https://github.com/mttydev/miao/pull/42" }).to_string())
+                } else if path.ends_with("/pulls") {
+                    (
+                        "201 Created",
+                        json!({
+                            "number": 42, "title": "feat: forge writes", "state": "open",
+                            "html_url": "https://github.com/mttydev/miao/pull/42",
+                            "head": { "ref": "feat/forge-writes" }, "base": { "ref": "main" }
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    (
+                        "404 Not Found",
+                        json!({ "message": "Not Found" }).to_string(),
+                    )
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    #[tokio::test]
+    async fn write_paths_hit_the_right_endpoints() {
+        let (base, seen) = spawn_mock_forge_writes().await;
+        let created = github_create_pull(
+            &base,
+            "mttydev",
+            "miao",
+            &NewPr {
+                title: "feat: forge writes".to_owned(),
+                head: "feat/forge-writes".to_owned(),
+                base_branch: "main".to_owned(),
+                body: Some("body".to_owned()),
+            },
+            Some("tok_secret"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(created["number"], 42);
+        assert_eq!(created["head"], "feat/forge-writes");
+
+        let comment = github_comment(&base, "mttydev", "miao", 42, "hello", Some("tok_secret"))
+            .await
+            .unwrap();
+        assert_eq!(comment["id"], 777);
+
+        // The first merge is scripted as a refusal so the reason surfaces.
+        let refused = github_merge(&base, "mttydev", "miao", 42, "squash", Some("tok_secret"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("refused the merge"), "{refused}");
+        assert!(refused.contains("not mergeable"), "{refused}");
+        assert!(!refused.contains("tok_secret"));
+
+        let merged = github_merge(&base, "mttydev", "miao", 42, "squash", Some("tok_secret"))
+            .await
+            .unwrap();
+        assert_eq!(merged["merged"], true);
+        assert_eq!(merged["sha"], "deadbeef");
+
+        let closed = github_close(&base, "mttydev", "miao", 42, Some("tok_secret"))
+            .await
+            .unwrap();
+        assert_eq!(closed["state"], "closed");
+
+        let lines = seen.lock().unwrap().clone();
+        let expects = [
+            ("POST", "/repos/mttydev/miao/pulls"),
+            ("POST", "/repos/mttydev/miao/issues/42/comments"),
+            ("PUT", "/repos/mttydev/miao/pulls/42/merge"),
+            ("PUT", "/repos/mttydev/miao/pulls/42/merge"),
+            ("PATCH", "/repos/mttydev/miao/pulls/42"),
+        ];
+        for (want_method, want_path) in expects {
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.starts_with(want_method) && l.contains(want_path)),
+                "missing {want_method} {want_path} in {lines:?}"
+            );
+        }
     }
 }

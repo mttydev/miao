@@ -625,6 +625,43 @@ pub enum Command {
         #[serde(default)]
         number: Option<u64>,
     },
+    /// Every forge credential the engine resolved for the Session's host
+    /// (env tier, `gh` CLI tier), wire-shaped with the login each belongs to.
+    /// Token material never appears in the answer.
+    RepoAccounts {
+        session_id: String,
+    },
+    /// Open one pull request. Writes never run without a resolved credential:
+    /// an empty chain answers an explicit error instead of a doomed request.
+    PrCreate {
+        session_id: String,
+        title: String,
+        head: String,
+        base: String,
+        #[serde(default)]
+        body: Option<String>,
+    },
+    /// Comment on one pull request (the forge's issue-comment channel).
+    /// The caller confirms; this executes.
+    PrComment {
+        session_id: String,
+        number: u64,
+        body: String,
+    },
+    /// Merge one pull request. The caller confirms; a refused merge carries
+    /// the forge's own reason (branch protection, dirty tree) instead of a
+    /// silent false.
+    PrMerge {
+        session_id: String,
+        number: u64,
+        #[serde(default)]
+        method: Option<String>,
+    },
+    /// Close one pull request without merging.
+    PrClose {
+        session_id: String,
+        number: u64,
+    },
     /// Move a drained Session's storage to another workspace directory. The
     /// transfer is the existing export-move: the host names its product
     /// database (as it names model routes and MCP), and the engine writes and
