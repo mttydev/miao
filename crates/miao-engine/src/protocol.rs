@@ -605,6 +605,26 @@ pub enum Command {
         session_id: String,
         path: String,
     },
+    /// Read-only forge / Git remote metadata for the Session's workspace.
+    RepoInfo {
+        session_id: String,
+    },
+    /// Read-only list of pull requests for the Session's repository.
+    PrList {
+        session_id: String,
+        #[serde(default)]
+        state: Option<String>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    /// Read-only structured pull request details (checks, statuses, reviews,
+    /// recent comments). When `number` is omitted, looks up the open PR for
+    /// the current Git branch.
+    PrDetail {
+        session_id: String,
+        #[serde(default)]
+        number: Option<u64>,
+    },
     /// Move a drained Session's storage to another workspace directory. The
     /// transfer is the existing export-move: the host names its product
     /// database (as it names model routes and MCP), and the engine writes and

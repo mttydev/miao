@@ -426,4 +426,35 @@ describe("engine reader events", () => {
       await reader.close()
     }
   })
+
+  test("dispatches structured forge repo_info, pr_list, and pr_detail RPCs", async () => {
+    const calls: Array<{ method: string; params: unknown }> = []
+    const fake: EngineTransport = {
+      request: async (method, params) => {
+        calls.push({ method, params })
+        if (method === "repo_info") return { repository: true, supported: true, provider: "github" }
+        if (method === "pr_list") return { repo: { repository: true, supported: true, provider: "github" }, authenticated: true, pulls: [] }
+        return { repo: { repository: true, supported: true, provider: "github" }, pr: null }
+      },
+      subscribe: async () => {},
+      onEvent: () => {},
+      onProgress: () => {},
+      close: async () => {},
+    }
+    const reader = createEngineReader({ url: "http://127.0.0.1:4096", token: "t", transport: fake })
+    try {
+      await reader.repoInfo("ses_1")
+      await reader.prList("ses_1", { state: "open", limit: 15 })
+      await reader.prDetail("ses_1")
+      await reader.prDetail("ses_1", 42)
+      expect(calls).toEqual([
+        { method: "repo_info", params: { session_id: "ses_1" } },
+        { method: "pr_list", params: { session_id: "ses_1", state: "open", limit: 15 } },
+        { method: "pr_detail", params: { session_id: "ses_1" } },
+        { method: "pr_detail", params: { session_id: "ses_1", number: 42 } },
+      ])
+    } finally {
+      await reader.close()
+    }
+  })
 })

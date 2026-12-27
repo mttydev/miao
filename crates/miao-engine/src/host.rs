@@ -330,6 +330,20 @@ impl Host {
             Command::VcsDiff { session_id, path } => {
                 runtime.store().vcs_diff(&session_id, &path).await
             }
+            Command::RepoInfo { session_id } => runtime.store().repo_info(&session_id).await,
+            Command::PrList {
+                session_id,
+                state,
+                limit,
+            } => {
+                runtime
+                    .store()
+                    .pr_list(&session_id, state.as_deref(), limit)
+                    .await
+            }
+            Command::PrDetail { session_id, number } => {
+                runtime.store().pr_detail(&session_id, number).await
+            }
             Command::MoveSession {
                 session_id,
                 target_directory,

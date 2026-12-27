@@ -6,6 +6,7 @@ import {
   formatPrFeedbackPrompt,
   normalizeWorktreeName,
   parsePrFeedback,
+  prDetailToFeedback,
 } from "./git-workflow"
 
 describe("git-workflow", () => {
@@ -82,5 +83,21 @@ describe("git-workflow", () => {
     )
     expect(feedback).toBeDefined()
     expect(formatPrFeedbackPrompt(feedback!, false)).toBeUndefined()
+  })
+
+  test("maps structured engine PrDetail directly into PrFeedback", () => {
+    const feedback = prDetailToFeedback({
+      number: 42,
+      title: "feat: rust forge",
+      url: "https://github.com/mttydev/miao/pull/42",
+      branch: "feat/rust-forge",
+      pending_checks: 1,
+      failed_checks: [{ name: "ci-gate", status: "completed", conclusion: "failure", url: "https://example.com/1" }],
+      review_notes: [{ author: "bob", state: "CHANGES_REQUESTED", body: "Add caching" }],
+    })
+    expect(feedback.number).toBe(42)
+    expect(feedback.failedChecks).toHaveLength(1)
+    expect(feedback.pendingChecks).toBe(1)
+    expect(formatPrFeedbackPrompt(feedback, false)).toContain("Add caching")
   })
 })
