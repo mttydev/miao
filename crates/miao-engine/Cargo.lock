@@ -2217,6 +2217,7 @@ dependencies = [
  "libc",
  "miao-codegraph",
  "miao-credential",
+ "miao-forge",
  "miao-sandbox",
  "percent-encoding",
  "regex",
@@ -2238,6 +2239,18 @@ dependencies = [
  "tree-sitter",
  "tree-sitter-bash",
  "uuid",
+]
+
+[[package]]
+name = "miao-forge"
+version = "0.0.1"
+dependencies = [
+ "async-trait",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]

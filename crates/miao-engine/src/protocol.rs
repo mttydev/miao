@@ -591,6 +591,74 @@ pub enum Command {
         session_id: String,
         path: String,
     },
+    /// The forge repository behind the Session's origin remote (Sprint 1:
+    /// GitHub first). The workspace not being a forge checkout is a normal
+    /// answer, not an error.
+    RepoInfo {
+        session_id: String,
+    },
+    /// Every forge credential the engine resolved for the Session's host,
+    /// wire-shaped (source, host, login — no token material), with the one
+    /// calls actually use named as active.
+    RepoAccounts {
+        session_id: String,
+    },
+    /// The Session's repository pull requests, most recently updated first.
+    /// `state` is the forge's own vocabulary (`open`, `closed`, `all`).
+    PrList {
+        session_id: String,
+        #[serde(default = "pr_state_default")]
+        state: String,
+        #[serde(default = "pr_list_limit")]
+        limit: usize,
+    },
+    /// One pull request: the list fields plus body, mergeability and head sha.
+    PrDetail {
+        session_id: String,
+        number: u64,
+    },
+    /// One pull request's head-commit checks, aggregated into one verdict with
+    /// every named check attached.
+    PrChecks {
+        session_id: String,
+        number: u64,
+    },
+    /// One pull request's reviews and line-pinned review comments, oldest
+    /// first, read-only. External comment text stays data: the UI renders it,
+    /// nothing executes it.
+    PrReviews {
+        session_id: String,
+        number: u64,
+    },
+    /// Open one pull request. Merging and closing are separate, strongly
+    /// confirmed commands; opening is not.
+    PrCreate {
+        session_id: String,
+        title: String,
+        head: String,
+        base: String,
+        #[serde(default)]
+        body: Option<String>,
+    },
+    /// Comment on one pull request (the forge's issue-comment channel).
+    PrComment {
+        session_id: String,
+        number: u64,
+        body: String,
+    },
+    /// Merge one pull request. The caller confirms; a refused merge carries
+    /// the forge's own reason instead of a silent false.
+    PrMerge {
+        session_id: String,
+        number: u64,
+        #[serde(default = "pr_merge_method_default")]
+        method: String,
+    },
+    /// Close one pull request without merging.
+    PrClose {
+        session_id: String,
+        number: u64,
+    },
     /// Move a drained Session's storage to another workspace directory. The
     /// transfer is the existing export-move: the host names its product
     /// database (as it names model routes and MCP), and the engine writes and
@@ -928,6 +996,18 @@ fn recall_limit() -> usize {
 
 fn pending_input_limit() -> usize {
     50
+}
+
+fn pr_state_default() -> String {
+    "open".to_owned()
+}
+
+fn pr_list_limit() -> usize {
+    30
+}
+
+fn pr_merge_method_default() -> String {
+    "squash".to_owned()
 }
 
 fn history_page_limit() -> usize {

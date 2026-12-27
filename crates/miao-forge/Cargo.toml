@@ -1,0 +1,21 @@
+[package]
+name = "miao-forge"
+version = "0.0.1"
+edition = "2021"
+rust-version = "1.88"
+publish = false
+license = "MIT"
+repository = "https://github.com/mttydev/miao"
+homepage = "https://mtty.dev/miao"
+description = "Forge integration (GitHub first): provider trait, REST client, credential chain, sanitized errors"
+
+[dependencies]
+async-trait = "0.1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "charset", "gzip", "brotli"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["process", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util"] }

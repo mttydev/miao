@@ -42,6 +42,7 @@ pub mod events;
 pub mod export;
 pub mod external_sync;
 mod file_mutation;
+pub mod forge;
 pub mod formatter;
 pub mod gemini;
 mod history;

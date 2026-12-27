@@ -320,6 +320,65 @@ impl Host {
             Command::VcsDiff { session_id, path } => {
                 runtime.store().vcs_diff(&session_id, &path).await
             }
+            Command::RepoInfo { session_id } => {
+                runtime.store().forge_repo_info(&session_id).await
+            }
+            Command::RepoAccounts { session_id } => {
+                runtime.store().forge_accounts(&session_id).await
+            }
+            Command::PrList {
+                session_id,
+                state,
+                limit,
+            } => runtime.store().forge_pr_list(&session_id, &state, limit).await,
+            Command::PrDetail {
+                session_id,
+                number,
+            } => runtime.store().forge_pr_detail(&session_id, number).await,
+            Command::PrChecks {
+                session_id,
+                number,
+            } => runtime.store().forge_pr_checks(&session_id, number).await,
+            Command::PrReviews {
+                session_id,
+                number,
+            } => runtime.store().forge_pr_reviews(&session_id, number).await,
+            Command::PrCreate {
+                session_id,
+                title,
+                head,
+                base,
+                body,
+            } => {
+                runtime
+                    .store()
+                    .forge_pr_create(&session_id, &title, &head, &base, body.as_deref())
+                    .await
+            }
+            Command::PrComment {
+                session_id,
+                number,
+                body,
+            } => {
+                runtime
+                    .store()
+                    .forge_pr_comment(&session_id, number, &body)
+                    .await
+            }
+            Command::PrMerge {
+                session_id,
+                number,
+                method,
+            } => {
+                runtime
+                    .store()
+                    .forge_pr_merge(&session_id, number, &method)
+                    .await
+            }
+            Command::PrClose {
+                session_id,
+                number,
+            } => runtime.store().forge_pr_close(&session_id, number).await,
             Command::MoveSession {
                 session_id,
                 target_directory,
