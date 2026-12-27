@@ -5492,6 +5492,9 @@ export function SessionSurface(props: {
           onLoginMiaoGithub={() => void loginMiaoWalletGithub()}
           onOpenProviders={() => setProvidersOpen(true)}
           onOpenExternal={props.onOpenExternal}
+          hasActiveSession={Boolean(selected())}
+          onCompactSession={() => selected() && void reader.compact(selected()!).catch(fail)}
+          onOpenModelPicker={() => setModelPickerOpen(true)}
         />
       </div>
 
