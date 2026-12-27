@@ -1,0 +1,27 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
+PackageIdentifier: mttydev.MiaoDesktop
+PackageVersion: 0.5.51
+PackageLocale: en-US
+Publisher: mttydev
+PublisherUrl: https://mtty.dev
+PublisherSupportUrl: https://github.com/mttydev/miao/issues
+PackageName: MiaoDesktop
+PackageUrl: https://mtty.dev/desktop
+License: MIT
+LicenseUrl: https://github.com/mttydev/miao/blob/main/LICENSE
+ShortDescription: Native Rust-powered AI coding desktop studio with prompt-cache savings and Git workflow
+Moniker: miao-desktop
+Tags:
+  - ai
+  - coding-agent
+  - developer-tools
+  - desktop
+  - rust
+ReleaseNotesUrl: https://github.com/mttydev/miao/releases/tag/v0.5.51
+Installers:
+  - Architecture: x64
+    InstallerType: nullsoft
+    InstallerUrl: https://github.com/mttydev/miao/releases/download/v0.5.51/miao-desktop-windows-x64-setup.exe
+    InstallerSha256: EAC93449C6CCEF700038EDA7203C091AD81C6D1B6E3C755E45FD2F9C5BF1763B
+ManifestType: singleton
+ManifestVersion: 1.6.0
