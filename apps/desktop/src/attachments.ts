@@ -7,6 +7,7 @@ export type DesktopAttachment = {
   data?: string
   localPath?: string
   extractedText?: string
+  inlineText?: string
 }
 
 export type AttachmentFailure =

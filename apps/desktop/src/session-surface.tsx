@@ -54,6 +54,14 @@ import {
 import { buildHandoffPrompt, rankHandoffCandidates, type HandoffCandidate } from "./model-handoff"
 import { parseDocumentPreviewFromBase64, type DocumentPreview } from "./doc-preview"
 import { DocumentPreviewModal } from "./doc-preview-modal"
+import {
+  buildLargePasteSpec,
+  createLocalVoiceController,
+  findTimelineMatches,
+  formatByteSize,
+  shouldConvertPasteToBlob,
+  type LocalVoiceController,
+} from "./composer-powerups"
 import { TerminalDrawer } from "./terminal-drawer"
 import { BrowserPreviewPanel } from "./browser-preview-panel"
 import { DeliveryProofModal } from "./delivery-proof-modal"
@@ -105,6 +113,7 @@ import {
   LayersIcon,
   ListChecksIcon,
   MiaoCatIcon,
+  MicIcon,
   MonitorIcon,
   MoonIcon,
   PaperclipIcon,
@@ -674,6 +683,14 @@ export function SessionSurface(props: {
   const [automationsOpen, setAutomationsOpen] = createSignal(false)
   const [terminalDrawerOpen, setTerminalDrawerOpen] = createSignal(false)
   const [browserPreviewOpen, setBrowserPreviewOpen] = createSignal(false)
+  const [threadSearchOpen, setThreadSearchOpen] = createSignal(false)
+  const [threadSearchQuery, setThreadSearchQuery] = createSignal("")
+  const [threadSearchCursor, setThreadSearchCursor] = createSignal(0)
+  const [voiceListening, setVoiceListening] = createSignal(false)
+  const [voiceInterim, setVoiceInterim] = createSignal("")
+  const [pasteBlobSeq, setPasteBlobSeq] = createSignal(1)
+  let threadSearchInput: HTMLInputElement | undefined
+  let voiceController: LocalVoiceController | undefined
   const [engineCrons, setEngineCrons] = createSignal<EngineCronRow[]>([])
   const [cronsLoading, setCronsLoading] = createSignal(false)
   const [cronsBusy, setCronsBusy] = createSignal(false)
@@ -1368,6 +1385,81 @@ export function SessionSurface(props: {
   }
 
   const view = createMemo(() => deriveSessionView(events()))
+  const threadSearchMatches = createMemo(() =>
+    threadSearchOpen() ? findTimelineMatches(view().timeline, threadSearchQuery()) : [],
+  )
+  const activeSearchMatch = createMemo(() => {
+    const list = threadSearchMatches()
+    if (list.length === 0) return undefined
+    const idx = ((threadSearchCursor() % list.length) + list.length) % list.length
+    return list[idx]
+  })
+  const activeSearchTimelineIdx = createMemo(() => activeSearchMatch()?.timelineIndex)
+
+  const scrollToTimelineIndex = (timelineIdx: number | undefined) => {
+    if (timelineIdx === undefined) return
+    queueMicrotask(() => {
+      const target = document.querySelector<HTMLElement>(`[data-timeline-idx="${timelineIdx}"]`)
+      target?.scrollIntoView({ behavior: "smooth", block: "center" })
+    })
+  }
+
+  const stepThreadSearch = (delta: number) => {
+    const list = threadSearchMatches()
+    if (list.length === 0) return
+    const next = ((threadSearchCursor() + delta) % list.length + list.length) % list.length
+    setThreadSearchCursor(next)
+    scrollToTimelineIndex(list[next]?.timelineIndex)
+  }
+
+  const handleLargeTextPaste = async (text: string) => {
+    const seq = pasteBlobSeq()
+    setPasteBlobSeq((n) => n + 1)
+    const spec = buildLargePasteSpec(text, seq)
+    try {
+      const prepared = await prepareAttachment({
+        name: spec.name,
+        mime: spec.mime,
+        size: spec.size,
+        data: spec.dataBase64,
+      })
+      addAttachments([{ ...prepared, inlineText: spec.inlineText }])
+    } catch {
+      // Fallback: if persistence is unavailable (e.g. plain browser dev mode), keep inline.
+      setDraft((prev) => (prev ? `${prev}\n${text}` : text))
+    }
+  }
+
+  const inlineAttachmentText = (index: number) => {
+    const item = attached()[index]
+    if (!item?.inlineText) return
+    const restored = item.inlineText
+    setAttached((prev) => prev.filter((_, i) => i !== index))
+    setDraft((prev) => (prev ? `${prev}\n${restored}` : restored))
+    composer?.focus()
+  }
+
+  const toggleVoiceInput = () => {
+    if (voiceListening()) {
+      voiceController?.stop()
+      return
+    }
+    voiceController?.stop()
+    voiceController = createLocalVoiceController({
+      lang: desktop.isZh() ? "zh-CN" : "en-US",
+      onInterim: (text) => setVoiceInterim(text),
+      onFinal: (text) => {
+        setDraft((prev) => (prev.trim() ? `${prev.trimEnd()} ${text}` : text))
+      },
+      onStateChange: (listening) => setVoiceListening(listening),
+      onError: (msg) => fail(msg),
+    })
+    voiceController.start()
+  }
+
+  onCleanup(() => {
+    voiceController?.stop()
+  })
   const needsYouItems = createMemo(() =>
     collectNeedsYouItems({
       sessions: visibleSessions(),
@@ -3381,6 +3473,13 @@ export function SessionSurface(props: {
         } else if (mod && event.key === "`") {
           event.preventDefault()
           setTerminalDrawerOpen((v) => !v)
+        } else if (mod && event.key.toLowerCase() === "f" && selected()) {
+          event.preventDefault()
+          setThreadSearchOpen(true)
+          queueMicrotask(() => {
+            threadSearchInput?.focus()
+            threadSearchInput?.select()
+          })
         } else if (mod && event.key === ",") {
           event.preventDefault()
           setSettingsTab("general")
@@ -4715,6 +4814,12 @@ export function SessionSurface(props: {
                         if (event.clipboardData?.files.length) {
                           event.preventDefault()
                           void attach(event.clipboardData.files)
+                          return
+                        }
+                        const pasted = event.clipboardData?.getData("text/plain") ?? ""
+                        if (shouldConvertPasteToBlob(pasted)) {
+                          event.preventDefault()
+                          void handleLargeTextPaste(pasted)
                         }
                       }}
                       onKeyDown={(event) => {
@@ -4988,9 +5093,77 @@ export function SessionSurface(props: {
                     <span class="size-2 animate-pulse rounded-full miao-accent-bg" />
                   </div>
                 </Show>
+                <Show when={threadSearchOpen()}>
+                  <div class="sticky top-2 z-20 flex items-center gap-1.5 rounded-xl border border-v2-border-border-strong/80 bg-v2-background-bg-base/95 px-2.5 py-1.5 shadow-lg backdrop-blur-sm">
+                    <input
+                      ref={threadSearchInput}
+                      type="text"
+                      class="min-w-0 flex-1 bg-transparent text-[12px] text-v2-text-text-base outline-none placeholder:text-v2-text-text-faint"
+                      placeholder={desktop.t("search.placeholder")}
+                      value={threadSearchQuery()}
+                      onInput={(event) => {
+                        setThreadSearchQuery(event.currentTarget.value)
+                        setThreadSearchCursor(0)
+                        const next = findTimelineMatches(view().timeline, event.currentTarget.value)
+                        scrollToTimelineIndex(next[0]?.timelineIndex)
+                      }}
+                      onKeyDown={(event) => {
+                        if (event.key === "Escape") {
+                          event.preventDefault()
+                          setThreadSearchOpen(false)
+                          return
+                        }
+                        if (event.key === "Enter") {
+                          event.preventDefault()
+                          stepThreadSearch(event.shiftKey ? -1 : 1)
+                        }
+                      }}
+                    />
+                    <span class="shrink-0 font-mono text-[11px] text-v2-text-text-faint">
+                      {threadSearchMatches().length > 0
+                        ? `${((threadSearchCursor() % threadSearchMatches().length) + threadSearchMatches().length) % threadSearchMatches().length + 1} / ${threadSearchMatches().length}`
+                        : threadSearchQuery().trim()
+                          ? desktop.t("search.noMatches")
+                          : ""}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={threadSearchMatches().length === 0}
+                      class="miao-press rounded-md px-1.5 py-0.5 text-[11px] text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 disabled:opacity-35"
+                      title={desktop.t("search.prev")}
+                      onClick={() => stepThreadSearch(-1)}
+                    >
+                      ↑
+                    </button>
+                    <button
+                      type="button"
+                      disabled={threadSearchMatches().length === 0}
+                      class="miao-press rounded-md px-1.5 py-0.5 text-[11px] text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 disabled:opacity-35"
+                      title={desktop.t("search.next")}
+                      onClick={() => stepThreadSearch(1)}
+                    >
+                      ↓
+                    </button>
+                    <button
+                      type="button"
+                      class="miao-press rounded-md px-1.5 py-0.5 text-[11px] text-v2-text-text-faint hover:text-v2-text-text-base"
+                      title={desktop.t("search.close")}
+                      onClick={() => setThreadSearchOpen(false)}
+                    >
+                      ×
+                    </button>
+                  </div>
+                </Show>
                 <Index each={view().timeline}>
-                  {(item) => (
-                    <>
+                  {(item, idx) => (
+                    <div
+                      data-timeline-idx={idx}
+                      class="contents"
+                      classList={{
+                        "block rounded-2xl ring-2 ring-amber-500/70 ring-offset-2 ring-offset-v2-background-bg-deep":
+                          activeSearchTimelineIdx() === idx,
+                      }}
+                    >
                       <Show when={item().kind === "user" ? item() : undefined}>
                         {(user) => {
                           const entry = () => user() as Extract<ReturnType<typeof item>, { kind: "user" }>
@@ -5105,7 +5278,7 @@ export function SessionSurface(props: {
                           </div>
                         )}
                       </Show>
-                    </>
+                    </div>
                   )}
                 </Index>
 
@@ -5489,6 +5662,18 @@ export function SessionSurface(props: {
                             />
                           </Show>
                           <span class="max-w-[140px] truncate">{item.name}</span>
+                          <Show when={item.inlineText}>
+                            <span class="font-mono text-[10px] text-v2-text-text-faint">
+                              {formatByteSize(item.size ?? item.inlineText!.length)}
+                            </span>
+                            <button
+                              type="button"
+                              class="miao-press rounded bg-v2-background-bg-layer-01 px-1.5 py-0.5 text-[10px] font-medium text-v2-text-text-muted hover:text-v2-text-text-base"
+                              onClick={() => inlineAttachmentText(idx())}
+                            >
+                              {desktop.t("composer.inlinePaste")}
+                            </button>
+                          </Show>
                           <button
                             type="button"
                             class="text-v2-text-text-faint hover:text-v2-text-text-base"
@@ -5528,6 +5713,12 @@ export function SessionSurface(props: {
                     if (event.clipboardData?.files.length) {
                       event.preventDefault()
                       void attach(event.clipboardData.files)
+                      return
+                    }
+                    const pasted = event.clipboardData?.getData("text/plain") ?? ""
+                    if (shouldConvertPasteToBlob(pasted)) {
+                      event.preventDefault()
+                      void handleLargeTextPaste(pasted)
                     }
                   }}
                   onKeyDown={(event) => {
@@ -5572,6 +5763,23 @@ export function SessionSurface(props: {
                     >
                       @
                     </button>
+                    <button
+                      type="button"
+                      class="inline-flex size-7 items-center justify-center rounded-md transition-colors"
+                      classList={{
+                        "bg-rose-500/15 text-rose-600 dark:text-rose-400 animate-pulse": voiceListening(),
+                        "text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base": !voiceListening(),
+                      }}
+                      title={voiceListening() ? desktop.t("voice.stop") : desktop.t("voice.start")}
+                      onClick={toggleVoiceInput}
+                    >
+                      <MicIcon class="size-3.5" />
+                    </button>
+                    <Show when={voiceListening() || voiceInterim()}>
+                      <span class="max-w-[140px] truncate rounded-md bg-rose-500/10 px-1.5 py-0.5 text-[10.5px] text-rose-600 dark:text-rose-300">
+                        {voiceInterim() || desktop.t("voice.listening")}
+                      </span>
+                    </Show>
 
                     <Show
                       when={catalog().length > 0 || modelHistory().length > 0}
