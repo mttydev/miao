@@ -34,4 +34,22 @@ describe("createImeGuard", () => {
     guard.onInput(false)
     expect(guard.isImeComposing({ isComposing: false, keyCode: 13 })).toBe(false)
   })
+
+  test("self-heals dropped compositionend after stale composition window", async () => {
+    const guard = createImeGuard({ postCompositionWindowMs: 0, staleCompositionMs: 20 })
+    guard.onCompositionStart()
+    expect(guard.isImeComposing({ isComposing: false, keyCode: 13 })).toBe(true)
+    await Bun.sleep(30)
+    expect(guard.isImeComposing({ isComposing: false, keyCode: 13 })).toBe(false)
+    expect(guard.composing()).toBe(false)
+  })
+
+  test("reset clears stuck composition state immediately", () => {
+    const guard = createImeGuard({ postCompositionWindowMs: 0 })
+    guard.onCompositionStart()
+    expect(guard.composing()).toBe(true)
+    guard.reset()
+    expect(guard.composing()).toBe(false)
+    expect(guard.isImeComposing({ isComposing: false, keyCode: 13 })).toBe(false)
+  })
 })
