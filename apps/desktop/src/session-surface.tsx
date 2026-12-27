@@ -55,6 +55,7 @@ import { buildHandoffPrompt, rankHandoffCandidates, type HandoffCandidate } from
 import { parseDocumentPreviewFromBase64, type DocumentPreview } from "./doc-preview"
 import { DocumentPreviewModal } from "./doc-preview-modal"
 import { TerminalDrawer } from "./terminal-drawer"
+import { BrowserPreviewPanel } from "./browser-preview-panel"
 import { DeliveryProofModal } from "./delivery-proof-modal"
 import { BranchRaceModal } from "./branch-race-modal"
 import { loadWorkspaceVerifyCommand } from "./verify-loop"
@@ -672,6 +673,7 @@ export function SessionSurface(props: {
   const [modelPickerOpen, setModelPickerOpen] = createSignal(false)
   const [automationsOpen, setAutomationsOpen] = createSignal(false)
   const [terminalDrawerOpen, setTerminalDrawerOpen] = createSignal(false)
+  const [browserPreviewOpen, setBrowserPreviewOpen] = createSignal(false)
   const [engineCrons, setEngineCrons] = createSignal<EngineCronRow[]>([])
   const [cronsLoading, setCronsLoading] = createSignal(false)
   const [cronsBusy, setCronsBusy] = createSignal(false)
@@ -3742,6 +3744,17 @@ export function SessionSurface(props: {
           <button
             type="button"
             class="miao-press inline-flex h-8 items-center justify-center gap-1.5 rounded-lg px-2 text-11-medium text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+            classList={{ "miao-accent-pill": browserPreviewOpen() }}
+            title={desktop.t("browserPreview.title")}
+            onClick={() => setBrowserPreviewOpen((v) => !v)}
+          >
+            <GlobeIcon class="size-3.5 shrink-0" />
+            <span class="hidden lg:inline">{desktop.t("browserPreview.button")}</span>
+          </button>
+
+          <button
+            type="button"
+            class="miao-press inline-flex h-8 items-center justify-center gap-1.5 rounded-lg px-2 text-11-medium text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
             title={desktop.t("automations.title")}
             onClick={() => setAutomationsOpen(true)}
           >
@@ -5921,6 +5934,20 @@ export function SessionSurface(props: {
               </div>
             </div>
           </Show>
+          <BrowserPreviewPanel
+            open={browserPreviewOpen()}
+            sessionId={selected()}
+            isRemoteSession={!/^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(props.url)}
+            onClose={() => setBrowserPreviewOpen(false)}
+            onDetectPorts={() => reader.browserDetectPorts()}
+            onBrowserAction={(sid, input) => reader.browserAction(sid, input)}
+            onReadFileBase64={props.onReadFileBase64}
+            onOpenExternal={props.onOpenExternal}
+            onSendVisualContext={(prompt) => {
+              setDraft((prev) => (prev.trim() ? `${prev}\n\n${prompt}` : prompt))
+              composer?.focus()
+            }}
+          />
           <TerminalDrawer
             open={terminalDrawerOpen()}
             sessionId={selected()}

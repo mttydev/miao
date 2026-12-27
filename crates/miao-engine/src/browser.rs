@@ -462,6 +462,76 @@ pub(crate) async fn drive(
     }
 }
 
+pub async fn execute_operator_action(input: Value, workspace: &Path) -> Result<Value, String> {
+    let action = input["action"].as_str().unwrap_or_default();
+    if action == "eval" && !eval_enabled_by_env() {
+        return Err("browser eval is disabled by default; set MIAO_BROWSER_EVAL=1 to opt in".into());
+    }
+    execute_tool(input, workspace).await
+}
+
+fn eval_enabled_by_env() -> bool {
+    matches!(
+        std::env::var("MIAO_BROWSER_EVAL").ok().as_deref(),
+        Some("1" | "true" | "TRUE" | "yes")
+    )
+}
+
+const COMMON_DEV_PORTS: &[(u16, &str)] = &[
+    (3000, "dev"),
+    (3001, "dev"),
+    (3002, "dev"),
+    (4000, "dev"),
+    (4173, "vite-preview"),
+    (4200, "angular"),
+    (4321, "astro"),
+    (5000, "dev"),
+    (5173, "vite"),
+    (5174, "vite"),
+    (8000, "http"),
+    (8080, "http"),
+    (8888, "http"),
+    (9000, "http"),
+];
+
+pub async fn detect_local_dev_ports() -> Vec<Value> {
+    probe_loopback_ports(COMMON_DEV_PORTS).await
+}
+
+pub async fn probe_loopback_ports(candidates: &[(u16, &str)]) -> Vec<Value> {
+    let mut set = tokio::task::JoinSet::new();
+    for &(port, label) in candidates {
+        let label = label.to_owned();
+        set.spawn(async move {
+            let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+            let reachable = tokio::time::timeout(
+                Duration::from_millis(120),
+                tokio::net::TcpStream::connect(addr),
+            )
+            .await
+            .is_ok_and(|res| res.is_ok());
+            reachable.then_some((port, label))
+        });
+    }
+    let mut found = Vec::new();
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some((port, label))) = res {
+            found.push((port, label));
+        }
+    }
+    found.sort_by_key(|(port, _)| *port);
+    found
+        .into_iter()
+        .map(|(port, label)| {
+            json!({
+                "port": port,
+                "label": label,
+                "url": format!("http://127.0.0.1:{port}"),
+            })
+        })
+        .collect()
+}
+
 pub fn enabled_by_env() -> bool {
     matches!(
         std::env::var("MIAO_BROWSER_USE").ok().as_deref(),
@@ -760,5 +830,32 @@ mod tests {
         assert!(props.contains_key("attach_port"));
         assert!(props.contains_key("selector"));
         assert!(props.contains_key("max_elements"));
+    }
+
+    #[tokio::test]
+    async fn operator_eval_is_blocked_by_default() {
+        let res = execute_operator_action(
+            json!({ "action": "eval", "url": "http://127.0.0.1:3000", "expression": "1+1" }),
+            Path::new("."),
+        )
+        .await;
+        if !eval_enabled_by_env() {
+            assert!(res.is_err());
+            assert!(res.unwrap_err().contains("MIAO_BROWSER_EVAL"));
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_loopback_ports_detects_bound_listener() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let found = probe_loopback_ports(&[(port, "test-dev")]).await;
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0]["port"].as_u64(), Some(u64::from(port)));
+        assert_eq!(found[0]["label"].as_str(), Some("test-dev"));
+        assert_eq!(
+            found[0]["url"].as_str(),
+            Some(format!("http://127.0.0.1:{port}").as_str())
+        );
     }
 }

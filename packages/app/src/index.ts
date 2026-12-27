@@ -45,6 +45,7 @@ export {
   type EngineDeliveryProof,
   type EngineDeliverySandboxAttestation,
   type EngineDeliveryVerificationReceipt,
+  type EngineDetectedDevPort,
   type EngineEvent,
   type EngineExternalSyncRunReport,
   type EngineExternalSyncSource,

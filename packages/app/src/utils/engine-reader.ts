@@ -263,6 +263,12 @@ export type EnginePrCloseResponse = {
   html_url: string
 }
 
+export type EngineDetectedDevPort = {
+  port: number
+  label: string
+  url: string
+}
+
 export type EngineTodoItem = {
   id?: string
   content: string
@@ -972,6 +978,20 @@ export function createEngineReader(input: {
         session_id: sessionID,
         number,
       })) as EnginePrCloseResponse
+    },
+    /** Execute one Session-scoped browser action through the resident Chrome pool. */
+    async browserAction(sessionID: string, input: Record<string, unknown>) {
+      return (await transport.request("browser_action", {
+        session_id: sessionID,
+        input,
+      })) as Record<string, unknown>
+    },
+    /** Probe common loopback dev server ports concurrently via the engine. */
+    async browserDetectPorts() {
+      const res = (await transport.request("browser_detect_ports", {})) as {
+        ports?: EngineDetectedDevPort[]
+      }
+      return Array.isArray(res?.ports) ? res.ports : []
     },
     /** Preview which files and conflicts a checkpoint revert to `boundarySeq` would touch. */
     async revertPreview(sessionID: string, boundarySeq: number) {
