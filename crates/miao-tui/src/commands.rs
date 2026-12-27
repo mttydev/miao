@@ -49,6 +49,7 @@ pub enum Builtin {
     Timeline,
     Fork,
     EditLast,
+    Retry,
     Undo,
     UndoFiles,
     Redo,
@@ -76,7 +77,7 @@ pub enum Builtin {
 }
 
 impl Builtin {
-    pub const ALL: [Builtin; 39] = [
+    pub const ALL: [Builtin; 40] = [
         Builtin::Models,
         Builtin::Permissions,
         Builtin::Sandbox,
@@ -102,6 +103,7 @@ impl Builtin {
         Builtin::Timeline,
         Builtin::Fork,
         Builtin::EditLast,
+        Builtin::Retry,
         Builtin::Undo,
         Builtin::UndoFiles,
         Builtin::Redo,
@@ -146,6 +148,7 @@ impl Builtin {
             Builtin::Timeline => "timeline",
             Builtin::Fork => "fork",
             Builtin::EditLast => "edit-last",
+            Builtin::Retry => "retry",
             Builtin::Undo => "undo",
             Builtin::UndoFiles => "undo-files",
             Builtin::Redo => "redo",
@@ -181,6 +184,7 @@ impl Builtin {
             Builtin::Lang => &["language"],
             Builtin::Fork => &["branch"],
             Builtin::EditLast => &["rewind"],
+            Builtin::Retry => &["retry-last"],
             Builtin::Highlights => &["highlights", "release-notes"],
             _ => &[],
         }
@@ -213,6 +217,7 @@ impl Builtin {
             Builtin::Timeline => "Rewind to an earlier message",
             Builtin::Fork => "Fork this session into an independent branch",
             Builtin::EditLast => "Recall the last user message into the composer and rewind",
+            Builtin::Retry => "Re-run the last user turn: rewind it and send it again as-is",
             Builtin::Undo => "Undo the last turn",
             Builtin::UndoFiles => "Restore the files the last turn changed, keep the transcript",
             Builtin::Redo => "Restore the last undone turn",
@@ -270,6 +275,7 @@ impl Builtin {
             Builtin::Timeline => None,
             Builtin::Fork => None,
             Builtin::EditLast => None,
+            Builtin::Retry => None,
             Builtin::Undo => None,
             Builtin::UndoFiles => None,
             Builtin::Redo => None,

@@ -60,6 +60,7 @@ const AUTO_APPROVE_METHOD: &str = "auto_approve";
 /// usage ledger must not wait behind it.
 const QUOTA_METHOD: &str = "quota";
 
+#[derive(Debug)]
 pub enum Request {
     VcsChanges {
         generation: u64,
