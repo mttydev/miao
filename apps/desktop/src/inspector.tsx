@@ -1,5 +1,6 @@
 import type {
   EngineChildSession,
+  EngineExternalSyncStatus,
   EngineHourlyUsage,
   EnginePlanQuota,
   EnginePrCloseResponse,
@@ -54,6 +55,8 @@ import {
 } from "./git-workflow"
 import { buildGoalResumePrompt, deriveSessionGoalState } from "./goal-resume"
 import { buildSubagentCards, type SubagentCardItem } from "./subagent-panel"
+import { buildCrossAgentSavingsSummary } from "./cross-agent-savings"
+import { buildOrchestratorPrompt, buildSynthesizeWorkersPrompt, summarizeWorkerTree } from "./orchestrator"
 import { useDesktopText } from "./i18n"
 import {
   countOpenTodos,
@@ -176,6 +179,8 @@ export type InspectorProps = {
   onMergePr?: (number: number, method: "merge" | "squash" | "rebase") => Promise<EnginePrMergeResponse | undefined>
   onClosePr?: (number: number) => Promise<EnginePrCloseResponse | undefined>
   onOpenDeliveryProof?: () => void
+  onExternalSyncStatus?: () => Promise<EngineExternalSyncStatus>
+  onOpenExternalSyncSettings?: () => void
 }
 
 const QUICK_SCRIPTS = ["git status", "git diff --stat", "bun test", "bun typecheck", "bun run build"] as const
@@ -423,8 +428,37 @@ export function InspectorPanel(props: InspectorProps) {
   const [confirmDiscardPath, setConfirmDiscardPath] = createSignal<string | undefined>()
   const [subagentDrafts, setSubagentDrafts] = createSignal<Record<string, string>>({})
   const [subagentBusyId, setSubagentBusyId] = createSignal<string>()
+  const [externalSync, setExternalSync] = createSignal<EngineExternalSyncStatus | undefined>()
+  const [externalSyncLoaded, setExternalSyncLoaded] = createSignal(false)
+  const [orchestratorOpen, setOrchestratorOpen] = createSignal(false)
+  const [orchestratorGoal, setOrchestratorGoal] = createSignal("")
+  const [orchestratorWorkers, setOrchestratorWorkers] = createSignal<2 | 3>(2)
 
   const subagentCards = createMemo(() => buildSubagentCards(props.childSessions, props.jobs?.subagents))
+  const workerTreeSummary = createMemo(() => summarizeWorkerTree(subagentCards()))
+
+  const loadExternalSyncSummary = () => {
+    if (!props.onExternalSyncStatus || externalSyncLoaded()) return
+    setExternalSyncLoaded(true)
+    void props
+      .onExternalSyncStatus()
+      .then((res) => setExternalSync(res))
+      .catch(() => {})
+  }
+
+  const submitOrchestratorPlan = async () => {
+    const prompt = buildOrchestratorPrompt(orchestratorGoal(), orchestratorWorkers(), desktop.isZh())
+    if (!prompt || !props.onSendPrompt) return
+    setOrchestratorGoal("")
+    setOrchestratorOpen(false)
+    await props.onSendPrompt(prompt)
+  }
+
+  const submitSynthesizeWorkers = async () => {
+    const prompt = buildSynthesizeWorkersPrompt(subagentCards(), desktop.isZh())
+    if (!prompt || !props.onSendPrompt) return
+    await props.onSendPrompt(prompt)
+  }
 
   const sendSubagentFollowUp = async (card: SubagentCardItem) => {
     const prompt = (subagentDrafts()[card.sessionId] ?? "").trim()
@@ -806,6 +840,10 @@ export function InspectorPanel(props: InspectorProps) {
       .map((p) => ({ kind: p.kind, tokens: p.tokens }))
     return { tokens, window: windowSize, cacheHitRatio: hitRatio, parts }
   })
+
+  const crossAgentSavings = createMemo(() =>
+    buildCrossAgentSavingsSummary(props.hourlyUsage, externalSync(), effectiveContext()?.cacheHitRatio),
+  )
 
   const contextPercent = createMemo(() => {
     const ctx = effectiveContext()
@@ -1999,6 +2037,95 @@ export function InspectorPanel(props: InspectorProps) {
                 </Show>
               </div>
 
+              {/* 4. Cross-Agent Usage & miao Savings Comparison */}
+              <div
+                class="rounded-2xl border border-v2-border-border-muted/75 bg-v2-background-bg-base p-3.5"
+                onMouseEnter={loadExternalSyncSummary}
+              >
+                <div class="flex items-center justify-between gap-2">
+                  <div class="flex min-w-0 items-center gap-1.5">
+                    <SparklesIcon class="size-3.5 shrink-0 miao-accent-text" />
+                    <span class="miao-kicker truncate text-v2-text-text-faint">
+                      {desktop.t("savingsCompare.title")}
+                    </span>
+                  </div>
+                  <Show when={props.onOpenExternalSyncSettings}>
+                    <button
+                      type="button"
+                      class="miao-press shrink-0 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium miao-accent-text hover:bg-v2-background-bg-layer-01"
+                      onClick={() => props.onOpenExternalSyncSettings?.()}
+                    >
+                      {desktop.t("savingsCompare.manage")}
+                    </button>
+                  </Show>
+                </div>
+
+                <div class="mt-2.5 rounded-xl border border-emerald-500/30 bg-emerald-500/8 px-2.5 py-2">
+                  <div class="flex items-center justify-between gap-2 text-[11px]">
+                    <span class="font-medium text-v2-text-text-base">{desktop.t("savingsCompare.miaoRow")}</span>
+                    <Show when={crossAgentSavings().estimatedInputSavingsPct > 0}>
+                      <span class="rounded-full bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                        -{crossAgentSavings().estimatedInputSavingsPct}%
+                      </span>
+                    </Show>
+                  </div>
+                  <div class="mt-1 font-mono text-[10.5px] text-v2-text-text-muted">
+                    {desktop.t("savingsCompare.miaoStats", {
+                      turns: crossAgentSavings().miaoTurns,
+                      tokens: compactTokens(crossAgentSavings().miaoTotalTokens),
+                      hit:
+                        crossAgentSavings().cacheHitRatio !== undefined
+                          ? `${Math.round(crossAgentSavings().cacheHitRatio! * 100)}%`
+                          : "—",
+                    })}
+                  </div>
+                  <Show when={crossAgentSavings().estimatedInputSavingsPct > 0}>
+                    <div class="mt-1 text-[10px] text-emerald-700 dark:text-emerald-300">
+                      {desktop.t("savingsCompare.cacheSavings", {
+                        pct: crossAgentSavings().estimatedInputSavingsPct,
+                      })}
+                    </div>
+                  </Show>
+                </div>
+
+                <div class="mt-2.5 flex flex-col gap-1">
+                  <div class="flex items-center justify-between text-[10.5px] text-v2-text-text-faint">
+                    <span>{desktop.t("savingsCompare.externalHeading")}</span>
+                    <Show when={!externalSyncLoaded() && props.onExternalSyncStatus}>
+                      <button
+                        type="button"
+                        class="miao-press font-mono text-[10px] text-v2-text-text-muted hover:text-v2-text-text-base"
+                        onClick={loadExternalSyncSummary}
+                      >
+                        ↻
+                      </button>
+                    </Show>
+                  </div>
+                  <Show
+                    when={crossAgentSavings().externalSources.some((src) => src.detected || src.syncedCount > 0)}
+                    fallback={
+                      <p class="text-[10.5px] leading-relaxed text-v2-text-text-faint">
+                        {desktop.t("savingsCompare.externalEmpty")}
+                      </p>
+                    }
+                  >
+                    <For each={crossAgentSavings().externalSources.filter((src) => src.detected || src.syncedCount > 0)}>
+                      {(src) => (
+                        <div class="flex items-center justify-between gap-2 rounded-lg bg-v2-background-bg-deep/70 px-2 py-1 text-[10.5px]">
+                          <span class="truncate font-medium text-v2-text-text-base">{src.label}</span>
+                          <span class="shrink-0 font-mono text-[10px] text-v2-text-text-faint">
+                            {desktop.t("savingsCompare.externalSessions", {
+                              synced: src.syncedCount,
+                              total: src.sessionCount,
+                            })}
+                          </span>
+                        </div>
+                      )}
+                    </For>
+                  </Show>
+                </div>
+              </div>
+
               {/* 4. miao Cloud Sync & Optional Account Card */}
               <div class="rounded-2xl border border-v2-border-border-muted/75 bg-v2-background-bg-base p-3.5">
                 <div class="flex items-center justify-between gap-2">
@@ -2238,15 +2365,100 @@ export function InspectorPanel(props: InspectorProps) {
                 </div>
               </Show>
 
-              <Show when={subagentCards().length > 0}>
+              {/* Multi-Worktree Orchestrator Preset Launcher */}
+              <Show when={props.onSendPrompt}>
                 <div class="rounded-2xl border border-v2-border-border-muted/75 bg-v2-background-bg-base p-3.5">
                   <div class="flex items-center justify-between gap-2">
+                    <div class="flex items-center gap-1.5">
+                      <GitBranchIcon class="size-3.5 shrink-0 miao-accent-text opacity-85" />
+                      <span class="miao-kicker text-v2-text-text-faint">{desktop.t("orchestrator.title")}</span>
+                    </div>
+                    <button
+                      type="button"
+                      class="miao-press rounded-lg border miao-accent-border miao-accent-pill px-2 py-0.5 text-[10.5px] font-medium hover:opacity-90"
+                      onClick={() => setOrchestratorOpen((v) => !v)}
+                    >
+                      {desktop.t("orchestrator.launch")}
+                    </button>
+                  </div>
+                  <Show when={orchestratorOpen()}>
+                    <div class="mt-2 flex flex-col gap-1.5">
+                      <textarea
+                        rows={2}
+                        class="w-full resize-none rounded-xl border border-v2-border-border-muted bg-v2-background-bg-deep px-2.5 py-1.5 text-[11px] outline-none placeholder:text-v2-text-text-faint focus:border-v2-border-border-strong"
+                        placeholder={desktop.t("orchestrator.placeholder")}
+                        value={orchestratorGoal()}
+                        onInput={(event) => setOrchestratorGoal(event.currentTarget.value)}
+                      />
+                      <div class="flex items-center justify-between gap-2">
+                        <div class="flex items-center gap-1">
+                          {([2, 3] as const).map((count) => (
+                            <button
+                              type="button"
+                              class="miao-press rounded-md px-2 py-0.5 text-[10.5px]"
+                              classList={{
+                                "miao-accent-pill font-medium": orchestratorWorkers() === count,
+                                "border border-v2-border-border-muted text-v2-text-text-muted": orchestratorWorkers() !== count,
+                              }}
+                              onClick={() => setOrchestratorWorkers(count)}
+                            >
+                              {desktop.t("orchestrator.workers", { count })}
+                            </button>
+                          ))}
+                        </div>
+                        <div class="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            class="miao-press rounded-lg px-2 py-1 text-[10.5px] text-v2-text-text-muted hover:text-v2-text-text-base"
+                            onClick={() => setOrchestratorOpen(false)}
+                          >
+                            {desktop.t("orchestrator.cancel")}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!orchestratorGoal().trim()}
+                            class="miao-press rounded-lg miao-accent-bg px-2.5 py-1 text-[10.5px] font-medium text-white hover:opacity-90 disabled:opacity-40"
+                            onClick={() => void submitOrchestratorPlan()}
+                          >
+                            {desktop.t("orchestrator.start")}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  </Show>
+                </div>
+              </Show>
+
+              <Show when={subagentCards().length > 0}>
+                <div class="rounded-2xl border border-v2-border-border-muted/75 bg-v2-background-bg-base p-3.5">
+                  <div class="flex flex-wrap items-center justify-between gap-2">
                     <div class="flex items-center gap-1.5">
                       <CpuIcon class="size-3.5 shrink-0 miao-accent-text opacity-85" />
                       <span class="miao-kicker text-v2-text-text-faint">
                         {desktop.t("subagent.sectionTitle", { count: subagentCards().length })}
                       </span>
                     </div>
+                    <Show when={workerTreeSummary().allSettled && props.onSendPrompt}>
+                      <button
+                        type="button"
+                        class="miao-press rounded-lg miao-accent-bg px-2 py-0.5 text-[10px] font-medium text-white hover:opacity-90"
+                        onClick={() => void submitSynthesizeWorkers()}
+                      >
+                        {desktop.t("orchestrator.synthesize")}
+                      </button>
+                    </Show>
+                  </div>
+                  <div class="mt-1.5 flex items-center justify-between font-mono text-[10px] text-v2-text-text-faint">
+                    <span>
+                      {desktop.t("orchestrator.summary", {
+                        running: workerTreeSummary().running,
+                        stalled: workerTreeSummary().stalled,
+                        idle: workerTreeSummary().idle,
+                      })}
+                    </span>
+                    <Show when={workerTreeSummary().totalTokens > 0}>
+                      <span>{compactTokens(workerTreeSummary().totalTokens)} tok</span>
+                    </Show>
                   </div>
                   <div class="mt-2 flex flex-col gap-2">
                     <For each={subagentCards()}>
