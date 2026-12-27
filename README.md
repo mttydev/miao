@@ -67,6 +67,14 @@ Use any component on its own, or combine them into a single multi-device AI work
   - Native mobile utilities built right into chat: **photo-to-PDF, PDF merge/split, OCR**, **native LaTeX math rendering**, **inline card/chart image rendering (`render_image`)**, **native SVG preview (render/source toggle)**, **voice dictation**, and **concurrent background sessions with auto-resume**.
   - **Cross-device iOS ↔ Android cloud sync**: Automatically syncs local conversations, custom groups, and chat files/images up to **25 MB** across your devices.
 
+## Open-Source Positioning & Sustainability
+
+**miao is an open-source engineering workbench — not a token reseller.**
+
+- **100% Free & Open-Source Local Core**: The Rust `miao` engine, CLI/TUI, `MiaoDesktop`, and `mtty` are free and open source under the MIT licence. Bring your own API keys (OpenAI, Anthropic, DeepSeek, Volcano Engine, or custom endpoints) or existing external subscriptions at **zero markup**.
+- **Optional Zero-Config Models**: Built-in discounted DeepSeek via `miao.biz` is simply a convenience option for users who prefer not to manage API keys themselves.
+- **What Paid Cloud Features Fund (Obsidian Sync Model)**: Running real servers costs real money. Managed cloud features that require bandwidth and encrypted storage — **E2EE cross-device session sync, large artifact/file cloud storage, multi-host low-latency relay, and live session handoff** — are free during beta and will transition to an optional **miao Cloud / Pro** tier (or free with self-hosted `mhub` anytime).
+
 ## See it in action
 
 ![Current miao terminal UI: an inline edit diff, response and context telemetry](docs/images/miao.png?v=20261203)
