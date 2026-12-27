@@ -1560,23 +1560,32 @@ pub fn prune_history_with_stats(
             else {
                 continue;
             };
-            let head = floor_boundary(content, keep_head);
-            let tail = content.len() - ceil_boundary_from_end(content, keep_tail);
-            // Pruning stays recoverable: the marker names the handle that
-            // restores the elided middle, so nothing is silently lost.
-            let note = match value["tool_use_id"].as_str() {
-                Some(id) if id.len() <= 128 => format!(
-                    "[the elided middle is recoverable on demand: recall {{\"tool_use_id\":\"{id}\"}}]\n"
-                ),
-                _ => String::new(),
-            };
-            format!(
-                "{}{}{}{}",
-                &content[..head],
-                PRUNE_MARK,
-                note,
-                &content[tail..]
-            )
+            let compressed = compress_tool_output(content);
+            if compressed.len() <= budget && compressed.len() < len {
+                compressed
+            } else {
+                let head = floor_boundary(&compressed, keep_head);
+                let tail =
+                    (compressed.len() - ceil_boundary_from_end(&compressed, keep_tail)).max(head);
+                let diagnostics =
+                    extract_middle_diagnostics(&compressed[head..tail], (keep_head / 3).min(768));
+                // Pruning stays recoverable: the marker names the handle that
+                // restores the elided middle, so nothing is silently lost.
+                let note = match value["tool_use_id"].as_str() {
+                    Some(id) if id.len() <= 128 => format!(
+                        "[the elided middle is recoverable on demand: recall {{\"tool_use_id\":\"{id}\"}}]\n"
+                    ),
+                    _ => String::new(),
+                };
+                format!(
+                    "{}{}{}{}{}",
+                    &compressed[..head],
+                    PRUNE_MARK,
+                    diagnostics,
+                    note,
+                    &compressed[tail..]
+                )
+            }
         };
         // The marker and recall handle count too. Near-budget outputs and
         // tiny budgets may otherwise grow the request and underflow savings.
@@ -1632,6 +1641,150 @@ fn prune_candidates(
         }
     }
     candidates
+}
+
+/// Strip ANSI CSI/OSC escape sequences so colored build/test logs do not waste
+/// tokens or confuse line-level deduplication.
+pub fn strip_ansi_escapes(input: &str) -> String {
+    if !input.contains('\x1b') {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'[' => {
+                    i += 2;
+                    while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                    continue;
+                }
+                b']' => {
+                    i += 2;
+                    while i < bytes.len() {
+                        if bytes[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let ch = input[i..].chars().next().unwrap_or_default();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Structurally compress noisy command/tool output by stripping ANSI codes,
+/// collapsing carriage-return progress overwrites, and folding runs of 3+
+/// identical consecutive lines.
+pub fn compress_tool_output(raw: &str) -> String {
+    let cleaned = strip_ansi_escapes(raw);
+    if !cleaned.contains('\n') && !cleaned.contains('\r') {
+        return cleaned;
+    }
+    let normalized = cleaned.replace("\r\n", "\n");
+    let mut out = Vec::new();
+    let mut prev: Option<String> = None;
+    let mut repeat_count: usize = 0;
+
+    let flush_repeats = |out: &mut Vec<String>, prev: &Option<String>, count: usize| {
+        if count >= 2 {
+            out.push(format!("[... repeated {count} more times]"));
+        } else if count == 1 {
+            if let Some(line) = prev {
+                out.push(line.clone());
+            }
+        }
+    };
+
+    for segment in normalized.split('\n') {
+        let line = match segment.rsplit_once('\r') {
+            Some((_, tail)) => tail,
+            None => segment,
+        };
+        if prev.as_deref() == Some(line) {
+            repeat_count += 1;
+            continue;
+        }
+        flush_repeats(&mut out, &prev, repeat_count);
+        repeat_count = 0;
+        out.push(line.to_string());
+        prev = Some(line.to_string());
+    }
+    flush_repeats(&mut out, &prev, repeat_count);
+    out.join("\n")
+}
+
+fn is_diagnostic_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.contains("error:")
+        || lower.contains("error[")
+        || lower.contains("failed")
+        || lower.contains("fail:")
+        || lower.contains("panicked at")
+        || lower.contains("panic:")
+        || lower.contains("traceback")
+        || lower.contains("exception")
+        || lower.contains("assertionerror")
+        || lower.contains("fatal:")
+        || lower.contains("exit status")
+}
+
+fn extract_middle_diagnostics(middle: &str, max_bytes: usize) -> String {
+    if max_bytes < 64 || !middle.contains('\n') {
+        return String::new();
+    }
+    let header = "[key diagnostics preserved from elided output:]\n";
+    if max_bytes <= header.len() + 16 {
+        return String::new();
+    }
+    let mut kept = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut used = header.len();
+    for raw_line in middle.lines() {
+        if kept.len() >= 8 {
+            break;
+        }
+        if !is_diagnostic_line(raw_line) {
+            continue;
+        }
+        let trimmed = raw_line.trim();
+        let cut = floor_boundary(trimmed, 180);
+        let snippet = &trimmed[..cut];
+        if !seen.insert(snippet.to_string()) {
+            continue;
+        }
+        let add_len = snippet.len() + 1;
+        if used + add_len > max_bytes {
+            break;
+        }
+        used += add_len;
+        kept.push(snippet.to_string());
+    }
+    if kept.is_empty() {
+        return String::new();
+    }
+    format!("{header}{}\n", kept.join("\n"))
 }
 
 /// The largest char boundary at or below `index`.
@@ -2729,6 +2882,67 @@ mod tests {
                 keep_tail: 32
             }
         );
+    }
+
+    #[test]
+    fn compress_tool_output_strips_ansi_and_collapses_repeats() {
+        let noisy = "\x1b[31mCompiling foo\x1b[0m\r\n10%\r50%\r100% done\nwarning: unused\nwarning: unused\nwarning: unused\nwarning: unused\nfinished";
+        let compressed = compress_tool_output(noisy);
+        assert!(!compressed.contains("\x1b["));
+        assert!(compressed.contains("Compiling foo"));
+        assert!(compressed.contains("100% done"));
+        assert!(!compressed.contains("10%"));
+        assert!(compressed.contains("[... repeated 3 more times]"));
+        assert!(compressed.ends_with("finished"));
+    }
+
+    #[test]
+    fn prune_history_deduplicates_noisy_logs_before_eliding() {
+        let repeated = vec!["\x1b[33mwarning: deprecated API call\x1b[0m"; 120].join("\n");
+        let original_len = repeated.len();
+        assert!(original_len > 3000);
+        let mut messages = vec![Message {
+            role: "user".into(),
+            content: json!([{"type": "tool_result", "tool_use_id": "call_noise", "content": repeated}]),
+            checkpoint: None,
+            recorded_at_ms: None,
+        }];
+        let (elided, dropped) = prune_history(&mut messages, 1000, 0, None);
+        assert_eq!(elided, 1);
+        assert!(dropped > 2000);
+        let result = messages[0].content[0]["content"].as_str().unwrap();
+        assert!(result.contains("[... repeated 119 more times]"), "{result}");
+        assert!(!result.contains("elided by context management"), "{result}");
+    }
+
+    #[test]
+    fn prune_history_preserves_middle_error_diagnostics_when_eliding() {
+        let mut lines = Vec::new();
+        for i in 0..80 {
+            lines.push(format!("info step {i:03}: building module component alpha"));
+        }
+        lines.push("error[E0308]: mismatched types in src/handler.rs:42".to_string());
+        lines.push("thread 'main' panicked at src/handler.rs:88: index out of bounds".to_string());
+        for i in 80..180 {
+            lines.push(format!("info step {i:03}: finishing module component beta"));
+        }
+        let content = lines.join("\n");
+        let mut messages = vec![Message {
+            role: "user".into(),
+            content: json!([{"type": "tool_result", "tool_use_id": "call_err", "content": content}]),
+            checkpoint: None,
+            recorded_at_ms: None,
+        }];
+        let (elided, dropped) = prune_history(&mut messages, 1600, 0, None);
+        assert_eq!(elided, 1);
+        assert!(dropped > 0);
+        let pruned = messages[0].content[0]["content"].as_str().unwrap();
+        assert!(pruned.contains("elided by context management"), "{pruned}");
+        assert!(
+            pruned.contains("error[E0308]: mismatched types"),
+            "{pruned}"
+        );
+        assert!(pruned.contains("panicked at src/handler.rs:88"), "{pruned}");
     }
 
     #[test]
