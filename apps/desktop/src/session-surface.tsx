@@ -6444,6 +6444,10 @@ export function SessionSurface(props: {
           if (report.synced_sessions > 0) void refreshSessions().catch(() => {})
           return report
         }}
+        onAcpList={() => reader.acpList()}
+        onAcpAdd={(input) => reader.acpAdd(input)}
+        onAcpRemove={(name) => reader.acpRemove(name)}
+        onAcpProbe={(name) => reader.acpProbe(name, props.workspace)}
       />
       <ProvidersModal
         open={providersOpen()}

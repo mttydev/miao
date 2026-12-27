@@ -605,6 +605,72 @@ impl Host {
                 let report = crate::external_sync::run_sync(runtime.store(), &ws, sources).await?;
                 serde_json::to_value(report).map_err(Error::from)
             }
+            Command::AcpList => {
+                let tools_root = crate::acp_registry::default_tools_root();
+                let mut dirs: Vec<std::path::PathBuf> =
+                    crate::config_scope::managed_dir().into_iter().collect();
+                dirs.push(crate::acp_registry::default_config_dir());
+                let agents = crate::acp_registry::list_agents(&tools_root, &dirs);
+                let catalog = crate::acp_registry::builtin_catalog();
+                Ok(json!({
+                    "tools_root": tools_root.to_string_lossy(),
+                    "agents": agents,
+                    "catalog": catalog,
+                }))
+            }
+            Command::AcpAdd {
+                name,
+                command,
+                url,
+                sha256,
+                version,
+                binary_name,
+                trust,
+                description,
+                auto_approve,
+            } => {
+                let tools_root = crate::acp_registry::default_tools_root();
+                let config_dir = crate::acp_registry::default_config_dir();
+                let req = crate::acp_registry::AddAgentRequest {
+                    name,
+                    command,
+                    url,
+                    sha256,
+                    version,
+                    binary_name,
+                    trust: trust.as_deref().map(crate::acp_registry::TrustTier::parse),
+                    description,
+                    auto_approve,
+                    env: std::collections::BTreeMap::new(),
+                };
+                let entry = crate::acp_registry::add_agent(&tools_root, &config_dir, req)
+                    .await
+                    .map_err(Error::Invalid)?;
+                serde_json::to_value(entry).map_err(Error::from)
+            }
+            Command::AcpRemove { name } => {
+                let tools_root = crate::acp_registry::default_tools_root();
+                let config_dir = crate::acp_registry::default_config_dir();
+                let removed = crate::acp_registry::remove_agent(&tools_root, &config_dir, &name)
+                    .map_err(Error::Invalid)?;
+                Ok(json!({ "name": name, "removed": removed }))
+            }
+            Command::AcpProbe { name, workspace } => {
+                let tools_root = crate::acp_registry::default_tools_root();
+                let mut dirs: Vec<std::path::PathBuf> =
+                    crate::config_scope::managed_dir().into_iter().collect();
+                dirs.push(crate::acp_registry::default_config_dir());
+                let agent = crate::acp_registry::resolve_agent_config(&tools_root, &dirs, &name)
+                    .ok_or_else(|| Error::Invalid(format!("unknown acp agent '{name}'")))?;
+                let cwd = workspace
+                    .as_deref()
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| {
+                        std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+                    });
+                let result = crate::acp_client::probe_capabilities(&agent, &cwd).await;
+                serde_json::to_value(result).map_err(Error::from)
+            }
             Command::Devices => Ok(parse_export(
                 std::env::var("MIAO_DEVICES_JSON").ok().as_deref(),
             )),

@@ -1,9 +1,14 @@
 import type {
+  EngineAcpAgentEntry,
+  EngineAcpListResponse,
+  EngineAcpProbeResult,
+  EngineAcpTrustTier,
   EngineExternalSyncRunReport,
   EngineExternalSyncStatus,
   EngineModelRow,
   EngineProviderCatalogRow,
 } from "@miao/app"
+import { resolveHonestyMatrix, trustBadgeLabel } from "./acp-agents"
 import { useLanguage } from "@miao/app"
 import { useTheme } from "@miao/ui/theme/context"
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js"
@@ -100,6 +105,19 @@ export function SettingsModal(props: {
     syncMemories?: boolean
   }) => Promise<EngineExternalSyncStatus>
   onExternalSyncRun?: (sources?: string[]) => Promise<EngineExternalSyncRunReport>
+  onAcpList?: () => Promise<EngineAcpListResponse>
+  onAcpAdd?: (input: {
+    name: string
+    command?: string[]
+    url?: string
+    sha256?: string
+    version?: string
+    trust?: EngineAcpTrustTier
+    description?: string
+    auto_approve?: boolean
+  }) => Promise<EngineAcpAgentEntry>
+  onAcpRemove?: (name: string) => Promise<{ name: string; removed: boolean }>
+  onAcpProbe?: (name: string) => Promise<EngineAcpProbeResult>
 }) {
   const desktop = useDesktopText()
   const language = useLanguage()
@@ -116,6 +134,62 @@ export function SettingsModal(props: {
   const [syncRunning, setSyncRunning] = createSignal(false)
   const [syncBanner, setSyncBanner] = createSignal<string>()
   const [syncError, setSyncError] = createSignal<string>()
+  const [acpData, setAcpData] = createSignal<EngineAcpListResponse>()
+  const [acpBusy, setAcpBusy] = createSignal(false)
+  const [acpError, setAcpError] = createSignal<string>()
+  const [acpProbes, setAcpProbes] = createSignal<Record<string, EngineAcpProbeResult>>({})
+
+  const loadAcpList = async () => {
+    if (!props.onAcpList) return
+    setAcpError(undefined)
+    try {
+      setAcpData(await props.onAcpList())
+    } catch (cause) {
+      setAcpError(cause instanceof Error ? cause.message : String(cause))
+    }
+  }
+
+  const addCatalogAcp = async (id: string) => {
+    if (!props.onAcpAdd || acpBusy()) return
+    setAcpBusy(true)
+    setAcpError(undefined)
+    try {
+      await props.onAcpAdd({ name: id })
+      await loadAcpList()
+    } catch (cause) {
+      setAcpError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setAcpBusy(false)
+    }
+  }
+
+  const removeAcpAgent = async (name: string) => {
+    if (!props.onAcpRemove || acpBusy()) return
+    setAcpBusy(true)
+    setAcpError(undefined)
+    try {
+      await props.onAcpRemove(name)
+      await loadAcpList()
+    } catch (cause) {
+      setAcpError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setAcpBusy(false)
+    }
+  }
+
+  const probeAcpAgent = async (name: string) => {
+    if (!props.onAcpProbe || acpBusy()) return
+    setAcpBusy(true)
+    setAcpError(undefined)
+    try {
+      const result = await props.onAcpProbe(name)
+      setAcpProbes((prev) => ({ ...prev, [name]: result }))
+    } catch (cause) {
+      setAcpError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setAcpBusy(false)
+    }
+  }
 
   const loadSyncStatus = async () => {
     if (!props.onExternalSyncStatus) return
@@ -184,7 +258,10 @@ export function SettingsModal(props: {
   createEffect(() => {
     if (!props.open) return
     if (props.initialTab) setTab(props.initialTab)
-    if ((props.initialTab ?? tab()) === "sync") void loadSyncStatus()
+    if ((props.initialTab ?? tab()) === "sync") {
+      void loadSyncStatus()
+      void loadAcpList()
+    }
     setModelQuery("")
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
@@ -889,6 +966,180 @@ export function SettingsModal(props: {
                         </div>
                       </div>
                     )}
+                  </Show>
+
+                  {/* External ACP Agent Host & Capability Honesty */}
+                  <Show when={props.onAcpList}>
+                    <div class="mt-2 flex flex-col gap-3 border-t border-v2-border-border-muted/70 pt-4">
+                      <div class="flex items-start justify-between gap-3">
+                        <div>
+                          <div class="flex items-center gap-2 text-12-medium text-v2-text-text-base">
+                            <span>External ACP Agents</span>
+                            <span class="rounded-full border border-v2-border-border-muted px-2 py-0.5 text-[10px] font-medium text-v2-text-text-muted">
+                              BYO Subscription · Isolated Subprocess
+                            </span>
+                          </div>
+                          <div class="mt-0.5 text-[11px] text-v2-text-text-faint">
+                            Runs external ACP agents without API keys; undeclared capabilities stay visibly disabled rather than simulated.
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={acpBusy()}
+                          class="miao-press inline-flex shrink-0 items-center gap-1 rounded-xl border border-v2-border-border-muted bg-v2-background-bg-base px-2.5 py-1.5 text-11-medium text-v2-text-text-base hover:bg-v2-background-bg-layer-01 disabled:opacity-50"
+                          onClick={() => void loadAcpList()}
+                        >
+                          <RefreshIcon class={`size-3 ${acpBusy() ? "animate-spin" : ""}`} />
+                          <span>Refresh</span>
+                        </button>
+                      </div>
+
+                      <Show when={acpError()}>
+                        {(msg) => (
+                          <div class="miao-rust-surface rounded-xl border px-3 py-2 text-11-regular">
+                            {msg()}
+                          </div>
+                        )}
+                      </Show>
+
+                      <Show when={(acpData()?.agents.length ?? 0) > 0}>
+                        <div class="flex flex-col gap-2">
+                          <For each={acpData()?.agents ?? []}>
+                            {(agent) => {
+                              const probe = () => acpProbes()[agent.name]
+                              const matrix = () => resolveHonestyMatrix(probe())
+                              return (
+                                <div class="flex flex-col gap-2 rounded-2xl border border-v2-border-border-muted/80 bg-v2-background-bg-base px-4 py-3">
+                                  <div class="flex items-center justify-between gap-2">
+                                    <div class="min-w-0 flex-1">
+                                      <div class="flex flex-wrap items-center gap-1.5">
+                                        <span class="text-12-medium text-v2-text-text-base">
+                                          {agent.name}
+                                        </span>
+                                        <span class="rounded-full bg-v2-background-bg-layer-01 px-2 py-0.5 text-[10px] font-medium text-v2-text-text-muted">
+                                          External ACP · {trustBadgeLabel(agent.trust)}
+                                        </span>
+                                        <span
+                                          class="rounded-full px-2 py-0.5 text-[10px] font-medium"
+                                          classList={{
+                                            "miao-accent-pill": agent.available_on_path || agent.installed,
+                                            "bg-v2-background-bg-layer-01 text-v2-text-text-faint":
+                                              !agent.available_on_path && !agent.installed,
+                                          }}
+                                        >
+                                          {agent.installed
+                                            ? `Installed ${agent.version ?? "latest"}`
+                                            : agent.available_on_path
+                                              ? "Ready on PATH"
+                                              : "Binary not found"}
+                                        </span>
+                                      </div>
+                                      <div class="mt-0.5 truncate font-mono text-[10.5px] text-v2-text-text-faint">
+                                        {agent.command.join(" ")}
+                                      </div>
+                                    </div>
+                                    <div class="flex shrink-0 items-center gap-1.5">
+                                      <button
+                                        type="button"
+                                        disabled={acpBusy()}
+                                        class="miao-press rounded-lg border border-v2-border-border-muted px-2.5 py-1 text-[11px] font-medium text-v2-text-text-base hover:bg-v2-background-bg-layer-01 disabled:opacity-45"
+                                        onClick={() => void probeAcpAgent(agent.name)}
+                                      >
+                                        Probe
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={acpBusy()}
+                                        class="miao-press rounded-lg border border-v2-border-border-muted px-2.5 py-1 text-[11px] font-medium text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 disabled:opacity-45"
+                                        onClick={() => void removeAcpAgent(agent.name)}
+                                      >
+                                        Remove
+                                      </button>
+                                    </div>
+                                  </div>
+
+                                  <Show when={probe()?.error}>
+                                    {(err) => (
+                                      <div class="text-[11px] text-v2-text-text-faint">
+                                        Probe error: {err()}
+                                      </div>
+                                    )}
+                                  </Show>
+
+                                  <div class="grid grid-cols-2 gap-1.5 pt-1">
+                                    <For each={matrix()}>
+                                      {(cap) => (
+                                        <div
+                                          title={cap.disabled_reason ?? cap.label}
+                                          class="rounded-xl border border-v2-border-border-muted/65 px-2.5 py-1.5 text-[10.5px]"
+                                          classList={{
+                                            "bg-v2-background-bg-deep/50 text-v2-text-text-base":
+                                              cap.supported,
+                                            "bg-v2-background-bg-layer-01/40 text-v2-text-text-faint opacity-60":
+                                              !cap.supported,
+                                          }}
+                                        >
+                                          <div class="flex items-center justify-between gap-1 font-medium">
+                                            <span>{cap.label}</span>
+                                            <span>{cap.supported ? "Supported" : "Unavailable"}</span>
+                                          </div>
+                                          <Show when={!cap.supported && cap.disabled_reason}>
+                                            {(reason) => (
+                                              <div class="mt-0.5 text-[10px] leading-tight">
+                                                {reason()}
+                                              </div>
+                                            )}
+                                          </Show>
+                                        </div>
+                                      )}
+                                    </For>
+                                  </div>
+                                </div>
+                              )
+                            }}
+                          </For>
+                        </div>
+                      </Show>
+
+                      <Show when={(acpData()?.catalog.length ?? 0) > 0}>
+                        <div class="flex flex-col gap-1.5">
+                          <div class="text-[11px] font-medium text-v2-text-text-muted">
+                            ACP Registry Catalog
+                          </div>
+                          <div class="grid grid-cols-2 gap-2">
+                            <For each={acpData()?.catalog ?? []}>
+                              {(cat) => {
+                                const alreadyAdded = () =>
+                                  (acpData()?.agents ?? []).some((a) => a.name === cat.id)
+                                return (
+                                  <div class="flex items-center justify-between gap-2 rounded-xl border border-v2-border-border-muted/70 bg-v2-background-bg-deep/40 px-3 py-2">
+                                    <div class="min-w-0 flex-1">
+                                      <div class="flex items-center gap-1.5 text-11-medium text-v2-text-text-base">
+                                        <span class="truncate">{cat.name}</span>
+                                        <span class="rounded-full bg-v2-background-bg-layer-01 px-1.5 py-0.5 text-[9.5px] text-v2-text-text-muted">
+                                          {trustBadgeLabel(cat.trust)}
+                                        </span>
+                                      </div>
+                                      <div class="mt-0.5 truncate font-mono text-[10px] text-v2-text-text-faint">
+                                        {cat.command.join(" ")}
+                                      </div>
+                                    </div>
+                                    <button
+                                      type="button"
+                                      disabled={acpBusy() || alreadyAdded()}
+                                      class="miao-press shrink-0 rounded-lg border border-v2-border-border-muted px-2 py-1 text-[10.5px] font-medium text-v2-text-text-base hover:bg-v2-background-bg-layer-01 disabled:opacity-45"
+                                      onClick={() => void addCatalogAcp(cat.id)}
+                                    >
+                                      {alreadyAdded() ? "Added" : "Add"}
+                                    </button>
+                                  </div>
+                                )
+                              }}
+                            </For>
+                          </div>
+                        </div>
+                      </Show>
+                    </div>
                   </Show>
                 </div>
               </Show>

@@ -263,6 +263,60 @@ export type EnginePrCloseResponse = {
   html_url: string
 }
 
+export type EngineAcpTrustTier = "official" | "community" | "custom"
+
+export type EngineAcpCatalogEntry = {
+  id: string
+  name: string
+  description: string
+  homepage: string
+  trust: EngineAcpTrustTier
+  command: string[]
+  install_hint: string
+}
+
+export type EngineAcpAgentEntry = {
+  name: string
+  command: string[]
+  description?: string
+  trust: EngineAcpTrustTier
+  source_url?: string
+  version?: string
+  sha256?: string
+  install_dir?: string
+  auto_approve: boolean
+  installed: boolean
+  available_on_path: boolean
+}
+
+export type EngineAcpListResponse = {
+  tools_root: string
+  agents: EngineAcpAgentEntry[]
+  catalog: EngineAcpCatalogEntry[]
+}
+
+export type EngineAcpCapabilityAffordance = {
+  key: "load_session" | "permission_modes" | "rollback" | "approvals" | string
+  label: string
+  supported: boolean
+  disabled_reason?: string
+}
+
+export type EngineAcpProbeResult = {
+  agent: string
+  reachable: boolean
+  capabilities: {
+    load_session: boolean
+    permission_modes: boolean
+    rollback: boolean
+    approvals: boolean
+    readonly_declared: boolean
+  }
+  honesty_matrix: EngineAcpCapabilityAffordance[]
+  agent_info?: Record<string, unknown>
+  error?: string
+}
+
 export type EngineDetectedDevPort = {
   port: number
   label: string
@@ -788,6 +842,38 @@ export function createEngineReader(input: {
         ...(input?.sources ? { sources: input.sources } : {}),
         ...(input?.workspace ? { workspace: input.workspace } : {}),
       })) as EngineExternalSyncRunReport
+    },
+    /** List configured/installed external ACP agents and curated catalog. */
+    async acpList() {
+      return (await transport.request("acp_list", {})) as EngineAcpListResponse
+    },
+    /** Register or atomically install (with SHA-256 verification) an external ACP agent. */
+    async acpAdd(input: {
+      name: string
+      command?: string[]
+      url?: string
+      sha256?: string
+      version?: string
+      binary_name?: string
+      trust?: EngineAcpTrustTier
+      description?: string
+      auto_approve?: boolean
+    }) {
+      return (await transport.request("acp_add", input)) as EngineAcpAgentEntry
+    },
+    /** Remove a configured/installed external ACP agent. */
+    async acpRemove(name: string) {
+      return (await transport.request("acp_remove", { name })) as {
+        name: string
+        removed: boolean
+      }
+    },
+    /** Probe an external ACP agent via `initialize` for honest capability flags. */
+    async acpProbe(name: string, workspace?: string) {
+      return (await transport.request("acp_probe", {
+        name,
+        ...(workspace ? { workspace } : {}),
+      })) as EngineAcpProbeResult
     },
     /** Move an idle Session's workspace Location to another directory or worktree. */
     async moveSession(sessionID: string, targetDirectory: string) {
