@@ -47,4 +47,14 @@ describe("close-behavior", () => {
     expect(recommendedCloseAction("macos")).toBe("minimize")
     expect(recommendedCloseAction("windows")).toBe("quit")
   })
+
+  test("Tauri default capability allows destroy, close, minimize, and hide for window close handling", async () => {
+    const capPath = new URL("../src-tauri/capabilities/default.json", import.meta.url)
+    const cap = (await Bun.file(capPath).json()) as { permissions?: unknown[] }
+    const perms = new Set((cap.permissions ?? []).filter((entry): entry is string => typeof entry === "string"))
+    expect(perms.has("core:window:allow-close")).toBe(true)
+    expect(perms.has("core:window:allow-destroy")).toBe(true)
+    expect(perms.has("core:window:allow-minimize")).toBe(true)
+    expect(perms.has("core:window:allow-hide")).toBe(true)
+  })
 })
