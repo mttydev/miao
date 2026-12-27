@@ -465,7 +465,9 @@ pub(crate) async fn drive(
 pub async fn execute_operator_action(input: Value, workspace: &Path) -> Result<Value, String> {
     let action = input["action"].as_str().unwrap_or_default();
     if action == "eval" && !eval_enabled_by_env() {
-        return Err("browser eval is disabled by default; set MIAO_BROWSER_EVAL=1 to opt in".into());
+        return Err(
+            "browser eval is disabled by default; set MIAO_BROWSER_EVAL=1 to opt in".into(),
+        );
     }
     execute_tool(input, workspace).await
 }
