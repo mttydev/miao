@@ -348,6 +348,86 @@ export type EngineDeliveryProof = {
   markdown: string
 }
 
+export type EngineRaceModelBinding = {
+  protocol: string
+  model: string
+  route_id?: string
+  variant?: string
+}
+
+export type EngineRaceCandidateSpec = {
+  label: string
+  strategy_hint?: string
+  model?: EngineRaceModelBinding
+}
+
+export type EngineRaceCandidate = {
+  session_id: string
+  label: string
+  worktree_name: string
+  worktree_path: string
+  branch: string
+  strategy_hint?: string
+  model?: string
+}
+
+export type EngineRaceInfo = {
+  race_id: string
+  parent_session_id: string
+  base_commit: string
+  shared_prefix_messages: number
+  dirty_patch_propagated: boolean
+  verify_command?: string
+  candidates: EngineRaceCandidate[]
+}
+
+export type EngineRaceCandidateRef = {
+  session_id: string
+  worktree_path: string
+  label?: string
+}
+
+export type EngineRaceCandidateStatus = {
+  session_id: string
+  label?: string
+  worktree_path: string
+  state: "running" | "idle" | "needs_input" | "unknown" | string
+  turns: number
+  input_tokens: number
+  output_tokens: number
+  cache_read_tokens: number
+  cache_hit_ratio?: number
+  cost_amount: number
+  currency: string
+  changed_files: string[]
+  additions: number
+  deletions: number
+  diff_preview: string
+  last_message: string
+}
+
+export type EngineRaceVerifyResult = {
+  worktree_path: string
+  command: string
+  ok: boolean
+  exit_code: number
+  duration_ms: number
+  output: string
+}
+
+export type EngineRaceAdoptResult = {
+  parent_session_id: string
+  winner_session_id: string
+  applied_files: string[]
+  cleaned_worktrees: string[]
+  archived_sessions: string[]
+}
+
+export type EngineRaceDiscardResult = {
+  cleaned_worktrees: string[]
+  archived_sessions: string[]
+}
+
 export type EngineTerminalStartResult = {
   id: string
   rows: number
@@ -975,6 +1055,61 @@ export function createEngineReader(input: {
       return (await transport.request("delivery_proof", {
         session_id: sessionID,
       })) as EngineDeliveryProof
+    },
+    /** Launch 2–3 speculative competing branches forked from one Session into isolated Git worktrees. */
+    async branchRaceStart(
+      sessionID: string,
+      input: { prompt: string; candidates: EngineRaceCandidateSpec[]; verifyCommand?: string },
+    ) {
+      return (await transport.request("branch_race_start", {
+        session_id: sessionID,
+        prompt: input.prompt,
+        candidates: input.candidates,
+        ...(input.verifyCommand?.trim() ? { verify_command: input.verifyCommand.trim() } : {}),
+      })) as EngineRaceInfo
+    },
+    /** Read live status, diff stats, cache hit rate, and spend for all competing race candidates. */
+    async branchRaceStatus(candidates: EngineRaceCandidateRef[]) {
+      const res = (await transport.request("branch_race_status", { candidates })) as {
+        candidates?: EngineRaceCandidateStatus[]
+      }
+      return Array.isArray(res?.candidates) ? res.candidates : []
+    },
+    /** Run a verification command inside one isolated race candidate's Git worktree. */
+    async branchRaceVerify(worktreePath: string, command: string, timeoutMs?: number) {
+      return (await transport.request("branch_race_verify", {
+        worktree_path: worktreePath,
+        command,
+        ...(timeoutMs !== undefined ? { timeout_ms: timeoutMs } : {}),
+      })) as EngineRaceVerifyResult
+    },
+    /** Apply the winning candidate's patch onto the parent workspace and clean up all race worktrees/sessions. */
+    async branchRaceAdopt(input: {
+      parentSessionId: string
+      winnerSessionId: string
+      winnerWorktreePath: string
+      cleanupWorktrees: string[]
+      cleanupSessions: string[]
+    }) {
+      return (await transport.request("branch_race_adopt", {
+        parent_session_id: input.parentSessionId,
+        winner_session_id: input.winnerSessionId,
+        winner_worktree_path: input.winnerWorktreePath,
+        cleanup_worktrees: input.cleanupWorktrees,
+        cleanup_sessions: input.cleanupSessions,
+      })) as EngineRaceAdoptResult
+    },
+    /** Cancel and discard an active or completed speculative race without modifying the parent checkout. */
+    async branchRaceDiscard(input: {
+      parentSessionId: string
+      cleanupWorktrees: string[]
+      cleanupSessions: string[]
+    }) {
+      return (await transport.request("branch_race_discard", {
+        parent_session_id: input.parentSessionId,
+        cleanup_worktrees: input.cleanupWorktrees,
+        cleanup_sessions: input.cleanupSessions,
+      })) as EngineRaceDiscardResult
     },
     /** Admit one durable prompt. The answer arrives as events on the
      * Session's stream; `resume` lets the runner promote it at the next safe

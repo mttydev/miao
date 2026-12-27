@@ -882,6 +882,25 @@ impl Store {
         .await
     }
 
+    /// Update a single Session's recorded workspace Location (e.g. placing a
+    /// freshly forked speculative race branch into its own isolated worktree).
+    pub async fn set_session_location(&self, session: &str, root: &str) -> Result<(), Error> {
+        let (session, root) = (session.to_owned(), root.to_owned());
+        self.call(move |conn| {
+            let tx = write_tx(conn)?;
+            let updated = tx.execute(
+                "UPDATE engine_location SET root = ?2 WHERE session_id = ?1",
+                params![session, root],
+            )?;
+            if updated == 0 {
+                return Err(Error::Invalid("Session location does not exist".into()));
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
     pub(crate) async fn call<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Connection) -> Result<T, Error> + Send + 'static,

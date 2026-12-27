@@ -473,6 +473,54 @@ impl Host {
                     .await
             }
             Command::DeliveryProof { session_id } => runtime.delivery_proof(&session_id).await,
+            Command::BranchRaceStart {
+                session_id,
+                prompt,
+                candidates,
+                verify_command,
+            } => {
+                runtime
+                    .branch_race_start(&session_id, &prompt, candidates, verify_command)
+                    .await
+            }
+            Command::BranchRaceStatus { candidates } => {
+                runtime.branch_race_status(candidates).await
+            }
+            Command::BranchRaceVerify {
+                worktree_path,
+                command,
+                timeout_ms,
+            } => {
+                runtime
+                    .branch_race_verify(&worktree_path, &command, timeout_ms)
+                    .await
+            }
+            Command::BranchRaceAdopt {
+                parent_session_id,
+                winner_session_id,
+                winner_worktree_path,
+                cleanup_worktrees,
+                cleanup_sessions,
+            } => {
+                runtime
+                    .branch_race_adopt(
+                        &parent_session_id,
+                        &winner_session_id,
+                        &winner_worktree_path,
+                        cleanup_worktrees,
+                        cleanup_sessions,
+                    )
+                    .await
+            }
+            Command::BranchRaceDiscard {
+                parent_session_id,
+                cleanup_worktrees,
+                cleanup_sessions,
+            } => {
+                runtime
+                    .branch_race_discard(&parent_session_id, cleanup_worktrees, cleanup_sessions)
+                    .await
+            }
             Command::WorktreeRemove { root, name, force } => {
                 let checkout = std::path::Path::new(&root);
                 let tree = checkout.join(crate::worktree::DIRECTORY).join(&name);

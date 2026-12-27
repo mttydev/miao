@@ -3784,6 +3784,390 @@ impl Runtime {
         serde_json::to_value(proof).map_err(Error::from)
     }
 
+    pub async fn branch_race_start(
+        &self,
+        parent_session_id: &str,
+        prompt: &str,
+        candidates: Vec<crate::race::RaceCandidateSpec>,
+        verify_command: Option<String>,
+    ) -> Result<Value, Error> {
+        if self.inner.stop.is_cancelled() {
+            return Err(Error::Closed);
+        }
+        let base_prompt = prompt.trim();
+        if base_prompt.is_empty() {
+            return Err(Error::Invalid("race prompt cannot be empty".into()));
+        }
+        if candidates.len() < crate::race::MIN_CANDIDATES
+            || candidates.len() > crate::race::MAX_CANDIDATES
+        {
+            return Err(Error::Invalid(format!(
+                "branch race requires between {} and {} candidates",
+                crate::race::MIN_CANDIDATES,
+                crate::race::MAX_CANDIDATES
+            )));
+        }
+        if !self.session_location_matches(parent_session_id).await? {
+            return Err(Error::Conflict);
+        }
+
+        let Some(parent_root) = self.inner.store.location(parent_session_id).await? else {
+            return Err(Error::Invalid("parent Session does not exist".into()));
+        };
+        let parent_path = std::path::PathBuf::from(&parent_root);
+        let checkout = crate::worktree::checkout(&parent_path)?;
+        let base_commit = crate::race::git_head_sha(&parent_path).await?;
+        let dirty_patch = crate::race::git_capture_dirty_patch(&parent_path)
+            .await
+            .unwrap_or_default();
+        let dirty_patch_propagated = !dirty_patch.is_empty();
+
+        let parent_snap = self.inner.store.snapshot(parent_session_id).await?;
+        let shared_prefix_messages = parent_snap["messages"]
+            .as_array()
+            .map(|items| items.len())
+            .unwrap_or(0);
+        let parent_title = parent_snap["title"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Race")
+            .to_string();
+
+        let race_id = uuid::Uuid::new_v4()
+            .to_string()
+            .replace('-', "")
+            .chars()
+            .take(8)
+            .collect::<String>();
+
+        let mut launched = Vec::with_capacity(candidates.len());
+        let mut created_worktrees: Vec<String> = Vec::new();
+        let mut created_sessions: Vec<String> = Vec::new();
+
+        for (index, spec) in candidates.into_iter().enumerate() {
+            let fallback_label = format!("branch-{}", index + 1);
+            let label = if spec.label.trim().is_empty() {
+                format!("Branch {}", (b'A' + index as u8) as char)
+            } else {
+                spec.label.trim().to_string()
+            };
+            let slug = crate::race::sanitize_race_slug(&label, &fallback_label);
+            let worktree_name = format!("race-{race_id}-{index}-{slug}");
+            let branch_name = format!("miao/race-{race_id}-{index}-{slug}");
+            let child_session_id = format!(
+                "ses_race_{}_{}",
+                race_id,
+                uuid::Uuid::new_v4()
+                    .to_string()
+                    .replace('-', "")
+                    .chars()
+                    .take(12)
+                    .collect::<String>()
+            );
+
+            let setup: Result<crate::race::RaceCandidate, Error> = async {
+                let tree = crate::worktree::create_branch(&checkout, &worktree_name, &branch_name)?;
+                created_worktrees.push(worktree_name.clone());
+
+                if !dirty_patch.is_empty() {
+                    let _ = crate::race::git_apply_patch_direct(
+                        std::path::Path::new(&tree.path),
+                        &dirty_patch,
+                    )
+                    .await;
+                }
+
+                self.inner
+                    .store
+                    .fork(parent_session_id, &child_session_id, None)
+                    .await?;
+                created_sessions.push(child_session_id.clone());
+
+                self.inner
+                    .store
+                    .set_session_location(&child_session_id, &tree.path)
+                    .await?;
+                self.inner
+                    .tools
+                    .register_session_root(&child_session_id, &tree.path)
+                    .await
+                    .map_err(|err| {
+                        Error::Invalid(format!("could not bind race worktree: {err:?}"))
+                    })?;
+
+                let title = format!("[Race · {label}] {parent_title}");
+                let _ = self.inner.store.rename(&child_session_id, &title).await;
+
+                let model_label = if let Some(binding) = spec.model.clone() {
+                    let display = binding.model.clone();
+                    self.select_model(&child_session_id, Some(binding)).await?;
+                    Some(display)
+                } else {
+                    None
+                };
+
+                let full_prompt =
+                    crate::race::build_candidate_prompt(base_prompt, spec.strategy_hint.as_deref());
+                let input = crate::protocol::Input {
+                    agent_references: Default::default(),
+                    command: None,
+                    session_id: child_session_id.clone(),
+                    input_id: format!("race_{race_id}_{index}"),
+                    prompt: full_prompt,
+                    delivery: crate::protocol::Delivery::Steer,
+                };
+                self.admit_with(input, Vec::new(), true).await?;
+
+                Ok(crate::race::RaceCandidate {
+                    session_id: child_session_id.clone(),
+                    label,
+                    worktree_name: tree.name,
+                    worktree_path: tree.path,
+                    branch: tree.branch.unwrap_or(branch_name),
+                    strategy_hint: spec.strategy_hint,
+                    model: model_label,
+                })
+            }
+            .await;
+
+            match setup {
+                Ok(candidate) => launched.push(candidate),
+                Err(error) => {
+                    for sid in &created_sessions {
+                        let _ = self.cancel(sid).await;
+                        self.inner.tools.unregister_session_root(sid);
+                        let _ = self.inner.store.set_archived(sid, true).await;
+                    }
+                    for name in &created_worktrees {
+                        let _ = crate::worktree::remove(&checkout, name);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+
+        let info = crate::race::RaceInfo {
+            race_id,
+            parent_session_id: parent_session_id.to_string(),
+            base_commit,
+            shared_prefix_messages,
+            dirty_patch_propagated,
+            verify_command: verify_command
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            candidates: launched,
+        };
+        serde_json::to_value(info).map_err(Error::from)
+    }
+
+    pub async fn branch_race_status(
+        &self,
+        candidates: Vec<crate::race::RaceCandidateRef>,
+    ) -> Result<Value, Error> {
+        let mut results = Vec::with_capacity(candidates.len());
+        for cand in candidates {
+            let (snap_res, usage_res, diff_summary) = tokio::join!(
+                self.inner.store.snapshot(&cand.session_id),
+                self.inner.store.usage_report(&cand.session_id),
+                crate::race::git_worktree_diff_summary(std::path::Path::new(&cand.worktree_path)),
+            );
+
+            let (state, last_message) = match snap_res {
+                Ok(snap) => {
+                    let active = snap["active_run"].is_object();
+                    let pending_q = snap["pending_questions"]
+                        .as_array()
+                        .is_some_and(|a| !a.is_empty());
+                    let pending_a = snap["pending_approvals"]
+                        .as_array()
+                        .is_some_and(|a| !a.is_empty());
+                    let st = if pending_q || pending_a {
+                        "needs_input"
+                    } else if active {
+                        "running"
+                    } else {
+                        "idle"
+                    };
+                    let msg = snap["messages"]
+                        .as_array()
+                        .and_then(|msgs| {
+                            msgs.iter()
+                                .rev()
+                                .find(|m| m["role"].as_str() == Some("assistant"))
+                        })
+                        .and_then(|m| m["content"].as_array())
+                        .map(|parts| {
+                            parts
+                                .iter()
+                                .filter(|p| p["type"].as_str() == Some("text"))
+                                .filter_map(|p| p["text"].as_str())
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        })
+                        .unwrap_or_default();
+                    let trimmed: String = msg.trim().chars().take(280).collect();
+                    (st.to_string(), trimmed)
+                }
+                Err(_) => ("unknown".to_string(), String::new()),
+            };
+
+            let (
+                turns,
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_hit_ratio,
+                cost_amount,
+                currency,
+            ) = match usage_res {
+                Ok(usage) => {
+                    let turns = usage["turns"].as_u64().unwrap_or(0);
+                    let input_tokens = usage["tokens"]["input"].as_u64().unwrap_or(0);
+                    let output_tokens = usage["tokens"]["output"].as_u64().unwrap_or(0);
+                    let cache_read_tokens = usage["tokens"]["cache_read"]
+                        .as_u64()
+                        .or_else(|| usage["tokens"]["cacheRead"].as_u64())
+                        .unwrap_or(0);
+                    let hit = usage["cacheDiagnostics"]["hitRatio"].as_f64().or_else(|| {
+                        (input_tokens > 0).then(|| {
+                            (cache_read_tokens.min(input_tokens) as f64) / (input_tokens as f64)
+                        })
+                    });
+                    let first_cost = usage["cost"]["byCurrency"]
+                        .as_array()
+                        .and_then(|arr| arr.first());
+                    let amount = first_cost.and_then(|c| c["amount"].as_f64()).unwrap_or(0.0);
+                    let cur = first_cost
+                        .and_then(|c| c["currency"].as_str())
+                        .unwrap_or("USD")
+                        .to_string();
+                    (
+                        turns,
+                        input_tokens,
+                        output_tokens,
+                        cache_read_tokens,
+                        hit,
+                        amount,
+                        cur,
+                    )
+                }
+                Err(_) => (0, 0, 0, 0, None, 0.0, "USD".to_string()),
+            };
+
+            results.push(crate::race::RaceCandidateStatus {
+                session_id: cand.session_id,
+                label: cand.label,
+                worktree_path: cand.worktree_path,
+                state,
+                turns,
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_hit_ratio,
+                cost_amount,
+                currency,
+                changed_files: diff_summary.changed_files,
+                additions: diff_summary.additions,
+                deletions: diff_summary.deletions,
+                diff_preview: diff_summary.diff_preview,
+                last_message,
+            });
+        }
+        Ok(serde_json::json!({ "candidates": results }))
+    }
+
+    pub async fn branch_race_verify(
+        &self,
+        worktree_path: &str,
+        command: &str,
+        timeout_ms: Option<u64>,
+    ) -> Result<Value, Error> {
+        let result = crate::race::run_verify_in_worktree(
+            std::path::Path::new(worktree_path),
+            command,
+            timeout_ms,
+        )
+        .await?;
+        serde_json::to_value(result).map_err(Error::from)
+    }
+
+    pub async fn branch_race_adopt(
+        &self,
+        parent_session_id: &str,
+        winner_session_id: &str,
+        winner_worktree_path: &str,
+        cleanup_worktrees: Vec<String>,
+        cleanup_sessions: Vec<String>,
+    ) -> Result<Value, Error> {
+        let Some(parent_root) = self.inner.store.location(parent_session_id).await? else {
+            return Err(Error::Invalid("parent Session does not exist".into()));
+        };
+        let parent_path = std::path::PathBuf::from(&parent_root);
+        let checkout = crate::worktree::checkout(&parent_path)?;
+
+        let (patch, applied_files) =
+            crate::race::git_capture_worktree_patch(std::path::Path::new(winner_worktree_path))
+                .await?;
+        crate::race::git_apply_patch(&parent_path, &patch).await?;
+
+        let mut archived_sessions = Vec::new();
+        for sid in cleanup_sessions {
+            let _ = self.cancel(&sid).await;
+            self.inner.tools.unregister_session_root(&sid);
+            if self.inner.store.set_archived(&sid, true).await.is_ok() {
+                archived_sessions.push(sid);
+            }
+        }
+        let mut cleaned_worktrees = Vec::new();
+        for name in cleanup_worktrees {
+            if crate::worktree::remove(&checkout, &name).is_ok() {
+                cleaned_worktrees.push(name);
+            }
+        }
+
+        serde_json::to_value(crate::race::RaceAdoptResult {
+            parent_session_id: parent_session_id.to_string(),
+            winner_session_id: winner_session_id.to_string(),
+            applied_files,
+            cleaned_worktrees,
+            archived_sessions,
+        })
+        .map_err(Error::from)
+    }
+
+    pub async fn branch_race_discard(
+        &self,
+        parent_session_id: &str,
+        cleanup_worktrees: Vec<String>,
+        cleanup_sessions: Vec<String>,
+    ) -> Result<Value, Error> {
+        let Some(parent_root) = self.inner.store.location(parent_session_id).await? else {
+            return Err(Error::Invalid("parent Session does not exist".into()));
+        };
+        let checkout = crate::worktree::checkout(std::path::Path::new(&parent_root))?;
+
+        let mut archived_sessions = Vec::new();
+        for sid in cleanup_sessions {
+            let _ = self.cancel(&sid).await;
+            self.inner.tools.unregister_session_root(&sid);
+            if self.inner.store.set_archived(&sid, true).await.is_ok() {
+                archived_sessions.push(sid);
+            }
+        }
+        let mut cleaned_worktrees = Vec::new();
+        for name in cleanup_worktrees {
+            if crate::worktree::remove(&checkout, &name).is_ok() {
+                cleaned_worktrees.push(name);
+            }
+        }
+
+        serde_json::to_value(crate::race::RaceDiscardResult {
+            cleaned_worktrees,
+            archived_sessions,
+        })
+        .map_err(Error::from)
+    }
+
     pub async fn shutdown(&self) {
         // Record why every live drain is stopping before the stop token fires:
         // a drain token is a child of `stop`, so a drain can wake and write its
