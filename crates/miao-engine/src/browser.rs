@@ -4,6 +4,11 @@
 //! debugging port. It is a browser, not a page fetcher: scripts run in the page,
 //! cookies live in a persistent profile, and screenshots are the rendered page.
 //! There is no Playwright or Node dependency.
+//!
+//! Unless `MIAO_BROWSER_POOL=off`, launched instances are resident: the
+//! [`crate::browser_pool`] keeps one Chrome per workspace profile alive across
+//! actions and reclaims it after idle timeout, under instance, page-wait and
+//! RSS caps (ADR: `specs/adr-browser-pool-tunnel.md`).
 
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
@@ -42,12 +47,12 @@ pub enum Action {
     },
 }
 
-struct Session {
-    child: Option<Child>,
+pub(crate) struct Session {
+    pub(crate) child: Option<Child>,
     socket: WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
-    browser: Option<WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>>,
+    pub(crate) browser: Option<WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>>,
     next: u64,
-    pgid: i32,
+    pub(crate) pgid: i32,
 }
 
 impl Drop for Session {
@@ -146,13 +151,33 @@ pub async fn execute_with_options(
         return drive(&mut session, action, timeout).await;
     }
 
+    if crate::browser_pool::enabled() {
+        return crate::browser_pool::execute_pooled(action, workspace, chrome, profile, timeout)
+            .await;
+    }
+
     let chrome = find_chrome(chrome).ok_or_else(|| {
         "Chrome/Chromium/Edge not found; set MIAO_CHROME to its executable".to_string()
     })?;
     let profile = profile
         .map(Path::to_path_buf)
         .unwrap_or_else(|| workspace.join(".miao/browser-profile"));
-    std::fs::create_dir_all(&profile).map_err(|error| format!("{}: {error}", profile.display()))?;
+    let mut session = launch_resident(&chrome, &profile, timeout).await?;
+    let outcome = drive(&mut session, action, timeout).await;
+    shutdown(&mut session).await;
+    outcome
+}
+
+/// Launch one isolated headless Chrome on `profile` and connect a page-level
+/// CDP session. The instance stays alive until [`shutdown`] (or its `Drop`,
+/// which process-group-kills the child), so a resident pool can hand the same
+/// browser to the next action.
+pub(crate) async fn launch_resident(
+    chrome: &Path,
+    profile: &Path,
+    timeout: Duration,
+) -> Result<Session, String> {
+    std::fs::create_dir_all(profile).map_err(|error| format!("{}: {error}", profile.display()))?;
     for lock in [
         "SingletonLock",
         "SingletonSocket",
@@ -161,7 +186,7 @@ pub async fn execute_with_options(
     ] {
         let _ = std::fs::remove_file(profile.join(lock));
     }
-    let mut command = Command::new(&chrome);
+    let mut command = Command::new(chrome);
     command
         .arg("--headless=new")
         .arg("--disable-gpu")
@@ -221,19 +246,16 @@ pub async fn execute_with_options(
     let (socket, _) = connect_async(&target)
         .await
         .map_err(|error| format!("could not attach to Chrome: {error}"))?;
-    let mut session = Session {
+    Ok(Session {
         child: guard.child.take(),
         socket,
         browser,
         next: 1,
         pgid,
-    };
-    let outcome = drive(&mut session, action, timeout).await;
-    shutdown(&mut session).await;
-    outcome
+    })
 }
 
-fn action_url(action: &Action) -> Option<&str> {
+pub(crate) fn action_url(action: &Action) -> Option<&str> {
     match action {
         Action::Open(url) | Action::Screenshot { url, .. } | Action::Eval { url, .. } => Some(url),
         Action::Snapshot { url, .. } | Action::Click { url, .. } | Action::Type { url, .. } => {
@@ -242,7 +264,7 @@ fn action_url(action: &Action) -> Option<&str> {
     }
 }
 
-async fn shutdown(session: &mut Session) {
+pub(crate) async fn shutdown(session: &mut Session) {
     let Some(child) = session.child.as_mut() else {
         return;
     };
@@ -287,7 +309,11 @@ async fn shutdown(session: &mut Session) {
     }
 }
 
-async fn drive(session: &mut Session, action: Action, timeout: Duration) -> Result<Value, String> {
+pub(crate) async fn drive(
+    session: &mut Session,
+    action: Action,
+    timeout: Duration,
+) -> Result<Value, String> {
     session.call("Page.enable", json!({}), timeout).await?;
     session.call("Runtime.enable", json!({}), timeout).await?;
     if let Some(url) = action_url(&action) {
