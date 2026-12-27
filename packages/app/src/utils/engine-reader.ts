@@ -226,6 +226,72 @@ export type EnginePrDetailResponse = {
   pr: EnginePrDetail | null
 }
 
+export type EnginePrCreateResult = {
+  number: number
+  title: string
+  state: string
+  draft: boolean
+  url: string
+  head_branch: string
+  base_branch: string
+}
+
+export type EnginePrCreateResponse = {
+  repo: EngineRepoInfo
+  pr: EnginePrCreateResult
+}
+
+export type EnginePrCommentResult = {
+  number: number
+  comment_id: number
+  url: string
+}
+
+export type EnginePrMergeResult = {
+  number: number
+  merged: boolean
+  sha?: string
+  message: string
+  branch_deleted: boolean
+}
+
+export type EnginePrCloseResult = {
+  number: number
+  state: string
+  url: string
+}
+
+export type EnginePrReviewStep = {
+  order: number
+  path: string
+  category: string
+  risk: "high" | "medium" | "low" | string
+  status: string
+  additions: number
+  deletions: number
+  hint: string
+  patch_excerpt?: string
+}
+
+export type EnginePrReviewGuide = {
+  number: number
+  title: string
+  url: string
+  branch: string
+  base_branch: string
+  total_files: number
+  total_additions: number
+  total_deletions: number
+  risk_flags: string[]
+  summary: string
+  steps: EnginePrReviewStep[]
+}
+
+export type EnginePrReviewGuideResponse = {
+  repo: EngineRepoInfo
+  guide: EnginePrReviewGuide | null
+}
+
 export type EngineTodoItem = {
   id?: string
   content: string
@@ -734,6 +800,56 @@ export function createEngineReader(input: {
         session_id: sessionID,
         ...(number !== undefined ? { number } : {}),
       })) as EnginePrDetailResponse
+    },
+    /** Create a GitHub pull request directly via the Rust forge service. */
+    async prCreate(
+      sessionID: string,
+      input?: { title?: string; body?: string; base?: string; head?: string; draft?: boolean },
+    ) {
+      return (await transport.request("pr_create", {
+        session_id: sessionID,
+        ...(input?.title ? { title: input.title } : {}),
+        ...(input?.body ? { body: input.body } : {}),
+        ...(input?.base ? { base: input.base } : {}),
+        ...(input?.head ? { head: input.head } : {}),
+        ...(input?.draft !== undefined ? { draft: input.draft } : {}),
+      })) as EnginePrCreateResponse
+    },
+    /** Post a comment to a GitHub pull request via the Rust forge service. */
+    async prComment(sessionID: string, number: number, body: string) {
+      return (await transport.request("pr_comment", {
+        session_id: sessionID,
+        number,
+        body,
+      })) as EnginePrCommentResult
+    },
+    /** Merge a GitHub pull request with an explicit strategy (squash, merge, or rebase). */
+    async prMerge(
+      sessionID: string,
+      number: number,
+      input?: { method?: "squash" | "merge" | "rebase"; commitTitle?: string; deleteBranch?: boolean },
+    ) {
+      return (await transport.request("pr_merge", {
+        session_id: sessionID,
+        number,
+        ...(input?.method ? { method: input.method } : {}),
+        ...(input?.commitTitle ? { commit_title: input.commitTitle } : {}),
+        ...(input?.deleteBranch !== undefined ? { delete_branch: input.deleteBranch } : {}),
+      })) as EnginePrMergeResult
+    },
+    /** Close a GitHub pull request without merging. */
+    async prClose(sessionID: string, number: number) {
+      return (await transport.request("pr_close", {
+        session_id: sessionID,
+        number,
+      })) as EnginePrCloseResult
+    },
+    /** Fetch a risk-ordered structured PR Review Guide for a pull request. */
+    async prReviewGuide(sessionID: string, number?: number) {
+      return (await transport.request("pr_review_guide", {
+        session_id: sessionID,
+        ...(number !== undefined ? { number } : {}),
+      })) as EnginePrReviewGuideResponse
     },
     /** Preview which files and conflicts a checkpoint revert to `boundarySeq` would touch. */
     async revertPreview(sessionID: string, boundarySeq: number) {

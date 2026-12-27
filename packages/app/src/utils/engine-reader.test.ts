@@ -427,13 +427,18 @@ describe("engine reader events", () => {
     }
   })
 
-  test("dispatches structured forge repo_info, pr_list, and pr_detail RPCs", async () => {
+  test("dispatches structured forge read and write RPCs cleanly", async () => {
     const calls: Array<{ method: string; params: unknown }> = []
     const fake: EngineTransport = {
       request: async (method, params) => {
         calls.push({ method, params })
         if (method === "repo_info") return { repository: true, supported: true, provider: "github" }
         if (method === "pr_list") return { repo: { repository: true, supported: true, provider: "github" }, authenticated: true, pulls: [] }
+        if (method === "pr_create") return { repo: { repository: true, supported: true, provider: "github" }, pr: { number: 77, title: "t", state: "open", draft: false, url: "u", head_branch: "f", base_branch: "main" } }
+        if (method === "pr_comment") return { number: 77, comment_id: 9, url: "u" }
+        if (method === "pr_merge") return { number: 77, merged: true, message: "ok", branch_deleted: true }
+        if (method === "pr_close") return { number: 77, state: "closed", url: "u" }
+        if (method === "pr_review_guide") return { repo: { repository: true, supported: true, provider: "github" }, guide: null }
         return { repo: { repository: true, supported: true, provider: "github" }, pr: null }
       },
       subscribe: async () => {},
@@ -447,11 +452,21 @@ describe("engine reader events", () => {
       await reader.prList("ses_1", { state: "open", limit: 15 })
       await reader.prDetail("ses_1")
       await reader.prDetail("ses_1", 42)
+      await reader.prCreate("ses_1", { title: "feat: x", draft: true })
+      await reader.prComment("ses_1", 77, "LGTM")
+      await reader.prMerge("ses_1", 77, { method: "squash", deleteBranch: true })
+      await reader.prClose("ses_1", 77)
+      await reader.prReviewGuide("ses_1", 42)
       expect(calls).toEqual([
         { method: "repo_info", params: { session_id: "ses_1" } },
         { method: "pr_list", params: { session_id: "ses_1", state: "open", limit: 15 } },
         { method: "pr_detail", params: { session_id: "ses_1" } },
         { method: "pr_detail", params: { session_id: "ses_1", number: 42 } },
+        { method: "pr_create", params: { session_id: "ses_1", title: "feat: x", draft: true } },
+        { method: "pr_comment", params: { session_id: "ses_1", number: 77, body: "LGTM" } },
+        { method: "pr_merge", params: { session_id: "ses_1", number: 77, method: "squash", delete_branch: true } },
+        { method: "pr_close", params: { session_id: "ses_1", number: 77 } },
+        { method: "pr_review_guide", params: { session_id: "ses_1", number: 42 } },
       ])
     } finally {
       await reader.close()

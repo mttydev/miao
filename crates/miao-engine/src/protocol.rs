@@ -625,6 +625,48 @@ pub enum Command {
         #[serde(default)]
         number: Option<u64>,
     },
+    /// Create a GitHub pull request directly from the Session's repository.
+    PrCreate {
+        session_id: String,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        body: Option<String>,
+        #[serde(default)]
+        base: Option<String>,
+        #[serde(default)]
+        head: Option<String>,
+        #[serde(default)]
+        draft: bool,
+    },
+    /// Post a comment on a GitHub pull request.
+    PrComment {
+        session_id: String,
+        number: u64,
+        body: String,
+    },
+    /// Merge a GitHub pull request using an explicit strategy (squash/merge/rebase).
+    PrMerge {
+        session_id: String,
+        number: u64,
+        #[serde(default)]
+        method: Option<String>,
+        #[serde(default)]
+        commit_title: Option<String>,
+        #[serde(default)]
+        delete_branch: bool,
+    },
+    /// Close a GitHub pull request without merging.
+    PrClose {
+        session_id: String,
+        number: u64,
+    },
+    /// Build a risk-ordered structured review guide for a GitHub pull request.
+    PrReviewGuide {
+        session_id: String,
+        #[serde(default)]
+        number: Option<u64>,
+    },
     /// Move a drained Session's storage to another workspace directory. The
     /// transfer is the existing export-move: the host names its product
     /// database (as it names model routes and MCP), and the engine writes and

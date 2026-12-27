@@ -344,6 +344,55 @@ impl Host {
             Command::PrDetail { session_id, number } => {
                 runtime.store().pr_detail(&session_id, number).await
             }
+            Command::PrCreate {
+                session_id,
+                title,
+                body,
+                base,
+                head,
+                draft,
+            } => {
+                runtime
+                    .store()
+                    .pr_create(
+                        &session_id,
+                        title.as_deref(),
+                        body.as_deref(),
+                        base.as_deref(),
+                        head.as_deref(),
+                        draft,
+                    )
+                    .await
+            }
+            Command::PrComment {
+                session_id,
+                number,
+                body,
+            } => runtime.store().pr_comment(&session_id, number, &body).await,
+            Command::PrMerge {
+                session_id,
+                number,
+                method,
+                commit_title,
+                delete_branch,
+            } => {
+                runtime
+                    .store()
+                    .pr_merge(
+                        &session_id,
+                        number,
+                        method.as_deref(),
+                        commit_title.as_deref(),
+                        delete_branch,
+                    )
+                    .await
+            }
+            Command::PrClose { session_id, number } => {
+                runtime.store().pr_close(&session_id, number).await
+            }
+            Command::PrReviewGuide { session_id, number } => {
+                runtime.store().pr_review_guide(&session_id, number).await
+            }
             Command::MoveSession {
                 session_id,
                 target_directory,

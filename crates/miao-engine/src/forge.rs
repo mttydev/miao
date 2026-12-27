@@ -1,10 +1,11 @@
-//! Read-only structured source-control / forge service (Phase 1-B).
+//! Structured source-control / forge service (Phase 1-B).
 //!
 //! Resolves GitHub repository metadata from local Git remotes (preferring
 //! `upstream` over `origin` for PR targets while retaining fork owner for
 //! branch lookups), reuses a pooled `reqwest` client with ETag/short-TTL
-//! caching, never leaks tokens into logs or errors, and fetches PR metadata,
-//! CI checks, and review feedback in parallel.
+//! caching, never leaks tokens into logs or errors, and supports both parallel
+//! read queries (PR list, detail, checks, reviews, structured review guide) and
+//! explicit write actions (create, comment, merge, close) with cache invalidation.
 
 use crate::{protocol::Error, store::Store};
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,8 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const CACHE_TTL: Duration = Duration::from_secs(15);
 const MAX_CACHE_ENTRIES: usize = 128;
 const MAX_COMMENT_CHARS: usize = 600;
+const MAX_PATCH_EXCERPT_CHARS: usize = 1200;
+const MAX_REVIEW_GUIDE_STEPS: usize = 40;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RepoInfo {
@@ -96,6 +99,70 @@ pub struct PrDetail {
     pub review_notes: Vec<PrReviewNote>,
     pub authenticated: bool,
     pub cached: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrCreateResult {
+    pub number: u64,
+    pub title: String,
+    pub state: String,
+    pub draft: bool,
+    pub url: String,
+    pub head_branch: String,
+    pub base_branch: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrCommentResult {
+    pub number: u64,
+    pub comment_id: u64,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrMergeResult {
+    pub number: u64,
+    pub merged: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha: Option<String>,
+    pub message: String,
+    pub branch_deleted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrCloseResult {
+    pub number: u64,
+    pub state: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrReviewStep {
+    pub order: usize,
+    pub path: String,
+    pub category: String,
+    pub risk: String,
+    pub status: String,
+    pub additions: usize,
+    pub deletions: usize,
+    pub hint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub patch_excerpt: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrReviewGuide {
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+    pub branch: String,
+    pub base_branch: String,
+    pub total_files: usize,
+    pub total_additions: usize,
+    pub total_deletions: usize,
+    pub risk_flags: Vec<String>,
+    pub summary: String,
+    pub steps: Vec<PrReviewStep>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -213,6 +280,167 @@ impl Store {
         Ok(json!({
             "repo": info,
             "pr": detail,
+        }))
+    }
+
+    pub async fn pr_create(
+        &self,
+        session: &str,
+        title: Option<&str>,
+        body: Option<&str>,
+        base_branch: Option<&str>,
+        head_branch: Option<&str>,
+        draft: bool,
+    ) -> Result<Value, Error> {
+        let Some(root) = self.location(session).await? else {
+            return Err(Error::Invalid("Session does not exist".into()));
+        };
+        let info = detect_repo(&root).await?;
+        let (host, owner, repo) = require_github_repo(&info)?;
+        let token = require_github_token(&host).await?;
+        let api_base = github_api_base(&host);
+
+        let local_branch = head_branch
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| info.branch.clone())
+            .filter(|b| !b.is_empty() && b != "HEAD")
+            .ok_or_else(|| Error::Invalid("cannot create PR from detached HEAD".into()))?;
+        let head = match info.fork_owner.as_deref() {
+            Some(fork_owner) if !fork_owner.eq_ignore_ascii_case(&owner) => {
+                format!("{fork_owner}:{local_branch}")
+            }
+            _ => local_branch.clone(),
+        };
+
+        let resolved_base = match base_branch.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(b) => b.to_string(),
+            None => fetch_default_branch(&api_base, &owner, &repo, Some(&token)).await?,
+        };
+
+        let resolved_title = match title.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(t) => t.to_string(),
+            None => run_git(&root, &["log", "-1", "--pretty=%s"])
+                .await?
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| local_branch.clone()),
+        };
+
+        let created = create_pr(
+            &api_base,
+            &owner,
+            &repo,
+            &resolved_title,
+            body.unwrap_or(""),
+            &head,
+            &resolved_base,
+            draft,
+            &token,
+        )
+        .await?;
+        Ok(json!({
+            "repo": info,
+            "pr": created,
+        }))
+    }
+
+    pub async fn pr_comment(&self, session: &str, number: u64, body: &str) -> Result<Value, Error> {
+        let Some(root) = self.location(session).await? else {
+            return Err(Error::Invalid("Session does not exist".into()));
+        };
+        let info = detect_repo(&root).await?;
+        let (host, owner, repo) = require_github_repo(&info)?;
+        let token = require_github_token(&host).await?;
+        let api_base = github_api_base(&host);
+        let result = comment_pr(&api_base, &owner, &repo, number, body, &token).await?;
+        serde_json::to_value(result).map_err(Error::from)
+    }
+
+    pub async fn pr_merge(
+        &self,
+        session: &str,
+        number: u64,
+        method: Option<&str>,
+        commit_title: Option<&str>,
+        delete_branch: bool,
+    ) -> Result<Value, Error> {
+        let Some(root) = self.location(session).await? else {
+            return Err(Error::Invalid("Session does not exist".into()));
+        };
+        let info = detect_repo(&root).await?;
+        let (host, owner, repo) = require_github_repo(&info)?;
+        let token = require_github_token(&host).await?;
+        let api_base = github_api_base(&host);
+        let result = merge_pr(
+            &api_base,
+            &owner,
+            &repo,
+            number,
+            method,
+            commit_title,
+            delete_branch,
+            &token,
+        )
+        .await?;
+        serde_json::to_value(result).map_err(Error::from)
+    }
+
+    pub async fn pr_close(&self, session: &str, number: u64) -> Result<Value, Error> {
+        let Some(root) = self.location(session).await? else {
+            return Err(Error::Invalid("Session does not exist".into()));
+        };
+        let info = detect_repo(&root).await?;
+        let (host, owner, repo) = require_github_repo(&info)?;
+        let token = require_github_token(&host).await?;
+        let api_base = github_api_base(&host);
+        let result = close_pr(&api_base, &owner, &repo, number, &token).await?;
+        serde_json::to_value(result).map_err(Error::from)
+    }
+
+    pub async fn pr_review_guide(
+        &self,
+        session: &str,
+        number: Option<u64>,
+    ) -> Result<Value, Error> {
+        let Some(root) = self.location(session).await? else {
+            return Err(Error::Invalid("Session does not exist".into()));
+        };
+        let info = detect_repo(&root).await?;
+        if !info.repository || !info.supported {
+            return Ok(json!({
+                "repo": info,
+                "guide": Value::Null,
+            }));
+        }
+        let host = info.host.as_deref().unwrap_or("github.com");
+        let owner = info.owner.as_deref().unwrap_or_default();
+        let repo = info.repo.as_deref().unwrap_or_default();
+        let token = resolve_github_token(host).await;
+        let base = github_api_base(host);
+        let resolved_number = match number {
+            Some(n) => Some(n),
+            None => {
+                let branch = info.branch.as_deref().unwrap_or_default();
+                if branch.is_empty() || branch == "HEAD" {
+                    None
+                } else {
+                    let head_owner = info.fork_owner.as_deref().unwrap_or(owner);
+                    find_branch_pr_number(&base, owner, repo, head_owner, branch, token.as_deref())
+                        .await?
+                }
+            }
+        };
+        let Some(pr_number) = resolved_number else {
+            return Ok(json!({
+                "repo": info,
+                "guide": Value::Null,
+            }));
+        };
+        let guide = fetch_pr_review_guide(&base, owner, repo, pr_number, token.as_deref()).await?;
+        Ok(json!({
+            "repo": info,
+            "guide": guide,
         }))
     }
 }
@@ -540,6 +768,532 @@ async fn github_get_json(url: &str, token: Option<&str>) -> Result<(Value, bool)
     }
 
     Ok((value, false))
+}
+
+fn invalidate_repo_cache(owner: &str, repo: &str) {
+    let needle = format!("/repos/{owner}/{repo}/");
+    if let Ok(mut guard) = cache_store().lock() {
+        guard.retain(|key, _| !key.contains(&needle));
+    }
+}
+
+fn require_github_repo(info: &RepoInfo) -> Result<(String, String, String), Error> {
+    if !info.repository {
+        return Err(Error::Invalid("workspace is not a git repository".into()));
+    }
+    if !info.supported {
+        return Err(Error::Invalid(
+            info.reason
+                .clone()
+                .unwrap_or_else(|| "repository forge is not supported".into()),
+        ));
+    }
+    let host = info.host.clone().unwrap_or_else(|| "github.com".into());
+    let owner = info
+        .owner
+        .clone()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| Error::Invalid("repository owner could not be resolved".into()))?;
+    let repo = info
+        .repo
+        .clone()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| Error::Invalid("repository name could not be resolved".into()))?;
+    Ok((host, owner, repo))
+}
+
+async fn require_github_token(host: &str) -> Result<String, Error> {
+    resolve_github_token(host).await.ok_or_else(|| {
+        Error::Invalid(
+            "GitHub authentication required; set GH_TOKEN or run `gh auth login`".into(),
+        )
+    })
+}
+
+async fn github_write_json(
+    method: reqwest::Method,
+    url: &str,
+    token: &str,
+    payload: Option<Value>,
+) -> Result<Value, Error> {
+    let mut req = http_client()
+        .request(method, url)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .bearer_auth(token);
+    if let Some(body) = payload {
+        req = req.json(&body);
+    }
+
+    let resp = req.send().await.map_err(|error| {
+        Error::Invalid(redact_secret(
+            &format!("GitHub API request failed: {error}"),
+            Some(token),
+        ))
+    })?;
+
+    let status = resp.status();
+    let body_text = resp.text().await.map_err(|error| {
+        Error::Invalid(redact_secret(
+            &format!("GitHub API body read failed: {error}"),
+            Some(token),
+        ))
+    })?;
+
+    if !status.is_success() {
+        let parsed = serde_json::from_str::<Value>(&body_text).ok();
+        let detail = parsed
+            .as_ref()
+            .and_then(|v| v["errors"].as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|e| e["message"].as_str())
+            .map(str::to_owned);
+        let message = parsed
+            .as_ref()
+            .and_then(|v| v["message"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
+        let combined = match detail {
+            Some(extra) if !extra.is_empty() && extra != message => format!("{message} ({extra})"),
+            _ => message,
+        };
+        let hint = match status.as_u16() {
+            401 => "GitHub authentication failed; refresh GH_TOKEN or `gh auth login`",
+            403 | 429 => "GitHub API permission denied or rate limit reached",
+            404 => "GitHub repository or PR not found",
+            405 | 409 => "GitHub pull request cannot be merged in its current state",
+            422 => "GitHub rejected pull request parameters",
+            _ => "GitHub API write failed",
+        };
+        return Err(Error::Invalid(redact_secret(
+            &format!("{hint}: {combined}"),
+            Some(token),
+        )));
+    }
+
+    if body_text.trim().is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_str(&body_text).map_err(|error| {
+        Error::Invalid(redact_secret(
+            &format!("GitHub API returned invalid JSON: {error}"),
+            Some(token),
+        ))
+    })
+}
+
+async fn fetch_default_branch(
+    api_base: &str,
+    owner: &str,
+    repo: &str,
+    token: Option<&str>,
+) -> Result<String, Error> {
+    let url = format!("{api_base}/repos/{owner}/{repo}");
+    let (json, _) = github_get_json(&url, token).await?;
+    Ok(json["default_branch"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("main")
+        .to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn create_pr(
+    api_base: &str,
+    owner: &str,
+    repo: &str,
+    title: &str,
+    body: &str,
+    head: &str,
+    base: &str,
+    draft: bool,
+    token: &str,
+) -> Result<PrCreateResult, Error> {
+    let trimmed_title = title.trim();
+    if trimmed_title.is_empty() {
+        return Err(Error::Invalid("PR title cannot be empty".into()));
+    }
+    let url = format!("{api_base}/repos/{owner}/{repo}/pulls");
+    let created = github_write_json(
+        reqwest::Method::POST,
+        &url,
+        token,
+        Some(json!({
+            "title": trimmed_title,
+            "body": body.trim(),
+            "head": head,
+            "base": base,
+            "draft": draft,
+        })),
+    )
+    .await?;
+    invalidate_repo_cache(owner, repo);
+    Ok(PrCreateResult {
+        number: created["number"].as_u64().unwrap_or(0),
+        title: created["title"]
+            .as_str()
+            .unwrap_or(trimmed_title)
+            .to_string(),
+        state: created["state"].as_str().unwrap_or("open").to_string(),
+        draft: created["draft"].as_bool().unwrap_or(draft),
+        url: created["html_url"].as_str().unwrap_or("").to_string(),
+        head_branch: created["head"]["ref"].as_str().unwrap_or(head).to_string(),
+        base_branch: created["base"]["ref"].as_str().unwrap_or(base).to_string(),
+    })
+}
+
+pub async fn comment_pr(
+    api_base: &str,
+    owner: &str,
+    repo: &str,
+    number: u64,
+    body: &str,
+    token: &str,
+) -> Result<PrCommentResult, Error> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Err(Error::Invalid("PR comment cannot be empty".into()));
+    }
+    let url = format!("{api_base}/repos/{owner}/{repo}/issues/{number}/comments");
+    let created = github_write_json(
+        reqwest::Method::POST,
+        &url,
+        token,
+        Some(json!({ "body": trimmed })),
+    )
+    .await?;
+    invalidate_repo_cache(owner, repo);
+    Ok(PrCommentResult {
+        number,
+        comment_id: created["id"].as_u64().unwrap_or(0),
+        url: created["html_url"].as_str().unwrap_or("").to_string(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn merge_pr(
+    api_base: &str,
+    owner: &str,
+    repo: &str,
+    number: u64,
+    method: Option<&str>,
+    commit_title: Option<&str>,
+    delete_branch: bool,
+    token: &str,
+) -> Result<PrMergeResult, Error> {
+    let merge_method = match method.unwrap_or("squash").trim() {
+        "merge" => "merge",
+        "rebase" => "rebase",
+        "squash" | "" => "squash",
+        other => {
+            return Err(Error::Invalid(format!(
+                "unsupported merge method '{other}'; expected squash, merge, or rebase"
+            )));
+        }
+    };
+
+    let head_branch_to_delete = if delete_branch {
+        let pr_url = format!("{api_base}/repos/{owner}/{repo}/pulls/{number}");
+        github_get_json(&pr_url, Some(token))
+            .await
+            .ok()
+            .and_then(|(val, _)| {
+                let head_repo = val["head"]["repo"]["full_name"].as_str()?;
+                let base_repo = val["base"]["repo"]["full_name"].as_str()?;
+                let head_ref = val["head"]["ref"].as_str()?;
+                if head_repo.eq_ignore_ascii_case(base_repo) && !head_ref.is_empty() {
+                    Some(head_ref.to_string())
+                } else {
+                    None
+                }
+            })
+    } else {
+        None
+    };
+
+    let mut body = json!({ "merge_method": merge_method });
+    if let Some(title) = commit_title.map(str::trim).filter(|s| !s.is_empty()) {
+        body["commit_title"] = Value::String(title.to_string());
+    }
+
+    let url = format!("{api_base}/repos/{owner}/{repo}/pulls/{number}/merge");
+    let merged = github_write_json(reqwest::Method::PUT, &url, token, Some(body)).await?;
+    invalidate_repo_cache(owner, repo);
+
+    let mut branch_deleted = false;
+    if merged["merged"].as_bool().unwrap_or(false) {
+        if let Some(branch_ref) = head_branch_to_delete {
+            let delete_url = format!("{api_base}/repos/{owner}/{repo}/git/refs/heads/{branch_ref}");
+            if github_write_json(reqwest::Method::DELETE, &delete_url, token, None)
+                .await
+                .is_ok()
+            {
+                branch_deleted = true;
+            }
+        }
+    }
+
+    Ok(PrMergeResult {
+        number,
+        merged: merged["merged"].as_bool().unwrap_or(false),
+        sha: merged["sha"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        message: merged["message"]
+            .as_str()
+            .unwrap_or("Pull request merged")
+            .to_string(),
+        branch_deleted,
+    })
+}
+
+pub async fn close_pr(
+    api_base: &str,
+    owner: &str,
+    repo: &str,
+    number: u64,
+    token: &str,
+) -> Result<PrCloseResult, Error> {
+    let url = format!("{api_base}/repos/{owner}/{repo}/pulls/{number}");
+    let closed = github_write_json(
+        reqwest::Method::PATCH,
+        &url,
+        token,
+        Some(json!({ "state": "closed" })),
+    )
+    .await?;
+    invalidate_repo_cache(owner, repo);
+    Ok(PrCloseResult {
+        number,
+        state: closed["state"].as_str().unwrap_or("closed").to_string(),
+        url: closed["html_url"].as_str().unwrap_or("").to_string(),
+    })
+}
+
+fn classify_review_file(
+    path: &str,
+    additions: usize,
+    deletions: usize,
+) -> (&'static str, &'static str, u8, &'static str) {
+    let lower = path.to_ascii_lowercase();
+    let is_test = lower.contains("/test")
+        || lower.contains(".test.")
+        || lower.contains(".spec.")
+        || lower.ends_with("_test.rs")
+        || lower.starts_with("tests/");
+    if is_test {
+        return (
+            "tests",
+            "low",
+            4,
+            "Confirm test assertions cover failure modes and regressions.",
+        );
+    }
+    let is_doc = lower.ends_with(".md")
+        || lower.ends_with(".txt")
+        || lower.starts_with("docs/")
+        || lower.ends_with(".json")
+        || lower.ends_with(".toml")
+        || lower.ends_with(".yml")
+        || lower.ends_with(".yaml");
+    if lower.contains("auth")
+        || lower.contains("security")
+        || lower.contains("permission")
+        || lower.contains("sandbox")
+        || lower.contains("credential")
+        || lower.contains("secret")
+        || lower.contains("crypto")
+        || lower.contains(".github/workflows/")
+    {
+        return (
+            "security_auth",
+            "high",
+            0,
+            "Audit boundary checks, secret handling, and privilege isolation carefully.",
+        );
+    }
+    if lower.contains("protocol")
+        || lower.contains("schema")
+        || lower.contains("migration")
+        || lower.contains("sql")
+        || lower.contains("api")
+        || lower.contains("store")
+    {
+        return (
+            "api_schema",
+            "high",
+            1,
+            "Verify backwards compatibility, wire types, and durable state invariants.",
+        );
+    }
+    if is_doc {
+        return (
+            "docs_config",
+            "low",
+            5,
+            "Check manifest/config defaults and documentation accuracy.",
+        );
+    }
+    if lower.ends_with(".tsx")
+        || lower.ends_with(".jsx")
+        || lower.ends_with(".css")
+        || lower.contains("ui/")
+        || lower.contains("desktop/src/")
+    {
+        let risk = if additions + deletions >= 150 {
+            "medium"
+        } else {
+            "low"
+        };
+        return (
+            "ui",
+            risk,
+            3,
+            "Check state reactivity, accessibility, and empty/error visual states.",
+        );
+    }
+    let risk = if additions + deletions >= 120 {
+        "high"
+    } else {
+        "medium"
+    };
+    (
+        "core_logic",
+        risk,
+        2,
+        "Trace control flow, error handling, and edge-case behavior.",
+    )
+}
+
+fn truncate_patch_excerpt(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= MAX_PATCH_EXCERPT_CHARS {
+        return trimmed.to_string();
+    }
+    let mut out: String = trimmed.chars().take(MAX_PATCH_EXCERPT_CHARS).collect();
+    out.push_str("\n…(truncated)");
+    out
+}
+
+pub async fn fetch_pr_review_guide(
+    api_base: &str,
+    owner: &str,
+    repo: &str,
+    number: u64,
+    token: Option<&str>,
+) -> Result<PrReviewGuide, Error> {
+    let pr_url = format!("{api_base}/repos/{owner}/{repo}/pulls/{number}");
+    let files_url = format!("{api_base}/repos/{owner}/{repo}/pulls/{number}/files?per_page=100");
+    let (pr_res, files_res) = tokio::join!(
+        github_get_json(&pr_url, token),
+        github_get_json(&files_url, token),
+    );
+    let (pr_json, _) = pr_res?;
+    let (files_json, _) = files_res?;
+
+    let mut ranked: Vec<(u8, usize, PrReviewStep)> = Vec::new();
+    let mut total_additions = 0usize;
+    let mut total_deletions = 0usize;
+    let mut has_security = false;
+    let mut has_schema = false;
+    let mut has_tests = false;
+
+    if let Some(items) = files_json.as_array() {
+        for item in items {
+            let path = item["filename"].as_str().unwrap_or("").trim();
+            if path.is_empty() {
+                continue;
+            }
+            let status = item["status"].as_str().unwrap_or("modified").to_string();
+            let additions = item["additions"].as_u64().unwrap_or(0) as usize;
+            let deletions = item["deletions"].as_u64().unwrap_or(0) as usize;
+            total_additions += additions;
+            total_deletions += deletions;
+
+            let (category, risk, rank, hint) = classify_review_file(path, additions, deletions);
+            if category == "security_auth" {
+                has_security = true;
+            } else if category == "api_schema" {
+                has_schema = true;
+            } else if category == "tests" {
+                has_tests = true;
+            }
+
+            let patch_excerpt = item["patch"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(truncate_patch_excerpt);
+            ranked.push((
+                rank,
+                additions + deletions,
+                PrReviewStep {
+                    order: 0,
+                    path: path.to_string(),
+                    category: category.to_string(),
+                    risk: risk.to_string(),
+                    status,
+                    additions,
+                    deletions,
+                    hint: hint.to_string(),
+                    patch_excerpt,
+                },
+            ));
+        }
+    }
+
+    let total_files = ranked.len();
+    ranked.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.path.cmp(&b.2.path))
+    });
+    ranked.truncate(MAX_REVIEW_GUIDE_STEPS);
+
+    let steps: Vec<PrReviewStep> = ranked
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (_, _, mut step))| {
+            step.order = idx + 1;
+            step
+        })
+        .collect();
+
+    let mut risk_flags = Vec::new();
+    if has_security {
+        risk_flags.push("touches_security_or_ci".to_string());
+    }
+    if has_schema {
+        risk_flags.push("touches_protocol_or_schema".to_string());
+    }
+    if total_files > 0 && !has_tests {
+        risk_flags.push("no_test_files_changed".to_string());
+    }
+    if total_additions + total_deletions >= 600 {
+        risk_flags.push("large_diff".to_string());
+    }
+
+    let high_count = steps.iter().filter(|s| s.risk == "high").count();
+    let summary = format!(
+        "{total_files} file(s), +{total_additions}/-{total_deletions} lines; {high_count} high-priority file(s) ordered first."
+    );
+
+    Ok(PrReviewGuide {
+        number,
+        title: pr_json["title"]
+            .as_str()
+            .unwrap_or(&format!("PR #{number}"))
+            .trim()
+            .to_string(),
+        url: pr_json["html_url"].as_str().unwrap_or("").to_string(),
+        branch: pr_json["head"]["ref"].as_str().unwrap_or("").to_string(),
+        base_branch: pr_json["base"]["ref"].as_str().unwrap_or("").to_string(),
+        total_files,
+        total_additions,
+        total_deletions,
+        risk_flags,
+        summary,
+        steps,
+    })
 }
 
 pub async fn fetch_pr_list(
@@ -884,8 +1638,80 @@ mod tests {
                 let n = socket.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
                 let first_line = req.lines().next().unwrap_or("");
+                let method = first_line.split_whitespace().next().unwrap_or("GET");
                 let path = first_line.split_whitespace().nth(1).unwrap_or("/");
-                let (status, body) = if path.contains("/pulls?state=open&sort=updated") {
+                let (status, body) = if method == "POST" && path == "/repos/mttydev/miao/pulls" {
+                    (
+                        "201 Created",
+                        json!({
+                            "number": 77,
+                            "title": "feat: add pr writes",
+                            "state": "open",
+                            "draft": false,
+                            "html_url": "https://github.com/mttydev/miao/pull/77",
+                            "head": {"ref": "feat/pr-writes"},
+                            "base": {"ref": "main"}
+                        })
+                        .to_string(),
+                    )
+                } else if method == "POST" && path == "/repos/mttydev/miao/issues/77/comments" {
+                    (
+                        "201 Created",
+                        json!({
+                            "id": 9001,
+                            "html_url": "https://github.com/mttydev/miao/pull/77#issuecomment-9001"
+                        })
+                        .to_string(),
+                    )
+                } else if method == "PUT" && path == "/repos/mttydev/miao/pulls/77/merge" {
+                    (
+                        "200 OK",
+                        json!({
+                            "merged": true,
+                            "sha": "deadbeef77",
+                            "message": "Pull Request successfully merged"
+                        })
+                        .to_string(),
+                    )
+                } else if method == "PATCH" && path == "/repos/mttydev/miao/pulls/77" {
+                    (
+                        "200 OK",
+                        json!({
+                            "number": 77,
+                            "state": "closed",
+                            "html_url": "https://github.com/mttydev/miao/pull/77"
+                        })
+                        .to_string(),
+                    )
+                } else if path.contains("/pulls/42/files") {
+                    (
+                        "200 OK",
+                        json!([
+                            {
+                                "filename": "README.md",
+                                "status": "modified",
+                                "additions": 5,
+                                "deletions": 1,
+                                "patch": "@@ -1 +1 @@\n-old\n+new"
+                            },
+                            {
+                                "filename": "crates/miao-engine/src/permission_rules.rs",
+                                "status": "modified",
+                                "additions": 40,
+                                "deletions": 10,
+                                "patch": "@@ -10,3 +10,5 @@\n+check_boundary();"
+                            },
+                            {
+                                "filename": "crates/miao-engine/src/forge.rs",
+                                "status": "modified",
+                                "additions": 150,
+                                "deletions": 20,
+                                "patch": "@@ -1,2 +1,4 @@\n+pub async fn merge_pr() {}"
+                            }
+                        ])
+                        .to_string(),
+                    )
+                } else if path.contains("/pulls?state=open&sort=updated") {
                     (
                         "200 OK",
                         json!([{
@@ -998,5 +1824,95 @@ mod tests {
             .to_string();
         assert!(err.contains("authentication failed"));
         assert!(!err.contains("tok_secret"));
+    }
+
+    #[tokio::test]
+    async fn supports_pr_writes_and_orders_review_guide_by_risk() {
+        let base = spawn_mock_github().await;
+
+        let created = create_pr(
+            &base,
+            "mttydev",
+            "miao",
+            "feat: add pr writes",
+            "Structured write body",
+            "feat/pr-writes",
+            "main",
+            false,
+            "tok_write_secret",
+        )
+        .await
+        .unwrap();
+        assert_eq!(created.number, 77);
+        assert_eq!(created.head_branch, "feat/pr-writes");
+
+        let commented = comment_pr(
+            &base,
+            "mttydev",
+            "miao",
+            77,
+            "Looks great!",
+            "tok_write_secret",
+        )
+        .await
+        .unwrap();
+        assert_eq!(commented.comment_id, 9001);
+
+        let merged = merge_pr(
+            &base,
+            "mttydev",
+            "miao",
+            77,
+            Some("squash"),
+            Some("feat: add pr writes (#77)"),
+            false,
+            "tok_write_secret",
+        )
+        .await
+        .unwrap();
+        assert!(merged.merged);
+        assert_eq!(merged.sha.as_deref(), Some("deadbeef77"));
+
+        let closed = close_pr(&base, "mttydev", "miao", 77, "tok_write_secret")
+            .await
+            .unwrap();
+        assert_eq!(closed.state, "closed");
+
+        let bad_method = merge_pr(
+            &base,
+            "mttydev",
+            "miao",
+            77,
+            Some("fast-forward"),
+            None,
+            false,
+            "tok_write_secret",
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(bad_method.contains("unsupported merge method"));
+
+        let guide = fetch_pr_review_guide(&base, "mttydev", "miao", 42, Some("tok_write_secret"))
+            .await
+            .unwrap();
+        assert_eq!(guide.total_files, 3);
+        assert_eq!(guide.steps.len(), 3);
+        assert_eq!(
+            guide.steps[0].path,
+            "crates/miao-engine/src/permission_rules.rs"
+        );
+        assert_eq!(guide.steps[0].category, "security_auth");
+        assert_eq!(guide.steps[0].risk, "high");
+        assert_eq!(guide.steps[1].path, "crates/miao-engine/src/forge.rs");
+        assert_eq!(guide.steps[2].path, "README.md");
+        assert!(guide
+            .risk_flags
+            .iter()
+            .any(|flag| flag == "touches_security_or_ci"));
+        assert!(guide
+            .risk_flags
+            .iter()
+            .any(|flag| flag == "no_test_files_changed"));
     }
 }

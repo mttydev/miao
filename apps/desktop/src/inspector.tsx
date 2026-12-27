@@ -2,8 +2,14 @@ import type {
   EngineChildSession,
   EngineHourlyUsage,
   EnginePlanQuota,
+  EnginePrCloseResult,
+  EnginePrCommentResult,
+  EnginePrCreateResponse,
   EnginePrDetailResponse,
   EnginePrListResponse,
+  EnginePrMergeResult,
+  EnginePrReviewGuide,
+  EnginePrReviewGuideResponse,
   EnginePrSummary,
   EngineSessionStateDocument,
   EngineTodoItem,
@@ -40,6 +46,7 @@ import {
   buildGitCommitCommand,
   extractPrUrl,
   formatPrFeedbackPrompt,
+  formatPrReviewGuidePrompt,
   parsePrFeedback,
   prDetailToFeedback,
   type PrFeedback,
@@ -156,6 +163,14 @@ export type InspectorProps = {
   onOpenExternal?: (url: string) => void
   onFetchPrDetail?: (number?: number) => Promise<EnginePrDetailResponse | undefined>
   onFetchPrList?: () => Promise<EnginePrListResponse | undefined>
+  onCreatePr?: (input?: { title?: string; body?: string; draft?: boolean }) => Promise<EnginePrCreateResponse | undefined>
+  onCommentPr?: (number: number, body: string) => Promise<EnginePrCommentResult | undefined>
+  onMergePr?: (
+    number: number,
+    input?: { method?: "squash" | "merge" | "rebase"; deleteBranch?: boolean },
+  ) => Promise<EnginePrMergeResult | undefined>
+  onClosePr?: (number: number) => Promise<EnginePrCloseResult | undefined>
+  onFetchPrReviewGuide?: (number?: number) => Promise<EnginePrReviewGuideResponse | undefined>
 }
 
 const QUICK_SCRIPTS = ["git status", "git diff --stat", "bun test", "bun typecheck", "bun run build"] as const
@@ -382,9 +397,14 @@ export function InspectorPanel(props: InspectorProps) {
   const [shellLog, setShellLog] = createSignal<Array<{ cmd: string; out: string; exitCode?: number; durationMs?: number }>>([])
   const [copiedDiff, setCopiedDiff] = createSignal(false)
   const [commitMessage, setCommitMessage] = createSignal("")
-  const [gitBusy, setGitBusy] = createSignal<"commit" | "push" | "pr" | "prCheck" | "discard" | undefined>()
+  const [gitBusy, setGitBusy] = createSignal<
+    "commit" | "push" | "pr" | "prCheck" | "prGuide" | "prMerge" | "prClose" | "prComment" | "discard" | undefined
+  >()
   const [gitNotice, setGitNotice] = createSignal<{ ok: boolean; text: string; url?: string } | undefined>()
   const [prFeedback, setPrFeedback] = createSignal<PrFeedback | undefined>()
+  const [prReviewGuide, setPrReviewGuide] = createSignal<EnginePrReviewGuide | undefined>()
+  const [prConfirmAction, setPrConfirmAction] = createSignal<"merge" | "close" | undefined>()
+  const [prCommentDraft, setPrCommentDraft] = createSignal("")
   const [openPrs, setOpenPrs] = createSignal<EnginePrSummary[]>([])
   const [openPrsLoaded, setOpenPrsLoaded] = createSignal(false)
   const [diffScope, setDiffScope] = createSignal<DiffScope>("all")
@@ -546,6 +566,108 @@ export function InspectorPanel(props: InspectorProps) {
     await props.onSendPrompt(prompt)
   }
 
+  const loadPrReviewGuide = async (prNumber?: number) => {
+    if (gitBusy() || !props.onFetchPrReviewGuide) return
+    setGitBusy("prGuide")
+    setGitNotice(undefined)
+    try {
+      const res = await props.onFetchPrReviewGuide(prNumber ?? prFeedback()?.number)
+      if (!res?.guide) {
+        setPrReviewGuide(undefined)
+        setGitNotice({ ok: false, text: res?.repo.reason ?? desktop.t("git.noPr") })
+        return
+      }
+      setPrReviewGuide(res.guide)
+    } catch (cause) {
+      setGitNotice({ ok: false, text: cause instanceof Error ? cause.message : String(cause) })
+    } finally {
+      setGitBusy(undefined)
+    }
+  }
+
+  const sendPrReviewGuideToAi = async () => {
+    const guide = prReviewGuide()
+    if (!guide || !props.onSendPrompt) return
+    const prompt = formatPrReviewGuidePrompt(guide, desktop.isZh())
+    await props.onSendPrompt(prompt)
+  }
+
+  const submitPrComment = async () => {
+    const current = prFeedback()
+    const body = prCommentDraft().trim()
+    if (!current || !body || !props.onCommentPr || gitBusy()) return
+    setGitBusy("prComment")
+    setGitNotice(undefined)
+    try {
+      const res = await props.onCommentPr(current.number, body)
+      if (res) {
+        setPrCommentDraft("")
+        setGitNotice({
+          ok: true,
+          text: desktop.t("git.prCommented", { number: current.number }),
+          url: res.url || current.url,
+        })
+      }
+    } catch (cause) {
+      setGitNotice({ ok: false, text: cause instanceof Error ? cause.message : String(cause) })
+    } finally {
+      setGitBusy(undefined)
+    }
+  }
+
+  const confirmPrMerge = async () => {
+    const current = prFeedback()
+    if (!current || !props.onMergePr || gitBusy()) return
+    setGitBusy("prMerge")
+    setPrConfirmAction(undefined)
+    setGitNotice(undefined)
+    try {
+      const res = await props.onMergePr(current.number, { method: "squash", deleteBranch: true })
+      if (res?.merged) {
+        setGitNotice({
+          ok: true,
+          text: desktop.t("git.prMerged", { number: current.number }),
+          url: current.url,
+        })
+        setPrFeedback(undefined)
+        setPrReviewGuide(undefined)
+        setOpenPrs((prev) => prev.filter((item) => item.number !== current.number))
+        props.onRefreshVcs()
+      } else {
+        setGitNotice({ ok: false, text: res?.message || "Merge failed" })
+      }
+    } catch (cause) {
+      setGitNotice({ ok: false, text: cause instanceof Error ? cause.message : String(cause) })
+    } finally {
+      setGitBusy(undefined)
+    }
+  }
+
+  const confirmPrClose = async () => {
+    const current = prFeedback()
+    if (!current || !props.onClosePr || gitBusy()) return
+    setGitBusy("prClose")
+    setPrConfirmAction(undefined)
+    setGitNotice(undefined)
+    try {
+      const res = await props.onClosePr(current.number)
+      if (res) {
+        setGitNotice({
+          ok: true,
+          text: desktop.t("git.prClosed", { number: current.number }),
+          url: res.url || current.url,
+        })
+        setPrFeedback(undefined)
+        setPrReviewGuide(undefined)
+        setOpenPrs((prev) => prev.filter((item) => item.number !== current.number))
+      }
+    } catch (cause) {
+      setGitNotice({ ok: false, text: cause instanceof Error ? cause.message : String(cause) })
+    } finally {
+      setGitBusy(undefined)
+    }
+  }
+
   const discardSelectedFile = async (path: string, untracked: boolean) => {
     if (gitBusy()) return
     const command = buildDiscardFileCommand(path, untracked)
@@ -570,6 +692,34 @@ export function InspectorPanel(props: InspectorProps) {
 
   const runGitAction = async (kind: "commit" | "push" | "pr") => {
     if (gitBusy()) return
+    if (kind === "pr" && props.onCreatePr) {
+      setGitBusy("pr")
+      setGitNotice(undefined)
+      try {
+        const created = await props.onCreatePr({
+          title: commitMessage().trim() || undefined,
+        })
+        if (created?.pr) {
+          setGitNotice({
+            ok: true,
+            text: `PR #${created.pr.number}: ${created.pr.title}`,
+            url: created.pr.url,
+          })
+          setOpenPrsLoaded(false)
+          props.onRefreshVcs()
+          return
+        }
+      } catch (cause) {
+        const message = cause instanceof Error ? cause.message : String(cause)
+        if (!/unknown method|not found/i.test(message)) {
+          setGitNotice({ ok: false, text: message })
+          setGitBusy(undefined)
+          return
+        }
+      } finally {
+        setGitBusy(undefined)
+      }
+    }
     const command =
       kind === "commit"
         ? buildGitCommitCommand(commitMessage())
@@ -2181,14 +2331,21 @@ export function InspectorPanel(props: InspectorProps) {
                       </For>
                     </div>
                   </Show>
-                  <Show when={prFeedback() && (prFeedback()!.failedChecks.length > 0 || prFeedback()!.reviewNotes.length > 0)}>
+                  <Show when={prFeedback()}>
                     {(_) => {
                       const fb = () => prFeedback()!
+                      const hasIssues = () => fb().failedChecks.length > 0 || fb().reviewNotes.length > 0
                       return (
-                        <div class="miao-rust-surface flex flex-col gap-2 rounded-xl border p-2.5 text-[11px]">
+                        <div
+                          class="flex flex-col gap-2 rounded-xl border p-2.5 text-[11px]"
+                          classList={{
+                            "miao-rust-surface": hasIssues(),
+                            "border-v2-border-border-muted/75 bg-v2-background-bg-deep/65": !hasIssues(),
+                          }}
+                        >
                           <div class="flex items-center justify-between gap-2">
-                            <span class="min-w-0 truncate font-medium text-v2-text-text-base">
-                              PR #{fb().number}
+                            <span class="min-w-0 truncate font-medium text-v2-text-text-base" title={fb().title}>
+                              PR #{fb().number} · {fb().title}
                               <Show when={fb().failedChecks.length > 0}>
                                 {` · ${desktop.t("git.prFailedCount", { count: fb().failedChecks.length })}`}
                               </Show>
@@ -2199,7 +2356,10 @@ export function InspectorPanel(props: InspectorProps) {
                             <button
                               type="button"
                               class="shrink-0 text-v2-text-text-faint hover:text-v2-text-text-base"
-                              onClick={() => setPrFeedback(undefined)}
+                              onClick={() => {
+                                setPrFeedback(undefined)
+                                setPrConfirmAction(undefined)
+                              }}
                             >
                               ×
                             </button>
@@ -2215,7 +2375,61 @@ export function InspectorPanel(props: InspectorProps) {
                               </For>
                             </div>
                           </Show>
-                          <div class="flex items-center justify-end gap-1.5">
+                          <Show when={props.onCommentPr}>
+                            <div class="flex items-center gap-1.5">
+                              <input
+                                type="text"
+                                class="min-w-0 flex-1 rounded-lg border border-v2-border-border-muted bg-v2-background-bg-base px-2 py-1 text-[11px] outline-none placeholder:text-v2-text-text-faint focus:border-v2-border-border-strong"
+                                placeholder={desktop.t("git.prCommentPlaceholder", { number: fb().number })}
+                                value={prCommentDraft()}
+                                disabled={Boolean(gitBusy())}
+                                onInput={(event) => setPrCommentDraft(event.currentTarget.value)}
+                                onKeyDown={(event) => {
+                                  if (event.key === "Enter" && prCommentDraft().trim()) {
+                                    event.preventDefault()
+                                    void submitPrComment()
+                                  }
+                                }}
+                              />
+                              <button
+                                type="button"
+                                disabled={Boolean(gitBusy()) || !prCommentDraft().trim()}
+                                class="miao-press shrink-0 rounded-lg border border-v2-border-border-muted bg-v2-background-bg-base px-2 py-1 text-[10.5px] font-medium text-v2-text-text-base hover:border-v2-border-border-strong disabled:opacity-40"
+                                onClick={() => void submitPrComment()}
+                              >
+                                {desktop.t("git.prCommentSend")}
+                              </button>
+                            </div>
+                          </Show>
+                          <Show when={prConfirmAction()}>
+                            {(action) => (
+                              <div class="flex items-center justify-between gap-2 rounded-lg border border-v2-border-border-strong bg-v2-background-bg-base px-2 py-1.5 text-[10.5px]">
+                                <span class="font-medium text-v2-text-text-base">
+                                  {action() === "merge"
+                                    ? desktop.t("git.prConfirmMerge", { number: fb().number })
+                                    : desktop.t("git.prConfirmClose", { number: fb().number })}
+                                </span>
+                                <div class="flex shrink-0 items-center gap-1">
+                                  <button
+                                    type="button"
+                                    class="miao-press rounded-md px-2 py-0.5 text-v2-text-text-muted hover:text-v2-text-text-base"
+                                    onClick={() => setPrConfirmAction(undefined)}
+                                  >
+                                    {desktop.t("git.cancel")}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={Boolean(gitBusy())}
+                                    class="miao-press rounded-md miao-accent-bg px-2 py-0.5 font-medium text-white hover:opacity-90 disabled:opacity-40"
+                                    onClick={() => void (action() === "merge" ? confirmPrMerge() : confirmPrClose())}
+                                  >
+                                    {action() === "merge" ? desktop.t("git.prMergeConfirmBtn") : desktop.t("git.prClose")}
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </Show>
+                          <div class="flex flex-wrap items-center justify-end gap-1.5">
                             <Show when={fb().url}>
                               {(url) => (
                                 <button
@@ -2227,7 +2441,37 @@ export function InspectorPanel(props: InspectorProps) {
                                 </button>
                               )}
                             </Show>
-                            <Show when={props.onSendPrompt}>
+                            <Show when={props.onFetchPrReviewGuide}>
+                              <button
+                                type="button"
+                                disabled={Boolean(gitBusy())}
+                                class="miao-press rounded-lg border border-v2-border-border-muted/80 bg-v2-background-bg-base px-2 py-1 text-[10.5px] font-medium text-v2-text-text-base hover:border-v2-border-border-strong disabled:opacity-40"
+                                onClick={() => void loadPrReviewGuide(fb().number)}
+                              >
+                                {gitBusy() === "prGuide" ? desktop.t("git.reviewGuideLoading") : desktop.t("git.reviewGuide")}
+                              </button>
+                            </Show>
+                            <Show when={props.onMergePr}>
+                              <button
+                                type="button"
+                                disabled={Boolean(gitBusy())}
+                                class="miao-press rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2 py-1 text-[10.5px] font-medium text-emerald-700 hover:bg-emerald-500/15 disabled:opacity-40 dark:text-emerald-300"
+                                onClick={() => setPrConfirmAction("merge")}
+                              >
+                                {gitBusy() === "prMerge" ? desktop.t("git.prMerging") : desktop.t("git.prMerge")}
+                              </button>
+                            </Show>
+                            <Show when={props.onClosePr}>
+                              <button
+                                type="button"
+                                disabled={Boolean(gitBusy())}
+                                class="miao-press rounded-lg px-2 py-1 text-[10.5px] font-medium text-v2-text-text-faint hover:bg-v2-background-bg-base/60 hover:text-v2-text-text-base disabled:opacity-40"
+                                onClick={() => setPrConfirmAction("close")}
+                              >
+                                {gitBusy() === "prClose" ? desktop.t("git.prClosing") : desktop.t("git.prClose")}
+                              </button>
+                            </Show>
+                            <Show when={props.onSendPrompt && hasIssues()}>
                               <button
                                 type="button"
                                 class="miao-press inline-flex items-center gap-1 rounded-lg miao-accent-bg px-2.5 py-1 text-[10.5px] font-medium text-white hover:opacity-90"
@@ -2241,6 +2485,77 @@ export function InspectorPanel(props: InspectorProps) {
                         </div>
                       )
                     }}
+                  </Show>
+                  <Show when={prReviewGuide()}>
+                    {(guide) => (
+                      <div class="flex flex-col gap-2 rounded-xl border border-v2-border-border-muted/80 bg-v2-background-bg-deep/70 p-2.5 text-[11px]">
+                        <div class="flex items-center justify-between gap-2">
+                          <span class="min-w-0 truncate font-medium text-v2-text-text-base">
+                            {desktop.t("git.reviewGuideTitle", { number: guide().number })}
+                          </span>
+                          <button
+                            type="button"
+                            class="shrink-0 text-v2-text-text-faint hover:text-v2-text-text-base"
+                            onClick={() => setPrReviewGuide(undefined)}
+                          >
+                            ×
+                          </button>
+                        </div>
+                        <div class="text-[10.5px] text-v2-text-text-muted">{guide().summary}</div>
+                        <Show when={guide().risk_flags.length > 0}>
+                          <div class="flex flex-wrap gap-1">
+                            <For each={guide().risk_flags}>
+                              {(flag) => (
+                                <span class="miao-rust-pill rounded-md px-1.5 py-0.5 font-mono text-[9.5px]">
+                                  {flag}
+                                </span>
+                              )}
+                            </For>
+                          </div>
+                        </Show>
+                        <div class="flex max-h-40 flex-col gap-1 overflow-y-auto">
+                          <For each={guide().steps.slice(0, 12)}>
+                            {(step) => (
+                              <div class="flex items-start justify-between gap-2 rounded-lg bg-v2-background-bg-base/80 px-2 py-1 text-[10.5px]">
+                                <div class="min-w-0 flex-1">
+                                  <div class="flex items-center gap-1.5">
+                                    <span
+                                      class="shrink-0 rounded px-1 py-0.5 font-mono text-[9px] uppercase"
+                                      classList={{
+                                        "miao-rust-pill": step.risk === "high",
+                                        "miao-accent-pill": step.risk === "medium",
+                                        "bg-v2-background-bg-layer-02 text-v2-text-text-faint": step.risk === "low",
+                                      }}
+                                    >
+                                      {step.risk}
+                                    </span>
+                                    <span class="truncate font-mono text-v2-text-text-base" title={step.path}>
+                                      {step.path}
+                                    </span>
+                                  </div>
+                                  <div class="mt-0.5 text-[10px] text-v2-text-text-faint">{step.hint}</div>
+                                </div>
+                                <span class="shrink-0 font-mono text-[10px] text-v2-text-text-muted">
+                                  +{step.additions}/-{step.deletions}
+                                </span>
+                              </div>
+                            )}
+                          </For>
+                        </div>
+                        <Show when={props.onSendPrompt}>
+                          <div class="flex justify-end">
+                            <button
+                              type="button"
+                              class="miao-press inline-flex items-center gap-1 rounded-lg miao-accent-bg px-2.5 py-1 text-[10.5px] font-medium text-white hover:opacity-90"
+                              onClick={() => void sendPrReviewGuideToAi()}
+                            >
+                              <SparklesIcon class="size-2.5" />
+                              <span>{desktop.t("git.reviewGuideSendAi")}</span>
+                            </button>
+                          </div>
+                        </Show>
+                      </div>
+                    )}
                   </Show>
                   <Show when={gitNotice()}>
                     {(notice) => (

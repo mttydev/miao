@@ -4,6 +4,7 @@ import {
   buildGitCommitCommand,
   extractPrUrl,
   formatPrFeedbackPrompt,
+  formatPrReviewGuidePrompt,
   normalizeWorktreeName,
   parsePrFeedback,
   prDetailToFeedback,
@@ -99,5 +100,38 @@ describe("git-workflow", () => {
     expect(feedback.failedChecks).toHaveLength(1)
     expect(feedback.pendingChecks).toBe(1)
     expect(formatPrFeedbackPrompt(feedback, false)).toContain("Add caching")
+    expect(formatPrFeedbackPrompt(feedback, false)).toContain("<external_pr_data>")
+  })
+
+  test("formats structured PR Review Guide inside prompt-injection-safe tags", () => {
+    const prompt = formatPrReviewGuidePrompt(
+      {
+        number: 77,
+        title: "feat: rust pr writes",
+        url: "https://github.com/mttydev/miao/pull/77",
+        branch: "feat/pr-writes",
+        base_branch: "main",
+        summary: "2 file(s), +120/-10 lines; 1 high-priority file(s) ordered first.",
+        risk_flags: ["touches_security_or_ci"],
+        steps: [
+          {
+            order: 1,
+            path: "crates/miao-engine/src/forge.rs",
+            category: "security_auth",
+            risk: "high",
+            additions: 100,
+            deletions: 8,
+            hint: "Audit token redaction",
+            patch_excerpt: "+redact_secret(err, token)",
+          },
+        ],
+      },
+      true,
+    )
+    expect(prompt).toContain("<external_pr_data>")
+    expect(prompt).toContain("</external_pr_data>")
+    expect(prompt).toContain("PR #77")
+    expect(prompt).toContain("[HIGH / security_auth] crates/miao-engine/src/forge.rs")
+    expect(prompt).toContain("+redact_secret(err, token)")
   })
 })
