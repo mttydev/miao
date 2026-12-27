@@ -1,0 +1,31 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
+PackageIdentifier: mttydev.miao
+PackageVersion: 0.5.51
+PackageLocale: en-US
+Publisher: mttydev
+PublisherUrl: https://mtty.dev
+PublisherSupportUrl: https://github.com/mttydev/miao/issues
+PackageName: miao
+PackageUrl: https://mtty.dev/miao
+License: MIT
+LicenseUrl: https://github.com/mttydev/miao/blob/main/LICENSE
+ShortDescription: Open-source Rust AI coding agent for the terminal with prompt-cache savings
+Moniker: miao
+Tags:
+  - ai
+  - cli
+  - coding-agent
+  - developer-tools
+  - rust
+ReleaseNotesUrl: https://github.com/mttydev/miao/releases/tag/v0.5.51
+Installers:
+  - Architecture: x64
+    InstallerType: zip
+    NestedInstallerType: portable
+    NestedInstallerFiles:
+      - RelativeFilePath: miao.exe
+        PortableCommandAlias: miao
+    InstallerUrl: https://github.com/mttydev/miao/releases/download/v0.5.51/miao-windows-x64.zip
+    InstallerSha256: 6A230C0408758388E9B0C8E846932A119143992B0331088ECAE6AD18450A2140
+ManifestType: singleton
+ManifestVersion: 1.6.0
