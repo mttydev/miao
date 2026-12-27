@@ -2463,12 +2463,16 @@ final class RemoteSession {
         let isRunning = pending["execution"]?["type"]?.string == "running"
         let permissions = pending["permissions"]?.array ?? []
         let questions = pending["questions"]?.array ?? []
+        guard let hostRecord = client?.record else {
+            wasRunning = isRunning
+            return
+        }
         if let permID = permissions.first?["id"]?.string, !permID.isEmpty, permID != lastNotifiedPermissionID {
             lastNotifiedPermissionID = permID
             if initialHistoryLoaded {
                 AppNotifications.shared.notifyRemoteTaskEvent(
-                    hostID: client.record.id,
-                    hostLabel: client.record.host.label,
+                    hostID: hostRecord.id,
+                    hostLabel: hostRecord.host.label,
                     sessionID: summary.id,
                     sessionTitle: summary.title,
                     kind: .approval
@@ -2481,8 +2485,8 @@ final class RemoteSession {
             lastNotifiedQuestionID = qID
             if initialHistoryLoaded {
                 AppNotifications.shared.notifyRemoteTaskEvent(
-                    hostID: client.record.id,
-                    hostLabel: client.record.host.label,
+                    hostID: hostRecord.id,
+                    hostLabel: hostRecord.host.label,
                     sessionID: summary.id,
                     sessionTitle: summary.title,
                     kind: .question
@@ -2493,8 +2497,8 @@ final class RemoteSession {
         }
         if wasRunning && !isRunning && initialHistoryLoaded && error == nil {
             AppNotifications.shared.notifyRemoteTaskEvent(
-                hostID: client.record.id,
-                hostLabel: client.record.host.label,
+                hostID: hostRecord.id,
+                hostLabel: hostRecord.host.label,
                 sessionID: summary.id,
                 sessionTitle: summary.title,
                 kind: .completed(preview: latestAssistantPreview())
