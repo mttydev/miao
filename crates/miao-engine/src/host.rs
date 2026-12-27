@@ -344,6 +344,39 @@ impl Host {
             Command::PrDetail { session_id, number } => {
                 runtime.store().pr_detail(&session_id, number).await
             }
+            Command::RepoAccounts { session_id } => {
+                runtime.store().repo_accounts(&session_id).await
+            }
+            Command::PrCreate {
+                session_id,
+                title,
+                head,
+                base,
+                body,
+            } => {
+                runtime
+                    .store()
+                    .pr_create(&session_id, &title, &head, &base, body.as_deref())
+                    .await
+            }
+            Command::PrComment {
+                session_id,
+                number,
+                body,
+            } => runtime.store().pr_comment(&session_id, number, &body).await,
+            Command::PrMerge {
+                session_id,
+                number,
+                method,
+            } => {
+                runtime
+                    .store()
+                    .pr_merge(&session_id, number, method.as_deref())
+                    .await
+            }
+            Command::PrClose { session_id, number } => {
+                runtime.store().pr_close(&session_id, number).await
+            }
             Command::MoveSession {
                 session_id,
                 target_directory,

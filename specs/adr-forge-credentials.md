@@ -40,3 +40,10 @@
 - 脱敏单测：错误消息、日志、缓存键不含 token 字面量。
 - 多账号解析单测：repo > owner > host > active 四级命中。
 - 无 `gh` 环境（PATH 探测失败）全功能可用。
+
+## 6. 落地状态（2026-12-27，随 #3821/#3826 修正）
+
+首版实现（`crates/miao-engine/src/forge.rs`）与本 ADR 的两处偏差，按落地现实记录：
+
+1. **凭据库层（第 2 级）暂缺**：当前链为 env → `gh` CLI 探测 → 显式失败；`RepoAccounts` 应答中的 `credential_store: "pending"` 即此事实。凭据库层随多账号 UI（active 切换）一并接入。
+2. **只读公开仓库允许匿名**：读命令在无凭据时仍可请求公开仓库（应答带 `authenticated: false` 供 UI 标注）；**写命令（PrCreate/PrComment/PrMerge/PrClose）永远要求已解析凭据**，空链在引擎侧显式拒绝并给出修复指引，不发注定失败的请求。本 ADR 第 1 节"绝不匿名降级"据此收窄为"绝不匿名写"。
