@@ -2,6 +2,9 @@ import type {
   EngineChildSession,
   EngineHourlyUsage,
   EnginePlanQuota,
+  EnginePrDetailResponse,
+  EnginePrListResponse,
+  EnginePrSummary,
   EngineSessionStateDocument,
   EngineTodoItem,
   EngineVcsDiff,
@@ -38,6 +41,7 @@ import {
   extractPrUrl,
   formatPrFeedbackPrompt,
   parsePrFeedback,
+  prDetailToFeedback,
   type PrFeedback,
 } from "./git-workflow"
 import { buildGoalResumePrompt, deriveSessionGoalState } from "./goal-resume"
@@ -150,6 +154,8 @@ export type InspectorProps = {
   onCompactSession?: () => void
   onOpenModelPicker?: () => void
   onOpenExternal?: (url: string) => void
+  onFetchPrDetail?: (number?: number) => Promise<EnginePrDetailResponse | undefined>
+  onFetchPrList?: () => Promise<EnginePrListResponse | undefined>
 }
 
 const QUICK_SCRIPTS = ["git status", "git diff --stat", "bun test", "bun typecheck", "bun run build"] as const
@@ -379,6 +385,8 @@ export function InspectorPanel(props: InspectorProps) {
   const [gitBusy, setGitBusy] = createSignal<"commit" | "push" | "pr" | "prCheck" | "discard" | undefined>()
   const [gitNotice, setGitNotice] = createSignal<{ ok: boolean; text: string; url?: string } | undefined>()
   const [prFeedback, setPrFeedback] = createSignal<PrFeedback | undefined>()
+  const [openPrs, setOpenPrs] = createSignal<EnginePrSummary[]>([])
+  const [openPrsLoaded, setOpenPrsLoaded] = createSignal(false)
   const [diffScope, setDiffScope] = createSignal<DiffScope>("all")
   const [reviewComments, setReviewComments] = createSignal<DiffReviewComment[]>([])
   const [confirmDiscardPath, setConfirmDiscardPath] = createSignal<string | undefined>()
@@ -465,13 +473,48 @@ export function InspectorPanel(props: InspectorProps) {
     await props.onSendPrompt(prompt)
   }
 
-  const checkPrFeedback = async () => {
+  const checkPrFeedback = async (prNumber?: number) => {
     if (gitBusy()) return
     setGitBusy("prCheck")
     setGitNotice(undefined)
     try {
-      const res = await props.onRunShell(buildFetchPrFeedbackCommand())
-      const parsed = parsePrFeedback(res.output)
+      let parsed: PrFeedback | undefined
+      let handledByEngine = false
+      if (props.onFetchPrDetail) {
+        try {
+          const response = await props.onFetchPrDetail(prNumber)
+          if (response) {
+            handledByEngine = true
+            if (response.pr) {
+              parsed = prDetailToFeedback(response.pr)
+            } else if (!response.repo.supported && response.repo.reason) {
+              setPrFeedback(undefined)
+              setGitNotice({ ok: false, text: response.repo.reason })
+              return
+            }
+          }
+        } catch (engineErr) {
+          const message = engineErr instanceof Error ? engineErr.message : String(engineErr)
+          if (!/unknown method|not found/i.test(message)) {
+            throw engineErr
+          }
+        }
+      }
+      if (!handledByEngine) {
+        const res = await props.onRunShell(buildFetchPrFeedbackCommand())
+        parsed = parsePrFeedback(res.output)
+      }
+      if (props.onFetchPrList && !openPrsLoaded()) {
+        void props
+          .onFetchPrList()
+          .then((listRes) => {
+            if (listRes?.pulls) {
+              setOpenPrs(listRes.pulls)
+              setOpenPrsLoaded(true)
+            }
+          })
+          .catch(() => {})
+      }
       if (!parsed) {
         setPrFeedback(undefined)
         setGitNotice({ ok: false, text: desktop.t("git.noPr") })
@@ -2120,6 +2163,24 @@ export function InspectorPanel(props: InspectorProps) {
                       <span>{gitBusy() === "prCheck" ? desktop.t("git.checkingPr") : desktop.t("git.checkPr")}</span>
                     </button>
                   </div>
+                  <Show when={openPrs().length > 0}>
+                    <div class="flex flex-wrap items-center gap-1 pt-0.5">
+                      <For each={openPrs().slice(0, 4)}>
+                        {(pr) => (
+                          <button
+                            type="button"
+                            disabled={Boolean(gitBusy())}
+                            class="miao-press inline-flex max-w-[140px] items-center gap-1 truncate rounded-lg border border-v2-border-border-muted/70 bg-v2-background-bg-deep/60 px-2 py-0.5 text-[10.5px] text-v2-text-text-muted hover:border-v2-border-border-strong hover:text-v2-text-text-base disabled:opacity-40"
+                            title={`#${pr.number} ${pr.title}`}
+                            onClick={() => void checkPrFeedback(pr.number)}
+                          >
+                            <span class="font-mono text-[10px] miao-accent-text">#{pr.number}</span>
+                            <span class="truncate">{pr.title}</span>
+                          </button>
+                        )}
+                      </For>
+                    </div>
+                  </Show>
                   <Show when={prFeedback() && (prFeedback()!.failedChecks.length > 0 || prFeedback()!.reviewNotes.length > 0)}>
                     {(_) => {
                       const fb = () => prFeedback()!

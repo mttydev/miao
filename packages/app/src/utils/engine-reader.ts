@@ -156,6 +156,76 @@ export type EngineRevertPreview = {
   external_side_effects?: string
 }
 
+export type EngineRepoInfo = {
+  repository: boolean
+  supported: boolean
+  provider: string
+  host?: string
+  owner?: string
+  repo?: string
+  branch?: string
+  remote?: string
+  fork_owner?: string
+  reason?: string
+}
+
+export type EnginePrSummary = {
+  number: number
+  title: string
+  state: string
+  draft: boolean
+  url: string
+  head_branch: string
+  base_branch: string
+  author: string
+  updated_at: string
+}
+
+export type EnginePrCheck = {
+  name: string
+  status: string
+  conclusion: string
+  bucket: "passed" | "failed" | "pending" | string
+  url?: string
+}
+
+export type EnginePrReviewNote = {
+  author: string
+  state?: string
+  body: string
+  submitted_at?: string
+}
+
+export type EnginePrDetail = {
+  number: number
+  title: string
+  state: string
+  draft: boolean
+  url: string
+  branch: string
+  base_branch: string
+  author: string
+  head_sha: string
+  passed_checks: number
+  pending_checks: number
+  failed_checks: EnginePrCheck[]
+  checks: EnginePrCheck[]
+  review_notes: EnginePrReviewNote[]
+  authenticated: boolean
+  cached: boolean
+}
+
+export type EnginePrListResponse = {
+  repo: EngineRepoInfo
+  authenticated: boolean
+  pulls: EnginePrSummary[]
+}
+
+export type EnginePrDetailResponse = {
+  repo: EngineRepoInfo
+  pr: EnginePrDetail | null
+}
+
 export type EngineTodoItem = {
   id?: string
   content: string
@@ -645,6 +715,25 @@ export function createEngineReader(input: {
     /** Clear the Session's provider context (the TUI's /clear). */
     async clear(sessionID: string) {
       return transport.request("session_clear", { session_id: sessionID })
+    },
+    /** Read-only forge / Git remote metadata for the Session's workspace. */
+    async repoInfo(sessionID: string) {
+      return (await transport.request("repo_info", { session_id: sessionID })) as EngineRepoInfo
+    },
+    /** Read-only list of pull requests for the Session's repository. */
+    async prList(sessionID: string, options?: { state?: "open" | "closed" | "all"; limit?: number }) {
+      return (await transport.request("pr_list", {
+        session_id: sessionID,
+        ...(options?.state ? { state: options.state } : {}),
+        ...(options?.limit !== undefined ? { limit: options.limit } : {}),
+      })) as EnginePrListResponse
+    },
+    /** Read-only structured PR checks & reviews (defaults to current branch's open PR). */
+    async prDetail(sessionID: string, number?: number) {
+      return (await transport.request("pr_detail", {
+        session_id: sessionID,
+        ...(number !== undefined ? { number } : {}),
+      })) as EnginePrDetailResponse
     },
     /** Preview which files and conflicts a checkpoint revert to `boundarySeq` would touch. */
     async revertPreview(sessionID: string, boundarySeq: number) {

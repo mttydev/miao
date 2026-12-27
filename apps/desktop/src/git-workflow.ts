@@ -156,6 +156,34 @@ export function parsePrFeedback(output: string): PrFeedback | undefined {
   }
 }
 
+export function prDetailToFeedback(detail: {
+  number: number
+  title: string
+  url?: string
+  branch?: string
+  pending_checks: number
+  failed_checks: Array<{ name: string; conclusion: string; status: string; url?: string }>
+  review_notes: Array<{ author: string; state?: string; body: string }>
+}): PrFeedback {
+  return {
+    number: detail.number,
+    title: detail.title,
+    url: detail.url || undefined,
+    branch: detail.branch || undefined,
+    failedChecks: detail.failed_checks.map((item) => ({
+      name: item.name,
+      conclusion: item.conclusion || item.status || "FAILURE",
+      url: item.url,
+    })),
+    pendingChecks: detail.pending_checks,
+    reviewNotes: detail.review_notes.map((note) => ({
+      author: note.author,
+      state: note.state,
+      body: note.body,
+    })),
+  }
+}
+
 export function formatPrFeedbackPrompt(feedback: PrFeedback, isZh: boolean): string | undefined {
   if (feedback.failedChecks.length === 0 && feedback.reviewNotes.length === 0) return undefined
   const lines: string[] = [

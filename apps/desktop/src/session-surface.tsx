@@ -5906,6 +5906,16 @@ export function SessionSurface(props: {
           hasActiveSession={Boolean(selected())}
           onCompactSession={() => selected() && void reader.compact(selected()!).catch(fail)}
           onOpenModelPicker={() => setModelPickerOpen(true)}
+          onFetchPrDetail={async (number) => {
+            const sid = selected()
+            if (!sid) return undefined
+            return reader.prDetail(sid, number)
+          }}
+          onFetchPrList={async () => {
+            const sid = selected()
+            if (!sid) return undefined
+            return reader.prList(sid, { state: "open", limit: 12 })
+          }}
         />
       </div>
 
