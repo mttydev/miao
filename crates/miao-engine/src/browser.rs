@@ -469,6 +469,15 @@ pub fn enabled_by_env() -> bool {
     )
 }
 
+/// `browser_eval` runs arbitrary JavaScript in the page, so it is opt-in per
+/// the browser ADR; everything else in the tool family works without it.
+pub(crate) fn eval_opted_in() -> bool {
+    matches!(
+        std::env::var("MIAO_BROWSER_EVAL").ok().as_deref(),
+        Some("1" | "true" | "TRUE" | "yes")
+    )
+}
+
 pub fn tool_definition() -> crate::protocol::ToolDefinition {
     crate::protocol::ToolDefinition {
         name: "browser_use".into(),
@@ -545,14 +554,22 @@ pub async fn execute_tool(input: Value, workspace: &Path) -> Result<Value, Strin
                 path,
             }
         }
-        "eval" => Action::Eval {
-            url: url.ok_or_else(|| "eval requires url".to_string())?,
-            expression: input["expression"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| "eval requires expression".to_string())?
-                .to_owned(),
-        },
+        "eval" => {
+            if !eval_opted_in() {
+                return Err(
+                    "browser eval is opt-in: it runs arbitrary JavaScript in the page. Set MIAO_BROWSER_EVAL=1 to enable"
+                        .to_string(),
+                );
+            }
+            Action::Eval {
+                url: url.ok_or_else(|| "eval requires url".to_string())?,
+                expression: input["expression"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| "eval requires expression".to_string())?
+                    .to_owned(),
+            }
+        }
         other => return Err(format!("unsupported browser_use action: {other}")),
     };
     execute_with_options(
@@ -750,6 +767,30 @@ mod tests {
     #[test]
     fn an_explicit_missing_chrome_is_not_silently_replaced() {
         assert!(find_chrome(Some("/definitely/missing/chrome")).is_none());
+    }
+
+    #[tokio::test]
+    async fn eval_is_opt_in_and_names_the_switch_when_refused() {
+        let input = serde_json::json!({
+            "action": "eval",
+            "url": "https://example.com/",
+            "expression": "document.title"
+        });
+        std::env::remove_var("MIAO_BROWSER_EVAL");
+        let refused = execute_tool(input.clone(), Path::new("/tmp"))
+            .await
+            .unwrap_err();
+        assert!(refused.contains("opt-in"), "{refused}");
+        assert!(refused.contains("MIAO_BROWSER_EVAL=1"), "{refused}");
+
+        // The switch itself, tested without touching a real browser: opting
+        // in must flip the gate off deterministically.
+        assert!(!eval_opted_in());
+        std::env::set_var("MIAO_BROWSER_EVAL", "1");
+        assert!(eval_opted_in());
+        std::env::remove_var("MIAO_BROWSER_EVAL");
+        assert!(!eval_opted_in());
+        let _ = input; // the refusal above already exercised the real path
     }
 
     #[test]
