@@ -631,7 +631,11 @@ async fn install_desktop_update(app: AppHandle, download_url: String) -> Result<
             .map_err(|e| format!("Failed to write update installer: {e}"))?;
 
         stop_sidecar(&app).await;
+        // Run Tauri's NSIS installer in single-step passive update mode and
+        // relaunch MiaoDesktop automatically instead of forcing a manual
+        // two-step uninstall + reinstall wizard.
         Command::new(&installer)
+            .args(["/P", "/R", "/UPDATE"])
             .spawn()
             .map_err(|e| format!("Failed to launch update installer: {e}"))?;
         app.exit(0);
