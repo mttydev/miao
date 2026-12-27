@@ -3479,16 +3479,21 @@ fn lsp_servers(layers: &[PathBuf]) -> Result<Vec<serde_json::Value>, String> {
     Ok(servers)
 }
 
-/// Serve ACP over stdio (`miao acp`), list configured external ACP agents
-/// (`miao acp list`), or run a one-shot delegated prompt against a configured
-/// external ACP agent (`miao acp run <agent> <prompt...>`).
+/// Serve ACP over stdio (`miao acp`), or manage external ACP agents:
+/// - `miao acp list`
+/// - `miao acp add <name> [--command <bin> [--arg <arg>...]] [--url <url> --sha256 <hex> --version <ver>] [--trust official|community|custom] [--description <text>] [--auto-approve]`
+/// - `miao acp remove <name>`
+/// - `miao acp probe <name>`
+/// - `miao acp run <agent> <prompt...>`
 fn acp_serve(rest: &[String]) -> Result<(), String> {
     if let Some(sub) = rest.first().map(String::as_str) {
-        if sub == "list" {
-            return acp_list();
-        }
-        if sub == "run" {
-            return acp_run(&rest[1..]);
+        match sub {
+            "list" => return acp_list(),
+            "add" => return acp_add(&rest[1..]),
+            "remove" | "rm" => return acp_remove(&rest[1..]),
+            "probe" => return acp_probe(&rest[1..]),
+            "run" => return acp_run(&rest[1..]),
+            _ => {}
         }
     }
     let mut db: Option<PathBuf> = None;
@@ -3556,18 +3561,177 @@ fn acp_config_dirs() -> Vec<PathBuf> {
 }
 
 fn acp_list() -> Result<(), String> {
-    let registry = miao_engine::acp_client::Registry::load_dirs(&acp_config_dirs());
-    if registry.is_empty() {
-        println!("no external ACP agents configured (add an \"acp\" section in miao.jsonc)");
+    let tools_root = miao_engine::acp_registry::default_tools_root();
+    let agents = miao_engine::acp_registry::list_agents(&tools_root, &acp_config_dirs());
+    if agents.is_empty() {
+        println!(
+            "no external ACP agents configured (run `miao acp add <name>` or add an \"acp\" section in miao.json)"
+        );
+        println!("\nBuilt-in catalog:");
+        for cat in miao_engine::acp_registry::builtin_catalog() {
+            println!(
+                "  {}\t[{}]\t{}\t({})",
+                cat.id,
+                cat.trust.as_str(),
+                cat.command.join(" "),
+                cat.homepage
+            );
+        }
         return Ok(());
     }
-    for agent in registry.list() {
+    for agent in agents {
         let cmd = agent.command.join(" ");
-        match &agent.description {
-            Some(desc) => println!("{}\t{}\t({})", agent.name, cmd, desc),
-            None => println!("{}\t{}", agent.name, cmd),
+        let status = if agent.installed {
+            format!("installed@{}", agent.version.as_deref().unwrap_or("latest"))
+        } else if agent.available_on_path {
+            "path".into()
+        } else {
+            "missing".into()
+        };
+        let desc = agent.description.as_deref().unwrap_or("");
+        println!(
+            "{}\t[{}]\t{}\t{}\t{}",
+            agent.name,
+            agent.trust.as_str(),
+            status,
+            cmd,
+            desc
+        );
+    }
+    Ok(())
+}
+
+fn acp_add(args: &[String]) -> Result<(), String> {
+    let Some(name) = args.first().filter(|s| !s.starts_with('-')) else {
+        return Err(
+            "usage: miao acp add <name> [--command <bin> [--arg <arg>...]] [--url <url> --sha256 <hex> --version <ver>] [--trust official|community|custom] [--description <desc>] [--auto-approve]"
+                .into(),
+        );
+    };
+    let mut req = miao_engine::acp_registry::AddAgentRequest {
+        name: name.clone(),
+        ..Default::default()
+    };
+    let mut i = 1;
+    while i < args.len() {
+        let next = |offset: usize| -> Result<String, String> {
+            args.get(offset + 1)
+                .cloned()
+                .ok_or_else(|| format!("missing value for {}", args[offset]))
+        };
+        match args[i].as_str() {
+            "--command" | "-c" => {
+                let cmd = next(i)?;
+                if req.command.is_empty() {
+                    req.command.push(cmd);
+                } else {
+                    req.command[0] = cmd;
+                }
+                i += 2;
+            }
+            "--arg" => {
+                let arg = next(i)?;
+                if req.command.is_empty() {
+                    req.command.push(name.clone());
+                }
+                req.command.push(arg);
+                i += 2;
+            }
+            "--url" => {
+                req.url = Some(next(i)?);
+                i += 2;
+            }
+            "--sha256" => {
+                req.sha256 = Some(next(i)?);
+                i += 2;
+            }
+            "--version" => {
+                req.version = Some(next(i)?);
+                i += 2;
+            }
+            "--binary" => {
+                req.binary_name = Some(next(i)?);
+                i += 2;
+            }
+            "--trust" => {
+                req.trust = Some(miao_engine::acp_registry::TrustTier::parse(&next(i)?));
+                i += 2;
+            }
+            "--description" => {
+                req.description = Some(next(i)?);
+                i += 2;
+            }
+            "--auto-approve" => {
+                req.auto_approve = true;
+                i += 1;
+            }
+            other => {
+                return Err(format!("unknown flag for `miao acp add`: {other}"));
+            }
         }
     }
+
+    let tools_root = miao_engine::acp_registry::default_tools_root();
+    let config_dir =
+        product_config_dir(None).unwrap_or_else(miao_engine::acp_registry::default_config_dir);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?;
+    let entry = runtime.block_on(miao_engine::acp_registry::add_agent(
+        &tools_root,
+        &config_dir,
+        req,
+    ))?;
+    println!(
+        "added external ACP agent '{}' [trust={}] ({})",
+        entry.name,
+        entry.trust.as_str(),
+        entry.command.join(" ")
+    );
+    if let Some(dir) = &entry.install_dir {
+        println!("  installed: {dir}");
+    }
+    if let Some(sha) = &entry.sha256 {
+        println!("  sha256:    {sha}");
+    }
+    Ok(())
+}
+
+fn acp_remove(args: &[String]) -> Result<(), String> {
+    let Some(name) = args.first() else {
+        return Err("usage: miao acp remove <name>".into());
+    };
+    let tools_root = miao_engine::acp_registry::default_tools_root();
+    let config_dir =
+        product_config_dir(None).unwrap_or_else(miao_engine::acp_registry::default_config_dir);
+    let removed = miao_engine::acp_registry::remove_agent(&tools_root, &config_dir, name)?;
+    if removed {
+        println!("removed external ACP agent '{name}'");
+    } else {
+        println!("external ACP agent '{name}' was not configured or installed");
+    }
+    Ok(())
+}
+
+fn acp_probe(args: &[String]) -> Result<(), String> {
+    let Some(name) = args.first() else {
+        return Err("usage: miao acp probe <name>".into());
+    };
+    let tools_root = miao_engine::acp_registry::default_tools_root();
+    let agent =
+        miao_engine::acp_registry::resolve_agent_config(&tools_root, &acp_config_dirs(), name)
+            .ok_or_else(|| format!("unknown acp agent '{name}'"))?;
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?;
+    let report = runtime.block_on(miao_engine::acp_client::probe_capabilities(&agent, &cwd));
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+    );
     Ok(())
 }
 
@@ -3579,23 +3743,18 @@ fn acp_run(args: &[String]) -> Result<(), String> {
     if prompt.trim().is_empty() {
         return Err("usage: miao acp run <agent> <prompt...>".into());
     }
-    let registry = miao_engine::acp_client::Registry::load_dirs(&acp_config_dirs());
-    let agent = registry.get(name).ok_or_else(|| {
-        if registry.is_empty() {
-            format!("unknown acp agent '{name}'; no external ACP agents configured in miao.jsonc")
-        } else {
-            format!(
-                "unknown acp agent '{name}'; configured: {}",
-                registry.names().join(", ")
-            )
-        }
-    })?;
+    let tools_root = miao_engine::acp_registry::default_tools_root();
+    let agent =
+        miao_engine::acp_registry::resolve_agent_config(&tools_root, &acp_config_dirs(), name)
+            .ok_or_else(|| {
+                format!("unknown acp agent '{name}'; run `miao acp list` to see available agents")
+            })?;
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|error| error.to_string())?;
-    let result = runtime.block_on(miao_engine::acp_client::run_once(agent, &cwd, &prompt))?;
+    let result = runtime.block_on(miao_engine::acp_client::run_once(&agent, &cwd, &prompt))?;
     if !result.text.is_empty() {
         println!("{}", result.text);
     }

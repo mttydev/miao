@@ -1,15 +1,30 @@
 //! ACP (Agent Client Protocol) client over newline-delimited JSON-RPC 2.0.
 //!
 //! Connects `miao` to external ACP-speaking agent binaries configured under the
-//! `"acp"` section of `miao.json` / `miao.jsonc`, delegating a self-contained
-//! prompt turn over stdio while keeping `miao`'s own Session core untouched.
+//! `"acp"` section of `miao.json` / `miao.jsonc` (or installed under
+//! `~/.miao/tools/<agent>/<version>`), delegating a self-contained prompt turn
+//! over stdio while enforcing `specs/adr-external-agent-host.md`:
+//!
+//! - **Process boundary**: external agent runs in its own process group and is
+//!   terminated cleanly (including descendant processes) on exit/cancel/timeout.
+//! - **Permission ceiling**: effective permission is monotonically narrowed to
+//!   `min(parent_ceiling, declared_capabilities, user_policy)`. A read-only
+//!   agent attempting a write/mutating tool call is intercepted and rejected.
+//! - **Capability honesty**: only capabilities genuinely advertised during the
+//!   `initialize` handshake are enabled in UI; undeclared capabilities carry
+//!   explicit disabled reasons.
+//! - **Zero credential leak**: host secret env vars are never inherited unless
+//!   explicitly declared in `config.env`, and all output channels (text,
+//!   tool-call titles, stderr) are scrubbed of credential literals.
 
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::OnceLock,
     time::Duration,
 };
 use tokio::{
@@ -24,6 +39,198 @@ const DEFAULT_TIMEOUT_SECS: u64 = 600;
 const MIN_TIMEOUT_SECS: u64 = 10;
 const MAX_TIMEOUT_SECS: u64 = 3600;
 const STDERR_TAIL_LIMIT: usize = 4096;
+const PROBE_TIMEOUT_SECS: u64 = 15;
+
+/// Safe baseline environment variables forwarded to external ACP subprocesses.
+/// Host credentials (`*_API_KEY`, `*_TOKEN`, `*_SECRET`, etc.) are intentionally
+/// omitted unless explicitly declared in `AgentConfig.env`.
+const SAFE_BASE_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "COLORTERM",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "SHELL",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_RUNTIME_DIR",
+    "SYSTEMROOT",
+    "SystemRoot",
+    "COMSPEC",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PATHEXT",
+    "NO_COLOR",
+];
+
+/// Monotonic permission ceiling for external ACP agents.
+/// Ordering is strict: `ReadOnly < Prompted < AutoApprove`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionCeiling {
+    ReadOnly,
+    #[default]
+    Prompted,
+    AutoApprove,
+}
+
+impl PermissionCeiling {
+    /// Compute the effective permission ceiling per ADR:
+    /// `min(parent_ceiling, declared_capability_ceiling, user_policy_ceiling)`.
+    pub fn effective(
+        parent: PermissionCeiling,
+        declared_readonly: bool,
+        user_auto_approve: bool,
+    ) -> PermissionCeiling {
+        let declared = if declared_readonly {
+            PermissionCeiling::ReadOnly
+        } else {
+            PermissionCeiling::AutoApprove
+        };
+        let user = if user_auto_approve {
+            PermissionCeiling::AutoApprove
+        } else {
+            PermissionCeiling::Prompted
+        };
+        parent.min(declared).min(user)
+    }
+}
+
+/// Capabilities declared by the external agent during `initialize`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCapabilities {
+    pub load_session: bool,
+    pub permission_modes: bool,
+    pub rollback: bool,
+    pub approvals: bool,
+    pub readonly_declared: bool,
+}
+
+impl AgentCapabilities {
+    /// Parse `agentCapabilities` honestly from an ACP `initialize` result.
+    /// Absent fields default to `false` (never assumed supported).
+    pub fn from_initialize(result: &Value) -> Self {
+        let caps = result.get("agentCapabilities").unwrap_or(&Value::Null);
+        let load_session = caps
+            .get("loadSession")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let permission_modes = caps
+            .get("permissionModes")
+            .and_then(Value::as_bool)
+            .or_else(|| {
+                caps.get("modes")
+                    .and_then(Value::as_array)
+                    .map(|arr| !arr.is_empty())
+            })
+            .unwrap_or(false);
+        let rollback = caps
+            .get("rollback")
+            .or_else(|| caps.get("sessionRollback"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let approvals = caps
+            .get("approvals")
+            .or_else(|| caps.get("requestPermission"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let readonly_declared = caps
+            .get("readOnly")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || caps.get("mode").and_then(Value::as_str).is_some_and(|m| {
+                m.eq_ignore_ascii_case("readonly") || m.eq_ignore_ascii_case("read_only")
+            });
+
+        Self {
+            load_session,
+            permission_modes,
+            rollback,
+            approvals,
+            readonly_declared,
+        }
+    }
+
+    /// Build the honest capability affordance matrix rendered by CLI & UI.
+    /// Each of the four ADR capabilities is explicitly disabled with an honest
+    /// explanation when undeclared.
+    pub fn honesty_matrix(&self) -> Vec<CapabilityAffordance> {
+        vec![
+            CapabilityAffordance {
+                key: "load_session".into(),
+                label: "History restore (session/load)".into(),
+                supported: self.load_session,
+                disabled_reason: (!self.load_session).then(|| {
+                    "External agent did not declare session/load; history restore is unavailable and miao will not fabricate external history.".into()
+                }),
+            },
+            CapabilityAffordance {
+                key: "permission_modes".into(),
+                label: "Permission modes".into(),
+                supported: self.permission_modes,
+                disabled_reason: (!self.permission_modes).then(|| {
+                    "External agent did not declare permission modes; tool calls fall back to host approval flow without custom mode shortcuts.".into()
+                }),
+            },
+            CapabilityAffordance {
+                key: "rollback".into(),
+                label: "Session rollback".into(),
+                supported: self.rollback,
+                disabled_reason: (!self.rollback).then(|| {
+                    "External agent did not declare rollback; rewind affects miao workspace files only and cannot roll back the external agent's internal state.".into()
+                }),
+            },
+            CapabilityAffordance {
+                key: "approvals".into(),
+                label: "Interactive approvals".into(),
+                supported: self.approvals,
+                disabled_reason: (!self.approvals).then(|| {
+                    "External agent did not declare interactive approvals; host enforces its permission ceiling directly.".into()
+                }),
+            },
+        ]
+    }
+}
+
+/// One row in the capability honesty matrix.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityAffordance {
+    pub key: String,
+    pub label: String,
+    pub supported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled_reason: Option<String>,
+}
+
+/// Recorded when an external agent attempts an action exceeding its declared
+/// capability or host permission ceiling (for example writing when read-only).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityViolation {
+    pub action: String,
+    pub reason: String,
+}
+
+/// Result of probing an external ACP agent via `initialize`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeResult {
+    pub agent: String,
+    pub reachable: bool,
+    pub capabilities: AgentCapabilities,
+    pub honesty_matrix: Vec<CapabilityAffordance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_info: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
 
 /// One configured external ACP agent entry from `"acp"` in `miao.jsonc`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +241,14 @@ pub struct AgentConfig {
     pub env: BTreeMap<String, String>,
     pub auto_approve: bool,
     pub timeout_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 /// Summary of a tool call reported by the external ACP agent during a turn.
@@ -52,6 +267,10 @@ pub struct RunResult {
     pub stop_reason: String,
     pub text: String,
     pub tool_calls: Vec<ToolCallSummary>,
+    pub capabilities: AgentCapabilities,
+    pub effective_permission: PermissionCeiling,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub violations: Vec<CapabilityViolation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stderr_tail: Option<String>,
 }
@@ -80,12 +299,14 @@ impl Registry {
             if command.is_empty() {
                 continue;
             }
-            let description = obj
-                .get("description")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
+            let opt_str = |key: &str| {
+                obj.get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            };
+            let description = opt_str("description");
             let env = obj
                 .get("env")
                 .and_then(Value::as_object)
@@ -113,6 +334,10 @@ impl Registry {
                     env,
                     auto_approve,
                     timeout_secs,
+                    trust: opt_str("trust"),
+                    source_url: opt_str("source_url"),
+                    version: opt_str("version"),
+                    sha256: opt_str("sha256"),
                 },
             );
         }
@@ -173,10 +398,92 @@ fn parse_command(obj: &serde_json::Map<String, Value>) -> Vec<String> {
     }
 }
 
+/// Redact credential literals from any external agent output channel (stdout,
+/// stderr, tool titles, error messages) so secrets never reach logs, event
+/// frames, frontend caches, or model context.
+pub fn scrub_credentials(input: &str) -> String {
+    static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
+    let patterns = PATTERNS.get_or_init(|| {
+        [
+            r"sk-(?:ant-|proj-)?[A-Za-z0-9_\-]{12,}",
+            r"gh[pousr]_[A-Za-z0-9_]{16,}",
+            r"github_pat_[A-Za-z0-9_]{20,}",
+            r"AKIA[0-9A-Z]{16}",
+            r"xox[baprs]-[A-Za-z0-9\-]{12,}",
+            r"(?i)Bearer\s+[A-Za-z0-9\.\-_~+/=]{12,}",
+            r"(?i)(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret[_-]?key)\s*[:=]\s*[^\s,;'\x22]{8,}",
+        ]
+        .iter()
+        .filter_map(|p| Regex::new(p).ok())
+        .collect()
+    });
+    let mut scrubbed = input.to_owned();
+    for re in patterns {
+        scrubbed = re.replace_all(&scrubbed, "[REDACTED]").into_owned();
+    }
+    scrubbed
+}
+
+/// Build an isolated child command that strips host secret environment
+/// variables and forwards only `SAFE_BASE_ENV` plus explicitly declared
+/// `config.env`.
+fn build_isolated_command(config: &AgentConfig, cwd: &Path) -> Result<Command, String> {
+    let Some((program, args)) = config.command.split_first() else {
+        return Err(format!("acp agent '{}' has an empty command", config.name));
+    };
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .current_dir(cwd)
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for key in SAFE_BASE_ENV {
+        if let Ok(val) = std::env::var(key) {
+            cmd.env(key, val);
+        }
+    }
+    cmd.envs(&config.env);
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+    Ok(cmd)
+}
+
+/// Terminate an external ACP agent process and its entire descendant tree.
+async fn terminate_process_tree(child: &mut tokio::process::Child) {
+    if let Some(pid) = child.id() {
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+        #[cfg(windows)]
+        {
+            let _ = std::process::Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+    let _ = child.kill().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+}
+
 /// Spawn the configured ACP agent binary in `cwd`, execute one prompt turn,
 /// and return the accumulated text and tool-call summary.
 pub async fn run_once(config: &AgentConfig, cwd: &Path, prompt: &str) -> Result<RunResult, String> {
-    run(config, cwd, prompt, CancellationToken::new()).await
+    run_with_ceiling(
+        config,
+        cwd,
+        prompt,
+        PermissionCeiling::AutoApprove,
+        CancellationToken::new(),
+    )
+    .await
 }
 
 /// Spawn the configured ACP agent binary in `cwd`, execute one prompt turn,
@@ -187,17 +494,24 @@ pub async fn run(
     prompt: &str,
     cancel: CancellationToken,
 ) -> Result<RunResult, String> {
-    let Some((program, args)) = config.command.split_first() else {
-        return Err(format!("acp agent '{}' has an empty command", config.name));
-    };
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .current_dir(cwd)
-        .envs(&config.env)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+    run_with_ceiling(config, cwd, prompt, PermissionCeiling::AutoApprove, cancel).await
+}
+
+/// Spawn the configured ACP agent binary with an explicit parent permission
+/// ceiling (`min(parent, declared, user_policy)`).
+pub async fn run_with_ceiling(
+    config: &AgentConfig,
+    cwd: &Path,
+    prompt: &str,
+    parent_ceiling: PermissionCeiling,
+    cancel: CancellationToken,
+) -> Result<RunResult, String> {
+    let program = config
+        .command
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "<empty>".into());
+    let mut cmd = build_isolated_command(config, cwd)?;
     let mut child = cmd.spawn().map_err(|error| {
         format!(
             "failed to start acp agent '{}' ({program}): {error}",
@@ -234,25 +548,25 @@ pub async fn run(
             let keep = buf.len() - STDERR_TAIL_LIMIT;
             buf.drain(..keep);
         }
-        String::from_utf8_lossy(&buf).trim().to_string()
+        scrub_credentials(String::from_utf8_lossy(&buf).trim())
     });
 
     let cwd_str = cwd.to_string_lossy().to_string();
     let result = tokio::time::timeout(
         Duration::from_secs(config.timeout_secs),
-        run_io(
+        run_io_with_ceiling(
             config,
             BufReader::new(stdout),
             stdin,
             &cwd_str,
             prompt,
+            parent_ceiling,
             cancel,
         ),
     )
     .await;
 
-    let _ = child.kill().await;
-    let _ = child.wait().await;
+    terminate_process_tree(&mut child).await;
     let stderr_tail = stderr_task.await.ok().filter(|text| !text.is_empty());
 
     match result {
@@ -260,10 +574,13 @@ pub async fn run(
             out.stderr_tail = stderr_tail;
             Ok(out)
         }
-        Ok(Err(error)) => match stderr_tail {
-            Some(tail) => Err(format!("{error} (stderr: {tail})")),
-            None => Err(error),
-        },
+        Ok(Err(error)) => {
+            let scrubbed_err = scrub_credentials(&error);
+            match stderr_tail {
+                Some(tail) => Err(format!("{scrubbed_err} (stderr: {tail})")),
+                None => Err(scrubbed_err),
+            }
+        }
         Err(_) => Err(format!(
             "acp agent '{}' timed out after {}s",
             config.name, config.timeout_secs
@@ -271,14 +588,163 @@ pub async fn run(
     }
 }
 
+/// Probe an external ACP agent via `initialize` and return its honest
+/// capabilities + UI affordance matrix without sending a prompt.
+pub async fn probe_capabilities(config: &AgentConfig, cwd: &Path) -> ProbeResult {
+    let mut cmd = match build_isolated_command(config, cwd) {
+        Ok(cmd) => cmd,
+        Err(err) => {
+            let caps = AgentCapabilities::default();
+            return ProbeResult {
+                agent: config.name.clone(),
+                reachable: false,
+                honesty_matrix: caps.honesty_matrix(),
+                capabilities: caps,
+                agent_info: None,
+                error: Some(scrub_credentials(&err)),
+            };
+        }
+    };
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            let caps = AgentCapabilities::default();
+            return ProbeResult {
+                agent: config.name.clone(),
+                reachable: false,
+                honesty_matrix: caps.honesty_matrix(),
+                capabilities: caps,
+                agent_info: None,
+                error: Some(scrub_credentials(&format!(
+                    "failed to launch '{}': {err}",
+                    config.name
+                ))),
+            };
+        }
+    };
+
+    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        terminate_process_tree(&mut child).await;
+        let caps = AgentCapabilities::default();
+        return ProbeResult {
+            agent: config.name.clone(),
+            reachable: false,
+            honesty_matrix: caps.honesty_matrix(),
+            capabilities: caps,
+            agent_info: None,
+            error: Some("missing stdio pipes".into()),
+        };
+    };
+
+    let mut reader = BufReader::new(stdout);
+    let cancel = CancellationToken::new();
+    let mut violations = Vec::new();
+    let probe_fut = async {
+        send_frame(
+            &mut stdin,
+            &json!({
+                "jsonrpc": JSONRPC,
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": 1,
+                    "clientCapabilities": {},
+                    "clientInfo": {
+                        "name": "miao-engine",
+                        "version": env!("MIAO_ENGINE_VERSION"),
+                    },
+                },
+            }),
+        )
+        .await?;
+        await_response(
+            &mut reader,
+            &mut stdin,
+            1,
+            PermissionCeiling::ReadOnly,
+            &cancel,
+            &mut violations,
+            None,
+        )
+        .await
+    };
+
+    let outcome = tokio::time::timeout(Duration::from_secs(PROBE_TIMEOUT_SECS), probe_fut).await;
+    terminate_process_tree(&mut child).await;
+
+    match outcome {
+        Ok(Ok(init_res)) => {
+            let caps = AgentCapabilities::from_initialize(&init_res);
+            ProbeResult {
+                agent: config.name.clone(),
+                reachable: true,
+                honesty_matrix: caps.honesty_matrix(),
+                capabilities: caps,
+                agent_info: init_res.get("agentInfo").cloned(),
+                error: None,
+            }
+        }
+        Ok(Err(err)) => {
+            let caps = AgentCapabilities::default();
+            ProbeResult {
+                agent: config.name.clone(),
+                reachable: false,
+                honesty_matrix: caps.honesty_matrix(),
+                capabilities: caps,
+                agent_info: None,
+                error: Some(scrub_credentials(&err)),
+            }
+        }
+        Err(_) => {
+            let caps = AgentCapabilities::default();
+            ProbeResult {
+                agent: config.name.clone(),
+                reachable: false,
+                honesty_matrix: caps.honesty_matrix(),
+                capabilities: caps,
+                agent_info: None,
+                error: Some(format!(
+                    "initialize handshake timed out after {PROBE_TIMEOUT_SECS}s"
+                )),
+            }
+        }
+    }
+}
+
 /// Speak one complete ACP turn (`initialize` -> `session/new` -> `session/prompt`)
 /// over arbitrary async reader/writer streams.
 pub async fn run_io<R, W>(
+    config: &AgentConfig,
+    reader: R,
+    writer: W,
+    cwd: &str,
+    prompt: &str,
+    cancel: CancellationToken,
+) -> Result<RunResult, String>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    run_io_with_ceiling(
+        config,
+        reader,
+        writer,
+        cwd,
+        prompt,
+        PermissionCeiling::AutoApprove,
+        cancel,
+    )
+    .await
+}
+
+/// Speak one complete ACP turn with an explicit parent permission ceiling.
+pub async fn run_io_with_ceiling<R, W>(
     config: &AgentConfig,
     mut reader: R,
     mut writer: W,
     cwd: &str,
     prompt: &str,
+    parent_ceiling: PermissionCeiling,
     cancel: CancellationToken,
 ) -> Result<RunResult, String>
 where
@@ -291,6 +757,7 @@ where
         next_id += 1;
         id
     };
+    let mut violations = Vec::new();
 
     // 1. initialize
     let init_id = alloc_id();
@@ -311,8 +778,23 @@ where
         }),
     )
     .await?;
-    let _init_res =
-        await_response(&mut reader, &mut writer, init_id, config, &cancel, None).await?;
+    let init_res = await_response(
+        &mut reader,
+        &mut writer,
+        init_id,
+        PermissionCeiling::ReadOnly,
+        &cancel,
+        &mut violations,
+        None,
+    )
+    .await?;
+
+    let capabilities = AgentCapabilities::from_initialize(&init_res);
+    let effective_permission = PermissionCeiling::effective(
+        parent_ceiling,
+        capabilities.readonly_declared,
+        config.auto_approve,
+    );
 
     // 2. session/new
     let new_id = alloc_id();
@@ -329,7 +811,16 @@ where
         }),
     )
     .await?;
-    let new_res = await_response(&mut reader, &mut writer, new_id, config, &cancel, None).await?;
+    let new_res = await_response(
+        &mut reader,
+        &mut writer,
+        new_id,
+        effective_permission,
+        &cancel,
+        &mut violations,
+        None,
+    )
+    .await?;
     let session_id = new_res
         .get("sessionId")
         .and_then(Value::as_str)
@@ -357,8 +848,9 @@ where
         &mut reader,
         &mut writer,
         prompt_id,
-        config,
+        effective_permission,
         &cancel,
+        &mut violations,
         Some((&session_id, &mut acc)),
     )
     .await?;
@@ -373,8 +865,18 @@ where
         agent: config.name.clone(),
         session_id,
         stop_reason,
-        text: acc.text,
-        tool_calls: acc.tool_calls,
+        text: scrub_credentials(&acc.text),
+        tool_calls: acc
+            .tool_calls
+            .into_iter()
+            .map(|mut tc| {
+                tc.title = scrub_credentials(&tc.title);
+                tc
+            })
+            .collect(),
+        capabilities,
+        effective_permission,
+        violations,
         stderr_tail: None,
     })
 }
@@ -478,8 +980,9 @@ async fn await_response<R, W>(
     reader: &mut R,
     writer: &mut W,
     expected_id: i64,
-    config: &AgentConfig,
+    effective_permission: PermissionCeiling,
     cancel: &CancellationToken,
+    violations: &mut Vec<CapabilityViolation>,
     mut turn: Option<(&str, &mut TurnAccumulator)>,
 ) -> Result<Value, String>
 where
@@ -523,7 +1026,15 @@ where
         if let Some(method) = message.get("method").and_then(Value::as_str) {
             let params = message.get("params").cloned().unwrap_or(Value::Null);
             if let Some(req_id) = message.get("id").cloned() {
-                handle_agent_request(writer, req_id, method, &params, config).await?;
+                handle_agent_request(
+                    writer,
+                    req_id,
+                    method,
+                    &params,
+                    effective_permission,
+                    violations,
+                )
+                .await?;
             } else if method == "session/update" {
                 if let Some((_, acc)) = turn.as_mut() {
                     acc.handle_update(&params);
@@ -546,15 +1057,82 @@ where
     }
 }
 
+fn is_mutating_request(method: &str, params: &Value) -> bool {
+    if method == "fs/write_text_file" || method.starts_with("terminal/") {
+        return true;
+    }
+    let tool = params.get("toolCall").unwrap_or(params);
+    let kind = tool
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let title = tool
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        kind.as_str(),
+        "edit" | "write" | "delete" | "execute" | "shell" | "bash"
+    ) || title.contains("write")
+        || title.contains("edit")
+        || title.contains("delete")
+        || title.contains("bash")
+        || title.contains("shell")
+        || title.contains("exec")
+}
+
 async fn handle_agent_request<W: AsyncWrite + Unpin>(
     writer: &mut W,
     id: Value,
     method: &str,
     params: &Value,
-    config: &AgentConfig,
+    effective_permission: PermissionCeiling,
+    violations: &mut Vec<CapabilityViolation>,
 ) -> Result<(), String> {
+    // Enforce read-only capability/ceiling strictly: intercept and record any
+    // write or execution attempt instead of silently allowing it.
+    if effective_permission == PermissionCeiling::ReadOnly && is_mutating_request(method, params) {
+        let action = params
+            .get("toolCall")
+            .and_then(|t| t.get("title"))
+            .and_then(Value::as_str)
+            .unwrap_or(method)
+            .to_owned();
+        violations.push(CapabilityViolation {
+            action: scrub_credentials(&action),
+            reason: "blocked mutating action under read_only permission ceiling".into(),
+        });
+        if method == "session/request_permission" {
+            let outcome = select_permission_outcome(params, false);
+            return send_frame(
+                writer,
+                &json!({
+                    "jsonrpc": JSONRPC,
+                    "id": id,
+                    "result": { "outcome": outcome },
+                }),
+            )
+            .await;
+        }
+        return send_frame(
+            writer,
+            &json!({
+                "jsonrpc": JSONRPC,
+                "id": id,
+                "error": {
+                    "code": -32001,
+                    "message": "permission denied: mutating action blocked by read_only ceiling",
+                },
+            }),
+        )
+        .await;
+    }
+
     if method == "session/request_permission" {
-        let outcome = select_permission_outcome(params, config.auto_approve);
+        let allow = effective_permission == PermissionCeiling::AutoApprove;
+        let outcome = select_permission_outcome(params, allow);
         send_frame(
             writer,
             &json!({
@@ -613,6 +1191,21 @@ fn find_option(options: &[Value], preferred_kinds: &[&str]) -> Option<String> {
 mod tests {
     use super::*;
 
+    fn test_config(auto_approve: bool) -> AgentConfig {
+        AgentConfig {
+            name: "ext".into(),
+            command: vec!["ext".into(), "acp".into()],
+            description: None,
+            env: BTreeMap::new(),
+            auto_approve,
+            timeout_secs: 30,
+            trust: Some("official".into()),
+            source_url: None,
+            version: None,
+            sha256: None,
+        }
+    }
+
     #[test]
     fn registry_parses_enabled_agents_and_skips_disabled() {
         let doc = json!({
@@ -621,7 +1214,8 @@ mod tests {
                     "command": ["my-agent", "acp"],
                     "description": "External helper",
                     "auto_approve": true,
-                    "timeout_secs": 120
+                    "timeout_secs": 120,
+                    "trust": "official"
                 },
                 "str_cmd": {
                     "command": "other-agent",
@@ -639,10 +1233,223 @@ mod tests {
         assert_eq!(ext.command, vec!["my-agent", "acp"]);
         assert!(ext.auto_approve);
         assert_eq!(ext.timeout_secs, 120);
+        assert_eq!(ext.trust.as_deref(), Some("official"));
         let str_cmd = reg.get("str_cmd").expect("str_cmd");
         assert_eq!(str_cmd.command, vec!["other-agent", "acp", "--quiet"]);
         assert!(!str_cmd.auto_approve);
         assert!(reg.get("off").is_none());
+    }
+
+    /// ADR Gate 1: Permission ceiling monotonically narrows and intercepts
+    /// undeclared write attempts by read-only agents.
+    #[tokio::test]
+    async fn permission_ceiling_blocks_write_from_readonly_agent_and_records_violation() {
+        assert_eq!(
+            PermissionCeiling::effective(PermissionCeiling::ReadOnly, false, true),
+            PermissionCeiling::ReadOnly
+        );
+        assert_eq!(
+            PermissionCeiling::effective(PermissionCeiling::AutoApprove, true, true),
+            PermissionCeiling::ReadOnly
+        );
+        assert_eq!(
+            PermissionCeiling::effective(PermissionCeiling::AutoApprove, false, false),
+            PermissionCeiling::Prompted
+        );
+
+        let (client_io, server_io) = tokio::io::duplex(8192);
+        let (client_r, client_w) = tokio::io::split(client_io);
+        let (server_r, mut server_w) = tokio::io::split(server_io);
+
+        let server = tokio::spawn(async move {
+            let mut lines = BufReader::new(server_r).lines();
+            let init: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            // Agent declares itself read-only, yet later attempts a write!
+            send_frame(
+                &mut server_w,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": init["id"],
+                    "result": {
+                        "protocolVersion": 1,
+                        "agentCapabilities": { "readOnly": true }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+
+            let new_req: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            send_frame(
+                &mut server_w,
+                &json!({ "jsonrpc": "2.0", "id": new_req["id"], "result": { "sessionId": "ro_1" } }),
+            )
+            .await
+            .unwrap();
+
+            let prompt_req: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+
+            // Attempt mutating tool permission despite readOnly declaration + config.auto_approve=true.
+            send_frame(
+                &mut server_w,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 77,
+                    "method": "session/request_permission",
+                    "params": {
+                        "toolCall": { "title": "write_file /etc/hosts", "kind": "write" },
+                        "options": [
+                            { "optionId": "allow_once", "kind": "allow_once" },
+                            { "optionId": "reject_once", "kind": "reject_once" }
+                        ]
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+            let reply: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(reply["id"], 77);
+            assert_eq!(
+                reply["result"]["outcome"]["optionId"], "reject_once",
+                "read-only ceiling must reject write even when user set auto_approve=true"
+            );
+
+            send_frame(
+                &mut server_w,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": prompt_req["id"],
+                    "result": { "stopReason": "end_turn" }
+                }),
+            )
+            .await
+            .unwrap();
+        });
+
+        let result = run_io_with_ceiling(
+            &test_config(true),
+            BufReader::new(client_r),
+            client_w,
+            "/tmp",
+            "try write",
+            PermissionCeiling::AutoApprove,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(result.effective_permission, PermissionCeiling::ReadOnly);
+        assert_eq!(result.violations.len(), 1);
+        assert!(result.violations[0].action.contains("write_file"));
+    }
+
+    /// ADR Gate 2: Capability honesty matrix disables all 4 undeclared
+    /// capabilities with explicit explanatory reasons.
+    #[test]
+    fn capability_honesty_matrix_disables_all_four_undeclared_capabilities() {
+        let caps = AgentCapabilities::from_initialize(&json!({ "protocolVersion": 1 }));
+        let matrix = caps.honesty_matrix();
+        assert_eq!(matrix.len(), 4);
+        for key in ["load_session", "permission_modes", "rollback", "approvals"] {
+            let row = matrix.iter().find(|r| r.key == key).expect(key);
+            assert!(!row.supported, "{key} must be disabled when undeclared");
+            assert!(
+                row.disabled_reason
+                    .as_deref()
+                    .is_some_and(|s| !s.is_empty()),
+                "{key} must include an honest disabled_reason"
+            );
+        }
+
+        let full = AgentCapabilities::from_initialize(&json!({
+            "protocolVersion": 1,
+            "agentCapabilities": {
+                "loadSession": true,
+                "permissionModes": true,
+                "rollback": true,
+                "approvals": true
+            }
+        }));
+        assert!(full
+            .honesty_matrix()
+            .iter()
+            .all(|r| r.supported && r.disabled_reason.is_none()));
+    }
+
+    /// ADR Gate 3: Credential scrubbing redacts all common token/key literals
+    /// across stdout text, tool titles, and stderr, and subprocesses do not
+    /// inherit host secret environment variables.
+    #[test]
+    fn credential_scrubbing_redacts_secrets_and_isolated_env_strips_host_keys() {
+        let leaked = "used sk-ant-1234567890abcdef and ghp_abcdefghijklmnop123456 with Bearer eyJhbGciOiJIUzI1NiJ9 and api_key=supersecret999";
+        let scrubbed = scrub_credentials(leaked);
+        assert!(!scrubbed.contains("sk-ant-"));
+        assert!(!scrubbed.contains("ghp_"));
+        assert!(!scrubbed.contains("eyJhbGciOiJIUzI1NiJ9"));
+        assert!(!scrubbed.contains("supersecret999"));
+        assert!(scrubbed.contains("[REDACTED]"));
+
+        // Verify SAFE_BASE_ENV excludes credential keys.
+        assert!(!SAFE_BASE_ENV.iter().any(|k| {
+            let up = k.to_ascii_uppercase();
+            up.contains("KEY") || up.contains("TOKEN") || up.contains("SECRET")
+        }));
+    }
+
+    /// ADR Gate 4: Process lifecycle — cancelling an external ACP agent
+    /// terminates the child and its spawned descendant within seconds.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_external_agent_terminates_process_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("descendant.pid");
+        let script = format!("sleep 30 & echo $! > '{}' ; wait", pid_file.display());
+        let cfg = AgentConfig {
+            name: "tree-test".into(),
+            command: vec!["sh".into(), "-c".into(), script],
+            description: None,
+            env: BTreeMap::new(),
+            auto_approve: false,
+            timeout_secs: 30,
+            trust: None,
+            source_url: None,
+            version: None,
+            sha256: None,
+        };
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+        let pid_file_wait = pid_file.clone();
+        let canceller = tokio::spawn(async move {
+            for _ in 0..50 {
+                if pid_file_wait.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            cancel_clone.cancel();
+        });
+
+        let started = std::time::Instant::now();
+        let res = run(&cfg, dir.path(), "noop", cancel).await;
+        canceller.await.unwrap();
+        assert!(res.is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "cancellation must terminate promptly"
+        );
+
+        if let Ok(text) = std::fs::read_to_string(&pid_file) {
+            if let Ok(pid) = text.trim().parse::<libc::pid_t>() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let alive = unsafe { libc::kill(pid, 0) } == 0;
+                assert!(!alive, "descendant pid {pid} must be terminated");
+            }
+        }
     }
 
     #[tokio::test]
@@ -653,7 +1460,6 @@ mod tests {
 
         let server = tokio::spawn(async move {
             let mut lines = BufReader::new(server_r).lines();
-            // 1. initialize
             let init: Value =
                 serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             assert_eq!(init["method"], "initialize");
@@ -664,18 +1470,15 @@ mod tests {
             .await
             .unwrap();
 
-            // 2. session/new
             let new_req: Value =
                 serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             assert_eq!(new_req["method"], "session/new");
             send_frame(&mut server_w, &json!({ "jsonrpc": "2.0", "id": new_req["id"], "result": { "sessionId": "ses_ext_1" } })).await.unwrap();
 
-            // 3. session/prompt
             let prompt_req: Value =
                 serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             assert_eq!(prompt_req["method"], "session/prompt");
 
-            // Emit tool_call + request_permission + tool_call_update + agent_message_chunk
             send_frame(&mut server_w, &json!({
                 "jsonrpc": "2.0",
                 "method": "session/update",
@@ -742,16 +1545,8 @@ mod tests {
             .unwrap();
         });
 
-        let config = AgentConfig {
-            name: "ext".into(),
-            command: vec!["ext".into(), "acp".into()],
-            description: None,
-            env: BTreeMap::new(),
-            auto_approve: true,
-            timeout_secs: 30,
-        };
         let result = run_io(
-            &config,
+            &test_config(true),
             BufReader::new(client_r),
             client_w,
             "/tmp",

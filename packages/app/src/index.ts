@@ -38,6 +38,12 @@ export { createDraftStore, type DraftStore } from "./utils/draft-store"
 export {
   createEngineReader,
   type EngineAccountBalance,
+  type EngineAcpAgentEntry,
+  type EngineAcpCapabilityAffordance,
+  type EngineAcpCatalogEntry,
+  type EngineAcpListResponse,
+  type EngineAcpProbeResult,
+  type EngineAcpTrustTier,
   type EngineChildSession,
   type EngineCronRow,
   type EngineDeliveryChanges,

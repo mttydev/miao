@@ -827,6 +827,41 @@ pub enum Command {
         #[serde(default)]
         workspace: Option<String>,
     },
+    /// List configured and installed external ACP agents plus built-in catalog
+    /// entries with source/trust metadata.
+    AcpList,
+    /// Add (and optionally download + SHA-256 verify + atomically install) an
+    /// external ACP agent under `~/.miao/tools/<agent>/<version>`.
+    AcpAdd {
+        name: String,
+        #[serde(default)]
+        command: Vec<String>,
+        #[serde(default)]
+        url: Option<String>,
+        #[serde(default)]
+        sha256: Option<String>,
+        #[serde(default)]
+        version: Option<String>,
+        #[serde(default)]
+        binary_name: Option<String>,
+        #[serde(default)]
+        trust: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
+        #[serde(default)]
+        auto_approve: bool,
+    },
+    /// Remove a configured/installed external ACP agent.
+    AcpRemove {
+        name: String,
+    },
+    /// Probe an external ACP agent via `initialize` and return its honest
+    /// capabilities matrix (never fabricating undeclared capabilities).
+    AcpProbe {
+        name: String,
+        #[serde(default)]
+        workspace: Option<String>,
+    },
     /// Sessions forked from or delegated to by this one, with the latest run
     /// that decides whether a child is still working (AGT-01). A Session with
     /// no children answers an empty list; an unknown Session is an error.
