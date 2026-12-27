@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
+    path::Path,
     process::Stdio,
     sync::{Mutex, OnceLock},
     time::{Duration, Instant},
@@ -231,6 +232,11 @@ impl Store {
             let login = forge_login(&base, Some(token)).await;
             accounts.push(json!({ "source": "env", "login": login }));
         }
+        if host.eq_ignore_ascii_case("github.com") {
+            for row in store_github_accounts(&base).await {
+                accounts.push(row);
+            }
+        }
         if let Some(token) = forge_gh_cli_token(host).await {
             let login = forge_login(&base, Some(token)).await;
             accounts.push(json!({ "source": "gh_cli", "login": login }));
@@ -238,7 +244,6 @@ impl Store {
         Ok(json!({
             "host": host,
             "active": accounts.first().and_then(|a| a.get("source")).cloned(),
-            "credential_store": "pending",
             "accounts": accounts,
         }))
     }
@@ -422,6 +427,61 @@ fn github_api_base(host: &str) -> String {
     } else {
         format!("https://{host}/api/v3")
     }
+}
+
+/// Tier 2 of the credential chain (ADR: specs/adr-forge-credentials.md): a
+/// key stored in the engine credential store under the `github` integration.
+/// Only github.com rows are consulted; GHES tokens have no store naming
+/// convention yet and keep flowing through `GH_ENTERPRISE_TOKEN` or `gh`.
+/// Answers `(label, token)` so the accounts answer can name the row.
+async fn store_github_token_in(db: &Path, host: &str) -> Option<(String, String)> {
+    if !host.eq_ignore_ascii_case("github.com") {
+        return None;
+    }
+    let stored = crate::credential::list_database(db).ok()?;
+    let row = stored
+        .into_iter()
+        .find(|m| m.integration == "github" && m.kind == "key" && !m.expired)?;
+    let source = crate::credential::Source::Database {
+        path: db.to_path_buf(),
+        id: row.id.clone(),
+        integration: row.integration.clone(),
+    };
+    let credential = source.load().await.ok()?;
+    Some((row.label, credential.secret().to_owned()))
+}
+
+/// The store tier alone, for the accounts answer: every live `github` key row
+/// with its label and login.
+async fn store_github_accounts(base: &str) -> Vec<Value> {
+    let Some(db_path) = crate::credential::default_database() else {
+        return Vec::new();
+    };
+    let stored = match crate::credential::list_database(&db_path) {
+        Ok(stored) => stored,
+        Err(_) => return Vec::new(),
+    };
+    let mut accounts = Vec::new();
+    for row in stored
+        .iter()
+        .filter(|m| m.integration == "github" && m.kind == "key" && !m.expired)
+    {
+        let source = crate::credential::Source::Database {
+            path: db_path.clone(),
+            id: row.id.clone(),
+            integration: row.integration.clone(),
+        };
+        let Ok(credential) = source.load().await else {
+            continue;
+        };
+        let login = forge_login(base, Some(credential.secret().to_owned())).await;
+        accounts.push(json!({
+            "source": "store",
+            "label": row.label,
+            "login": login,
+        }));
+    }
+    accounts
 }
 
 /// The env tier alone, so `repo_accounts` can name each credential's source.
@@ -740,6 +800,14 @@ async fn resolve_github_token(host: &str) -> Option<String> {
         let trimmed = val.trim();
         if !trimmed.is_empty() {
             return Some(trimmed.to_string());
+        }
+    }
+
+    if host.eq_ignore_ascii_case("github.com") {
+        if let Some(db) = crate::credential::default_database() {
+            if let Some((_, token)) = store_github_token_in(&db, host).await {
+                return Some(token);
+            }
         }
     }
 
@@ -1401,6 +1469,29 @@ mod tests {
             }
         });
         (format!("http://{addr}"), seen)
+    }
+
+    #[tokio::test]
+    async fn the_store_tier_answers_a_stored_github_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("creds.db");
+        crate::credential::store_key(&db, "github", "ghs_STOREDTOKEN12", Some("default"))
+            .expect("store");
+        let found = store_github_token_in(&db, "github.com")
+            .await
+            .map(|(_, token)| token);
+        assert_eq!(found.as_deref(), Some("ghs_STOREDTOKEN12"));
+        // GHES hosts have no store naming convention yet: env/gh cover them.
+        assert_eq!(store_github_token_in(&db, "ghe.example.com").await, None);
+        // Rows of other integrations are not forge credentials.
+        crate::credential::store_key(&db, "gitlab", "gl_TOKEN999999", None).expect("store gitlab");
+        assert_eq!(
+            store_github_token_in(&db, "github.com")
+                .await
+                .map(|(_, token)| token)
+                .as_deref(),
+            Some("ghs_STOREDTOKEN12")
+        );
     }
 
     #[tokio::test]
