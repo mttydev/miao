@@ -457,4 +457,40 @@ describe("engine reader events", () => {
       await reader.close()
     }
   })
+
+  test("dispatches operator interactive PTY terminal RPCs cleanly", async () => {
+    const calls: Array<{ method: string; params: unknown }> = []
+    const fake: EngineTransport = {
+      request: async (method, params) => {
+        calls.push({ method, params })
+        if (method === "terminal_list") return { terminals: [{ id: "term_1" }] }
+        if (method === "terminal_start") return { id: "term_1", rows: 24, cols: 100 }
+        if (method === "terminal_read") return { id: "term_1", output: "ok\n", cursor: 3 }
+        return { id: "term_1", accepted: true }
+      },
+      subscribe: async () => {},
+      onEvent: () => {},
+      onProgress: () => {},
+      close: async () => {},
+    }
+    const reader = createEngineReader({ url: "http://127.0.0.1:4096", token: "t", transport: fake })
+    try {
+      await reader.terminalStart("ses_1", { rows: 24, cols: 100 })
+      expect(await reader.terminalList("ses_1")).toEqual([{ id: "term_1" }])
+      await reader.terminalWrite("ses_1", "term_1", "ls\n")
+      await reader.terminalRead("ses_1", "term_1", 0)
+      await reader.terminalResize("ses_1", "term_1", 30, 120)
+      await reader.terminalStop("ses_1", "term_1")
+      expect(calls).toEqual([
+        { method: "terminal_start", params: { session_id: "ses_1", rows: 24, cols: 100 } },
+        { method: "terminal_list", params: { session_id: "ses_1" } },
+        { method: "terminal_write", params: { session_id: "ses_1", id: "term_1", input: "ls\n" } },
+        { method: "terminal_read", params: { session_id: "ses_1", id: "term_1", cursor: 0 } },
+        { method: "terminal_resize", params: { session_id: "ses_1", id: "term_1", rows: 30, cols: 120 } },
+        { method: "terminal_stop", params: { session_id: "ses_1", id: "term_1" } },
+      ])
+    } finally {
+      await reader.close()
+    }
+  })
 })

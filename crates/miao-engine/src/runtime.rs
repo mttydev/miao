@@ -3629,6 +3629,89 @@ impl Runtime {
         edit_wakeup(&self.inner, session, change).await
     }
 
+    /// Start an operator-managed interactive PTY terminal inside a Session's
+    /// workspace/worktree. Reuses the engine's confined PTY registry and is
+    /// reaped automatically on Session removal or runtime shutdown.
+    pub async fn start_operator_terminal(
+        &self,
+        session: &str,
+        argv: Option<Vec<String>>,
+        cwd: Option<String>,
+        rows: Option<u16>,
+        cols: Option<u16>,
+    ) -> Result<Value, Error> {
+        let Some(location) = self.inner.store.location(session).await? else {
+            return Err(Error::Invalid("Session does not exist".into()));
+        };
+        let workspace = std::path::PathBuf::from(location);
+        let argv = argv.filter(|list| !list.is_empty()).unwrap_or_else(|| {
+            #[cfg(windows)]
+            {
+                vec!["powershell.exe".to_string(), "-NoLogo".to_string()]
+            }
+            #[cfg(not(windows))]
+            {
+                let shell = std::env::var("SHELL")
+                    .ok()
+                    .map(|val| val.trim().to_string())
+                    .filter(|val| !val.is_empty())
+                    .unwrap_or_else(|| "/bin/sh".to_string());
+                vec![shell]
+            }
+        });
+        let cwd_rel = cwd
+            .map(|val| val.trim().to_string())
+            .filter(|val| !val.is_empty())
+            .unwrap_or_else(|| ".".to_string());
+        let start = crate::terminal::Start::parse(json!({
+            "argv": argv,
+            "cwd": cwd_rel,
+            "rows": rows.unwrap_or(24),
+            "cols": cols.unwrap_or(100),
+        }))
+        .map_err(|err| Error::Invalid(format!("invalid terminal request: {err:?}")))?;
+        let resolved_cwd = if start.cwd == "." {
+            workspace.clone()
+        } else {
+            workspace.join(&start.cwd)
+        };
+        let fallback_runner = std::env::current_exe().ok();
+        let runner = self
+            .inner
+            .tools
+            .process_runner()
+            .or(fallback_runner.as_deref())
+            .ok_or_else(|| Error::Invalid("interactive terminal runner unavailable".into()))?;
+        let writable_roots = self.inner.tools.writable_roots().as_ref().clone();
+        self.inner
+            .terminals
+            .start(
+                session,
+                runner,
+                &workspace,
+                &resolved_cwd,
+                start,
+                self.inner.tools.process_network_allowed(),
+                self.inner.tools.process_sandbox(),
+                writable_roots,
+            )
+            .await
+            .map_err(|err| Error::Invalid(format!("terminal start failed: {err:?}")))
+    }
+
+    pub async fn execute_operator_terminal(
+        &self,
+        session: &str,
+        name: &str,
+        input: Value,
+    ) -> Result<Value, Error> {
+        self.inner
+            .terminals
+            .execute(session, name, input)
+            .await
+            .map_err(|err| Error::Invalid(format!("terminal {name} failed: {err:?}")))
+    }
+
     pub async fn shutdown(&self) {
         // Record why every live drain is stopping before the stop token fires:
         // a drain token is a child of `stop`, so a drain can wake and write its

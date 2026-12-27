@@ -287,6 +287,29 @@ export type EngineCronRow = {
   }
 }
 
+export type EngineTerminalInfo = {
+  id: string
+  exit?: Record<string, unknown> | null
+}
+
+export type EngineTerminalStartResult = {
+  id: string
+  rows: number
+  cols: number
+  sandbox_profile?: string
+  network_allowed?: boolean
+}
+
+export type EngineTerminalReadResult = {
+  id: string
+  output: string
+  cursor: number
+  retained_from?: number
+  dropped?: number
+  truncated?: boolean
+  exit?: Record<string, unknown> | null
+}
+
 export type EngineHourlyModel = {
   provider?: string | null
   model?: string
@@ -838,6 +861,58 @@ export function createEngineReader(input: {
       return (await transport.request("cancel_cron", { session_id: sessionID, cron_id: cronID })) as {
         accepted?: boolean
       }
+    },
+    /** Start an interactive operator PTY terminal scoped to the Session's workspace. */
+    async terminalStart(
+      sessionID: string,
+      options?: { argv?: string[]; cwd?: string; rows?: number; cols?: number },
+    ) {
+      return (await transport.request("terminal_start", {
+        session_id: sessionID,
+        ...(options?.argv ? { argv: options.argv } : {}),
+        ...(options?.cwd ? { cwd: options.cwd } : {}),
+        ...(options?.rows ? { rows: options.rows } : {}),
+        ...(options?.cols ? { cols: options.cols } : {}),
+      })) as EngineTerminalStartResult
+    },
+    /** List interactive PTY terminals owned by this Session. */
+    async terminalList(sessionID: string) {
+      const res = (await transport.request("terminal_list", { session_id: sessionID })) as {
+        terminals?: EngineTerminalInfo[]
+      }
+      return Array.isArray(res?.terminals) ? res.terminals : []
+    },
+    /** Read incremental PTY output from a Session-owned terminal. */
+    async terminalRead(sessionID: string, id: string, cursor?: number) {
+      return (await transport.request("terminal_read", {
+        session_id: sessionID,
+        id,
+        ...(cursor !== undefined ? { cursor } : {}),
+      })) as EngineTerminalReadResult
+    },
+    /** Write input text/control sequences to a Session-owned PTY terminal. */
+    async terminalWrite(sessionID: string, id: string, input: string) {
+      return (await transport.request("terminal_write", {
+        session_id: sessionID,
+        id,
+        input,
+      })) as { id?: string; accepted?: boolean }
+    },
+    /** Resize a Session-owned PTY terminal. */
+    async terminalResize(sessionID: string, id: string, rows: number, cols: number) {
+      return (await transport.request("terminal_resize", {
+        session_id: sessionID,
+        id,
+        rows,
+        cols,
+      })) as { id?: string; accepted?: boolean }
+    },
+    /** Stop and reap a Session-owned PTY terminal. */
+    async terminalStop(sessionID: string, id: string) {
+      return (await transport.request("terminal_stop", {
+        session_id: sessionID,
+        id,
+      })) as EngineTerminalReadResult
     },
     /** Admit one durable prompt. The answer arrives as events on the
      * Session's stream; `resume` lets the runner promote it at the next safe
