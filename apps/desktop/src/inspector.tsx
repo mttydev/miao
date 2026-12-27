@@ -831,6 +831,31 @@ export function InspectorPanel(props: InspectorProps) {
     await props.onSendPrompt(prompt)
   }
 
+  const pricingWindow = createMemo(() => getMiaoPricingWindow(pricingNow(), desktop.isZh()))
+  const pricingTimer = window.setInterval(() => setPricingNow(new Date()), 30_000)
+  onCleanup(() => window.clearInterval(pricingTimer))
+  const activeProviderId = () => providerMeters().activeId
+  const matchingQuotaProviders = () => providerMeters().matchingPlanRows
+  const matchingBalanceProviders = () => providerMeters().matchingBalanceRows
+  const isPlanProvider = () => providerMeters().isPlanProvider
+  const showPlanQuotaCard = () => providerMeters().showPlanQuotaCard
+
+  const activeDailyProviders = createMemo(() => {
+    const id = activeProviderId()
+    const list = dailyProviders()
+    if (!id) return list
+    const matched = list.filter((row) => normalizeProviderId(row.provider) === id)
+    return matched.length > 0 ? matched : list
+  })
+
+  const activeDailyModels = createMemo(() => {
+    const id = activeProviderId()
+    const list = dailyModels()
+    if (!id) return list
+    const matched = list.filter((m) => normalizeProviderId(m.provider) === id)
+    return matched.length > 0 ? matched : list
+  })
+
   const savingsCardSvg = createMemo(() => {
     const totals = dailyCurrencyTotals()
     const spentLabel =
@@ -908,30 +933,6 @@ export function InspectorPanel(props: InspectorProps) {
       setSavingsBusy(false)
     }
   }
-  const pricingWindow = createMemo(() => getMiaoPricingWindow(pricingNow(), desktop.isZh()))
-  const pricingTimer = window.setInterval(() => setPricingNow(new Date()), 30_000)
-  onCleanup(() => window.clearInterval(pricingTimer))
-  const activeProviderId = () => providerMeters().activeId
-  const matchingQuotaProviders = () => providerMeters().matchingPlanRows
-  const matchingBalanceProviders = () => providerMeters().matchingBalanceRows
-  const isPlanProvider = () => providerMeters().isPlanProvider
-  const showPlanQuotaCard = () => providerMeters().showPlanQuotaCard
-
-  const activeDailyProviders = createMemo(() => {
-    const id = activeProviderId()
-    const list = dailyProviders()
-    if (!id) return list
-    const matched = list.filter((row) => normalizeProviderId(row.provider) === id)
-    return matched.length > 0 ? matched : list
-  })
-
-  const activeDailyModels = createMemo(() => {
-    const id = activeProviderId()
-    const list = dailyModels()
-    if (!id) return list
-    const matched = list.filter((m) => normalizeProviderId(m.provider) === id)
-    return matched.length > 0 ? matched : list
-  })
 
   const runShellCommand = async (overrideCmd?: string) => {
     const cmd = (overrideCmd ?? shellInput()).trim()

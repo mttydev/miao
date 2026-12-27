@@ -1184,15 +1184,6 @@ export function SessionSurface(props: {
       })
       .sort((a, b) => b.updatedAt - a.updatedAt)
   })
-  const needsYouItems = createMemo(() =>
-    collectNeedsYouItems({
-      sessions: visibleSessions(),
-      selectedId: selected(),
-      selectedStatus: view().status,
-      finishedIds: finishedSessions(),
-      fallbackTitle: desktop.t("sidebar.newTask"),
-    }),
-  )
   const touchSessionTimestamp = (sessionId: string, at = Date.now()) => {
     setLiveUpdatedAt((prev) => ((prev[sessionId] ?? 0) >= at ? prev : { ...prev, [sessionId]: at }))
   }
@@ -1257,6 +1248,15 @@ export function SessionSurface(props: {
   }
 
   const view = createMemo(() => deriveSessionView(events()))
+  const needsYouItems = createMemo(() =>
+    collectNeedsYouItems({
+      sessions: visibleSessions(),
+      selectedId: selected(),
+      selectedStatus: view().status,
+      finishedIds: finishedSessions(),
+      fallbackTitle: desktop.t("sidebar.newTask"),
+    }),
+  )
   const fail = (cause: unknown) => {
     if (cause instanceof AttachmentError) {
       if (cause.code === "too_many") {
