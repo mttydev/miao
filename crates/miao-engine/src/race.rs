@@ -406,6 +406,7 @@ mod tests {
         run(&["init"]);
         run(&["config", "user.email", "race@miao.dev"]);
         run(&["config", "user.name", "Miao Race"]);
+        run(&["config", "core.autocrlf", "false"]);
         std::fs::write(dir.path().join("app.txt"), "v1\n").unwrap();
         run(&["add", "."]);
         run(&["commit", "-m", "init"]);
@@ -463,7 +464,9 @@ mod tests {
         assert!(adopted.contains("winner-change"));
         assert!(!adopted.contains("loser-change"));
         assert_eq!(
-            std::fs::read_to_string(repo.path().join("added.txt")).unwrap(),
+            std::fs::read_to_string(repo.path().join("added.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
             "brand new file\n"
         );
 
