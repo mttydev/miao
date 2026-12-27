@@ -230,7 +230,10 @@ pub fn render_proof_markdown(proof: &DeliveryProof) -> String {
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| "-".to_string());
             let clean_cmd = row.command.replace('|', "\\|").replace('\n', " ");
-            lines.push(format!("| {mark} | {} | `{clean_cmd}` | {code} |", row.source));
+            lines.push(format!(
+                "| {mark} | {} | `{clean_cmd}` | {code} |",
+                row.source
+            ));
         }
     }
 
@@ -296,8 +299,14 @@ pub async fn collect_git_changes(root: &Path) -> DeliveryChanges {
     if let Some(numstat) = run_git_text(root, &["diff", "--numstat", "HEAD"]).await {
         for line in numstat.lines() {
             let mut cols = line.split('\t');
-            additions += cols.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
-            deletions += cols.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+            additions += cols
+                .next()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0);
+            deletions += cols
+                .next()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0);
         }
     }
     for rel in &untracked {
@@ -325,8 +334,13 @@ pub fn build_delivery_proof(
     efficiency: DeliveryEfficiency,
 ) -> Result<DeliveryProof, Error> {
     let verified_status = classify_verified_status(&ledger.verifications).to_string();
-    let proof_sha256 =
-        compute_proof_digest(session_id, &sandbox, &changes, &ledger.verifications, &efficiency);
+    let proof_sha256 = compute_proof_digest(
+        session_id,
+        &sandbox,
+        &changes,
+        &ledger.verifications,
+        &efficiency,
+    );
     let proof_short_id = proof_sha256.chars().take(16).collect::<String>();
     let mut proof = DeliveryProof {
         session_id: session_id.to_string(),
@@ -352,7 +366,9 @@ mod tests {
     #[test]
     fn classifies_verification_receipts_and_commands() {
         assert!(looks_like_verification_command("bun test src/foo.test.ts"));
-        assert!(looks_like_verification_command("cargo clippy --all-targets"));
+        assert!(looks_like_verification_command(
+            "cargo clippy --all-targets"
+        ));
         assert!(!looks_like_verification_command("ls -la"));
 
         assert_eq!(classify_verified_status(&[]), "unverified");

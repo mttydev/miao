@@ -826,12 +826,14 @@ impl Store {
                         let cmd = data["command"].as_str().unwrap_or("").trim();
                         if crate::proof::looks_like_verification_command(cmd) {
                             let code = data["exit_code"].as_i64();
-                            evidence.verifications.push(crate::proof::VerificationReceipt {
-                                source: "shell".into(),
-                                command: cmd.chars().take(160).collect(),
-                                ok: code == Some(0),
-                                exit_code: code,
-                            });
+                            evidence
+                                .verifications
+                                .push(crate::proof::VerificationReceipt {
+                                    source: "shell".into(),
+                                    command: cmd.chars().take(160).collect(),
+                                    ok: code == Some(0),
+                                    exit_code: code,
+                                });
                         }
                     }
                     "tool.planned" => {
@@ -856,12 +858,14 @@ impl Store {
                         if let Some(call_id) = data["call_id"].as_str() {
                             if let Some(cmd) = planned_cmds.remove(call_id) {
                                 let is_err = data["is_error"].as_bool().unwrap_or(false);
-                                evidence.verifications.push(crate::proof::VerificationReceipt {
-                                    source: "agent".into(),
-                                    command: cmd,
-                                    ok: !is_err,
-                                    exit_code: Some(if is_err { 1 } else { 0 }),
-                                });
+                                evidence
+                                    .verifications
+                                    .push(crate::proof::VerificationReceipt {
+                                        source: "agent".into(),
+                                        command: cmd,
+                                        ok: !is_err,
+                                        exit_code: Some(if is_err { 1 } else { 0 }),
+                                    });
                             }
                         }
                     }
