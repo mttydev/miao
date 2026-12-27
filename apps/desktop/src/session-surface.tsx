@@ -672,18 +672,19 @@ export function SessionSurface(props: {
       prev.map((item) => (item.id === task.id ? { ...item, lastRunAt: now } : item)),
     )
     try {
-      const created = await reader.initialize({ title: `[Auto] ${task.name}` })
-      await applyRememberedModelIfNeeded(created.id, created)
-      await reader.admit(created.id, { prompt: task.prompt, delivery: "steer" })
+      const sessionID = `ses_${crypto.randomUUID().replaceAll("-", "").slice(0, 24)}`
+      await reader.initialize(sessionID, `[Auto] ${task.name}`)
+      await applyRememberedModelIfNeeded(sessionID, undefined)
+      await reader.admit(sessionID, task.prompt)
       updateAutomations((prev) =>
-        prev.map((item) => (item.id === task.id ? { ...item, lastRunAt: now, lastSessionId: created.id } : item)),
+        prev.map((item) => (item.id === task.id ? { ...item, lastRunAt: now, lastSessionId: sessionID } : item)),
       )
       if (notifyEnabled()) {
         props.onNotify?.("miao", desktop.t("automations.triggeredNotify", { name: task.name }))
       }
       const list = await refreshSessions().catch(() => [] as EngineSessionSummary[])
       if (openInForeground) {
-        const match = list.find((s) => s.id === created.id)
+        const match = list.find((s) => s.id === sessionID)
         if (match) {
           setAutomationsOpen(false)
           void open(match, { skipWorkspaceSync: true })
