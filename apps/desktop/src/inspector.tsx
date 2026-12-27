@@ -2,9 +2,14 @@ import type {
   EngineChildSession,
   EngineHourlyUsage,
   EnginePlanQuota,
+  EnginePrCloseResponse,
+  EnginePrCommentResponse,
+  EnginePrCreateResponse,
   EnginePrDetailResponse,
   EnginePrListResponse,
+  EnginePrMergeResponse,
   EnginePrSummary,
+  EngineRepoAccountsResponse,
   EngineSessionStateDocument,
   EngineTodoItem,
   EngineVcsDiff,
@@ -38,8 +43,11 @@ import type { SessionArtifact, SessionContextUsage } from "./events"
 import {
   buildFetchPrFeedbackCommand,
   buildGitCommitCommand,
+  defaultPrDraft,
   extractPrUrl,
   formatPrFeedbackPrompt,
+  formatPrReviewGuidePrompt,
+  formatRepoAccountBadge,
   parsePrFeedback,
   prDetailToFeedback,
   type PrFeedback,
@@ -157,6 +165,16 @@ export type InspectorProps = {
   onOpenExternal?: (url: string) => void
   onFetchPrDetail?: (number?: number) => Promise<EnginePrDetailResponse | undefined>
   onFetchPrList?: () => Promise<EnginePrListResponse | undefined>
+  onFetchRepoAccounts?: () => Promise<EngineRepoAccountsResponse | undefined>
+  onCreatePr?: (input: {
+    title: string
+    head: string
+    base: string
+    body?: string
+  }) => Promise<EnginePrCreateResponse | undefined>
+  onCommentPr?: (number: number, body: string) => Promise<EnginePrCommentResponse | undefined>
+  onMergePr?: (number: number, method: "merge" | "squash" | "rebase") => Promise<EnginePrMergeResponse | undefined>
+  onClosePr?: (number: number) => Promise<EnginePrCloseResponse | undefined>
   onOpenDeliveryProof?: () => void
 }
 
@@ -384,11 +402,22 @@ export function InspectorPanel(props: InspectorProps) {
   const [shellLog, setShellLog] = createSignal<Array<{ cmd: string; out: string; exitCode?: number; durationMs?: number }>>([])
   const [copiedDiff, setCopiedDiff] = createSignal(false)
   const [commitMessage, setCommitMessage] = createSignal("")
-  const [gitBusy, setGitBusy] = createSignal<"commit" | "push" | "pr" | "prCheck" | "discard" | undefined>()
+  const [gitBusy, setGitBusy] = createSignal<
+    "commit" | "push" | "pr" | "prCheck" | "prComment" | "prMerge" | "prClose" | "discard" | undefined
+  >()
   const [gitNotice, setGitNotice] = createSignal<{ ok: boolean; text: string; url?: string } | undefined>()
   const [prFeedback, setPrFeedback] = createSignal<PrFeedback | undefined>()
   const [openPrs, setOpenPrs] = createSignal<EnginePrSummary[]>([])
   const [openPrsLoaded, setOpenPrsLoaded] = createSignal(false)
+  const [repoAccounts, setRepoAccounts] = createSignal<EngineRepoAccountsResponse | undefined>()
+  const [prCreateOpen, setPrCreateOpen] = createSignal(false)
+  const [prDraftTitle, setPrDraftTitle] = createSignal("")
+  const [prDraftHead, setPrDraftHead] = createSignal("")
+  const [prDraftBase, setPrDraftBase] = createSignal("main")
+  const [prDraftBody, setPrDraftBody] = createSignal("")
+  const [prCommentText, setPrCommentText] = createSignal("")
+  const [prMergeMethod, setPrMergeMethod] = createSignal<"squash" | "merge" | "rebase">("squash")
+  const [confirmPrAction, setConfirmPrAction] = createSignal<"merge" | "close" | undefined>()
   const [diffScope, setDiffScope] = createSignal<DiffScope>("all")
   const [reviewComments, setReviewComments] = createSignal<DiffReviewComment[]>([])
   const [confirmDiscardPath, setConfirmDiscardPath] = createSignal<string | undefined>()
@@ -475,10 +504,22 @@ export function InspectorPanel(props: InspectorProps) {
     await props.onSendPrompt(prompt)
   }
 
+  const refreshRepoAccounts = () => {
+    if (!props.onFetchRepoAccounts || repoAccounts()) return
+    void props
+      .onFetchRepoAccounts()
+      .then((res) => {
+        if (res) setRepoAccounts(res)
+      })
+      .catch(() => {})
+  }
+
   const checkPrFeedback = async (prNumber?: number) => {
     if (gitBusy()) return
     setGitBusy("prCheck")
     setGitNotice(undefined)
+    setConfirmPrAction(undefined)
+    refreshRepoAccounts()
     try {
       let parsed: PrFeedback | undefined
       let handledByEngine = false
@@ -548,6 +589,144 @@ export function InspectorPanel(props: InspectorProps) {
     await props.onSendPrompt(prompt)
   }
 
+  const sendPrReviewGuideToAi = async () => {
+    const current = prFeedback()
+    if (!current || !props.onSendPrompt) return
+    const changedPaths = (props.vcsStatus?.files ?? []).map((item) => item.path)
+    const prompt = formatPrReviewGuidePrompt(current, changedPaths, desktop.isZh())
+    await props.onSendPrompt(prompt)
+  }
+
+  const openPrCreateForm = () => {
+    if (prCreateOpen()) {
+      setPrCreateOpen(false)
+      return
+    }
+    refreshRepoAccounts()
+    const draft = defaultPrDraft(
+      props.vcsStatus?.branch,
+      commitMessage(),
+      (props.vcsStatus?.files ?? []).map((item) => item.path),
+    )
+    setPrDraftTitle(draft.title)
+    setPrDraftHead(draft.head)
+    setPrDraftBase(draft.base)
+    setPrDraftBody(draft.body)
+    setPrCreateOpen(true)
+  }
+
+  const submitCreatePr = async () => {
+    if (gitBusy()) return
+    const title = prDraftTitle().trim()
+    const head = prDraftHead().trim()
+    const base = prDraftBase().trim() || "main"
+    if (!title || !head) return
+    setGitBusy("pr")
+    setGitNotice(undefined)
+    try {
+      if (props.onCreatePr) {
+        const created = await props.onCreatePr({
+          title,
+          head,
+          base,
+          body: prDraftBody().trim() || undefined,
+        })
+        if (created) {
+          setPrCreateOpen(false)
+          setOpenPrsLoaded(false)
+          setGitNotice({
+            ok: true,
+            text: desktop.t("git.prCreated", { number: created.number }),
+            url: created.html_url || undefined,
+          })
+          props.onRefreshVcs()
+          return
+        }
+      }
+      const res = await props.onRunShell("gh pr create --fill")
+      const ok = res.exitCode === 0
+      const url = extractPrUrl(res.output)
+      const firstLine =
+        res.output
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .find(Boolean) ?? (ok ? "OK" : "Failed")
+      setGitNotice({ ok, text: firstLine, url })
+      if (ok) setPrCreateOpen(false)
+      props.onRefreshVcs()
+    } catch (cause) {
+      setGitNotice({ ok: false, text: cause instanceof Error ? cause.message : String(cause) })
+    } finally {
+      setGitBusy(undefined)
+    }
+  }
+
+  const submitPrComment = async () => {
+    const current = prFeedback()
+    const body = prCommentText().trim()
+    if (!current || !body || !props.onCommentPr || gitBusy()) return
+    setGitBusy("prComment")
+    setGitNotice(undefined)
+    try {
+      const res = await props.onCommentPr(current.number, body)
+      setPrCommentText("")
+      setGitNotice({
+        ok: true,
+        text: desktop.t("git.prCommentPosted", { number: current.number }),
+        url: res?.html_url || current.url,
+      })
+    } catch (cause) {
+      setGitNotice({ ok: false, text: cause instanceof Error ? cause.message : String(cause) })
+    } finally {
+      setGitBusy(undefined)
+    }
+  }
+
+  const submitPrMerge = async () => {
+    const current = prFeedback()
+    if (!current || !props.onMergePr || gitBusy()) return
+    setGitBusy("prMerge")
+    setConfirmPrAction(undefined)
+    setGitNotice(undefined)
+    try {
+      await props.onMergePr(current.number, prMergeMethod())
+      setPrFeedback((prev) => (prev ? { ...prev, state: "closed" } : prev))
+      setOpenPrs((prev) => prev.filter((item) => item.number !== current.number))
+      setGitNotice({
+        ok: true,
+        text: desktop.t("git.prMerged", { number: current.number }),
+        url: current.url,
+      })
+      props.onRefreshVcs()
+    } catch (cause) {
+      setGitNotice({ ok: false, text: cause instanceof Error ? cause.message : String(cause) })
+    } finally {
+      setGitBusy(undefined)
+    }
+  }
+
+  const submitPrClose = async () => {
+    const current = prFeedback()
+    if (!current || !props.onClosePr || gitBusy()) return
+    setGitBusy("prClose")
+    setConfirmPrAction(undefined)
+    setGitNotice(undefined)
+    try {
+      const res = await props.onClosePr(current.number)
+      setPrFeedback((prev) => (prev ? { ...prev, state: res?.state || "closed" } : prev))
+      setOpenPrs((prev) => prev.filter((item) => item.number !== current.number))
+      setGitNotice({
+        ok: true,
+        text: desktop.t("git.prClosed", { number: current.number }),
+        url: res?.html_url || current.url,
+      })
+    } catch (cause) {
+      setGitNotice({ ok: false, text: cause instanceof Error ? cause.message : String(cause) })
+    } finally {
+      setGitBusy(undefined)
+    }
+  }
+
   const discardSelectedFile = async (path: string, untracked: boolean) => {
     if (gitBusy()) return
     const command = buildDiscardFileCommand(path, untracked)
@@ -570,14 +749,9 @@ export function InspectorPanel(props: InspectorProps) {
     }
   }
 
-  const runGitAction = async (kind: "commit" | "push" | "pr") => {
+  const runGitAction = async (kind: "commit" | "push") => {
     if (gitBusy()) return
-    const command =
-      kind === "commit"
-        ? buildGitCommitCommand(commitMessage())
-        : kind === "push"
-          ? "git push -u origin HEAD"
-          : "gh pr create --fill"
+    const command = kind === "commit" ? buildGitCommitCommand(commitMessage()) : "git push -u origin HEAD"
     if (!command) return
     setGitBusy(kind)
     setGitNotice(undefined)
@@ -2308,7 +2482,7 @@ export function InspectorPanel(props: InspectorProps) {
                       type="button"
                       disabled={Boolean(gitBusy())}
                       class="miao-press inline-flex h-7 flex-1 items-center justify-center gap-1 rounded-xl border miao-accent-border miao-accent-pill px-2 text-[11.5px] font-medium hover:opacity-90 disabled:opacity-40"
-                      onClick={() => void runGitAction("pr")}
+                      onClick={() => openPrCreateForm()}
                     >
                       <GitBranchIcon class="size-3 shrink-0" />
                       <span>{gitBusy() === "pr" ? desktop.t("git.creatingPr") : desktop.t("git.createPr")}</span>
@@ -2323,6 +2497,72 @@ export function InspectorPanel(props: InspectorProps) {
                       <span>{gitBusy() === "prCheck" ? desktop.t("git.checkingPr") : desktop.t("git.checkPr")}</span>
                     </button>
                   </div>
+                  <Show when={prCreateOpen()}>
+                    <div class="flex flex-col gap-1.5 rounded-xl border border-v2-border-border-muted/80 bg-v2-background-bg-deep/60 p-2.5 text-[11px]">
+                      <div class="flex items-center justify-between gap-2">
+                        <span class="font-medium text-v2-text-text-base">{desktop.t("git.createPr")}</span>
+                        <Show when={repoAccounts()}>
+                          {(acc) => (
+                            <span class="truncate rounded-md bg-v2-background-bg-base/80 px-1.5 py-0.5 font-mono text-[10px] text-v2-text-text-muted">
+                              {formatRepoAccountBadge(acc(), desktop.isZh())}
+                            </span>
+                          )}
+                        </Show>
+                      </div>
+                      <input
+                        type="text"
+                        class="w-full rounded-lg border border-v2-border-border-muted bg-v2-background-bg-base px-2 py-1 text-[11px] outline-none placeholder:text-v2-text-text-faint focus:border-v2-border-border-strong"
+                        placeholder={desktop.t("git.prTitlePlaceholder")}
+                        value={prDraftTitle()}
+                        disabled={Boolean(gitBusy())}
+                        onInput={(event) => setPrDraftTitle(event.currentTarget.value)}
+                      />
+                      <div class="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          class="min-w-0 flex-1 rounded-lg border border-v2-border-border-muted bg-v2-background-bg-base px-2 py-1 font-mono text-[10.5px] outline-none placeholder:text-v2-text-text-faint focus:border-v2-border-border-strong"
+                          placeholder={desktop.t("git.prHeadPlaceholder")}
+                          value={prDraftHead()}
+                          disabled={Boolean(gitBusy())}
+                          onInput={(event) => setPrDraftHead(event.currentTarget.value)}
+                        />
+                        <span class="text-v2-text-text-faint">→</span>
+                        <input
+                          type="text"
+                          class="w-24 rounded-lg border border-v2-border-border-muted bg-v2-background-bg-base px-2 py-1 font-mono text-[10.5px] outline-none placeholder:text-v2-text-text-faint focus:border-v2-border-border-strong"
+                          placeholder={desktop.t("git.prBasePlaceholder")}
+                          value={prDraftBase()}
+                          disabled={Boolean(gitBusy())}
+                          onInput={(event) => setPrDraftBase(event.currentTarget.value)}
+                        />
+                      </div>
+                      <textarea
+                        rows={3}
+                        class="w-full resize-none rounded-lg border border-v2-border-border-muted bg-v2-background-bg-base px-2 py-1 text-[10.5px] outline-none placeholder:text-v2-text-text-faint focus:border-v2-border-border-strong"
+                        placeholder={desktop.t("git.prBodyPlaceholder")}
+                        value={prDraftBody()}
+                        disabled={Boolean(gitBusy())}
+                        onInput={(event) => setPrDraftBody(event.currentTarget.value)}
+                      />
+                      <div class="flex items-center justify-end gap-1.5">
+                        <button
+                          type="button"
+                          class="miao-press rounded-lg px-2 py-1 text-[10.5px] text-v2-text-text-muted hover:text-v2-text-text-base"
+                          onClick={() => setPrCreateOpen(false)}
+                        >
+                          {desktop.t("git.prCancelCreate")}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={Boolean(gitBusy()) || !prDraftTitle().trim() || !prDraftHead().trim()}
+                          class="miao-press rounded-lg miao-accent-bg px-2.5 py-1 text-[10.5px] font-medium text-white hover:opacity-90 disabled:opacity-40"
+                          onClick={() => void submitCreatePr()}
+                        >
+                          {gitBusy() === "pr" ? desktop.t("git.creatingPr") : desktop.t("git.prSubmitCreate")}
+                        </button>
+                      </div>
+                    </div>
+                  </Show>
                   <Show when={openPrs().length > 0}>
                     <div class="flex flex-wrap items-center gap-1 pt-0.5">
                       <For each={openPrs().slice(0, 4)}>
@@ -2341,25 +2581,70 @@ export function InspectorPanel(props: InspectorProps) {
                       </For>
                     </div>
                   </Show>
-                  <Show when={prFeedback() && (prFeedback()!.failedChecks.length > 0 || prFeedback()!.reviewNotes.length > 0)}>
+                  <Show when={prFeedback()}>
                     {(_) => {
                       const fb = () => prFeedback()!
+                      const hasIssues = () => fb().failedChecks.length > 0 || fb().reviewNotes.length > 0
+                      const isClosed = () => (fb().state ?? "open").toLowerCase() !== "open"
                       return (
-                        <div class="miao-rust-surface flex flex-col gap-2 rounded-xl border p-2.5 text-[11px]">
-                          <div class="flex items-center justify-between gap-2">
-                            <span class="min-w-0 truncate font-medium text-v2-text-text-base">
-                              PR #{fb().number}
-                              <Show when={fb().failedChecks.length > 0}>
-                                {` · ${desktop.t("git.prFailedCount", { count: fb().failedChecks.length })}`}
-                              </Show>
-                              <Show when={fb().reviewNotes.length > 0}>
-                                {` · ${desktop.t("git.prReviewCount", { count: fb().reviewNotes.length })}`}
-                              </Show>
-                            </span>
+                        <div
+                          class="flex flex-col gap-2 rounded-xl border p-2.5 text-[11px]"
+                          classList={{
+                            "miao-rust-surface": hasIssues(),
+                            "border-v2-border-border-muted/80 bg-v2-background-bg-deep/60": !hasIssues(),
+                          }}
+                        >
+                          <div class="flex items-start justify-between gap-2">
+                            <div class="min-w-0 flex-1">
+                              <div class="flex flex-wrap items-center gap-1.5">
+                                <span class="font-medium text-v2-text-text-base">PR #{fb().number}</span>
+                                <Show when={fb().draft}>
+                                  <span class="rounded bg-v2-background-bg-base/80 px-1.5 py-0.5 text-[9.5px] text-v2-text-text-muted">
+                                    {desktop.t("git.prDraft")}
+                                  </span>
+                                </Show>
+                                <Show when={isClosed()}>
+                                  <span class="rounded bg-v2-background-bg-base/80 px-1.5 py-0.5 text-[9.5px] text-v2-text-text-muted">
+                                    {desktop.t("git.prStateClosed")}
+                                  </span>
+                                </Show>
+                                <Show when={repoAccounts()}>
+                                  {(acc) => (
+                                    <span class="truncate rounded bg-v2-background-bg-base/80 px-1.5 py-0.5 font-mono text-[9.5px] text-v2-text-text-faint">
+                                      {formatRepoAccountBadge(acc(), desktop.isZh())}
+                                    </span>
+                                  )}
+                                </Show>
+                              </div>
+                              <div class="mt-0.5 truncate text-[10.5px] text-v2-text-text-muted" title={fb().title}>
+                                {fb().title}
+                              </div>
+                              <div class="mt-1 flex flex-wrap items-center gap-1.5 text-[10px] text-v2-text-text-faint">
+                                <Show when={(fb().passedChecks ?? 0) > 0}>
+                                  <span class="text-emerald-600 dark:text-emerald-400">
+                                    {desktop.t("git.prPassedCount", { count: fb().passedChecks ?? 0 })}
+                                  </span>
+                                </Show>
+                                <Show when={fb().pendingChecks > 0}>
+                                  <span>{desktop.t("git.prPending", { count: fb().pendingChecks })}</span>
+                                </Show>
+                                <Show when={fb().failedChecks.length > 0}>
+                                  <span class="font-medium text-rose-600 dark:text-rose-400">
+                                    {desktop.t("git.prFailedCount", { count: fb().failedChecks.length })}
+                                  </span>
+                                </Show>
+                                <Show when={fb().reviewNotes.length > 0}>
+                                  <span>{desktop.t("git.prReviewCount", { count: fb().reviewNotes.length })}</span>
+                                </Show>
+                              </div>
+                            </div>
                             <button
                               type="button"
                               class="shrink-0 text-v2-text-text-faint hover:text-v2-text-text-base"
-                              onClick={() => setPrFeedback(undefined)}
+                              onClick={() => {
+                                setPrFeedback(undefined)
+                                setConfirmPrAction(undefined)
+                              }}
                             >
                               ×
                             </button>
@@ -2375,7 +2660,7 @@ export function InspectorPanel(props: InspectorProps) {
                               </For>
                             </div>
                           </Show>
-                          <div class="flex items-center justify-end gap-1.5">
+                          <div class="flex flex-wrap items-center justify-end gap-1.5">
                             <Show when={fb().url}>
                               {(url) => (
                                 <button
@@ -2390,6 +2675,15 @@ export function InspectorPanel(props: InspectorProps) {
                             <Show when={props.onSendPrompt}>
                               <button
                                 type="button"
+                                class="miao-press rounded-lg border border-v2-border-border-muted/80 bg-v2-background-bg-base/80 px-2 py-1 text-[10.5px] font-medium text-v2-text-text-base hover:border-v2-border-border-strong"
+                                onClick={() => void sendPrReviewGuideToAi()}
+                              >
+                                {desktop.t("git.prReviewGuide")}
+                              </button>
+                            </Show>
+                            <Show when={props.onSendPrompt && hasIssues()}>
+                              <button
+                                type="button"
                                 class="miao-press inline-flex items-center gap-1 rounded-lg miao-accent-bg px-2.5 py-1 text-[10.5px] font-medium text-white hover:opacity-90"
                                 onClick={() => void sendPrFeedbackToAi()}
                               >
@@ -2398,6 +2692,100 @@ export function InspectorPanel(props: InspectorProps) {
                               </button>
                             </Show>
                           </div>
+                          <Show when={props.onCommentPr}>
+                            <div class="flex items-center gap-1.5 border-t border-v2-border-border-muted/60 pt-2">
+                              <input
+                                type="text"
+                                class="min-w-0 flex-1 rounded-lg border border-v2-border-border-muted bg-v2-background-bg-base px-2 py-1 text-[10.5px] outline-none placeholder:text-v2-text-text-faint focus:border-v2-border-border-strong"
+                                placeholder={desktop.t("git.prCommentPlaceholder")}
+                                value={prCommentText()}
+                                disabled={Boolean(gitBusy())}
+                                onInput={(event) => setPrCommentText(event.currentTarget.value)}
+                                onKeyDown={(event) => {
+                                  if (event.key === "Enter" && prCommentText().trim()) {
+                                    event.preventDefault()
+                                    void submitPrComment()
+                                  }
+                                }}
+                              />
+                              <button
+                                type="button"
+                                disabled={Boolean(gitBusy()) || !prCommentText().trim()}
+                                class="miao-press shrink-0 rounded-lg border border-v2-border-border-muted bg-v2-background-bg-base px-2 py-1 text-[10.5px] font-medium text-v2-text-text-base hover:border-v2-border-border-strong disabled:opacity-40"
+                                onClick={() => void submitPrComment()}
+                              >
+                                {gitBusy() === "prComment" ? desktop.t("git.prPostingComment") : desktop.t("git.prPostComment")}
+                              </button>
+                            </div>
+                          </Show>
+                          <Show when={!isClosed() && (props.onMergePr || props.onClosePr)}>
+                            <div class="flex flex-wrap items-center justify-between gap-1.5 border-t border-v2-border-border-muted/60 pt-2">
+                              <Show when={props.onMergePr}>
+                                <div class="flex items-center gap-1">
+                                  <select
+                                    class="rounded-lg border border-v2-border-border-muted bg-v2-background-bg-base px-1.5 py-1 text-[10px] text-v2-text-text-base outline-none"
+                                    value={prMergeMethod()}
+                                    disabled={Boolean(gitBusy())}
+                                    onChange={(event) =>
+                                      setPrMergeMethod(event.currentTarget.value as "squash" | "merge" | "rebase")
+                                    }
+                                  >
+                                    <option value="squash">squash</option>
+                                    <option value="merge">merge</option>
+                                    <option value="rebase">rebase</option>
+                                  </select>
+                                  <Show
+                                    when={confirmPrAction() === "merge"}
+                                    fallback={
+                                      <button
+                                        type="button"
+                                        disabled={Boolean(gitBusy())}
+                                        class="miao-press rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2 py-1 text-[10.5px] font-medium text-emerald-700 hover:bg-emerald-500/20 disabled:opacity-40 dark:text-emerald-300"
+                                        onClick={() => setConfirmPrAction("merge")}
+                                      >
+                                        {desktop.t("git.prMerge")}
+                                      </button>
+                                    }
+                                  >
+                                    <button
+                                      type="button"
+                                      disabled={Boolean(gitBusy())}
+                                      class="miao-press rounded-lg bg-emerald-600 px-2 py-1 text-[10.5px] font-medium text-white hover:opacity-90 disabled:opacity-40"
+                                      onClick={() => void submitPrMerge()}
+                                    >
+                                      {gitBusy() === "prMerge"
+                                        ? desktop.t("git.prMerging")
+                                        : desktop.t("git.prConfirmMerge", { method: prMergeMethod() })}
+                                    </button>
+                                  </Show>
+                                </div>
+                              </Show>
+                              <Show when={props.onClosePr}>
+                                <Show
+                                  when={confirmPrAction() === "close"}
+                                  fallback={
+                                    <button
+                                      type="button"
+                                      disabled={Boolean(gitBusy())}
+                                      class="miao-press rounded-lg px-2 py-1 text-[10.5px] text-v2-text-text-muted hover:text-rose-600 disabled:opacity-40 dark:hover:text-rose-400"
+                                      onClick={() => setConfirmPrAction("close")}
+                                    >
+                                      {desktop.t("git.prClose")}
+                                    </button>
+                                  }
+                                >
+                                  <button
+                                    type="button"
+                                    disabled={Boolean(gitBusy())}
+                                    class="miao-press rounded-lg bg-rose-600 px-2 py-1 text-[10.5px] font-medium text-white hover:opacity-90 disabled:opacity-40"
+                                    onClick={() => void submitPrClose()}
+                                  >
+                                    {gitBusy() === "prClose" ? desktop.t("git.prClosing") : desktop.t("git.prConfirmClose")}
+                                  </button>
+                                </Show>
+                              </Show>
+                            </div>
+                          </Show>
                         </div>
                       )
                     }}

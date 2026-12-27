@@ -226,6 +226,43 @@ export type EnginePrDetailResponse = {
   pr: EnginePrDetail | null
 }
 
+export type EngineRepoAccount = {
+  source: "env" | "gh_cli" | string
+  login?: string | null
+}
+
+export type EngineRepoAccountsResponse = {
+  host: string
+  active?: string | null
+  credential_store?: string
+  accounts: EngineRepoAccount[]
+}
+
+export type EnginePrCreateResponse = {
+  number: number
+  title: string
+  state: string
+  html_url: string
+  head: string
+  base: string
+}
+
+export type EnginePrCommentResponse = {
+  id: number
+  html_url: string
+}
+
+export type EnginePrMergeResponse = {
+  merged: boolean
+  sha?: string | null
+}
+
+export type EnginePrCloseResponse = {
+  number: number
+  state: string
+  html_url: string
+}
+
 export type EngineTodoItem = {
   id?: string
   content: string
@@ -893,6 +930,48 @@ export function createEngineReader(input: {
         session_id: sessionID,
         ...(number !== undefined ? { number } : {}),
       })) as EnginePrDetailResponse
+    },
+    /** Resolved forge credential sources (without exposing token values) for the Session's host. */
+    async repoAccounts(sessionID: string) {
+      return (await transport.request("repo_accounts", {
+        session_id: sessionID,
+      })) as EngineRepoAccountsResponse
+    },
+    /** Open one pull request via the Rust engine forge client (requires resolved credential). */
+    async prCreate(
+      sessionID: string,
+      input: { title: string; head: string; base: string; body?: string },
+    ) {
+      return (await transport.request("pr_create", {
+        session_id: sessionID,
+        title: input.title,
+        head: input.head,
+        base: input.base,
+        ...(input.body !== undefined ? { body: input.body } : {}),
+      })) as EnginePrCreateResponse
+    },
+    /** Post a comment on one pull request via the Rust engine forge client. */
+    async prComment(sessionID: string, number: number, body: string) {
+      return (await transport.request("pr_comment", {
+        session_id: sessionID,
+        number,
+        body,
+      })) as EnginePrCommentResponse
+    },
+    /** Merge one pull request via the Rust engine forge client after explicit operator confirmation. */
+    async prMerge(sessionID: string, number: number, method: "merge" | "squash" | "rebase" = "squash") {
+      return (await transport.request("pr_merge", {
+        session_id: sessionID,
+        number,
+        method,
+      })) as EnginePrMergeResponse
+    },
+    /** Close one pull request without merging via the Rust engine forge client. */
+    async prClose(sessionID: string, number: number) {
+      return (await transport.request("pr_close", {
+        session_id: sessionID,
+        number,
+      })) as EnginePrCloseResponse
     },
     /** Preview which files and conflicts a checkpoint revert to `boundarySeq` would touch. */
     async revertPreview(sessionID: string, boundarySeq: number) {
