@@ -344,7 +344,9 @@ impl Host {
             Command::PrDetail { session_id, number } => {
                 runtime.store().pr_detail(&session_id, number).await
             }
-            Command::RepoAccounts { session_id } => runtime.store().repo_accounts(&session_id).await,
+            Command::RepoAccounts { session_id } => {
+                runtime.store().repo_accounts(&session_id).await
+            }
             Command::PrCreate {
                 session_id,
                 title,
