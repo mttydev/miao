@@ -831,44 +831,6 @@ export function InspectorPanel(props: InspectorProps) {
     await props.onSendPrompt(prompt)
   }
 
-  const savingsCardSvg = createMemo(() => {
-    const totals = dailyCurrencyTotals()
-    const spentLabel =
-      totals.length > 0
-        ? totals.map((entry) => formatMoney(entry.spent, entry.currency)).join(" + ")
-        : desktop.isZh()
-          ? "¥0.00"
-          : "$0.00"
-    const savedEntries = totals.filter((entry) => entry.saved > 0)
-    const savedLabel =
-      savedEntries.length > 0
-        ? savedEntries.map((entry) => formatMoney(entry.saved, entry.currency)).join(" + ")
-        : totals.length > 0
-          ? formatMoney(0, totals[0].currency)
-          : desktop.isZh()
-            ? "¥0.00"
-            : "$0.00"
-    const rawRatio = props.hourlyUsage?.totals?.cache_hit_ratio ?? props.contextUsage?.cacheHitRatio
-    const cacheHitPct = typeof rawRatio === "number" ? Math.round(rawRatio * 100) : undefined
-    const now = new Date()
-    const dateLabel = `${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`
-    return buildSavingsCardSvg({
-      isZh: desktop.isZh(),
-      periodLabel: "24h",
-      dateLabel,
-      spentLabel,
-      savedLabel,
-      cacheHitPct,
-      turns: props.hourlyUsage?.totals?.turns ?? sessionBilling().turns,
-      tokensLabel: compactTokens(props.hourlyUsage?.totals?.tokens ?? 0),
-      topModels: activeDailyModels().slice(0, 3).map((m) => ({
-        name: m.name,
-        turns: m.turns,
-        hitPct: m.hitPct,
-      })),
-    })
-  })
-
   const downloadSavingsPng = async () => {
     setSavingsBusy(true)
     setSavingsNotice(undefined)
@@ -931,6 +893,44 @@ export function InspectorPanel(props: InspectorProps) {
     if (!id) return list
     const matched = list.filter((m) => normalizeProviderId(m.provider) === id)
     return matched.length > 0 ? matched : list
+  })
+
+  const savingsCardSvg = createMemo(() => {
+    const totals = dailyCurrencyTotals()
+    const spentLabel =
+      totals.length > 0
+        ? totals.map((entry) => formatMoney(entry.spent, entry.currency)).join(" + ")
+        : desktop.isZh()
+          ? "¥0.00"
+          : "$0.00"
+    const savedEntries = totals.filter((entry) => entry.saved > 0)
+    const savedLabel =
+      savedEntries.length > 0
+        ? savedEntries.map((entry) => formatMoney(entry.saved, entry.currency)).join(" + ")
+        : totals.length > 0
+          ? formatMoney(0, totals[0].currency)
+          : desktop.isZh()
+            ? "¥0.00"
+            : "$0.00"
+    const rawRatio = props.hourlyUsage?.totals?.cache_hit_ratio ?? props.contextUsage?.cacheHitRatio
+    const cacheHitPct = typeof rawRatio === "number" ? Math.round(rawRatio * 100) : undefined
+    const now = new Date()
+    const dateLabel = `${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`
+    return buildSavingsCardSvg({
+      isZh: desktop.isZh(),
+      periodLabel: "24h",
+      dateLabel,
+      spentLabel,
+      savedLabel,
+      cacheHitPct,
+      turns: props.hourlyUsage?.totals?.turns ?? sessionBilling().turns,
+      tokensLabel: compactTokens(props.hourlyUsage?.totals?.tokens ?? 0),
+      topModels: activeDailyModels().slice(0, 3).map((m) => ({
+        name: m.name,
+        turns: m.turns,
+        hitPct: m.hitPct,
+      })),
+    })
   })
 
   const runShellCommand = async (overrideCmd?: string) => {

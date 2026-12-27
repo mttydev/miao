@@ -1174,6 +1174,7 @@ export function SessionSurface(props: {
   const displayTitle = (title: string | undefined, preview?: string) =>
     resolveSessionDisplayTitle(title, preview, desktop.isZh() ? "新的任务" : "New Task")
 
+  const view = createMemo(() => deriveSessionView(events()))
   const visibleSessions = createMemo(() => {
     const liveTimes = liveUpdatedAt()
     return sessions()
@@ -1256,7 +1257,6 @@ export function SessionSurface(props: {
     })
   }
 
-  const view = createMemo(() => deriveSessionView(events()))
   const fail = (cause: unknown) => {
     if (cause instanceof AttachmentError) {
       if (cause.code === "too_many") {
