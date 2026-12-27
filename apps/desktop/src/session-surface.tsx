@@ -6005,6 +6005,31 @@ export function SessionSurface(props: {
             if (!sid) return undefined
             return reader.prList(sid, { state: "open", limit: 12 })
           }}
+          onFetchRepoAccounts={async () => {
+            const sid = selected()
+            if (!sid) return undefined
+            return reader.repoAccounts(sid)
+          }}
+          onCreatePr={async (input) => {
+            const sid = selected()
+            if (!sid) return undefined
+            return reader.prCreate(sid, input)
+          }}
+          onCommentPr={async (number, body) => {
+            const sid = selected()
+            if (!sid) return undefined
+            return reader.prComment(sid, number, body)
+          }}
+          onMergePr={async (number, method) => {
+            const sid = selected()
+            if (!sid) return undefined
+            return reader.prMerge(sid, number, method)
+          }}
+          onClosePr={async (number) => {
+            const sid = selected()
+            if (!sid) return undefined
+            return reader.prClose(sid, number)
+          }}
           onOpenDeliveryProof={() => setProofModalOpen(true)}
         />
       </div>
