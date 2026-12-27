@@ -732,32 +732,36 @@ export function InspectorPanel(props: InspectorProps) {
     >
       <div class="miao-rail-inner flex w-[360px] flex-col">
         {/* Tab Strip */}
-        <div class="flex h-12 shrink-0 items-center gap-1 border-b border-v2-border-border-muted/60 px-2.5">
-          <For each={tabs}>
-            {(item) => {
-              const active = () => props.tab === item.id
-              const count = () => item.badge?.() ?? 0
-              return (
-                <button
-                  type="button"
-                  class="miao-press inline-flex h-7 flex-1 items-center justify-center gap-1 rounded-lg px-1.5 text-[12px] font-medium"
-                  classList={{
-                    "bg-v2-background-bg-base text-v2-text-text-base shadow-xs": active(),
-                    "text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base": !active(),
-                  }}
-                  onClick={() => props.onTabChange(item.id)}
-                >
-                  <span classList={{ "miao-accent-text": active() }}>{tabIcon(item.id)}</span>
-                  <span>{item.label()}</span>
-                  <Show when={count() > 0}>
-                    <span class="rounded-full bg-v2-background-bg-layer-02 px-1 text-[11px] text-v2-text-text-muted">
-                      {count()}
+        <div class="flex h-12 shrink-0 items-center gap-0.5 border-b border-v2-border-border-muted/60 px-2">
+          <div class="flex min-w-0 flex-1 items-center gap-0.5">
+            <For each={tabs}>
+              {(item) => {
+                const active = () => props.tab === item.id
+                const count = () => item.badge?.() ?? 0
+                return (
+                  <button
+                    type="button"
+                    class="miao-press inline-flex h-7 flex-auto items-center justify-center gap-1 whitespace-nowrap rounded-lg px-1.5 text-[12px] font-medium"
+                    classList={{
+                      "bg-v2-background-bg-base text-v2-text-text-base shadow-xs": active(),
+                      "text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base": !active(),
+                    }}
+                    onClick={() => props.onTabChange(item.id)}
+                  >
+                    <span class="shrink-0" classList={{ "miao-accent-text": active() }}>
+                      {tabIcon(item.id)}
                     </span>
-                  </Show>
-                </button>
-              )
-            }}
-          </For>
+                    <span class="whitespace-nowrap">{item.label()}</span>
+                    <Show when={count() > 0}>
+                      <span class="shrink-0 rounded-full bg-v2-background-bg-layer-02 px-1 py-0.5 text-[10.5px] leading-none text-v2-text-text-muted">
+                        {count() > 99 ? "99+" : count()}
+                      </span>
+                    </Show>
+                  </button>
+                )
+              }}
+            </For>
+          </div>
           <button
             type="button"
             class="miao-press inline-flex size-7 shrink-0 items-center justify-center rounded-lg text-v2-text-text-faint hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
