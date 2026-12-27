@@ -665,6 +665,50 @@ pub enum Command {
         #[serde(default)]
         force: bool,
     },
+    /// Start an interactive operator PTY terminal scoped to a Session's
+    /// workspace/worktree. Uses the engine's cross-platform PTY registry
+    /// (openpty on Unix, ConPTY on Windows) and is reaped on Session close or
+    /// runtime shutdown.
+    TerminalStart {
+        session_id: String,
+        #[serde(default)]
+        argv: Option<Vec<String>>,
+        #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default)]
+        rows: Option<u16>,
+        #[serde(default)]
+        cols: Option<u16>,
+    },
+    /// List interactive PTY terminals owned by a Session.
+    TerminalList {
+        session_id: String,
+    },
+    /// Read incremental PTY output from a Session-owned terminal.
+    TerminalRead {
+        session_id: String,
+        id: String,
+        #[serde(default)]
+        cursor: Option<u64>,
+    },
+    /// Write input bytes/text to a Session-owned interactive PTY terminal.
+    TerminalWrite {
+        session_id: String,
+        id: String,
+        input: String,
+    },
+    /// Resize a Session-owned interactive PTY terminal.
+    TerminalResize {
+        session_id: String,
+        id: String,
+        rows: u16,
+        cols: u16,
+    },
+    /// Stop and reap a Session-owned interactive PTY terminal.
+    TerminalStop {
+        session_id: String,
+        id: String,
+    },
     /// Report opt-in sync configuration and detected external agent sources
     /// (Codex, Antigravity/Gemini, Claude Code, DeepSeek Harness, Cursor/Copilot).
     ExternalSyncStatus {

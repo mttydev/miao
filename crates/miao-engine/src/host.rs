@@ -378,6 +378,67 @@ impl Host {
                 std::path::Path::new(&root),
                 &name
             )?)),
+            Command::TerminalStart {
+                session_id,
+                argv,
+                cwd,
+                rows,
+                cols,
+            } => {
+                runtime
+                    .start_operator_terminal(&session_id, argv, cwd, rows, cols)
+                    .await
+            }
+            Command::TerminalList { session_id } => {
+                runtime
+                    .execute_operator_terminal(&session_id, "terminal_list", json!({}))
+                    .await
+            }
+            Command::TerminalRead {
+                session_id,
+                id,
+                cursor,
+            } => {
+                let mut payload = json!({ "id": id });
+                if let Some(cursor) = cursor {
+                    payload["cursor"] = json!(cursor);
+                }
+                runtime
+                    .execute_operator_terminal(&session_id, "terminal_read", payload)
+                    .await
+            }
+            Command::TerminalWrite {
+                session_id,
+                id,
+                input,
+            } => {
+                runtime
+                    .execute_operator_terminal(
+                        &session_id,
+                        "terminal_write",
+                        json!({ "id": id, "input": input }),
+                    )
+                    .await
+            }
+            Command::TerminalResize {
+                session_id,
+                id,
+                rows,
+                cols,
+            } => {
+                runtime
+                    .execute_operator_terminal(
+                        &session_id,
+                        "terminal_resize",
+                        json!({ "id": id, "rows": rows, "cols": cols }),
+                    )
+                    .await
+            }
+            Command::TerminalStop { session_id, id } => {
+                runtime
+                    .execute_operator_terminal(&session_id, "terminal_stop", json!({ "id": id }))
+                    .await
+            }
             Command::WorktreeRemove { root, name, force } => {
                 let checkout = std::path::Path::new(&root);
                 let tree = checkout.join(crate::worktree::DIRECTORY).join(&name);

@@ -53,6 +53,7 @@ import {
 import { buildHandoffPrompt, rankHandoffCandidates, type HandoffCandidate } from "./model-handoff"
 import { parseDocumentPreviewFromBase64, type DocumentPreview } from "./doc-preview"
 import { DocumentPreviewModal } from "./doc-preview-modal"
+import { TerminalDrawer } from "./terminal-drawer"
 import { normalizeWorktreeName } from "./git-workflow"
 import {
   buildResumeInCliCommand,
@@ -658,6 +659,7 @@ export function SessionSurface(props: {
   const [providersOpen, setProvidersOpen] = createSignal(Boolean(props.initialProvidersOpen))
   const [modelPickerOpen, setModelPickerOpen] = createSignal(false)
   const [automationsOpen, setAutomationsOpen] = createSignal(false)
+  const [terminalDrawerOpen, setTerminalDrawerOpen] = createSignal(false)
   const [engineCrons, setEngineCrons] = createSignal<EngineCronRow[]>([])
   const [cronsLoading, setCronsLoading] = createSignal(false)
   const [cronsBusy, setCronsBusy] = createSignal(false)
@@ -3352,6 +3354,9 @@ export function SessionSurface(props: {
         } else if (mod && event.key.toLowerCase() === "j") {
           event.preventDefault()
           setInspectorOpen((v) => !v)
+        } else if (mod && event.key === "`") {
+          event.preventDefault()
+          setTerminalDrawerOpen((v) => !v)
         } else if (mod && event.key === ",") {
           event.preventDefault()
           setSettingsTab("general")
@@ -3699,6 +3704,17 @@ export function SessionSurface(props: {
           >
             <FileCodeIcon class="size-3.5 shrink-0 miao-accent-text opacity-90" />
             <span class="hidden lg:inline">{desktop.t("memory.button")}</span>
+          </button>
+
+          <button
+            type="button"
+            class="miao-press inline-flex h-8 items-center justify-center gap-1.5 rounded-lg px-2 text-11-medium text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+            classList={{ "miao-accent-pill": terminalDrawerOpen() }}
+            title={`${desktop.t("ptyDrawer.title")} (Ctrl+\`)`}
+            onClick={() => setTerminalDrawerOpen((v) => !v)}
+          >
+            <TerminalIcon class="size-3.5 shrink-0" />
+            <span class="hidden lg:inline">{desktop.t("ptyDrawer.button")}</span>
           </button>
 
           <button
@@ -5851,6 +5867,25 @@ export function SessionSurface(props: {
               </div>
             </div>
           </Show>
+          <TerminalDrawer
+            open={terminalDrawerOpen()}
+            sessionId={selected()}
+            workspace={props.workspace}
+            onClose={() => setTerminalDrawerOpen(false)}
+            onStartTerminal={(sid) => reader.terminalStart(sid)}
+            onReadTerminal={(sid, id, cursor) => reader.terminalRead(sid, id, cursor)}
+            onWriteTerminal={async (sid, id, input) => {
+              await reader.terminalWrite(sid, id, input)
+            }}
+            onStopTerminal={async (sid, id) => {
+              await reader.terminalStop(sid, id)
+            }}
+            onSendOutputToAi={(prompt) => {
+              setDraft((prev) => (prev.trim() ? `${prev}\n\n${prompt}` : prompt))
+              composer?.focus()
+            }}
+            onOpenInMtty={() => void runShell(buildResumeInMttyCommand(props.workspace, selected()))}
+          />
         </main>
 
         {/* Right Collapsible Sidebar (Usage/Billing, Steps, Diff, Terminal) */}
