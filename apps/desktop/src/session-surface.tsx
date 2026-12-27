@@ -31,7 +31,6 @@ import {
   type PendingQuestion,
   type ToolCallEntry,
 } from "./events"
-import { buildOpenInMttyCommand } from "./diff-review"
 import { buildCreatorModePrompt } from "./creator-widgets"
 import {
   automationPresets,
@@ -48,12 +47,20 @@ import { DocumentPreviewModal } from "./doc-preview-modal"
 import { normalizeWorktreeName } from "./git-workflow"
 import {
   buildResumeInCliCommand,
+  buildResumeInMttyCommand,
   formatWindowTitle,
   guardrailToEngineSettings,
   parseGuardrailTier,
   resolveGuardrailTier,
   type GuardrailTier,
 } from "./guardrail"
+import {
+  buildGenerateWorkspaceDocPrompt,
+  workspaceDocRelativePath,
+  workspaceDocTemplate,
+  type WorkspaceDocContent,
+  type WorkspaceDocKind,
+} from "./workspace-memory"
 import { isNearBottom, shouldFollowBottom } from "./scroll-follow"
 import { useDesktopText, type DesktopTextKey } from "./i18n"
 import {
@@ -518,6 +525,8 @@ export function SessionSurface(props: {
   onSaveAttachment?: (name: string, dataBase64: string) => Promise<string>
   onReadFileBase64?: (path: string) => Promise<string>
   onLoadWorkspaceWidgets?: (workspace: string) => Promise<string[]>
+  onReadWorkspaceDoc?: (workspace: string, kind: WorkspaceDocKind) => Promise<WorkspaceDocContent>
+  onWriteWorkspaceDoc?: (workspace: string, kind: WorkspaceDocKind, content: string) => Promise<WorkspaceDocContent>
   onOpenConfigDir: () => void
   onCheckUpdate: () => Promise<DesktopUpdateCheck>
   onInstallUpdate: (downloadUrl: string) => Promise<void>
@@ -693,6 +702,69 @@ export function SessionSurface(props: {
     } catch (cause) {
       fail(cause)
     }
+  }
+  const [memoryModalOpen, setMemoryModalOpen] = createSignal(false)
+  const [memoryDocKind, setMemoryDocKind] = createSignal<WorkspaceDocKind>("memory")
+  const [memoryDocExists, setMemoryDocExists] = createSignal(false)
+  const [memoryDocPath, setMemoryDocPath] = createSignal("")
+  const [memoryDocDraft, setMemoryDocDraft] = createSignal("")
+  const [memoryDocLoading, setMemoryDocLoading] = createSignal(false)
+  const [memoryDocSaving, setMemoryDocSaving] = createSignal(false)
+  const [memoryDocNotice, setMemoryDocNotice] = createSignal<string | undefined>()
+  const [memoryDocError, setMemoryDocError] = createSignal<string | undefined>()
+
+  const loadMemoryDoc = async (kind: WorkspaceDocKind) => {
+    setMemoryDocKind(kind)
+    setMemoryDocNotice(undefined)
+    setMemoryDocError(undefined)
+    const ws = props.workspace?.trim()
+    if (!props.onReadWorkspaceDoc || !ws) {
+      setMemoryDocExists(false)
+      setMemoryDocPath(workspaceDocRelativePath(kind))
+      setMemoryDocDraft("")
+      return
+    }
+    setMemoryDocLoading(true)
+    try {
+      const doc = await props.onReadWorkspaceDoc(ws, kind)
+      setMemoryDocExists(doc.exists)
+      setMemoryDocPath(doc.path)
+      setMemoryDocDraft(doc.content)
+    } catch (cause) {
+      setMemoryDocError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setMemoryDocLoading(false)
+    }
+  }
+
+  const openMemoryModal = (kind: WorkspaceDocKind = "memory") => {
+    setMemoryModalOpen(true)
+    void loadMemoryDoc(kind)
+  }
+
+  const saveMemoryDoc = async () => {
+    const ws = props.workspace?.trim()
+    if (!props.onWriteWorkspaceDoc || !ws) return
+    setMemoryDocSaving(true)
+    setMemoryDocNotice(undefined)
+    setMemoryDocError(undefined)
+    try {
+      const saved = await props.onWriteWorkspaceDoc(ws, memoryDocKind(), memoryDocDraft())
+      setMemoryDocExists(saved.exists)
+      setMemoryDocPath(saved.path)
+      setMemoryDocNotice(desktop.t("memory.saved"))
+      window.setTimeout(() => setMemoryDocNotice(undefined), 2400)
+    } catch (cause) {
+      setMemoryDocError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setMemoryDocSaving(false)
+    }
+  }
+
+  const generateMemoryWithAi = () => {
+    const prompt = buildGenerateWorkspaceDocPrompt(memoryDocKind(), desktop.isZh())
+    setMemoryModalOpen(false)
+    void submit(prompt)
   }
   const [workspaceMenuOpen, setWorkspaceMenuOpen] = createSignal(false)
   const [lightbox, setLightbox] = createSignal<AttachmentPreview>()
@@ -2935,9 +3007,15 @@ export function SessionSurface(props: {
     },
     {
       id: "open-mtty",
-      label: desktop.t("ecosystem.mttyTitle"),
-      hint: props.workspace,
-      run: () => void runShell(buildOpenInMttyCommand(props.workspace)),
+      label: desktop.t("ecosystem.mttyResumeTitle"),
+      hint: buildResumeInCliCommand(selected()),
+      run: () => void runShell(buildResumeInMttyCommand(props.workspace, selected())),
+    },
+    {
+      id: "workspace-memory",
+      label: desktop.t("memory.title"),
+      hint: ".miao/MEMORY.md · AGENTS.md",
+      run: () => openMemoryModal("memory"),
     },
     {
       id: "automations",
@@ -3449,6 +3527,16 @@ export function SessionSurface(props: {
           <button
             type="button"
             class="miao-press inline-flex h-8 items-center justify-center gap-1.5 rounded-lg px-2 text-11-medium text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+            title={desktop.t("memory.title")}
+            onClick={() => openMemoryModal("memory")}
+          >
+            <FileCodeIcon class="size-3.5 shrink-0 miao-accent-text opacity-90" />
+            <span class="hidden lg:inline">{desktop.t("memory.button")}</span>
+          </button>
+
+          <button
+            type="button"
+            class="miao-press inline-flex h-8 items-center justify-center gap-1.5 rounded-lg px-2 text-11-medium text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
             title={desktop.t("automations.title")}
             onClick={() => setAutomationsOpen(true)}
           >
@@ -3485,13 +3573,17 @@ export function SessionSurface(props: {
                   class="flex w-full items-start gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-v2-background-bg-layer-01"
                   onClick={() => {
                     setEcosystemMenuOpen(false)
-                    void runShell(buildOpenInMttyCommand(props.workspace))
+                    void runShell(buildResumeInMttyCommand(props.workspace, selected()))
                   }}
                 >
                   <TerminalIcon class="mt-0.5 size-3.5 shrink-0 miao-accent-text" />
                   <span class="min-w-0 flex-1">
-                    <span class="block text-12-medium text-v2-text-text-base">{desktop.t("ecosystem.mttyTitle")}</span>
-                    <span class="block text-[10.5px] text-v2-text-text-faint">{desktop.t("ecosystem.mttyDesc")}</span>
+                    <span class="block text-12-medium text-v2-text-text-base">
+                      {selected() ? desktop.t("ecosystem.mttyResumeTitle") : desktop.t("ecosystem.mttyTitle")}
+                    </span>
+                    <span class="block truncate text-[10.5px] text-v2-text-text-faint">
+                      {selected() ? desktop.t("ecosystem.mttyResumeDesc") : desktop.t("ecosystem.mttyDesc")}
+                    </span>
                   </span>
                 </button>
                 <button
@@ -6017,6 +6109,123 @@ export function SessionSurface(props: {
                   )}
                 </For>
               </Show>
+            </div>
+          </div>
+        </div>
+      </Show>
+
+      <Show when={memoryModalOpen()}>
+        <div
+          class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]"
+          onClick={() => setMemoryModalOpen(false)}
+        >
+          <div
+            class="flex max-h-[85vh] w-full max-w-[740px] flex-col rounded-2xl border border-v2-border-border-muted bg-v2-background-bg-base p-4 shadow-2xl"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div class="flex items-start justify-between gap-3">
+              <div>
+                <h3 class="text-14-medium text-v2-text-text-base">{desktop.t("memory.title")}</h3>
+                <p class="mt-0.5 text-11-regular text-v2-text-text-faint">{desktop.t("memory.subtitle")}</p>
+              </div>
+              <button
+                type="button"
+                class="miao-press inline-flex size-7 items-center justify-center rounded-lg text-v2-text-text-faint hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                onClick={() => setMemoryModalOpen(false)}
+              >
+                <XIcon class="size-4" />
+              </button>
+            </div>
+
+            <div class="mt-3 flex flex-wrap items-center justify-between gap-2">
+              <div class="inline-flex items-center rounded-xl border border-v2-border-border-muted/70 bg-v2-background-bg-deep p-0.5 text-11-medium">
+                <button
+                  type="button"
+                  class="miao-press rounded-lg px-2.5 py-1"
+                  classList={{
+                    "bg-v2-background-bg-base text-v2-text-text-base shadow-xs": memoryDocKind() === "memory",
+                    "text-v2-text-text-faint hover:text-v2-text-text-base": memoryDocKind() !== "memory",
+                  }}
+                  onClick={() => void loadMemoryDoc("memory")}
+                >
+                  {desktop.t("memory.tabMemory")}
+                </button>
+                <button
+                  type="button"
+                  class="miao-press rounded-lg px-2.5 py-1"
+                  classList={{
+                    "bg-v2-background-bg-base text-v2-text-text-base shadow-xs": memoryDocKind() === "agents",
+                    "text-v2-text-text-faint hover:text-v2-text-text-base": memoryDocKind() !== "agents",
+                  }}
+                  onClick={() => void loadMemoryDoc("agents")}
+                >
+                  {desktop.t("memory.tabAgents")}
+                </button>
+              </div>
+
+              <div class="flex items-center gap-2 text-[11px]">
+                <span
+                  class="rounded-full px-2 py-0.5 font-medium"
+                  classList={{
+                    "miao-accent-pill": memoryDocExists(),
+                    "bg-v2-background-bg-layer-02 text-v2-text-text-faint": !memoryDocExists(),
+                  }}
+                >
+                  {memoryDocExists() ? desktop.t("memory.exists") : desktop.t("memory.notCreated")}
+                </span>
+                <span class="max-w-[260px] truncate font-mono text-v2-text-text-faint" title={memoryDocPath()}>
+                  {workspaceDocRelativePath(memoryDocKind())}
+                </span>
+              </div>
+            </div>
+
+            <Show when={memoryDocError()}>
+              {(msg) => (
+                <div class="miao-rust-surface mt-2 rounded-xl border px-3 py-1.5 text-11-regular">{msg()}</div>
+              )}
+            </Show>
+
+            <textarea
+              class="mt-3 min-h-[300px] flex-1 resize-y rounded-xl border border-v2-border-border-muted bg-v2-background-bg-deep p-3 font-mono text-[12px] leading-relaxed text-v2-text-text-base outline-none placeholder:text-v2-text-text-faint focus:border-v2-border-border-strong"
+              placeholder={desktop.t("memory.placeholder")}
+              disabled={memoryDocLoading()}
+              value={memoryDocDraft()}
+              onInput={(event) => setMemoryDocDraft(event.currentTarget.value)}
+            />
+
+            <div class="mt-3 flex flex-wrap items-center justify-between gap-2">
+              <div class="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  class="miao-press rounded-xl border border-v2-border-border-muted px-2.5 py-1.5 text-11-medium text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                  onClick={() => setMemoryDocDraft(workspaceDocTemplate(memoryDocKind(), desktop.isZh()))}
+                >
+                  {desktop.t("memory.insertTemplate")}
+                </button>
+                <button
+                  type="button"
+                  disabled={busy()}
+                  class="miao-press miao-accent-pill inline-flex items-center gap-1 rounded-xl px-2.5 py-1.5 text-11-medium hover:opacity-90 disabled:opacity-45"
+                  onClick={generateMemoryWithAi}
+                >
+                  <SparklesIcon class="size-3 shrink-0" />
+                  <span>{desktop.t("memory.generateWithAi")}</span>
+                </button>
+              </div>
+
+              <div class="flex items-center gap-2">
+                <Show when={memoryDocNotice()}>
+                  {(notice) => <span class="text-11-regular miao-accent-text">{notice()}</span>}
+                </Show>
+                <button
+                  type="button"
+                  disabled={memoryDocSaving() || memoryDocLoading() || !props.onWriteWorkspaceDoc}
+                  class="miao-press rounded-xl miao-accent-bg px-3.5 py-1.5 text-12-medium text-white hover:opacity-90 disabled:opacity-45"
+                  onClick={() => void saveMemoryDoc()}
+                >
+                  {memoryDocSaving() ? desktop.t("memory.saving") : desktop.t("memory.save")}
+                </button>
+              </div>
             </div>
           </div>
         </div>

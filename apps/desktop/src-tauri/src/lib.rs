@@ -954,6 +954,82 @@ fn list_workspace_widgets(workspace: String) -> Result<Vec<String>, String> {
     Ok(manifests)
 }
 
+#[derive(serde::Serialize, specta::Type)]
+struct WorkspaceDocResponse {
+    exists: bool,
+    path: String,
+    content: String,
+}
+
+fn resolve_workspace_doc_path(workspace: &str, kind: &str) -> Result<PathBuf, String> {
+    let base = workspace.trim();
+    if base.is_empty() {
+        return Err("Workspace path is empty".to_string());
+    }
+    let root = PathBuf::from(base);
+    match kind {
+        "memory" => Ok(root.join(".miao").join("MEMORY.md")),
+        "agents" => Ok(root.join("AGENTS.md")),
+        _ => Err(format!("Unsupported workspace document kind: {kind}")),
+    }
+}
+
+#[tauri::command]
+#[specta::specta]
+fn read_workspace_doc(workspace: String, kind: String) -> Result<WorkspaceDocResponse, String> {
+    const MAX_DOC_BYTES: u64 = 256 * 1024;
+    let target = resolve_workspace_doc_path(&workspace, &kind)?;
+    let path_str = target.to_string_lossy().into_owned();
+    if !target.is_file() {
+        return Ok(WorkspaceDocResponse {
+            exists: false,
+            path: path_str,
+            content: String::new(),
+        });
+    }
+    let meta = std::fs::metadata(&target)
+        .map_err(|e| format!("Failed to inspect {}: {e}", target.display()))?;
+    if meta.len() > MAX_DOC_BYTES {
+        return Err(format!(
+            "{} exceeds the 256 KB editor limit ({} bytes)",
+            target.display(),
+            meta.len()
+        ));
+    }
+    let content = std::fs::read_to_string(&target)
+        .map_err(|e| format!("Failed to read {}: {e}", target.display()))?;
+    Ok(WorkspaceDocResponse {
+        exists: true,
+        path: path_str,
+        content,
+    })
+}
+
+#[tauri::command]
+#[specta::specta]
+fn write_workspace_doc(
+    workspace: String,
+    kind: String,
+    content: String,
+) -> Result<WorkspaceDocResponse, String> {
+    const MAX_DOC_BYTES: usize = 256 * 1024;
+    if content.len() > MAX_DOC_BYTES {
+        return Err("Document content exceeds the 256 KB limit".to_string());
+    }
+    let target = resolve_workspace_doc_path(&workspace, &kind)?;
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+    }
+    std::fs::write(&target, content.as_bytes())
+        .map_err(|e| format!("Failed to write {}: {e}", target.display()))?;
+    Ok(WorkspaceDocResponse {
+        exists: true,
+        path: target.to_string_lossy().into_owned(),
+        content,
+    })
+}
+
 #[cfg(target_os = "macos")]
 fn check_macos_app(app_name: &str) -> bool {
     // Check common installation locations
@@ -1171,6 +1247,8 @@ fn make_specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             save_desktop_attachment,
             read_workspace_file_base64,
             list_workspace_widgets,
+            read_workspace_doc,
+            write_workspace_doc,
             providers::list_stored_credentials,
             providers::list_custom_providers,
             providers::save_provider_api_key,

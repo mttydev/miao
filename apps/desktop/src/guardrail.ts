@@ -51,3 +51,15 @@ export function buildResumeInCliCommand(sessionId?: string): string {
   if (!clean) return "miao"
   return `miao --session ${clean}`
 }
+
+/**
+ * Builds a shell command to open `mtty` in the current workspace and immediately
+ * hand off the active session into `miao --session <id>`.
+ */
+export function buildResumeInMttyCommand(workspace?: string, sessionId?: string): string {
+  const resume = buildResumeInCliCommand(sessionId)
+  const dir = workspace?.trim() ?? ""
+  if (!dir || /[;&|`$\r\n]/.test(dir)) return `mtty -- ${resume}`
+  const quoted = `"${dir.replaceAll('"', '\\"')}"`
+  return `mtty --cwd ${quoted} -- ${resume}`
+}
