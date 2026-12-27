@@ -448,6 +448,20 @@ const zh = {
   "savingsCard.copied": "已复制图片",
   "savingsCard.downloadPng": "下载 PNG",
   "savingsCard.copyFailed": "当前剪贴板不支持图片，已自动下载 PNG",
+  "inspector.compactNow": "一键瘦身",
+  "budgetGuard.title": "会话预算护栏",
+  "budgetGuard.off": "未设上限",
+  "budgetGuard.setLimit": "设上限",
+  "budgetGuard.warn": "已用 {{pct}}%，接近预算上限",
+  "budgetGuard.exceeded": "已超出单会话预算上限",
+  "budgetGuard.switchModel": "切省钱模型",
+  "verify.title": "验收闭环（自测 → AI 自动修到绿）",
+  "verify.placeholder": "输入测试或类型检查命令（如 bun test / cargo test）…",
+  "verify.run": "运行验收",
+  "verify.running": "验收中…",
+  "verify.passed": "验收通过",
+  "verify.failed": "验收失败 (退出码 {{code}})",
+  "verify.fixWithAi": "报错发给 AI 自动修到绿",
 } as const
 
 const en: Record<keyof typeof zh, string> = {
@@ -898,6 +912,20 @@ const en: Record<keyof typeof zh, string> = {
   "savingsCard.copied": "Copied PNG",
   "savingsCard.downloadPng": "Download PNG",
   "savingsCard.copyFailed": "Clipboard image copy unavailable; downloaded PNG instead",
+  "inspector.compactNow": "Compact",
+  "budgetGuard.title": "Session Budget Guard",
+  "budgetGuard.off": "No cap",
+  "budgetGuard.setLimit": "Set cap",
+  "budgetGuard.warn": "{{pct}}% used — nearing session cap",
+  "budgetGuard.exceeded": "Session budget cap exceeded",
+  "budgetGuard.switchModel": "Switch Model",
+  "verify.title": "Verify Loop (Test → Auto-Fix with AI)",
+  "verify.placeholder": "Enter test or typecheck command (e.g. bun test / cargo test)…",
+  "verify.run": "Run Verify",
+  "verify.running": "Verifying…",
+  "verify.passed": "Passed",
+  "verify.failed": "Failed (exit {{code}})",
+  "verify.fixWithAi": "Send Failure to AI & Fix",
 }
 
 export type DesktopTextKey = keyof typeof zh
