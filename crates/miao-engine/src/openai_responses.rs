@@ -338,22 +338,37 @@ impl OpenAIResponses {
                 json!({"kind":"transport.http_fallback","from":"websocket","history":"full"}),
             );
         }
-        let response = request_with_retry(
-            "openai-responses",
-            &self.client,
-            request,
-            &progress,
-            &cancel,
-        )
-        .await?;
-        let reply = read_stream(
-            response,
+        let request_template = &request;
+        let progress = &progress;
+        let cancel = &cancel;
+        let reply = crate::provider::stream_with_midstream_retry(
+            || {
+                Box::pin(async move {
+                    let request = request_template.try_clone().ok_or_else(|| {
+                        ProviderError::Stream("request cannot be replayed".into())
+                    })?;
+                    let response = request_with_retry(
+                        "openai-responses",
+                        &self.client,
+                        request,
+                        progress,
+                        cancel,
+                    )
+                    .await?;
+                    read_stream(
+                        response,
+                        progress.clone(),
+                        cancel.clone(),
+                        ResponsesState {
+                            model: self.model.clone(),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                })
+            },
             progress,
             cancel,
-            ResponsesState {
-                model: self.model.clone(),
-                ..Default::default()
-            },
         )
         .await?;
         crate::runtime_profile::cache_prefix_completed(cache_prefix).await;
