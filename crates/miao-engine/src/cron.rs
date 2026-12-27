@@ -198,7 +198,7 @@ impl Store {
         self.call(move |conn| {
             let tx = crate::store::write_tx(conn)?;
             let initialized: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM engine_event WHERE session_id=?1 AND kind='session.initialized')",
+                "SELECT EXISTS(SELECT 1 FROM engine_session WHERE id=?1)",
                 params![session],
                 |row| row.get(0),
             )?;
