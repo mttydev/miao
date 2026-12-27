@@ -547,6 +547,20 @@ const zh = {
   "proof.copyMarkdown": "复制 PR 交付证明 Markdown",
   "proof.copied": "已复制交付证明",
   "proof.copyFailed": "复制失败，请检查剪贴板权限",
+  "compiler.gradeOptimal": "缓存极佳",
+  "compiler.gradeHealthy": "缓存良好",
+  "compiler.gradeDegraded": "缓存偏低",
+  "compiler.toolBloatBadge": "工具输出偏大",
+  "compiler.stablePrefix": "稳定缓存前缀",
+  "compiler.volatileTail": "易变工具尾部",
+  "compiler.diagnosticsToggle": "缓存编译诊断",
+  "compiler.warmTurns": "热命中 {{count}} 轮",
+  "compiler.rebuilds": "重建 {{count}} 次",
+  "compiler.misses": "未命中 {{turns}} 轮 ({{tokens}})",
+  "compiler.coldGap": "冷失效中位间隔 {{mins}} 分钟",
+  "compiler.lastBreak": "最近失效原因",
+  "compiler.missCausesTitle": "缓存未命中归因",
+  "compiler.adviceTitle": "编译器调优建议",
 } as const
 
 const en: Record<keyof typeof zh, string> = {
@@ -1096,6 +1110,20 @@ const en: Record<keyof typeof zh, string> = {
   "proof.copyMarkdown": "Copy PR Proof Markdown",
   "proof.copied": "Copied Delivery Proof",
   "proof.copyFailed": "Clipboard copy failed",
+  "compiler.gradeOptimal": "Optimal Cache",
+  "compiler.gradeHealthy": "Healthy Cache",
+  "compiler.gradeDegraded": "Cache Degraded",
+  "compiler.toolBloatBadge": "Tool Tail Bloat",
+  "compiler.stablePrefix": "Stable Cached Prefix",
+  "compiler.volatileTail": "Volatile Tool Tail",
+  "compiler.diagnosticsToggle": "Context Compiler",
+  "compiler.warmTurns": "{{count}} warm turns",
+  "compiler.rebuilds": "{{count}} rebuilds",
+  "compiler.misses": "{{turns}} misses ({{tokens}})",
+  "compiler.coldGap": "Median cold gap {{mins}}m",
+  "compiler.lastBreak": "Last prefix break",
+  "compiler.missCausesTitle": "Cache Miss Attribution",
+  "compiler.adviceTitle": "Compiler Recommendations",
 }
 
 export type DesktopTextKey = keyof typeof zh
