@@ -33,6 +33,15 @@ import {
 } from "./events"
 import { buildOpenInMttyCommand } from "./diff-review"
 import { buildCreatorModePrompt } from "./creator-widgets"
+import {
+  automationPresets,
+  formatScheduleLabel,
+  isAutomationDue,
+  loadAutomations,
+  saveAutomations,
+  type AutomationSchedule,
+  type WorkspaceAutomation,
+} from "./automations"
 import { buildHandoffPrompt, rankHandoffCandidates, type HandoffCandidate } from "./model-handoff"
 import { parseDocumentPreviewFromBase64, type DocumentPreview } from "./doc-preview"
 import { DocumentPreviewModal } from "./doc-preview-modal"
@@ -54,6 +63,7 @@ import {
   CheckCircleIcon,
   ChevronDownIcon,
   ChevronRightIcon,
+  ClockIcon,
   CommandIcon,
   CompassIcon,
   FileCodeIcon,
@@ -617,6 +627,73 @@ export function SessionSurface(props: {
   const [settingsTab, setSettingsTab] = createSignal<SettingsTab>("general")
   const [providersOpen, setProvidersOpen] = createSignal(Boolean(props.initialProvidersOpen))
   const [modelPickerOpen, setModelPickerOpen] = createSignal(false)
+  const [automationsOpen, setAutomationsOpen] = createSignal(false)
+  const [allAutomations, setAllAutomations] = createSignal<WorkspaceAutomation[]>(loadAutomations())
+  const [autoNameDraft, setAutoNameDraft] = createSignal("")
+  const [autoPromptDraft, setAutoPromptDraft] = createSignal("")
+  const [autoKindDraft, setAutoKindDraft] = createSignal<"interval" | "daily" | "weekdays">("daily")
+  const [autoMinutesDraft, setAutoMinutesDraft] = createSignal(60)
+  const [autoTimeDraft, setAutoTimeDraft] = createSignal("09:00")
+
+  const workspaceAutomations = createMemo(() =>
+    allAutomations().filter((item) => item.workspace === (props.workspace ?? "")),
+  )
+  const enabledAutomationCount = createMemo(
+    () => workspaceAutomations().filter((item) => item.enabled).length,
+  )
+
+  const updateAutomations = (updater: (prev: WorkspaceAutomation[]) => WorkspaceAutomation[]) => {
+    setAllAutomations((prev) => {
+      const next = updater(prev)
+      saveAutomations(next)
+      return next
+    })
+  }
+
+  const addAutomation = (input: { name: string; prompt: string; schedule: AutomationSchedule }) => {
+    const name = input.name.trim()
+    const prompt = input.prompt.trim()
+    if (!name || !prompt) return
+    const item: WorkspaceAutomation = {
+      id: `auto_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      workspace: props.workspace ?? "",
+      name,
+      prompt,
+      schedule: input.schedule,
+      enabled: true,
+      createdAt: Date.now(),
+    }
+    updateAutomations((prev) => [item, ...prev])
+  }
+
+  const triggerAutomation = async (task: WorkspaceAutomation, openInForeground: boolean) => {
+    const now = Date.now()
+    updateAutomations((prev) =>
+      prev.map((item) => (item.id === task.id ? { ...item, lastRunAt: now } : item)),
+    )
+    try {
+      const sessionID = `ses_${crypto.randomUUID().replaceAll("-", "").slice(0, 24)}`
+      await reader.initialize(sessionID, `[Auto] ${task.name}`)
+      await applyRememberedModelIfNeeded(sessionID, undefined)
+      await reader.admit(sessionID, task.prompt)
+      updateAutomations((prev) =>
+        prev.map((item) => (item.id === task.id ? { ...item, lastRunAt: now, lastSessionId: sessionID } : item)),
+      )
+      if (notifyEnabled()) {
+        props.onNotify?.("miao", desktop.t("automations.triggeredNotify", { name: task.name }))
+      }
+      const list = await refreshSessions().catch(() => [] as EngineSessionSummary[])
+      if (openInForeground) {
+        const match = list.find((s) => s.id === sessionID)
+        if (match) {
+          setAutomationsOpen(false)
+          void open(match, { skipWorkspaceSync: true })
+        }
+      }
+    } catch (cause) {
+      fail(cause)
+    }
+  }
   const [workspaceMenuOpen, setWorkspaceMenuOpen] = createSignal(false)
   const [lightbox, setLightbox] = createSignal<AttachmentPreview>()
   const [dragOver, setDragOver] = createSignal(false)
@@ -2863,6 +2940,12 @@ export function SessionSurface(props: {
       run: () => void runShell(buildOpenInMttyCommand(props.workspace)),
     },
     {
+      id: "automations",
+      label: desktop.t("automations.title"),
+      hint: `${enabledAutomationCount()}`,
+      run: () => setAutomationsOpen(true),
+    },
+    {
       id: "external-sync",
       label: desktop.t("ecosystem.syncTitle"),
       run: () => {
@@ -2935,6 +3018,10 @@ export function SessionSurface(props: {
   }
 
   const activityTimer = window.setInterval(() => {
+    const due = workspaceAutomations().filter((task) => isAutomationDue(task))
+    for (const task of due) {
+      void triggerAutomation(task, false)
+    }
     if (document.visibilityState !== "visible") return
     void refreshSessions().catch(() => {})
     if (!view().running && !sessions().some((item) => item.activeRun)) return
@@ -3358,6 +3445,21 @@ export function SessionSurface(props: {
               </span>
             </button>
           </Show>
+
+          <button
+            type="button"
+            class="miao-press inline-flex h-8 items-center justify-center gap-1.5 rounded-lg px-2 text-11-medium text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+            title={desktop.t("automations.title")}
+            onClick={() => setAutomationsOpen(true)}
+          >
+            <ClockIcon class="size-3.5 shrink-0 miao-accent-text opacity-90" />
+            <span class="hidden lg:inline">{desktop.t("automations.button")}</span>
+            <Show when={enabledAutomationCount() > 0}>
+              <span class="miao-accent-pill rounded-full px-1.5 py-0.5 font-mono text-[10px] leading-none">
+                {enabledAutomationCount()}
+              </span>
+            </Show>
+          </button>
 
           <div ref={ecosystemMenuRef} class="relative">
             <button
@@ -5719,6 +5821,206 @@ export function SessionSurface(props: {
         onConfirm={(options) => void confirmCheckpointRevert(options)}
         onClose={() => setRevertTarget(undefined)}
       />
+
+      <Show when={automationsOpen()}>
+        <div
+          class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]"
+          onClick={() => setAutomationsOpen(false)}
+        >
+          <div
+            class="flex max-h-[85vh] w-full max-w-[700px] flex-col rounded-2xl border border-v2-border-border-muted bg-v2-background-bg-base p-4 shadow-2xl"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div class="flex items-start justify-between gap-3">
+              <div>
+                <h3 class="text-14-medium text-v2-text-text-base">{desktop.t("automations.title")}</h3>
+                <p class="mt-0.5 text-11-regular text-v2-text-text-faint">{desktop.t("automations.subtitle")}</p>
+              </div>
+              <button
+                type="button"
+                class="miao-press inline-flex size-7 items-center justify-center rounded-lg text-v2-text-text-faint hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                onClick={() => setAutomationsOpen(false)}
+              >
+                <XIcon class="size-4" />
+              </button>
+            </div>
+
+            {/* Starter Templates */}
+            <div class="mt-3">
+              <div class="mb-1.5 text-[10.5px] font-medium text-v2-text-text-faint">
+                {desktop.t("automations.presets")}
+              </div>
+              <div class="flex flex-wrap gap-1.5">
+                <For each={automationPresets(desktop.isZh())}>
+                  {(preset) => (
+                    <button
+                      type="button"
+                      class="miao-press inline-flex items-center gap-1.5 rounded-xl border border-v2-border-border-muted bg-v2-background-bg-deep/75 px-2.5 py-1.5 text-[11px] text-v2-text-text-base hover:border-v2-border-border-strong"
+                      onClick={() => addAutomation(preset)}
+                    >
+                      <SparklesIcon class="size-3 shrink-0 miao-accent-text" />
+                      <span>{preset.name}</span>
+                      <span class="font-mono text-[10px] text-v2-text-text-faint">
+                        · {formatScheduleLabel(preset.schedule, desktop.isZh())}
+                      </span>
+                    </button>
+                  )}
+                </For>
+              </div>
+            </div>
+
+            {/* Custom Automation Builder */}
+            <div class="mt-3 flex flex-col gap-2 rounded-xl border border-v2-border-border-muted/75 bg-v2-background-bg-deep/65 p-3">
+              <div class="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  class="min-w-[180px] flex-1 rounded-xl border border-v2-border-border-muted bg-v2-background-bg-base px-2.5 py-1.5 text-[11.5px] outline-none placeholder:text-v2-text-text-faint focus:border-v2-border-border-strong"
+                  placeholder={desktop.t("automations.newName")}
+                  value={autoNameDraft()}
+                  onInput={(event) => setAutoNameDraft(event.currentTarget.value)}
+                />
+                <div class="inline-flex items-center rounded-lg border border-v2-border-border-muted bg-v2-background-bg-base p-0.5 text-[11px]">
+                  {(["daily", "weekdays", "interval"] as const).map((kind) => (
+                    <button
+                      type="button"
+                      class="rounded-md px-2 py-0.5 font-medium"
+                      classList={{
+                        "miao-accent-pill": autoKindDraft() === kind,
+                        "text-v2-text-text-faint hover:text-v2-text-text-base": autoKindDraft() !== kind,
+                      }}
+                      onClick={() => setAutoKindDraft(kind)}
+                    >
+                      {kind === "interval"
+                        ? desktop.t("automations.scheduleInterval")
+                        : kind === "weekdays"
+                          ? desktop.t("automations.scheduleWeekdays")
+                          : desktop.t("automations.scheduleDaily")}
+                    </button>
+                  ))}
+                </div>
+                <Show
+                  when={autoKindDraft() === "interval"}
+                  fallback={
+                    <input
+                      type="time"
+                      class="rounded-lg border border-v2-border-border-muted bg-v2-background-bg-base px-2 py-1 font-mono text-[11px] outline-none"
+                      value={autoTimeDraft()}
+                      onInput={(event) => setAutoTimeDraft(event.currentTarget.value)}
+                    />
+                  }
+                >
+                  <div class="inline-flex items-center gap-1">
+                    <input
+                      type="number"
+                      min="5"
+                      max="1440"
+                      class="w-16 rounded-lg border border-v2-border-border-muted bg-v2-background-bg-base px-2 py-1 font-mono text-[11px] outline-none"
+                      value={autoMinutesDraft()}
+                      onInput={(event) => setAutoMinutesDraft(Math.max(5, Number(event.currentTarget.value) || 60))}
+                    />
+                    <span class="text-[11px] text-v2-text-text-faint">{desktop.t("automations.minutesUnit")}</span>
+                  </div>
+                </Show>
+              </div>
+              <div class="flex items-center gap-2">
+                <input
+                  type="text"
+                  class="min-w-0 flex-1 rounded-xl border border-v2-border-border-muted bg-v2-background-bg-base px-2.5 py-1.5 text-[11.5px] outline-none placeholder:text-v2-text-text-faint focus:border-v2-border-border-strong"
+                  placeholder={desktop.t("automations.newPrompt")}
+                  value={autoPromptDraft()}
+                  onInput={(event) => setAutoPromptDraft(event.currentTarget.value)}
+                />
+                <button
+                  type="button"
+                  disabled={!autoNameDraft().trim() || !autoPromptDraft().trim()}
+                  class="miao-press shrink-0 rounded-xl miao-accent-bg px-3 py-1.5 text-11-medium text-white hover:opacity-90 disabled:opacity-40"
+                  onClick={() => {
+                    const kind = autoKindDraft()
+                    const schedule: AutomationSchedule =
+                      kind === "interval"
+                        ? { kind: "interval", minutes: autoMinutesDraft() }
+                        : kind === "weekdays"
+                          ? { kind: "weekdays", time: autoTimeDraft() }
+                          : { kind: "daily", time: autoTimeDraft() }
+                    addAutomation({ name: autoNameDraft(), prompt: autoPromptDraft(), schedule })
+                    setAutoNameDraft("")
+                    setAutoPromptDraft("")
+                  }}
+                >
+                  {desktop.t("automations.add")}
+                </button>
+              </div>
+            </div>
+
+            {/* Active Automations List */}
+            <div class="mt-3 flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto">
+              <Show
+                when={workspaceAutomations().length > 0}
+                fallback={
+                  <div class="rounded-xl border border-dashed border-v2-border-border-muted px-4 py-8 text-center text-11-regular text-v2-text-text-faint">
+                    {desktop.t("automations.empty")}
+                  </div>
+                }
+              >
+                <For each={workspaceAutomations()}>
+                  {(task) => (
+                    <div class="flex items-start justify-between gap-3 rounded-xl border border-v2-border-border-muted/75 bg-v2-background-bg-deep/45 p-3">
+                      <div class="min-w-0 flex-1">
+                        <div class="flex flex-wrap items-center gap-1.5">
+                          <span class="text-12-medium text-v2-text-text-base">{task.name}</span>
+                          <span class="miao-accent-pill rounded-full px-2 py-0.5 font-mono text-[10px]">
+                            {formatScheduleLabel(task.schedule, desktop.isZh())}
+                          </span>
+                          <span class="text-[10.5px] text-v2-text-text-faint">
+                            {task.lastRunAt
+                              ? desktop.t("automations.lastRun", {
+                                  time: formatSessionTimestamp(task.lastRunAt, desktop.isZh() ? "刚刚" : "Just now", desktop.isZh()),
+                                })
+                              : desktop.t("automations.neverRun")}
+                          </span>
+                        </div>
+                        <p class="mt-1 line-clamp-2 text-[11px] text-v2-text-text-muted">{task.prompt}</p>
+                      </div>
+                      <div class="flex shrink-0 items-center gap-1.5">
+                        <button
+                          type="button"
+                          class="miao-press rounded-lg border border-v2-border-border-muted px-2 py-1 text-[11px] text-v2-text-text-base hover:bg-v2-background-bg-layer-01"
+                          onClick={() => void triggerAutomation(task, true)}
+                        >
+                          {desktop.t("automations.runNow")}
+                        </button>
+                        <button
+                          type="button"
+                          class="miao-press rounded-full px-2 py-1 text-[10.5px] font-medium"
+                          classList={{
+                            "miao-accent-pill": task.enabled,
+                            "bg-v2-background-bg-layer-02 text-v2-text-text-faint": !task.enabled,
+                          }}
+                          onClick={() =>
+                            updateAutomations((prev) =>
+                              prev.map((item) => (item.id === task.id ? { ...item, enabled: !item.enabled } : item)),
+                            )
+                          }
+                        >
+                          {task.enabled ? "ON" : "OFF"}
+                        </button>
+                        <button
+                          type="button"
+                          class="miao-press rounded-lg p-1 text-v2-text-text-faint hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                          title={desktop.t("automations.delete")}
+                          onClick={() => updateAutomations((prev) => prev.filter((item) => item.id !== task.id))}
+                        >
+                          <TrashIcon class="size-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </For>
+              </Show>
+            </div>
+          </div>
+        </div>
+      </Show>
     </div>
   )
 }
