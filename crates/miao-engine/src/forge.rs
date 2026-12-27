@@ -225,11 +225,11 @@ pub fn parse_remote_url(raw: &str) -> Option<ParsedRemote> {
     let (host, path) = if let Some(rest) = trimmed.strip_prefix("git@") {
         let (h, p) = rest.split_once(':')?;
         (h.to_ascii_lowercase(), p)
-    } else if let Some(rest) = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-        .or_else(|| trimmed.strip_prefix("ssh://"))
-    {
+    } else {
+        let rest = trimmed
+            .strip_prefix("https://")
+            .or_else(|| trimmed.strip_prefix("http://"))
+            .or_else(|| trimmed.strip_prefix("ssh://"))?;
         let without_user = rest
             .rsplit_once('@')
             .map(|(_, after)| after)
@@ -240,8 +240,6 @@ pub fn parse_remote_url(raw: &str) -> Option<ParsedRemote> {
             .map(|(h, _)| h)
             .unwrap_or(host_port);
         (host.to_ascii_lowercase(), p)
-    } else {
-        return None;
     };
 
     let clean_path = path.trim_matches('/').trim_end_matches(".git");
