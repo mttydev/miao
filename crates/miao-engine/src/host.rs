@@ -577,6 +577,32 @@ impl Host {
                 serde_json::to_value(crate::external_sync::status(ws.as_deref()))
                     .map_err(Error::from)
             }
+            Command::ServiceStatus => runtime.store().service_status().await,
+            Command::MiniBotPoll {
+                workspace,
+                issue_label,
+                max_triggers,
+                dry_run,
+            } => {
+                let ws = workspace
+                    .as_deref()
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| {
+                        std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+                    });
+                let report = crate::mini_bot::poll_and_dispatch(
+                    runtime.store(),
+                    &ws,
+                    issue_label.as_deref(),
+                    max_triggers,
+                    dry_run,
+                )
+                .await?;
+                serde_json::to_value(report).map_err(Error::from)
+            }
+            Command::MiniBotHistory { limit } => {
+                runtime.store().minibot_history(limit.unwrap_or(50)).await
+            }
             Command::ExternalSyncConfigure {
                 enabled,
                 auto_sync_on_startup,

@@ -466,6 +466,8 @@ impl Store {
                      CREATE TABLE IF NOT EXISTS engine_staged_revert(session_id TEXT PRIMARY KEY REFERENCES engine_session(id),boundary_seq INTEGER NOT NULL,snapshot_id INTEGER NOT NULL,scope TEXT NOT NULL DEFAULT 'both',restored TEXT NOT NULL,created TEXT NOT NULL,removed TEXT NOT NULL,previous TEXT NOT NULL);
                      CREATE TABLE IF NOT EXISTS engine_turn_checkpoint(session_id TEXT NOT NULL REFERENCES engine_session(id) ON DELETE CASCADE,boundary_seq INTEGER NOT NULL,turn INTEGER NOT NULL,git_ref TEXT,commit_sha TEXT,tree_sha TEXT,degraded INTEGER NOT NULL DEFAULT 0,reason TEXT,created_at_ms INTEGER NOT NULL,PRIMARY KEY(session_id,boundary_seq));
                      CREATE INDEX IF NOT EXISTS engine_turn_checkpoint_turn ON engine_turn_checkpoint(session_id,turn DESC);
+                     CREATE TABLE IF NOT EXISTS engine_minibot_trigger(idempotency_key TEXT PRIMARY KEY,kind TEXT NOT NULL,repo TEXT NOT NULL,number INTEGER NOT NULL,sha TEXT,session_id TEXT,worktree_name TEXT,status TEXT NOT NULL,created_at_ms INTEGER NOT NULL);
+                     CREATE INDEX IF NOT EXISTS engine_minibot_trigger_created ON engine_minibot_trigger(created_at_ms DESC);
                      CREATE TABLE IF NOT EXISTS engine_migration(id TEXT PRIMARY KEY,session_id TEXT NOT NULL REFERENCES engine_session(id),direction TEXT NOT NULL,state TEXT NOT NULL,bundle_sha256 TEXT NOT NULL,source_high_seq INTEGER NOT NULL,created_ms INTEGER NOT NULL,updated_ms INTEGER NOT NULL);
                      CREATE INDEX IF NOT EXISTS engine_migration_session ON engine_migration(session_id,state);",
                 )?;
