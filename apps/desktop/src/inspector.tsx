@@ -53,6 +53,7 @@ import {
 } from "./inspector-usage"
 import type { MiaoAccountStatus } from "./providers-modal"
 import { getMiaoPricingWindow, summarizeMiaoWallet } from "./wallet"
+import { buildSavingsCardSvg, renderSavingsCardPngBlob, svgToDataUrl } from "./savings-card"
 import {
   AlertCircleIcon,
   ArrowDownLeftIcon,
@@ -740,6 +741,87 @@ export function InspectorPanel(props: InspectorProps) {
 
   const providerMeters = createMemo(() => resolveProviderMeters(props.quota, props.activeProvider, props.miaoWallet))
   const [pricingNow, setPricingNow] = createSignal(new Date())
+  const [savingsModalOpen, setSavingsModalOpen] = createSignal(false)
+  const [savingsBusy, setSavingsBusy] = createSignal(false)
+  const [savingsNotice, setSavingsNotice] = createSignal<string | undefined>()
+
+  const savingsCardSvg = createMemo(() => {
+    const totals = dailyCurrencyTotals()
+    const spentLabel =
+      totals.length > 0
+        ? totals.map((entry) => formatMoney(entry.spent, entry.currency)).join(" + ")
+        : desktop.isZh()
+          ? "¥0.00"
+          : "$0.00"
+    const savedEntries = totals.filter((entry) => entry.saved > 0)
+    const savedLabel =
+      savedEntries.length > 0
+        ? savedEntries.map((entry) => formatMoney(entry.saved, entry.currency)).join(" + ")
+        : totals.length > 0
+          ? formatMoney(0, totals[0].currency)
+          : desktop.isZh()
+            ? "¥0.00"
+            : "$0.00"
+    const rawRatio = props.hourlyUsage?.totals?.cache_hit_ratio ?? props.contextUsage?.cacheHitRatio
+    const cacheHitPct = typeof rawRatio === "number" ? Math.round(rawRatio * 100) : undefined
+    const now = new Date()
+    const dateLabel = `${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`
+    return buildSavingsCardSvg({
+      isZh: desktop.isZh(),
+      periodLabel: "24h",
+      dateLabel,
+      spentLabel,
+      savedLabel,
+      cacheHitPct,
+      turns: props.hourlyUsage?.totals?.turns ?? sessionBilling().turns,
+      tokensLabel: compactTokens(props.hourlyUsage?.totals?.tokens ?? 0),
+      topModels: activeDailyModels().slice(0, 3).map((m) => ({
+        name: m.name,
+        turns: m.turns,
+        hitPct: m.hitPct,
+      })),
+    })
+  })
+
+  const downloadSavingsPng = async () => {
+    setSavingsBusy(true)
+    setSavingsNotice(undefined)
+    try {
+      const blob = await renderSavingsCardPngBlob(savingsCardSvg())
+      const url = URL.createObjectURL(blob)
+      const anchor = document.createElement("a")
+      anchor.href = url
+      anchor.download = `miao-savings-${new Date().toISOString().slice(0, 10)}.png`
+      document.body.appendChild(anchor)
+      anchor.click()
+      anchor.remove()
+      window.setTimeout(() => URL.revokeObjectURL(url), 5000)
+    } finally {
+      setSavingsBusy(false)
+    }
+  }
+
+  const copySavingsPng = async () => {
+    setSavingsBusy(true)
+    setSavingsNotice(undefined)
+    try {
+      const blob = await renderSavingsCardPngBlob(savingsCardSvg())
+      const ClipboardItemCtor = window.ClipboardItem
+      if (ClipboardItemCtor && navigator.clipboard?.write) {
+        await navigator.clipboard.write([new ClipboardItemCtor({ "image/png": blob })])
+        setSavingsNotice(desktop.t("savingsCard.copied"))
+        window.setTimeout(() => setSavingsNotice(undefined), 2400)
+        return
+      }
+      await downloadSavingsPng()
+      setSavingsNotice(desktop.t("savingsCard.copyFailed"))
+    } catch {
+      await downloadSavingsPng().catch(() => {})
+      setSavingsNotice(desktop.t("savingsCard.copyFailed"))
+    } finally {
+      setSavingsBusy(false)
+    }
+  }
   const pricingWindow = createMemo(() => getMiaoPricingWindow(pricingNow(), desktop.isZh()))
   const pricingTimer = window.setInterval(() => setPricingNow(new Date()), 30_000)
   onCleanup(() => window.clearInterval(pricingTimer))
@@ -1310,6 +1392,17 @@ export function InspectorPanel(props: InspectorProps) {
                     <span class="miao-kicker text-v2-text-text-faint">
                       {isPlanProvider() ? desktop.t("inspector.dailyUsage") : desktop.t("inspector.dailySpend")}
                     </span>
+                    <button
+                      type="button"
+                      class="miao-press miao-accent-pill ml-1 inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium hover:opacity-90"
+                      onClick={() => {
+                        setSavingsNotice(undefined)
+                        setSavingsModalOpen(true)
+                      }}
+                    >
+                      <SparklesIcon class="size-2.5 shrink-0" />
+                      <span>{desktop.t("savingsCard.button")}</span>
+                    </button>
                   </div>
                   <Show when={!isPlanProvider()}>
                     <Show
@@ -2503,6 +2596,60 @@ export function InspectorPanel(props: InspectorProps) {
           </Show>
         </div>
       </div>
+
+      <Show when={savingsModalOpen()}>
+        <div
+          class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]"
+          onClick={() => setSavingsModalOpen(false)}
+        >
+          <div
+            class="w-full max-w-[680px] rounded-2xl border border-v2-border-border-muted bg-v2-background-bg-base p-4 shadow-2xl"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div class="flex items-start justify-between gap-3">
+              <div>
+                <h3 class="text-14-medium text-v2-text-text-base">{desktop.t("savingsCard.title")}</h3>
+                <p class="mt-0.5 text-11-regular text-v2-text-text-faint">{desktop.t("savingsCard.subtitle")}</p>
+              </div>
+              <button
+                type="button"
+                class="miao-press inline-flex size-7 items-center justify-center rounded-lg text-v2-text-text-faint hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                onClick={() => setSavingsModalOpen(false)}
+              >
+                <XIcon class="size-4" />
+              </button>
+            </div>
+            <div class="mt-3 overflow-hidden rounded-xl border border-v2-border-border-muted/70 bg-v2-background-bg-deep/60 p-2">
+              <img
+                src={svgToDataUrl(savingsCardSvg())}
+                alt={desktop.t("savingsCard.title")}
+                class="block h-auto w-full rounded-lg"
+              />
+            </div>
+            <div class="mt-3 flex flex-wrap items-center justify-between gap-2">
+              <div class="text-11-regular miao-accent-text">{savingsNotice() ?? ""}</div>
+              <div class="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={savingsBusy()}
+                  class="miao-press rounded-xl border border-v2-border-border-muted px-3 py-1.5 text-12-medium text-v2-text-text-base hover:bg-v2-background-bg-layer-01 disabled:opacity-45"
+                  onClick={() => void downloadSavingsPng()}
+                >
+                  {desktop.t("savingsCard.downloadPng")}
+                </button>
+                <button
+                  type="button"
+                  disabled={savingsBusy()}
+                  class="miao-press rounded-xl miao-accent-bg px-3.5 py-1.5 text-12-medium text-white hover:opacity-90 disabled:opacity-45"
+                  onClick={() => void copySavingsPng()}
+                >
+                  {desktop.t("savingsCard.copyPng")}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </Show>
     </aside>
   )
 }
