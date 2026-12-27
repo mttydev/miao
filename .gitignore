@@ -2,6 +2,7 @@
 node_modules
 .worktrees
 .miao-worktrees
+.miao/checkpoints/
 .env
 .env.local
 .idea

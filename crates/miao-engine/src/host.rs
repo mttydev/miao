@@ -868,6 +868,20 @@ impl Host {
             Command::RevertCommit { session_id } => {
                 runtime.store().revert_commit(&session_id).await
             }
+            Command::CheckpointList { session_id } => {
+                runtime.store().list_turn_checkpoints(&session_id).await
+            }
+            Command::CheckpointRewind {
+                session_id,
+                boundary_seq,
+                checkpoint,
+                force,
+            } => {
+                runtime
+                    .store()
+                    .rewind_turn_checkpoint(&session_id, boundary_seq, checkpoint.as_deref(), force)
+                    .await
+            }
             Command::Events { session_id, after } => runtime
                 .store()
                 .events(&session_id, after, 100)

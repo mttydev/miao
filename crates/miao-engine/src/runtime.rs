@@ -6435,6 +6435,10 @@ command: None,
             .store
             .capture_file_snapshot(session, assistant_boundary)
             .await;
+        let _ = inner
+            .store
+            .capture_turn_checkpoint(session, assistant_boundary)
+            .await;
         // Reaching this point means the reply settled normally, so this is the
         // boundary the auto-extraction stride counts. The pass is spawned and
         // never awaited: it must not block the turn, and every failure inside

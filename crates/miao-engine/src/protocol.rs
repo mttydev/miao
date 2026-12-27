@@ -1012,6 +1012,22 @@ pub enum Command {
     RevertCommit {
         session_id: String,
     },
+    /// List hidden Git-ref turn checkpoints recorded for a Session.
+    CheckpointList {
+        session_id: String,
+    },
+    /// Atomically rewind workspace files (via hidden `refs/miao/turn/*`) and
+    /// conversation history within one transaction boundary. Outside a Git
+    /// repository this explicitly degrades to conversation-only rewind.
+    CheckpointRewind {
+        session_id: String,
+        #[serde(default)]
+        boundary_seq: Option<u64>,
+        #[serde(default)]
+        checkpoint: Option<String>,
+        #[serde(default)]
+        force: bool,
+    },
     Events {
         session_id: String,
         #[serde(default)]
