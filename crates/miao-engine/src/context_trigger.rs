@@ -1565,8 +1565,8 @@ pub fn prune_history_with_stats(
                 compressed
             } else {
                 let head = floor_boundary(&compressed, keep_head);
-                let tail = (compressed.len() - ceil_boundary_from_end(&compressed, keep_tail))
-                    .max(head);
+                let tail =
+                    (compressed.len() - ceil_boundary_from_end(&compressed, keep_tail)).max(head);
                 let diagnostics =
                     extract_middle_diagnostics(&compressed[head..tail], (keep_head / 3).min(768));
                 // Pruning stays recoverable: the marker names the handle that
@@ -2938,7 +2938,10 @@ mod tests {
         assert!(dropped > 0);
         let pruned = messages[0].content[0]["content"].as_str().unwrap();
         assert!(pruned.contains("elided by context management"), "{pruned}");
-        assert!(pruned.contains("error[E0308]: mismatched types"), "{pruned}");
+        assert!(
+            pruned.contains("error[E0308]: mismatched types"),
+            "{pruned}"
+        );
         assert!(pruned.contains("panicked at src/handler.rs:88"), "{pruned}");
     }
 
