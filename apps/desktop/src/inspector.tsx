@@ -32,7 +32,14 @@ import {
   type ParsedDiffLine,
 } from "./diff-review"
 import type { SessionArtifact, SessionContextUsage } from "./events"
-import { buildGitCommitCommand, extractPrUrl } from "./git-workflow"
+import {
+  buildFetchPrFeedbackCommand,
+  buildGitCommitCommand,
+  extractPrUrl,
+  formatPrFeedbackPrompt,
+  parsePrFeedback,
+  type PrFeedback,
+} from "./git-workflow"
 import { buildGoalResumePrompt, deriveSessionGoalState } from "./goal-resume"
 import { buildSubagentCards, type SubagentCardItem } from "./subagent-panel"
 import { useDesktopText } from "./i18n"
@@ -199,6 +206,7 @@ function UnifiedDiffView(props: {
   diff: string
   comments: DiffReviewComment[]
   onAddComment: (comment: Omit<DiffReviewComment, "id">) => void
+  onSendImmediateComment?: (comment: Omit<DiffReviewComment, "id">) => void
   onRemoveComment: (id: string) => void
 }) {
   const desktop = useDesktopText()
@@ -220,19 +228,24 @@ function UnifiedDiffView(props: {
     setDraftText("")
   }
 
-  const commitDraft = () => {
+  const commitDraft = (sendImmediately = false) => {
     const target = draftTarget()
     const body = draftText().trim()
     if (!target || !body) return
-    props.onAddComment({
+    const payload = {
       path: props.path,
       line: target.line,
       side: target.side,
       snippet: target.snippet,
       comment: body,
-    })
+    }
     setDraftTarget(undefined)
     setDraftText("")
+    if (sendImmediately && props.onSendImmediateComment) {
+      props.onSendImmediateComment(payload)
+      return
+    }
+    props.onAddComment(payload)
   }
 
   return (
@@ -297,7 +310,7 @@ function UnifiedDiffView(props: {
                     onKeyDown={(event) => {
                       if (event.key === "Enter") {
                         event.preventDefault()
-                        commitDraft()
+                        commitDraft(event.metaKey || event.ctrlKey)
                       } else if (event.key === "Escape") {
                         event.preventDefault()
                         setDraftTarget(undefined)
@@ -307,11 +320,21 @@ function UnifiedDiffView(props: {
                   <button
                     type="button"
                     disabled={!draftText().trim()}
-                    class="miao-press shrink-0 rounded-md miao-accent-bg px-2 py-0.5 text-[11px] font-medium text-white disabled:opacity-35"
-                    onClick={commitDraft}
+                    class="miao-press shrink-0 rounded-md border border-v2-border-border-muted bg-v2-background-bg-layer-01 px-2 py-0.5 text-[11px] font-medium text-v2-text-text-base disabled:opacity-35"
+                    onClick={() => commitDraft(false)}
                   >
                     {desktop.t("diff.commentAdd")}
                   </button>
+                  <Show when={props.onSendImmediateComment}>
+                    <button
+                      type="button"
+                      disabled={!draftText().trim()}
+                      class="miao-press shrink-0 rounded-md miao-accent-bg px-2 py-0.5 text-[11px] font-medium text-white disabled:opacity-35"
+                      onClick={() => commitDraft(true)}
+                    >
+                      {desktop.t("diff.commentSendNow")}
+                    </button>
+                  </Show>
                   <button
                     type="button"
                     class="shrink-0 px-1 text-[11px] text-v2-text-text-faint hover:text-v2-text-text-base"
@@ -336,8 +359,9 @@ export function InspectorPanel(props: InspectorProps) {
   const [shellLog, setShellLog] = createSignal<Array<{ cmd: string; out: string; exitCode?: number; durationMs?: number }>>([])
   const [copiedDiff, setCopiedDiff] = createSignal(false)
   const [commitMessage, setCommitMessage] = createSignal("")
-  const [gitBusy, setGitBusy] = createSignal<"commit" | "push" | "pr" | "discard" | undefined>()
+  const [gitBusy, setGitBusy] = createSignal<"commit" | "push" | "pr" | "prCheck" | "discard" | undefined>()
   const [gitNotice, setGitNotice] = createSignal<{ ok: boolean; text: string; url?: string } | undefined>()
+  const [prFeedback, setPrFeedback] = createSignal<PrFeedback | undefined>()
   const [diffScope, setDiffScope] = createSignal<DiffScope>("all")
   const [reviewComments, setReviewComments] = createSignal<DiffReviewComment[]>([])
   const [confirmDiscardPath, setConfirmDiscardPath] = createSignal<string | undefined>()
@@ -411,6 +435,54 @@ export function InspectorPanel(props: InspectorProps) {
     const prompt = formatDiffReviewPrompt(items)
     if (!prompt) return
     setReviewComments([])
+    await props.onSendPrompt(prompt)
+  }
+
+  const sendImmediateReviewComment = async (input: Omit<DiffReviewComment, "id">) => {
+    if (!props.onSendPrompt) {
+      addReviewComment(input)
+      return
+    }
+    const prompt = formatDiffReviewPrompt([{ ...input, id: "rc_now" }])
+    if (!prompt) return
+    await props.onSendPrompt(prompt)
+  }
+
+  const checkPrFeedback = async () => {
+    if (gitBusy()) return
+    setGitBusy("prCheck")
+    setGitNotice(undefined)
+    try {
+      const res = await props.onRunShell(buildFetchPrFeedbackCommand())
+      const parsed = parsePrFeedback(res.output)
+      if (!parsed) {
+        setPrFeedback(undefined)
+        setGitNotice({ ok: false, text: desktop.t("git.noPr") })
+        return
+      }
+      setPrFeedback(parsed)
+      if (parsed.failedChecks.length === 0 && parsed.reviewNotes.length === 0) {
+        const suffix = parsed.pendingChecks > 0 ? ` · ${desktop.t("git.prPending", { count: parsed.pendingChecks })}` : ""
+        setGitNotice({
+          ok: true,
+          text: `${desktop.t("git.prAllGreen", { number: parsed.number })}${suffix}`,
+          url: parsed.url,
+        })
+      }
+    } catch (cause) {
+      setPrFeedback(undefined)
+      setGitNotice({ ok: false, text: cause instanceof Error ? cause.message : String(cause) })
+    } finally {
+      setGitBusy(undefined)
+    }
+  }
+
+  const sendPrFeedbackToAi = async () => {
+    const current = prFeedback()
+    if (!current || !props.onSendPrompt) return
+    const prompt = formatPrFeedbackPrompt(current, desktop.isZh())
+    if (!prompt) return
+    setPrFeedback(undefined)
     await props.onSendPrompt(prompt)
   }
 
@@ -1734,7 +1806,77 @@ export function InspectorPanel(props: InspectorProps) {
                       <GitBranchIcon class="size-3 shrink-0" />
                       <span>{gitBusy() === "pr" ? desktop.t("git.creatingPr") : desktop.t("git.createPr")}</span>
                     </button>
+                    <button
+                      type="button"
+                      disabled={Boolean(gitBusy())}
+                      class="miao-press inline-flex h-7 flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-xl border border-v2-border-border-muted/80 bg-v2-background-bg-deep/70 px-2 text-[11.5px] font-medium text-v2-text-text-base hover:border-v2-border-border-strong hover:bg-v2-background-bg-layer-01 disabled:opacity-40"
+                      onClick={() => void checkPrFeedback()}
+                    >
+                      <CheckCircleIcon class="size-3 shrink-0" />
+                      <span>{gitBusy() === "prCheck" ? desktop.t("git.checkingPr") : desktop.t("git.checkPr")}</span>
+                    </button>
                   </div>
+                  <Show when={prFeedback() && (prFeedback()!.failedChecks.length > 0 || prFeedback()!.reviewNotes.length > 0)}>
+                    {(_) => {
+                      const fb = () => prFeedback()!
+                      return (
+                        <div class="miao-rust-surface flex flex-col gap-2 rounded-xl border p-2.5 text-[11px]">
+                          <div class="flex items-center justify-between gap-2">
+                            <span class="min-w-0 truncate font-medium text-v2-text-text-base">
+                              PR #{fb().number}
+                              <Show when={fb().failedChecks.length > 0}>
+                                {` · ${desktop.t("git.prFailedCount", { count: fb().failedChecks.length })}`}
+                              </Show>
+                              <Show when={fb().reviewNotes.length > 0}>
+                                {` · ${desktop.t("git.prReviewCount", { count: fb().reviewNotes.length })}`}
+                              </Show>
+                            </span>
+                            <button
+                              type="button"
+                              class="shrink-0 text-v2-text-text-faint hover:text-v2-text-text-base"
+                              onClick={() => setPrFeedback(undefined)}
+                            >
+                              ×
+                            </button>
+                          </div>
+                          <Show when={fb().failedChecks.length > 0}>
+                            <div class="flex flex-wrap gap-1">
+                              <For each={fb().failedChecks.slice(0, 4)}>
+                                {(check) => (
+                                  <span class="truncate rounded-md bg-v2-background-bg-base/80 px-1.5 py-0.5 font-mono text-[10px]">
+                                    {check.name}
+                                  </span>
+                                )}
+                              </For>
+                            </div>
+                          </Show>
+                          <div class="flex items-center justify-end gap-1.5">
+                            <Show when={fb().url}>
+                              {(url) => (
+                                <button
+                                  type="button"
+                                  class="miao-press rounded-lg px-2 py-1 text-[10.5px] font-medium text-v2-text-text-muted hover:bg-v2-background-bg-base/60 hover:text-v2-text-text-base"
+                                  onClick={() => props.onOpenPath(url())}
+                                >
+                                  {desktop.t("git.openPr")}
+                                </button>
+                              )}
+                            </Show>
+                            <Show when={props.onSendPrompt}>
+                              <button
+                                type="button"
+                                class="miao-press inline-flex items-center gap-1 rounded-lg miao-accent-bg px-2.5 py-1 text-[10.5px] font-medium text-white hover:opacity-90"
+                                onClick={() => void sendPrFeedbackToAi()}
+                              >
+                                <SendIcon class="size-2.5" />
+                                <span>{desktop.t("git.fixPrWithAi")}</span>
+                              </button>
+                            </Show>
+                          </div>
+                        </div>
+                      )
+                    }}
+                  </Show>
                   <Show when={gitNotice()}>
                     {(notice) => (
                       <div
@@ -1946,6 +2088,7 @@ export function InspectorPanel(props: InspectorProps) {
                                 diff={diff()}
                                 comments={reviewComments()}
                                 onAddComment={addReviewComment}
+                                onSendImmediateComment={props.onSendPrompt ? (item) => void sendImmediateReviewComment(item) : undefined}
                                 onRemoveComment={removeReviewComment}
                               />
                             )}

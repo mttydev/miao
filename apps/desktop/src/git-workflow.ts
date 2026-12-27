@@ -1,5 +1,5 @@
 /**
- * Pure helpers for T3-style Git workflow actions (Commit, Push, PR creation)
+ * Pure helpers for Git workflow actions (Commit, Push, PR creation, PR checks/review triage)
  * and isolated Git worktree naming.
  */
 
@@ -35,4 +35,154 @@ export function buildGitCommitCommand(message: string): string | undefined {
 export function extractPrUrl(output: string): string | undefined {
   const match = output.match(/https?:\/\/[^\s"'<>]+\/(?:pull|merge_requests)\/\d+/i)
   return match?.[0]
+}
+
+export type PrCheckFailure = {
+  name: string
+  conclusion: string
+  url?: string
+}
+
+export type PrReviewNote = {
+  author: string
+  state?: string
+  body: string
+}
+
+export type PrFeedback = {
+  number: number
+  title: string
+  url?: string
+  branch?: string
+  failedChecks: PrCheckFailure[]
+  pendingChecks: number
+  reviewNotes: PrReviewNote[]
+}
+
+const FAILING_CONCLUSIONS = new Set([
+  "FAILURE",
+  "TIMED_OUT",
+  "CANCELLED",
+  "ACTION_REQUIRED",
+  "STARTUP_FAILURE",
+  "ERROR",
+])
+
+const PENDING_STATES = new Set(["IN_PROGRESS", "QUEUED", "PENDING", "EXPECTED", "WAITING", "REQUESTED"])
+
+export function buildFetchPrFeedbackCommand(): string {
+  return "gh pr view --json number,title,url,headRefName,statusCheckRollup,reviews,comments"
+}
+
+export function parsePrFeedback(output: string): PrFeedback | undefined {
+  const start = output.indexOf("{")
+  const end = output.lastIndexOf("}")
+  if (start < 0 || end <= start) return undefined
+  let parsed: Record<string, unknown>
+  try {
+    parsed = JSON.parse(output.slice(start, end + 1)) as Record<string, unknown>
+  } catch {
+    return undefined
+  }
+  const number = typeof parsed.number === "number" ? parsed.number : undefined
+  if (!number) return undefined
+  const title = typeof parsed.title === "string" ? parsed.title.trim() : `PR #${number}`
+  const url = typeof parsed.url === "string" && parsed.url.trim() ? parsed.url.trim() : undefined
+  const branch = typeof parsed.headRefName === "string" && parsed.headRefName.trim() ? parsed.headRefName.trim() : undefined
+
+  const failedChecks: PrCheckFailure[] = []
+  let pendingChecks = 0
+  const rollup = Array.isArray(parsed.statusCheckRollup) ? parsed.statusCheckRollup : []
+  for (const raw of rollup) {
+    if (!raw || typeof raw !== "object") continue
+    const item = raw as Record<string, unknown>
+    const name = String(item.name ?? item.context ?? "").trim()
+    if (!name) continue
+    const conclusion = String(item.conclusion ?? "").toUpperCase()
+    const status = String(item.status ?? item.state ?? "").toUpperCase()
+    const checkUrl =
+      typeof item.detailsUrl === "string"
+        ? item.detailsUrl
+        : typeof item.targetUrl === "string"
+          ? item.targetUrl
+          : undefined
+    if (FAILING_CONCLUSIONS.has(conclusion) || FAILING_CONCLUSIONS.has(status)) {
+      failedChecks.push({ name, conclusion: conclusion || status, url: checkUrl })
+      continue
+    }
+    if (!conclusion && PENDING_STATES.has(status)) {
+      pendingChecks += 1
+    }
+  }
+
+  const reviewNotes: PrReviewNote[] = []
+  const pushNote = (author: unknown, body: unknown, state?: unknown) => {
+    const text = typeof body === "string" ? body.trim() : ""
+    if (!text) return
+    const login =
+      author && typeof author === "object" && typeof (author as { login?: unknown }).login === "string"
+        ? (author as { login: string }).login
+        : "reviewer"
+    if (/\[bot\]$/i.test(login)) return
+    reviewNotes.push({
+      author: login,
+      state: typeof state === "string" && state ? state : undefined,
+      body: text.length > 600 ? `${text.slice(0, 600)}…` : text,
+    })
+  }
+
+  const reviews = Array.isArray(parsed.reviews) ? parsed.reviews : []
+  for (const raw of reviews) {
+    if (!raw || typeof raw !== "object") continue
+    const item = raw as Record<string, unknown>
+    pushNote(item.author, item.body, item.state)
+  }
+
+  const comments = Array.isArray(parsed.comments) ? parsed.comments : []
+  for (const raw of comments.slice(-6)) {
+    if (!raw || typeof raw !== "object") continue
+    const item = raw as Record<string, unknown>
+    pushNote(item.author, item.body)
+  }
+
+  return {
+    number,
+    title,
+    url,
+    branch,
+    failedChecks,
+    pendingChecks,
+    reviewNotes: reviewNotes.slice(-8),
+  }
+}
+
+export function formatPrFeedbackPrompt(feedback: PrFeedback, isZh: boolean): string | undefined {
+  if (feedback.failedChecks.length === 0 && feedback.reviewNotes.length === 0) return undefined
+  const lines: string[] = [
+    isZh
+      ? `请针对当前 PR #${feedback.number}（${feedback.title}）的失败检查与评审意见逐项排查并修复：`
+      : `Please investigate and fix the failing checks and review feedback on PR #${feedback.number} (${feedback.title}):`,
+  ]
+  if (feedback.url) lines.push(`PR: ${feedback.url}`)
+  if (feedback.failedChecks.length > 0) {
+    lines.push("")
+    lines.push(isZh ? "### 失败的 CI 检查" : "### Failing CI Checks")
+    for (const check of feedback.failedChecks) {
+      lines.push(`- ${check.name} (${check.conclusion})${check.url ? ` — ${check.url}` : ""}`)
+    }
+    lines.push(
+      isZh
+        ? "请先用 `gh run view --log-failed` 查看具体报错日志，修复根因后运行对应测试确认通过。"
+        : "Inspect failure logs via `gh run view --log-failed`, fix the root cause, and re-run the relevant tests.",
+    )
+  }
+  if (feedback.reviewNotes.length > 0) {
+    lines.push("")
+    lines.push(isZh ? "### PR 评审意见" : "### Review Comments")
+    for (const note of feedback.reviewNotes) {
+      const tag = note.state ? ` [${note.state}]` : ""
+      lines.push(`- @${note.author}${tag}: ${note.body}`)
+    }
+  }
+  return lines.join("\n")
 }
