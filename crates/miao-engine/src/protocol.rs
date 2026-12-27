@@ -73,9 +73,9 @@ impl Attachment {
             return Err(Error::Invalid("unsupported attachment media type".into()));
         }
         if (self.data.is_empty() && !self.mime.starts_with("text/"))
-            || self.data.len() > 8 * 1024 * 1024
+            || self.data.len() > 12 * 1024 * 1024
         {
-            return Err(Error::Invalid("attachment data must be 1..8 MiB".into()));
+            return Err(Error::Invalid("attachment data must be 1..12 MiB".into()));
         }
         if !self
             .data

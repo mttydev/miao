@@ -782,6 +782,11 @@ fn infer_local_file_mime(path: &std::path::Path) -> &'static str {
     }
 }
 
+const MAX_INLINE_IMAGE_INPUT_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_INLINE_PDF_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_INLINE_TEXT_BYTES: u64 = 512 * 1024;
+const MAX_OFFICE_EXTRACT_BYTES: u64 = 32 * 1024 * 1024;
+
 #[tauri::command]
 #[specta::specta]
 fn inspect_local_file(app: AppHandle, path: String) -> Result<LocalFileInspection, String> {
@@ -808,10 +813,18 @@ fn inspect_local_file(app: AppHandle, path: String) -> Result<LocalFileInspectio
         .to_string();
     let mime = infer_local_file_mime(&file_path);
     let size = metadata.len();
-    // Only read small inline images for vision/thumbnail preview; never copy documents to workspace.
-    let data_base64 = if matches!(mime, "image/png" | "image/jpeg" | "image/gif" | "image/webp")
-        && size <= 4 * 1024 * 1024
-    {
+    let inline_media = matches!(mime, "image/png" | "image/jpeg" | "image/gif" | "image/webp")
+        && size <= MAX_INLINE_IMAGE_INPUT_BYTES;
+    let inline_document = mime == "application/pdf" && size <= MAX_INLINE_PDF_BYTES;
+    let inline_text = mime.starts_with("text/") && size <= MAX_INLINE_TEXT_BYTES;
+    let office_document = matches!(
+        mime,
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            | "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    ) && size <= MAX_OFFICE_EXTRACT_BYTES;
+    // Read only the bytes the renderer can inline or extract; large files stay path references.
+    let data_base64 = if inline_media || inline_document || inline_text || office_document {
         std::fs::read(&file_path).ok().map(|bytes| encode_base64(&bytes))
     } else {
         None

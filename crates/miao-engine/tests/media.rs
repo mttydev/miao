@@ -542,11 +542,11 @@ async fn unsupported_media_is_rejected_before_any_durable_state() {
         Err(Error::Invalid(message)) if message == "PDF attachment has no PDF header"
     ));
     let oversized: Attachment =
-        serde_json::from_value(json!({"mime":"image/png","data":"A".repeat(8 * 1024 * 1024 + 1)}))
+        serde_json::from_value(json!({"mime":"image/png","data":"A".repeat(12 * 1024 * 1024 + 1)}))
             .unwrap();
     assert!(matches!(
         store.admit_with(input(), vec![oversized]).await,
-        Err(Error::Invalid(message)) if message == "attachment data must be 1..8 MiB"
+        Err(Error::Invalid(message)) if message == "attachment data must be 1..12 MiB"
     ));
     let binary_text: Attachment =
         serde_json::from_value(json!({"mime":"text/plain","data":"//4="})).unwrap();
