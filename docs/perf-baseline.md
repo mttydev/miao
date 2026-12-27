@@ -38,3 +38,5 @@ Wire-byte measurement needs the engine protocol trace on a fresh session open (`
 ## Regression gates
 
 Once baselines repeat across two milestones, CI fails a change that moves any tracked metric by more than 10% without an explicit baseline update in the same PR. The gate compares the script's output against `docs/perf-baseline.md` as committed on `main`.
+
+<!-- workflow startup verification marker: safe to close -->
