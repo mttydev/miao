@@ -37,3 +37,13 @@
 - 私网拦截矩阵测试（白名单内/外 × 各私网段）。
 - Tunnel 失败显式报错、不回退 loopback 的端到端测试。
 - 池上限测试：第 N+1 个请求排队且可取消；实例空闲回收后资源归零。
+
+## 7. 落地状态（2026-12-27，随 #3836/#3838 修正）
+
+切片 1（`crates/miao-engine/src/browser_pool.rs` + `browser.rs` 拆分）已落地，与本 ADR 的三处偏差按现实记录：
+
+1. **loopback 默认放行**：本 ADR §3.1 的严格读法是 loopback 一并默认拦截；落地默认放行 127.0.0.1/localhost（本地 dev server 预览是该工具的核心场景），`MIAO_BROWSER_PRIVATE_STRICT=1` 恢复严格语义，`MIAO_BROWSER_ALLOW_PRIVATE_HOSTS` 显式放行任意主机。
+2. **RSS 上限为 acquire 时采样**：macOS 无 /proc，RSS 检查在 macOS 上不生效（返回 None 即跳过）；上限判定放在 acquire 路径而非后台轮询，以保证空闲池 CPU ≈ 0。
+3. **页并发语义**：现版每实例一次驱动一个 action（同 profile 的并发调用在槽位上排队），"每实例并发页 ≤ 4" 的多页语义留给后续切片。
+
+`browser_eval` 门控（§5 工具面：默认关闭、`MIAO_BROWSER_EVAL=1` 显式 opt-in）已随切片 2 落地；空闲 CPU 测量脚本为 `script/browser-idle-cpu.sh`，CI 门禁待基线稳定后接入。
