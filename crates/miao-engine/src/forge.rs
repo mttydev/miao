@@ -230,7 +230,10 @@ pub fn parse_remote_url(raw: &str) -> Option<ParsedRemote> {
         .or_else(|| trimmed.strip_prefix("http://"))
         .or_else(|| trimmed.strip_prefix("ssh://"))
     {
-        let without_user = rest.rsplit_once('@').map(|(_, after)| after).unwrap_or(rest);
+        let without_user = rest
+            .rsplit_once('@')
+            .map(|(_, after)| after)
+            .unwrap_or(rest);
         let (host_port, p) = without_user.split_once('/')?;
         let host = host_port
             .split_once(':')
@@ -568,7 +571,10 @@ pub async fn fetch_pr_list(
                         url: item["html_url"].as_str().unwrap_or("").to_string(),
                         head_branch: item["head"]["ref"].as_str().unwrap_or("").to_string(),
                         base_branch: item["base"]["ref"].as_str().unwrap_or("").to_string(),
-                        author: item["user"]["login"].as_str().unwrap_or("unknown").to_string(),
+                        author: item["user"]["login"]
+                            .as_str()
+                            .unwrap_or("unknown")
+                            .to_string(),
                         updated_at: item["updated_at"].as_str().unwrap_or("").to_string(),
                     })
                 })
@@ -643,8 +649,7 @@ pub async fn fetch_pr_detail(
     let checks_url =
         format!("{api_base}/repos/{owner}/{repo}/commits/{head_sha}/check-runs?per_page=100");
     let status_url = format!("{api_base}/repos/{owner}/{repo}/commits/{head_sha}/status");
-    let reviews_url =
-        format!("{api_base}/repos/{owner}/{repo}/pulls/{number}/reviews?per_page=50");
+    let reviews_url = format!("{api_base}/repos/{owner}/{repo}/pulls/{number}/reviews?per_page=50");
     let comments_url =
         format!("{api_base}/repos/{owner}/{repo}/issues/{number}/comments?per_page=30");
 
