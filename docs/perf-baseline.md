@@ -38,3 +38,13 @@ Wire-byte measurement needs the engine protocol trace on a fresh session open (`
 ## Regression gates
 
 Once baselines repeat across two milestones, CI fails a change that moves any tracked metric by more than 10% without an explicit baseline update in the same PR. The gate compares the script's output against `docs/perf-baseline.md` as committed on `main`.
+
+## Cross-platform benchmark harness (`script/bench-native.ts`)
+
+For reproducible Windows, macOS, and Linux runs with sub-millisecond percentiles (`min`/`p50`/`p95`/`mean`), same-machine process RSS comparisons, and automated `--budget` regression checking:
+
+```bash
+bun script/bench-native.ts --runs 10 --markdown
+bun script/bench-native.ts --runs 10 --compare Code --json
+bun script/bench-native.ts --budget perf-budget.json --max-drift 10
+```
