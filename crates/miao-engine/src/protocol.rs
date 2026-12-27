@@ -662,6 +662,15 @@ pub enum Command {
         session_id: String,
         number: u64,
     },
+    /// Drive one Session-scoped browser action (open, snapshot, screenshot,
+    /// click, type) through the engine's resident Chrome pool.
+    BrowserAction {
+        session_id: String,
+        input: Value,
+    },
+    /// Probe common loopback development server ports concurrently so Desktop,
+    /// TUI, and CLI can offer one-click local web previews.
+    BrowserDetectPorts,
     /// Move a drained Session's storage to another workspace directory. The
     /// transfer is the existing export-move: the host names its product
     /// database (as it names model routes and MCP), and the engine writes and

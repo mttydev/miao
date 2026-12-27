@@ -377,6 +377,17 @@ impl Host {
             Command::PrClose { session_id, number } => {
                 runtime.store().pr_close(&session_id, number).await
             }
+            Command::BrowserAction { session_id, input } => {
+                let Some(root) = runtime.store().location(&session_id).await? else {
+                    return Err(Error::Invalid("Session does not exist".into()));
+                };
+                crate::browser::execute_operator_action(input, std::path::Path::new(&root))
+                    .await
+                    .map_err(Error::Invalid)
+            }
+            Command::BrowserDetectPorts => Ok(serde_json::json!({
+                "ports": crate::browser::detect_local_dev_ports().await,
+            })),
             Command::MoveSession {
                 session_id,
                 target_directory,
