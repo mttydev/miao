@@ -33,6 +33,7 @@ import {
 } from "./events"
 import { buildOpenInMttyCommand } from "./diff-review"
 import { buildCreatorModePrompt } from "./creator-widgets"
+import { buildHandoffPrompt, rankHandoffCandidates, type HandoffCandidate } from "./model-handoff"
 import { parseDocumentPreviewFromBase64, type DocumentPreview } from "./doc-preview"
 import { DocumentPreviewModal } from "./doc-preview-modal"
 import { normalizeWorktreeName } from "./git-workflow"
@@ -70,6 +71,7 @@ import {
   PaperclipIcon,
   PinIcon,
   ProviderIcon,
+  RepeatIcon,
   SendIcon,
   SettingsIcon,
   ShieldIcon,
@@ -716,6 +718,8 @@ export function SessionSurface(props: {
   }
   const [selectedVariant, setSelectedVariant] = createSignal<string | undefined>(loadRememberedEffort())
   const [effortMenuOpen, setEffortMenuOpen] = createSignal(false)
+  const [handoffMenuOpen, setHandoffMenuOpen] = createSignal(false)
+  const [handoffTargetMode, setHandoffTargetMode] = createSignal<"build" | "plan">("build")
   const [deliveryMode, setDeliveryMode] = createSignal<"steer" | "queue">("steer")
   const [pendingQueue, setPendingQueue] = createSignal<EnginePendingInput[]>([])
   const [editingInput, setEditingInput] = createSignal<{ id: string; text: string } | undefined>()
@@ -2400,6 +2404,37 @@ export function SessionSurface(props: {
     } catch (cause) {
       fail(cause)
     }
+  }
+
+  const handoffCandidates = createMemo(() =>
+    rankHandoffCandidates({
+      currentModel: state()?.modelSelection?.model ?? preferredModel()?.model,
+      currentValue: modelValue(),
+      history: modelHistory(),
+      catalog: catalog(),
+      limit: 6,
+    }),
+  )
+
+  const executeModelHandoff = async (candidate: HandoffCandidate, sendContinue: boolean) => {
+    const previousModel = activeModelLabel()
+    const targetMode = handoffTargetMode()
+    setHandoffMenuOpen(false)
+    await pickModelValue(candidate.value)
+    if (mode() !== targetMode) {
+      await switchMode(targetMode)
+      if (targetMode === "build" && activeGuardrail() === "plan") {
+        await selectGuardrailTier("ask")
+      }
+    }
+    if (!sendContinue) return
+    const prompt = buildHandoffPrompt({
+      fromModel: previousModel,
+      toModel: candidate.model,
+      targetMode,
+      isZh: desktop.isZh(),
+    })
+    await submit(prompt)
   }
 
   const toggleAutoApprove = async () => {
@@ -5083,6 +5118,116 @@ export function SessionSurface(props: {
                         <span class="truncate">{activeModelLabel()}</span>
                         <ChevronDownIcon class="size-3 shrink-0 text-v2-text-text-faint" />
                       </button>
+
+                      <div class="relative">
+                        <button
+                          type="button"
+                          class="miao-press inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-11-medium transition-colors"
+                          classList={{
+                            "miao-accent-border miao-accent-pill": handoffMenuOpen(),
+                            "border-v2-border-border-muted/70 bg-v2-background-bg-deep/60 text-v2-text-text-muted hover:border-v2-border-border-strong hover:text-v2-text-text-base": !handoffMenuOpen(),
+                          }}
+                          title={desktop.t("handoff.title")}
+                          onClick={() => {
+                            if (!handoffMenuOpen()) {
+                              setHandoffTargetMode(mode() === "plan" ? "build" : "build")
+                            }
+                            setHandoffMenuOpen((v) => !v)
+                          }}
+                        >
+                          <RepeatIcon class="size-3 shrink-0 miao-accent-text" />
+                          <span>{desktop.t("handoff.button")}</span>
+                        </button>
+                        <Show when={handoffMenuOpen()}>
+                          <div class="fixed inset-0 z-30" onClick={() => setHandoffMenuOpen(false)} />
+                          <div class="miao-popover-enter absolute bottom-full left-0 z-40 mb-1.5 w-80 rounded-2xl border border-v2-border-border-muted bg-v2-background-bg-base p-2 shadow-xl">
+                            <div class="flex items-start justify-between gap-2 px-1.5 pb-1.5">
+                              <div class="min-w-0">
+                                <div class="text-11-medium text-v2-text-text-base">{desktop.t("handoff.title")}</div>
+                                <div class="text-[10.5px] text-v2-text-text-faint">{desktop.t("handoff.subtitle")}</div>
+                              </div>
+                              <div class="inline-flex shrink-0 items-center rounded-lg border border-v2-border-border-muted/70 bg-v2-background-bg-deep p-0.5 text-[10.5px]">
+                                <button
+                                  type="button"
+                                  class="rounded-md px-1.5 py-0.5 font-medium"
+                                  classList={{
+                                    "miao-accent-pill": handoffTargetMode() === "build",
+                                    "text-v2-text-text-faint hover:text-v2-text-text-base": handoffTargetMode() !== "build",
+                                  }}
+                                  onClick={() => setHandoffTargetMode("build")}
+                                >
+                                  {desktop.t("handoff.modeBuild")}
+                                </button>
+                                <button
+                                  type="button"
+                                  class="rounded-md px-1.5 py-0.5 font-medium"
+                                  classList={{
+                                    "miao-accent-pill": handoffTargetMode() === "plan",
+                                    "text-v2-text-text-faint hover:text-v2-text-text-base": handoffTargetMode() !== "plan",
+                                  }}
+                                  onClick={() => setHandoffTargetMode("plan")}
+                                >
+                                  {desktop.t("handoff.modePlan")}
+                                </button>
+                              </div>
+                            </div>
+                            <Show
+                              when={handoffCandidates().length > 0}
+                              fallback={
+                                <div class="rounded-xl bg-v2-background-bg-deep/70 px-2.5 py-2 text-[11px] text-v2-text-text-faint">
+                                  {desktop.t("handoff.empty")}
+                                </div>
+                              }
+                            >
+                              <div class="flex flex-col gap-1">
+                                <For each={handoffCandidates()}>
+                                  {(candidate) => (
+                                    <div class="flex items-center justify-between gap-1.5 rounded-xl border border-v2-border-border-muted/60 bg-v2-background-bg-deep/45 px-2 py-1.5 hover:border-v2-border-border-strong">
+                                      <div class="flex min-w-0 flex-1 items-center gap-1.5">
+                                        <ProviderIcon
+                                          provider={candidate.provider}
+                                          model={candidate.model}
+                                          class="size-3.5 shrink-0 miao-accent-text"
+                                        />
+                                        <div class="min-w-0 flex-1">
+                                          <div class="truncate font-mono text-[11px] text-v2-text-text-base" title={candidate.label}>
+                                            {candidate.model}
+                                          </div>
+                                          <div class="text-[10px] text-v2-text-text-faint">
+                                            {candidate.tier === "reasoning"
+                                              ? desktop.t("handoff.tierReasoning")
+                                              : candidate.tier === "fast"
+                                                ? desktop.t("handoff.tierFast")
+                                                : desktop.t("handoff.tierStandard")}
+                                            {candidate.provider ? ` · ${candidate.provider}` : ""}
+                                          </div>
+                                        </div>
+                                      </div>
+                                      <div class="flex shrink-0 items-center gap-1">
+                                        <button
+                                          type="button"
+                                          class="miao-press rounded-md border border-v2-border-border-muted px-1.5 py-0.5 text-[10px] text-v2-text-text-muted hover:bg-v2-background-bg-layer-01"
+                                          onClick={() => void executeModelHandoff(candidate, false)}
+                                        >
+                                          {desktop.t("handoff.switchOnly")}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={busy()}
+                                          class="miao-press rounded-md miao-accent-bg px-2 py-0.5 text-[10px] font-medium text-white hover:opacity-90 disabled:opacity-45"
+                                          onClick={() => void executeModelHandoff(candidate, true)}
+                                        >
+                                          {desktop.t("handoff.switchAndRun")}
+                                        </button>
+                                      </div>
+                                    </div>
+                                  )}
+                                </For>
+                              </div>
+                            </Show>
+                          </div>
+                        </Show>
+                      </div>
                     </Show>
 
                     <Show when={activeModelVariants().length > 0}>
