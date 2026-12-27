@@ -713,6 +713,9 @@ pub struct App {
     /// commands ask the same question and differ only in what the answer may
     /// move, and the engine's reply names none of that.
     pending_revert: Option<(u64, bool)>,
+    /// /retry arms this alongside `pending_revert`: when the confirmed
+    /// revert lands, the recalled prompt is submitted in order after it.
+    retry_after_revert: Option<String>,
     /// A provider key was stored while a turn was running: the engine restarts
     /// to serve its models as soon as that turn ends, because a restart cancels
     /// whatever the engine is running.
@@ -1015,6 +1018,7 @@ impl App {
             permission_generation: 0,
             workspace_changes_generation: 0,
             pending_revert: None,
+            retry_after_revert: None,
             pending_routes_reload: false,
             predict_next: false,
             prediction_pending: None,
@@ -2666,6 +2670,7 @@ impl App {
             Builtin::Timeline => self.open_timeline(),
             Builtin::Fork => self.fork_current_session(),
             Builtin::EditLast => self.edit_last_turn(),
+            Builtin::Retry => self.retry_last_turn(),
             Builtin::Undo => self.undo(),
             Builtin::UndoFiles => self.undo_files(),
             Builtin::Redo => self.redo(),
@@ -3278,6 +3283,12 @@ impl App {
                             true => format!("reverted to #{boundary_seq}"),
                             false => format!("restored files to #{boundary_seq}"),
                         });
+                        if let Some(text) = self.retry_after_revert.take() {
+                            // Queued after the revert on the same request
+                            // channel, so the engine reverts first, then
+                            // admits the resend.
+                            self.submit(text, Vec::new());
+                        }
                     }
                     ConfirmKind::StopAllJobs => {
                         let Some(session_id) = self.session_id() else {
@@ -4509,6 +4520,43 @@ impl App {
 
     /// Pull the last user message back into the composer and stage a revert
     /// preview so the operator can edit and re-send from that turn boundary.
+    /// /retry: rewind the last user turn and send its prompt again as-is.
+    /// The rewind is the confirm_revert dialog's job — the failed attempt's
+    /// reply must leave the transcript before the resend — so this arms
+    /// `retry_after_revert` and lets the confirmed revert submit in order
+    /// after it.
+    fn retry_last_turn(&mut self) {
+        let Some(transcript) = self.shell.transcript() else {
+            self.notice("open a Session to retry the last turn");
+            return;
+        };
+        let Some((boundary_seq, text)) = transcript.boundaries().last().cloned() else {
+            self.notice("this Session has no turn to retry");
+            return;
+        };
+        if text.trim().is_empty() {
+            self.notice("the last turn has no prompt to retry");
+            return;
+        }
+        // Preview refusals would leave the dialog unopened and the resend
+        // armed for some later confirm to fire, so refuse the same
+        // conditions here, before arming.
+        if self.session_id().is_none() {
+            self.notice("open a Session to retry the last turn");
+            return;
+        }
+        if self.state.active_run.is_some() {
+            self.notice("stop the running turn before retrying");
+            return;
+        }
+        if self.engine.is_none() {
+            self.notice("Engine is not connected");
+            return;
+        }
+        self.retry_after_revert = Some(text);
+        self.preview_revert(boundary_seq, true);
+    }
+
     fn edit_last_turn(&mut self) {
         let Some(transcript) = self.shell.transcript() else {
             self.notice("open a Session to edit the last turn");
@@ -9540,6 +9588,76 @@ mod tests {
             cancelled: true,
         });
         assert!(app.shell.queued_prompts().is_empty());
+    }
+
+    #[test]
+    fn retry_arms_the_resend_and_the_confirm_submits_in_order() {
+        let (mut app, mut requests) = recording_session("ses_a");
+        app.handle(AppEvent::SessionOpened {
+            summary: Some(summary("named", 1)),
+            transcript: Box::new(Transcript {
+                entries: vec![Entry::User {
+                    text: "ship it".into(),
+                    seq: 1,
+                }],
+                ..Default::default()
+            }),
+            state: Box::new(SessionState::default()),
+        });
+        app.run_builtin(Builtin::Retry);
+        // The revert preview travels through the engine: the request goes out
+        // first, and the dialog opens when the plan event comes back.
+        let preview_sent = control_requests(&mut requests)
+            .iter()
+            .any(|r| matches!(r, engine::Request::RevertPreview { .. }));
+        assert!(preview_sent, "the revert preview must be requested");
+        assert_eq!(app.retry_after_revert.as_deref(), Some("ship it"));
+
+        app.handle(AppEvent::RevertPreview {
+            session_id: "named".into(),
+            boundary_seq: 1,
+            plan: crate::session::RevertPlan::from_value(&serde_json::json!({
+                "available": true,
+                "boundary_seq": 1,
+                "restore": [],
+                "remove": [],
+                "conflicts": []
+            })),
+        });
+        assert!(
+            app.dialog.is_some(),
+            "the plan must open the confirm dialog"
+        );
+        assert_eq!(app.retry_after_revert.as_deref(), Some("ship it"));
+
+        if let Some(Dialog::Confirm(confirm)) = app.dialog.as_mut() {
+            confirm.confirmed = true;
+        }
+        app.handle(key(KeyCode::Enter, KeyModifiers::NONE));
+        let sent = control_requests(&mut requests);
+        let revert_at = sent
+            .iter()
+            .position(|r| matches!(r, engine::Request::Revert { .. }))
+            .expect("the confirmed revert must be sent");
+        let prompt_at = sent
+            .iter()
+            .position(|r| matches!(r, engine::Request::Prompt { text, .. } if text == "ship it"))
+            .expect("the retry prompt must be sent");
+        assert!(
+            revert_at < prompt_at,
+            "the revert must reach the engine before the resend: {sent:?}"
+        );
+        assert!(app.retry_after_revert.is_none());
+    }
+
+    #[test]
+    fn retry_without_a_session_cleans_up_the_armed_resend() {
+        let (mut app, mut requests) = recording_session("ses_a");
+        // No SessionOpened: the transcript is absent, so /retry refuses and
+        // must not leave the resend armed for a later confirm to fire.
+        app.run_builtin(Builtin::Retry);
+        assert!(app.retry_after_revert.is_none());
+        assert!(control_requests(&mut requests).is_empty());
     }
 
     #[test]
