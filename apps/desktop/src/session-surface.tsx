@@ -6031,6 +6031,11 @@ export function SessionSurface(props: {
             return reader.prClose(sid, number)
           }}
           onOpenDeliveryProof={() => setProofModalOpen(true)}
+          onExternalSyncStatus={() => reader.externalSyncStatus(props.workspace)}
+          onOpenExternalSyncSettings={() => {
+            setSettingsTab("sync")
+            setSettingsOpen(true)
+          }}
         />
       </div>
 
