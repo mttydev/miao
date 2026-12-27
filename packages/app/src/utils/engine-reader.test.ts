@@ -390,7 +390,7 @@ describe("engine reader events", () => {
   })
 
   test("routes workspace and session cron RPCs cleanly", async () => {
-    const calls: Array<{ method: string; params: Record<string, unknown> | undefined }> = []
+    const calls: Array<{ method: string; params: unknown }> = []
     const fake: EngineTransport = {
       request: async (method, params) => {
         calls.push({ method, params })

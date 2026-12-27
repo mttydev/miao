@@ -495,8 +495,13 @@ async fn operator_cron_persists_lists_across_workspace_and_recovers() {
 
     let location = dir.path().to_string_lossy().into_owned();
     let all = store.all_crons(Some(&location)).await.unwrap();
-    assert!(all.iter().any(|row| row["cron_id"].as_str() == Some(id.as_str())));
-    let none = store.all_crons(Some("/nonexistent-workspace")).await.unwrap();
+    assert!(all
+        .iter()
+        .any(|row| row["cron_id"].as_str() == Some(id.as_str())));
+    let none = store
+        .all_crons(Some("/nonexistent-workspace"))
+        .await
+        .unwrap();
     assert!(none.is_empty());
 
     let recovered = store.recover_crons().await.unwrap();
