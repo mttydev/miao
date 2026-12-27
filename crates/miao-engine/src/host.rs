@@ -271,6 +271,16 @@ impl Host {
                 .crons(&session_id)
                 .await
                 .and_then(|value| serde_json::to_value(value).map_err(Error::from)),
+            Command::AllCrons { location } => runtime
+                .store()
+                .all_crons(location.as_deref())
+                .await
+                .and_then(|value| serde_json::to_value(value).map_err(Error::from)),
+            Command::CreateCron {
+                session_id,
+                name,
+                input,
+            } => runtime.create_cron(&session_id, name, input).await,
             Command::CancelCron {
                 session_id,
                 cron_id,

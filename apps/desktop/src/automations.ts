@@ -2,6 +2,7 @@ export type AutomationSchedule =
   | { kind: "interval"; minutes: number }
   | { kind: "daily"; time: string }
   | { kind: "weekdays"; time: string }
+  | { kind: "custom"; cron: string }
 
 export type WorkspaceAutomation = {
   id: string
@@ -49,6 +50,12 @@ export function saveAutomations(
   } catch {}
 }
 
+export function clearLegacyAutomations(storage: Pick<Storage, "removeItem"> = localStorage) {
+  try {
+    storage.removeItem(AUTOMATIONS_STORAGE_KEY)
+  } catch {}
+}
+
 export function parseClockTime(raw: string): { hour: number; minute: number } | undefined {
   const match = raw.trim().match(/^(\d{1,2}):(\d{2})$/)
   if (!match) return undefined
@@ -59,7 +66,36 @@ export function parseClockTime(raw: string): { hour: number; minute: number } | 
   return { hour, minute }
 }
 
+export function isValidFiveFieldCron(raw: string): boolean {
+  const normalized = raw.trim().replace(/\s+/g, " ")
+  if (!normalized || normalized.length > 256) return false
+  const parts = normalized.split(" ")
+  if (parts.length !== 5) return false
+  return /^[0-9*,\-/ ]+$/.test(normalized)
+}
+
+export function scheduleToCronExpression(schedule: AutomationSchedule): string {
+  if (schedule.kind === "custom") {
+    return schedule.cron.trim().replace(/\s+/g, " ")
+  }
+  if (schedule.kind === "interval") {
+    const mins = Math.max(5, Math.min(1440, Math.round(schedule.minutes)))
+    if (mins === 60) return "0 * * * *"
+    if (mins < 60) return `*/${mins} * * * *`
+    const hours = Math.max(1, Math.min(23, Math.round(mins / 60)))
+    return hours === 1 ? "0 * * * *" : `0 */${hours} * * *`
+  }
+  const parsed = parseClockTime(schedule.time) ?? { hour: 9, minute: 0 }
+  if (schedule.kind === "weekdays") {
+    return `${parsed.minute} ${parsed.hour} * * 1-5`
+  }
+  return `${parsed.minute} ${parsed.hour} * * *`
+}
+
 export function formatScheduleLabel(schedule: AutomationSchedule, isZh: boolean): string {
+  if (schedule.kind === "custom") {
+    return schedule.cron.trim()
+  }
   if (schedule.kind === "interval") {
     const mins = Math.max(5, Math.round(schedule.minutes))
     if (mins % 60 === 0) {
@@ -74,8 +110,63 @@ export function formatScheduleLabel(schedule: AutomationSchedule, isZh: boolean)
   return isZh ? `每天 ${schedule.time}` : `Daily ${schedule.time}`
 }
 
+export function formatCronHumanLabel(expr: string, isZh: boolean): string {
+  const parts = expr.trim().split(/\s+/)
+  if (parts.length !== 5) return expr.trim()
+  const [min, hour, dom, mon, dow] = parts
+  if (dom === "*" && mon === "*") {
+    if (min === "0" && hour === "*" && dow === "*") {
+      return isZh ? "每小时整点" : "Every hour"
+    }
+    const everyMin = min.match(/^\*\/(\d+)$/)
+    if (everyMin && hour === "*" && dow === "*") {
+      return isZh ? `每 ${everyMin[1]} 分钟` : `Every ${everyMin[1]}m`
+    }
+    const everyHour = hour.match(/^\*\/(\d+)$/)
+    if (min === "0" && everyHour && dow === "*") {
+      return isZh ? `每 ${everyHour[1]} 小时` : `Every ${everyHour[1]}h`
+    }
+    if (/^\d{1,2}$/.test(min) && /^\d{1,2}$/.test(hour)) {
+      const clock = `${hour.padStart(2, "0")}:${min.padStart(2, "0")}`
+      if (dow === "*") return isZh ? `每天 ${clock}` : `Daily ${clock}`
+      if (dow === "1-5") return isZh ? `工作日 ${clock}` : `Weekdays ${clock}`
+    }
+  }
+  return expr.trim()
+}
+
+export function formatNextOccurrence(
+  ms: number | null | undefined,
+  isZh: boolean,
+  now = Date.now(),
+): string {
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) {
+    return isZh ? "无后续触发" : "No next run"
+  }
+  const target = new Date(ms)
+  const current = new Date(now)
+  const hh = String(target.getHours()).padStart(2, "0")
+  const mm = String(target.getMinutes()).padStart(2, "0")
+  const sameDay =
+    target.getFullYear() === current.getFullYear() &&
+    target.getMonth() === current.getMonth() &&
+    target.getDate() === current.getDate()
+  if (sameDay) return isZh ? `今天 ${hh}:${mm}` : `Today ${hh}:${mm}`
+  const tomorrow = new Date(current)
+  tomorrow.setDate(current.getDate() + 1)
+  const isTomorrow =
+    target.getFullYear() === tomorrow.getFullYear() &&
+    target.getMonth() === tomorrow.getMonth() &&
+    target.getDate() === tomorrow.getDate()
+  if (isTomorrow) return isZh ? `明天 ${hh}:${mm}` : `Tomorrow ${hh}:${mm}`
+  const mo = String(target.getMonth() + 1).padStart(2, "0")
+  const da = String(target.getDate()).padStart(2, "0")
+  return `${mo}/${da} ${hh}:${mm}`
+}
+
 export function isAutomationDue(task: WorkspaceAutomation, now = Date.now()): boolean {
   if (!task.enabled) return false
+  if (task.schedule.kind === "custom") return false
   if (task.schedule.kind === "interval") {
     const ms = Math.max(5, task.schedule.minutes) * 60_000
     if (!task.lastRunAt) return now - task.createdAt >= ms
@@ -100,7 +191,6 @@ export function isAutomationDue(task: WorkspaceAutomation, now = Date.now()): bo
 
   if (now < scheduledToday) return false
   if (task.lastRunAt && task.lastRunAt >= scheduledToday) return false
-  // Avoid firing hours-old missed schedules immediately if created after today's slot
   if (!task.lastRunAt && task.createdAt > scheduledToday) return false
   return true
 }

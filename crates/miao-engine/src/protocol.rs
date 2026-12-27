@@ -513,6 +513,20 @@ pub enum Command {
     Crons {
         session_id: String,
     },
+    /// List durable schedules across all Sessions in this engine, optionally
+    /// filtered to one workspace location.
+    AllCrons {
+        #[serde(default)]
+        location: Option<String>,
+    },
+    /// Create a durable operator-managed schedule directly on an initialized
+    /// Session without going through a model tool call.
+    CreateCron {
+        session_id: String,
+        #[serde(default)]
+        name: Option<String>,
+        input: crate::cron::Input,
+    },
     CancelCron {
         session_id: String,
         cron_id: String,

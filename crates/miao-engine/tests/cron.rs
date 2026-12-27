@@ -469,3 +469,38 @@ async fn restart_adoption_rearms_the_edited_definition() {
     assert_eq!(entry.4, listed["first_occurrence_ms"].as_u64().unwrap());
     runtime.shutdown().await;
 }
+
+#[tokio::test]
+async fn operator_cron_persists_lists_across_workspace_and_recovers() {
+    let dir = tempfile::tempdir().unwrap();
+    let (runtime, store, _provider) = setup(dir.path(), false, true, false).await;
+    let pattern = format!("{} * * * *", (Local::now().minute() + 9) % 60);
+    let created = runtime
+        .create_cron(
+            "s",
+            Some("Daily Standup".into()),
+            cron::Input::parse(json!({
+                "prompt": "summarize commits",
+                "cron": pattern,
+                "recurring": true
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let id = created["cron_id"].as_str().unwrap().to_owned();
+    assert_eq!(created["source"], "operator");
+    assert_eq!(created["name"], "Daily Standup");
+    assert_eq!(created["state"], "scheduled");
+
+    let location = dir.path().to_string_lossy().into_owned();
+    let all = store.all_crons(Some(&location)).await.unwrap();
+    assert!(all.iter().any(|row| row["cron_id"].as_str() == Some(id.as_str())));
+    let none = store.all_crons(Some("/nonexistent-workspace")).await.unwrap();
+    assert!(none.is_empty());
+
+    let recovered = store.recover_crons().await.unwrap();
+    assert!(recovered.iter().any(|entry| entry.1 == id));
+    assert!(runtime.cancel_cron("s", &id).await.unwrap());
+    runtime.shutdown().await;
+}

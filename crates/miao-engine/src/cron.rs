@@ -174,6 +174,58 @@ impl Store {
             append(&tx,&session,"cron.scheduled",data.clone())?;tx.commit()?;Ok(data)
         }).await
     }
+    /// Schedule a durable cron directly for an operator (Desktop/CLI/MCP) on an
+    /// initialized Session. Uses the same event stream and restart adoption as
+    /// tool-created schedules.
+    pub(crate) async fn create_operator_cron(
+        &self,
+        session: &str,
+        location: &str,
+        name: Option<String>,
+        input: Input,
+        window: std::ops::Range<u64>,
+    ) -> Result<Value, Error> {
+        if window.start >= window.end || window.end.saturating_sub(now_ms()) > LIFETIME_MS {
+            return Err(Error::Invalid(
+                "cron has no occurrence within its lifetime".into(),
+            ));
+        }
+        let (session, location) = (session.to_owned(), location.to_owned());
+        let name = name
+            .map(|raw| raw.trim().to_owned())
+            .filter(|trimmed| !trimmed.is_empty());
+        let input = serde_json::to_value(input)?;
+        self.call(move |conn| {
+            let tx = crate::store::write_tx(conn)?;
+            let initialized: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM engine_event WHERE session_id=?1 AND kind='session.initialized')",
+                params![session],
+                |row| row.get(0),
+            )?;
+            if !initialized {
+                return Err(Error::Invalid("Session not found".into()));
+            }
+            let id = uuid::Uuid::new_v4().to_string();
+            let mut data = json!({
+                "cron_id": id,
+                "request_key": format!("operator/{id}"),
+                "source": "operator",
+                "location": location,
+                "input": input,
+                "first_occurrence_ms": window.start,
+                "expires_at_ms": window.end,
+                "timezone": timezone_label(),
+                "state": "scheduled"
+            });
+            if let Some(name) = name {
+                data["name"] = json!(name);
+            }
+            append(&tx, &session, "cron.scheduled", data.clone())?;
+            tx.commit()?;
+            Ok(data)
+        })
+        .await
+    }
     /// An edit appends one `cron.updated` overlay and re-anchors the next
     /// occurrence in the same transaction. The id, its request key, and the
     /// fired/skipped history keep pointing at the same schedule; only the
@@ -256,19 +308,50 @@ impl Store {
     }
     pub async fn crons(&self, session: &str) -> Result<Vec<Value>, Error> {
         let session = session.to_owned();
-        self.call(move|conn|{
-            let mut stmt=conn.prepare("SELECT data FROM engine_event WHERE session_id=?1 AND kind='cron.scheduled' ORDER BY seq DESC LIMIT 100")?;let rows=stmt.query_map([&session],|row|row.get::<_,String>(0))?;
-            rows.map(|row|{let mut data:Value=serde_json::from_str(&row?)?;let id=data["cron_id"].as_str().ok_or_else(||Error::Invalid("cron id missing".into()))?.to_owned();overlay(conn,&session,&id,&mut data)?;
-                // Display fields a row projects for its owner: the expression
-                // (both spellings a client reads), the owning Session, and
-                // the zone the occurrences were computed in.
-                data["cron"]=data["input"]["cron"].clone();data["pattern"]=data["input"]["cron"].clone();data["session_id"]=json!(session);
-                let next:Option<String>=conn.query_row("SELECT data FROM engine_event WHERE session_id=?1 AND kind='cron.next' AND json_extract(data,'$.cron_id')=?2 ORDER BY seq DESC LIMIT 1",params![session,id],|row|row.get(0)).optional()?;
-                let counts:(u64,u64)=conn.query_row("SELECT COALESCE(sum(kind='cron.fired'),0),COALESCE(sum(kind='cron.skipped'),0) FROM engine_event WHERE session_id=?1 AND kind IN ('cron.fired','cron.skipped') AND json_extract(data,'$.cron_id')=?2",params![session,id],|row|Ok((row.get(0)?,row.get(1)?)))?;
-                let resolved=resolution(conn,&session,&id)?;data["fired_count"]=json!(counts.0);data["skipped_count"]=json!(counts.1);data["next_occurrence_ms"]=next.map(|value|serde_json::from_str::<Value>(&value)).transpose()?.map(|value|value["next_occurrence_ms"].clone()).unwrap_or_else(||data["first_occurrence_ms"].clone());
-                if let Some(resolved)=resolved{data["state"]=resolved["state"].clone();data["next_occurrence_ms"]=Value::Null;}Ok(data)
-            }).collect()
-        }).await
+        self.call(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT data FROM engine_event WHERE session_id=?1 AND kind='cron.scheduled' ORDER BY seq DESC LIMIT 100",
+            )?;
+            let rows = stmt.query_map([&session], |row| row.get::<_, String>(0))?;
+            rows.map(|row| project_cron_row(conn, &session, &row?))
+                .collect()
+        })
+        .await
+    }
+    /// List durable crons across all Sessions in this store, optionally scoped
+    /// to one workspace location.
+    pub async fn all_crons(&self, location: Option<&str>) -> Result<Vec<Value>, Error> {
+        let location = location
+            .map(str::trim)
+            .filter(|loc| !loc.is_empty())
+            .map(str::to_owned);
+        self.call(move |conn| {
+            let pairs = match &location {
+                Some(loc) => {
+                    let mut stmt = conn.prepare(
+                        "SELECT session_id, data FROM engine_event WHERE kind='cron.scheduled' AND json_extract(data,'$.location')=?1 ORDER BY seq DESC LIMIT 200",
+                    )?;
+                    let rows = stmt.query_map([loc], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })?;
+                    rows.collect::<Result<Vec<_>, _>>()?
+                }
+                None => {
+                    let mut stmt = conn.prepare(
+                        "SELECT session_id, data FROM engine_event WHERE kind='cron.scheduled' ORDER BY seq DESC LIMIT 200",
+                    )?;
+                    let rows = stmt.query_map([], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })?;
+                    rows.collect::<Result<Vec<_>, _>>()?
+                }
+            };
+            pairs
+                .into_iter()
+                .map(|(session, raw)| project_cron_row(conn, &session, &raw))
+                .collect()
+        })
+        .await
     }
     /// Restart adoption mirrors wakeups: non-terminal `cron.adopted` keeps
     /// resolution open so the re-armed loop still fires occurrences.
@@ -306,6 +389,48 @@ impl Store {
     ) -> Result<Vec<(String, String, String, bool, u64, u64)>, Error> {
         self.adopt_crons().await
     }
+}
+fn project_cron_row(conn: &Connection, session: &str, raw: &str) -> Result<Value, Error> {
+    let mut data: Value = serde_json::from_str(raw)?;
+    let id = data["cron_id"]
+        .as_str()
+        .ok_or_else(|| Error::Invalid("cron id missing".into()))?
+        .to_owned();
+    overlay(conn, session, &id, &mut data)?;
+    // Display fields a row projects for its owner: the expression
+    // (both spellings a client reads), the owning Session, and
+    // the zone the occurrences were computed in.
+    data["cron"] = data["input"]["cron"].clone();
+    data["pattern"] = data["input"]["cron"].clone();
+    data["session_id"] = json!(session);
+    if data.get("source").is_none() {
+        data["source"] = json!("agent");
+    }
+    let next: Option<String> = conn
+        .query_row(
+            "SELECT data FROM engine_event WHERE session_id=?1 AND kind='cron.next' AND json_extract(data,'$.cron_id')=?2 ORDER BY seq DESC LIMIT 1",
+            params![session, id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let counts: (u64, u64) = conn.query_row(
+        "SELECT COALESCE(sum(kind='cron.fired'),0),COALESCE(sum(kind='cron.skipped'),0) FROM engine_event WHERE session_id=?1 AND kind IN ('cron.fired','cron.skipped') AND json_extract(data,'$.cron_id')=?2",
+        params![session, id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let resolved = resolution(conn, session, &id)?;
+    data["fired_count"] = json!(counts.0);
+    data["skipped_count"] = json!(counts.1);
+    data["next_occurrence_ms"] = next
+        .map(|value| serde_json::from_str::<Value>(&value))
+        .transpose()?
+        .map(|value| value["next_occurrence_ms"].clone())
+        .unwrap_or_else(|| data["first_occurrence_ms"].clone());
+    if let Some(resolved) = resolved {
+        data["state"] = resolved["state"].clone();
+        data["next_occurrence_ms"] = Value::Null;
+    }
+    Ok(data)
 }
 /// Every reader of a schedule definition — a fired occurrence, a list row, a
 /// snapshot row, a restart re-arm — overlays the latest `cron.updated` first,
