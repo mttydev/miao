@@ -3712,6 +3712,78 @@ impl Runtime {
             .map_err(|err| Error::Invalid(format!("terminal {name} failed: {err:?}")))
     }
 
+    pub async fn delivery_proof(&self, session: &str) -> Result<Value, Error> {
+        let Some(root) = self.inner.store.location(session).await? else {
+            return Err(Error::Invalid("Session does not exist".into()));
+        };
+        let (ledger, usage, changes) = tokio::join!(
+            self.inner.store.delivery_proof_ledger(session),
+            self.inner.store.usage_report(session),
+            crate::proof::collect_git_changes(std::path::Path::new(&root)),
+        );
+        let ledger = ledger?;
+        let usage = usage.unwrap_or(Value::Null);
+
+        let sandbox_enabled = self.inner.tools.process_sandbox();
+        let auto_approve = self
+            .inner
+            .policy_origin
+            .lock()
+            .await
+            .as_ref()
+            .map(|(_, _, auto)| *auto)
+            .unwrap_or(false);
+        let sandbox = crate::proof::SandboxAttestation {
+            enabled: sandbox_enabled,
+            backend: crate::proof::sandbox_backend_name(sandbox_enabled).to_string(),
+            network_allowed: self.inner.tools.process_network_allowed(),
+            mode: ledger.mode.clone(),
+            auto_approve,
+            safe_autopilot: sandbox_enabled && auto_approve && ledger.mode == "build",
+            zero_secret_env: true,
+            writable_root: root,
+            approvals_count: ledger.approvals_count,
+            auto_allowed_count: ledger.auto_allowed_count,
+            denied_escalations: ledger.denied_escalations,
+        };
+
+        let turns = usage["turns"].as_u64().unwrap_or(0);
+        let tool_calls = usage["tools"]["calls"].as_u64().unwrap_or(0);
+        let input_tokens = usage["tokens"]["input"].as_u64().unwrap_or(0);
+        let output_tokens = usage["tokens"]["output"].as_u64().unwrap_or(0);
+        let cache_read_tokens = usage["tokens"]["cache_read"]
+            .as_u64()
+            .or_else(|| usage["tokens"]["cacheRead"].as_u64())
+            .unwrap_or(0);
+        let cache_hit_ratio = usage["cacheDiagnostics"]["hitRatio"].as_f64().or_else(|| {
+            (input_tokens > 0)
+                .then(|| (cache_read_tokens.min(input_tokens) as f64) / (input_tokens as f64))
+        });
+        let first_cost = usage["cost"]["byCurrency"]
+            .as_array()
+            .and_then(|arr| arr.first());
+        let cost_amount = first_cost.and_then(|c| c["amount"].as_f64()).unwrap_or(0.0);
+        let currency = first_cost
+            .and_then(|c| c["currency"].as_str())
+            .unwrap_or("USD")
+            .to_string();
+
+        let efficiency = crate::proof::DeliveryEfficiency {
+            turns,
+            tool_calls,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_hit_ratio,
+            cost_amount,
+            currency,
+        };
+
+        let proof =
+            crate::proof::build_delivery_proof(session, ledger, sandbox, changes, efficiency)?;
+        serde_json::to_value(proof).map_err(Error::from)
+    }
+
     pub async fn shutdown(&self) {
         // Record why every live drain is stopping before the stop token fires:
         // a drain token is a child of `stop`, so a drain can wake and write its

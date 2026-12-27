@@ -709,6 +709,12 @@ pub enum Command {
         session_id: String,
         id: String,
     },
+    /// Build a deterministic, tamper-evident Proof-Carrying Delivery card
+    /// combining OS-kernel sandbox attestation, executed verification receipts,
+    /// Git working-tree diff scope, and KV-cache efficiency.
+    DeliveryProof {
+        session_id: String,
+    },
     /// Report opt-in sync configuration and detected external agent sources
     /// (Codex, Antigravity/Gemini, Claude Code, DeepSeek Harness, Cursor/Copilot).
     ExternalSyncStatus {

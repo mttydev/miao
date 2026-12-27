@@ -83,6 +83,7 @@ pub mod placement;
 mod prediction;
 pub mod prewarm;
 pub mod process;
+pub mod proof;
 pub mod protocol;
 pub mod provider;
 pub mod question;

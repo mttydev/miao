@@ -776,6 +776,108 @@ impl Store {
         .await
     }
 
+    /// Collect deterministic delivery-proof evidence from one Session's ledger.
+    pub async fn delivery_proof_ledger(
+        &self,
+        session: &str,
+    ) -> Result<crate::proof::LedgerEvidence, Error> {
+        let session = session.to_owned();
+        self.call(move |conn| {
+            let row: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT COALESCE(title,''), COALESCE(mode,'build') \
+                     FROM engine_session WHERE id=?1",
+                    [&session],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((title, mode)) = row else {
+                return Err(Error::Invalid("Session does not exist".into()));
+            };
+
+            let mut evidence = crate::proof::LedgerEvidence {
+                title,
+                mode,
+                ..Default::default()
+            };
+
+            let mut planned_cmds = std::collections::HashMap::<String, String>::new();
+            let mut stmt = conn.prepare(
+                "SELECT kind, data FROM engine_event WHERE session_id=?1 \
+                 AND kind IN (\
+                   'permission.approved','permission.auto_allowed',\
+                   'permission.saved_allowed','permission_denied',\
+                   'shell.ended','tool.planned','tool.completed'\
+                 ) ORDER BY seq",
+            )?;
+            let rows = stmt.query_map([&session], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for item in rows {
+                let (kind, raw) = item?;
+                let data: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+                match kind.as_str() {
+                    "permission.approved" => evidence.approvals_count += 1,
+                    "permission.auto_allowed" | "permission.saved_allowed" => {
+                        evidence.auto_allowed_count += 1
+                    }
+                    "permission_denied" => evidence.denied_escalations += 1,
+                    "shell.ended" => {
+                        let cmd = data["command"].as_str().unwrap_or("").trim();
+                        if crate::proof::looks_like_verification_command(cmd) {
+                            let code = data["exit_code"].as_i64();
+                            evidence.verifications.push(crate::proof::VerificationReceipt {
+                                source: "shell".into(),
+                                command: cmd.chars().take(160).collect(),
+                                ok: code == Some(0),
+                                exit_code: code,
+                            });
+                        }
+                    }
+                    "tool.planned" => {
+                        let name = data["name"].as_str().unwrap_or("");
+                        if matches!(name, "bash" | "run_command") {
+                            if let Some(call_id) = data["call_id"].as_str() {
+                                let cmd = data["input"]["command"]
+                                    .as_str()
+                                    .or_else(|| data["input"]["cmd"].as_str())
+                                    .unwrap_or("")
+                                    .trim();
+                                if crate::proof::looks_like_verification_command(cmd) {
+                                    planned_cmds.insert(
+                                        call_id.to_string(),
+                                        cmd.chars().take(160).collect(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    "tool.completed" => {
+                        if let Some(call_id) = data["call_id"].as_str() {
+                            if let Some(cmd) = planned_cmds.remove(call_id) {
+                                let is_err = data["is_error"].as_bool().unwrap_or(false);
+                                evidence.verifications.push(crate::proof::VerificationReceipt {
+                                    source: "agent".into(),
+                                    command: cmd,
+                                    ok: !is_err,
+                                    exit_code: Some(if is_err { 1 } else { 0 }),
+                                });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            if evidence.verifications.len() > 16 {
+                let keep = evidence.verifications.len() - 16;
+                evidence.verifications = evidence.verifications.split_off(keep);
+            }
+            Ok(evidence)
+        })
+        .await
+    }
+
     pub(crate) async fn call<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Connection) -> Result<T, Error> + Send + 'static,

@@ -493,4 +493,26 @@ describe("engine reader events", () => {
       await reader.close()
     }
   })
+
+  test("dispatches delivery_proof RPC cleanly", async () => {
+    const calls: Array<{ method: string; params: unknown }> = []
+    const fake: EngineTransport = {
+      request: async (method, params) => {
+        calls.push({ method, params })
+        return { session_id: "ses_1", verified_status: "verified", proof_short_id: "abcdef1234567890" }
+      },
+      subscribe: async () => {},
+      onEvent: () => {},
+      onProgress: () => {},
+      close: async () => {},
+    }
+    const reader = createEngineReader({ url: "http://127.0.0.1:4096", token: "t", transport: fake })
+    try {
+      const proof = await reader.deliveryProof("ses_1")
+      expect(proof.verified_status).toBe("verified")
+      expect(calls).toEqual([{ method: "delivery_proof", params: { session_id: "ses_1" } }])
+    } finally {
+      await reader.close()
+    }
+  })
 })
