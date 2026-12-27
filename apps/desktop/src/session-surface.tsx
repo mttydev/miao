@@ -85,11 +85,26 @@ import {
   XIcon,
 } from "./icons"
 import {
+  AttachmentError,
+  IMAGE_INPUT_MAX_BYTES,
+  IMAGE_MAX_BASE64_BYTES,
+  MAX_ATTACHMENTS,
+  MAX_LOCAL_ATTACHMENT_BYTES,
+  OFFICE_EXTRACT_MAX_BYTES,
+  TOTAL_INLINE_BASE64_BYTES,
+  attachmentBatchError,
+  base64ByteLength,
   classifyDesktopAttachment,
   composePromptWithLocalAttachments,
+  extractOfficeText,
+  inferAttachmentMime,
+  isExtractableOfficeMime,
+  isInlineImageMime,
   splitLocalAttachmentsFromPrompt,
+  utf8ToBase64,
   type DesktopAttachment,
 } from "./attachments"
+import { normalizeImageAttachment } from "./image-attachment"
 import { createImeGuard } from "./ime"
 import { InspectorPanel, type InspectorTab, type ShellExecutionResult } from "./inspector"
 import { countOpenTodos, extractSessionTodos } from "./inspector-usage"
@@ -1043,7 +1058,43 @@ export function SessionSurface(props: {
   }
 
   const view = createMemo(() => deriveSessionView(events()))
-  const fail = (cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause))
+  const fail = (cause: unknown) => {
+    if (cause instanceof AttachmentError) {
+      if (cause.code === "too_many") {
+        setError(desktop.t("composer.attachTooMany", { count: MAX_ATTACHMENTS }))
+        return
+      }
+      if (cause.code === "inline_budget") {
+        setError(desktop.t("composer.attachInlineBudget", { limit: TOTAL_INLINE_BASE64_BYTES / (1024 * 1024) }))
+        return
+      }
+      if (cause.code === "image_too_large") {
+        setError(desktop.t("composer.attachImageTooLarge", { limit: IMAGE_MAX_BASE64_BYTES / (1024 * 1024) }))
+        return
+      }
+      if (cause.code === "image_input_too_large") {
+        setError(desktop.t("composer.attachImageInputTooLarge", { limit: IMAGE_INPUT_MAX_BYTES / (1024 * 1024) }))
+        return
+      }
+      if (cause.code === "image_unreadable") {
+        setError(desktop.t("composer.attachImageUnreadable"))
+        return
+      }
+      if (cause.code === "attachment_too_large") {
+        setError(desktop.t("composer.attachTooLarge", { limit: MAX_LOCAL_ATTACHMENT_BYTES / (1024 * 1024) }))
+        return
+      }
+      if (cause.code === "unsupported") {
+        setError(desktop.t("composer.attachUnsupported"))
+        return
+      }
+      if (cause.code === "read_failed") {
+        setError(desktop.t("composer.attachReadFailed", { name: cause.detail ?? "" }))
+        return
+      }
+    }
+    setError(cause instanceof Error ? cause.message : String(cause))
+  }
 
   type SidebarSection = {
     key: string
@@ -1932,11 +1983,59 @@ export function SessionSurface(props: {
     }
   }
 
+  const prepareAttachment = async (input: DesktopAttachment): Promise<DesktopAttachment> => {
+    const mime = inferAttachmentMime(input.name, input.mime)
+    const size = input.size ?? (input.data ? base64ByteLength(input.data) : 0)
+    if (isInlineImageMime(mime)) {
+      if (!input.data) {
+        throw new AttachmentError(size > IMAGE_INPUT_MAX_BYTES ? "image_input_too_large" : "read_failed", input.name)
+      }
+      const normalized = await normalizeImageAttachment({ name: input.name, mime, data: input.data })
+      return { name: input.name, mime: normalized.mime, data: normalized.data }
+    }
+    const classified = classifyDesktopAttachment({ name: input.name, type: mime, size })
+    if (classified.mode === "inline") {
+      if (!input.data) throw new AttachmentError("read_failed", input.name)
+      return { name: input.name, mime: classified.mime, data: input.data }
+    }
+    const officeText =
+      isExtractableOfficeMime(classified.mime) && input.data && size <= OFFICE_EXTRACT_MAX_BYTES
+        ? await extractOfficeText(input.name, input.data).catch(() => undefined)
+        : undefined
+    if (input.localPath) {
+      return {
+        name: input.name,
+        mime: classified.mime,
+        localPath: input.localPath,
+        ...(officeText ? { extractedText: officeText } : {}),
+      }
+    }
+    if (!input.data) throw new AttachmentError("read_failed", input.name)
+    if (size > MAX_LOCAL_ATTACHMENT_BYTES) throw new AttachmentError("attachment_too_large")
+    if (!props.onSaveAttachment) throw new AttachmentError("unsupported")
+    const localPath = await props.onSaveAttachment(input.name, input.data)
+    return {
+      name: input.name,
+      mime: classified.mime,
+      localPath,
+      ...(officeText ? { extractedText: officeText } : {}),
+    }
+  }
+
+  const addAttachments = (incoming: DesktopAttachment[]) => {
+    if (incoming.length === 0) return
+    const limit = attachmentBatchError(attached(), incoming)
+    if (limit) throw new AttachmentError(limit)
+    setAttached((current) => [...current, ...incoming])
+  }
+
   const openAttachmentPicker = async () => {
     if (props.onPickAttachments) {
       try {
         const picked = await props.onPickAttachments()
-        if (picked.length > 0) setAttached((current) => [...current, ...picked])
+        if (attached().length + picked.length > MAX_ATTACHMENTS) throw new AttachmentError("too_many")
+        const prepared = await Promise.all(picked.map(prepareAttachment))
+        addAttachments(prepared)
       } catch (cause) {
         fail(cause)
       }
@@ -1946,31 +2045,19 @@ export function SessionSurface(props: {
   }
 
   const attach = async (files: FileList) => {
-    const next: DesktopAttachment[] = []
     try {
+      if (attached().length + files.length > MAX_ATTACHMENTS) throw new AttachmentError("too_many")
+      const next: DesktopAttachment[] = []
       for (const file of Array.from(files)) {
-        const classified = classifyDesktopAttachment({
-          name: file.name,
-          type: file.type,
-          size: file.size,
-        })
-        const data = await new Promise<string>((resolve, reject) => {
-          const fr = new FileReader()
-          fr.onload = () => resolve(String(fr.result).split(",")[1] ?? "")
-          fr.onerror = () => reject(fr.error ?? new Error(`Failed to read ${file.name}`))
-          fr.readAsDataURL(file)
-        })
-        if (classified.mode === "local_file") {
-          if (!props.onSaveAttachment) {
-            throw new Error(`Unsupported attachment in browser preview: ${file.name}`)
-          }
-          const localPath = await props.onSaveAttachment(file.name, data)
-          next.push({ name: file.name, mime: classified.mime, localPath })
-          continue
+        const mime = inferAttachmentMime(file.name, file.type)
+        if (isInlineImageMime(mime) && file.size > IMAGE_INPUT_MAX_BYTES) {
+          throw new AttachmentError("image_input_too_large")
         }
-        next.push({ name: file.name, data, mime: classified.mime })
+        if (file.size > MAX_LOCAL_ATTACHMENT_BYTES) throw new AttachmentError("attachment_too_large")
+        const data = await readFileBase64(file)
+        next.push(await prepareAttachment({ name: file.name, mime, size: file.size, data }))
       }
-      if (next.length > 0) setAttached((current) => [...current, ...next])
+      addAttachments(next)
     } catch (cause) {
       fail(cause)
     }
@@ -2507,12 +2594,16 @@ export function SessionSurface(props: {
     }
 
     const currentAttached = attached()
-    const inlineAttachments = currentAttached
-      .filter((item): item is DesktopAttachment & { data: string } => typeof item.data === "string")
-      .map(({ name, data, mime }) => ({ data, mime, metadata: { name } }))
+    const inlineAttachments = currentAttached.flatMap((item) => {
+      if (typeof item.data === "string") return [{ data: item.data, mime: item.mime, metadata: { name: item.name } }]
+      if (item.extractedText) {
+        return [{ data: utf8ToBase64(item.extractedText), mime: "text/plain", metadata: { name: item.name } }]
+      }
+      return []
+    })
     const localFiles = currentAttached.filter(
       (item): item is DesktopAttachment & { localPath: string } =>
-        typeof item.localPath === "string" && item.localPath.length > 0 && typeof item.data !== "string",
+        typeof item.localPath === "string" && item.localPath.length > 0,
     )
     const composedPrompt = composePromptWithLocalAttachments(
       composePromptWithMentions(trimmed, currentMentions, {
@@ -2525,7 +2616,7 @@ export function SessionSurface(props: {
     setError(undefined)
     setBusy(true)
     try {
-      const sessionID = await ensureSession(trimmed || localFiles[0]?.name || composedPrompt)
+      const sessionID = await ensureSession(trimmed || currentAttached[0]?.name || composedPrompt)
       if (!sessionID) return
       await applyRememberedModelIfNeeded(sessionID, state())
       const wasRunning = view().running
@@ -5367,4 +5458,13 @@ export function SessionSurface(props: {
       />
     </div>
   )
+}
+
+function readFileBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result).split(",")[1] ?? "")
+    reader.onerror = () => reject(new AttachmentError("read_failed", file.name))
+    reader.readAsDataURL(file)
+  })
 }

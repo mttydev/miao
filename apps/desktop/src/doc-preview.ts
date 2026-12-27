@@ -155,7 +155,10 @@ async function inflateRawBytes(compressed: Uint8Array, maxBytes = MAX_ZIP_ENTRY_
  * Pure-JS ZIP central-directory reader for OOXML Office packages (`.docx`, `.xlsx`, `.pptx`).
  * Supports stored (method 0) and deflate-raw (method 8) entries with zero external dependencies.
  */
-export async function readZipEntries(bytes: Uint8Array): Promise<Map<string, Uint8Array>> {
+export async function readZipEntries(
+  bytes: Uint8Array,
+  match?: (name: string) => boolean,
+): Promise<Map<string, Uint8Array>> {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
   // Locate End of Central Directory (0x06054b50) scanning backwards from the end.
   let eocdOffset = -1
@@ -186,6 +189,7 @@ export async function readZipEntries(bytes: Uint8Array): Promise<Map<string, Uin
     const name = decoder.decode(bytes.subarray(ptr + 46, ptr + 46 + nameLen))
     ptr += 46 + nameLen + extraLen + commentLen
 
+    if (match && !match(name)) continue
     if (localHeaderOffset + 30 > bytes.byteLength) continue
     const localNameLen = view.getUint16(localHeaderOffset + 26, true)
     const localExtraLen = view.getUint16(localHeaderOffset + 28, true)
@@ -313,14 +317,14 @@ export async function parseDocumentPreviewFromBase64(
   }
 
   if (kind === "docx") {
-    const entries = await readZipEntries(bytes)
+    const entries = await readZipEntries(bytes, (name) => name === "word/document.xml")
     const xmlBytes = entries.get("word/document.xml")
     const paragraphs = xmlBytes ? extractDocxParagraphs(decoder.decode(xmlBytes)) : []
     return { kind: "docx", path, paragraphs }
   }
 
   if (kind === "pptx") {
-    const entries = await readZipEntries(bytes)
+    const entries = await readZipEntries(bytes, (name) => /^ppt\/slides\/slide\d+\.xml$/i.test(name))
     const slideKeys = Array.from(entries.keys())
       .filter((key) => /^ppt\/slides\/slide\d+\.xml$/i.test(key))
       .sort((a, b) => {
@@ -336,7 +340,10 @@ export async function parseDocumentPreviewFromBase64(
   }
 
   if (kind === "xlsx") {
-    const entries = await readZipEntries(bytes)
+    const entries = await readZipEntries(
+      bytes,
+      (name) => name === "xl/sharedStrings.xml" || /^xl\/worksheets\/sheet\d+\.xml$/i.test(name),
+    )
     const sharedBytes = entries.get("xl/sharedStrings.xml")
     const sheetKey =
       Array.from(entries.keys())

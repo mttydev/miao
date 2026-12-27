@@ -181,6 +181,7 @@ function Desktop() {
       items.push({
         name: inspected.name,
         mime: inspected.mime,
+        size: inspected.size,
         localPath: inspected.local_path,
         ...(inspected.data_base64 ? { data: inspected.data_base64 } : {}),
       })
