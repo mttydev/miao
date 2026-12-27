@@ -515,4 +515,80 @@ describe("engine reader events", () => {
       await reader.close()
     }
   })
+
+  test("dispatches speculative branch race RPCs cleanly", async () => {
+    const calls: Array<{ method: string; params: unknown }> = []
+    const fake: EngineTransport = {
+      request: async (method, params) => {
+        calls.push({ method, params })
+        if (method === "branch_race_status") return { candidates: [] }
+        return { ok: true }
+      },
+      subscribe: async () => {},
+      onEvent: () => {},
+      onProgress: () => {},
+      close: async () => {},
+    }
+    const reader = createEngineReader({ url: "http://127.0.0.1:4096", token: "t", transport: fake })
+    try {
+      await reader.branchRaceStart("ses_parent", {
+        prompt: "fix login bug",
+        verifyCommand: "bun test",
+        candidates: [{ label: "Minimal" }, { label: "Refactor" }],
+      })
+      await reader.branchRaceStatus([{ session_id: "ses_a", worktree_path: "/tmp/a", label: "Minimal" }])
+      await reader.branchRaceVerify("/tmp/a", "bun test", 30_000)
+      await reader.branchRaceAdopt({
+        parentSessionId: "ses_parent",
+        winnerSessionId: "ses_a",
+        winnerWorktreePath: "/tmp/a",
+        cleanupWorktrees: ["race-1-0", "race-1-1"],
+        cleanupSessions: ["ses_a", "ses_b"],
+      })
+      await reader.branchRaceDiscard({
+        parentSessionId: "ses_parent",
+        cleanupWorktrees: ["race-1-0"],
+        cleanupSessions: ["ses_a"],
+      })
+      expect(calls).toEqual([
+        {
+          method: "branch_race_start",
+          params: {
+            session_id: "ses_parent",
+            prompt: "fix login bug",
+            verify_command: "bun test",
+            candidates: [{ label: "Minimal" }, { label: "Refactor" }],
+          },
+        },
+        {
+          method: "branch_race_status",
+          params: { candidates: [{ session_id: "ses_a", worktree_path: "/tmp/a", label: "Minimal" }] },
+        },
+        {
+          method: "branch_race_verify",
+          params: { worktree_path: "/tmp/a", command: "bun test", timeout_ms: 30_000 },
+        },
+        {
+          method: "branch_race_adopt",
+          params: {
+            parent_session_id: "ses_parent",
+            winner_session_id: "ses_a",
+            winner_worktree_path: "/tmp/a",
+            cleanup_worktrees: ["race-1-0", "race-1-1"],
+            cleanup_sessions: ["ses_a", "ses_b"],
+          },
+        },
+        {
+          method: "branch_race_discard",
+          params: {
+            parent_session_id: "ses_parent",
+            cleanup_worktrees: ["race-1-0"],
+            cleanup_sessions: ["ses_a"],
+          },
+        },
+      ])
+    } finally {
+      await reader.close()
+    }
+  })
 })

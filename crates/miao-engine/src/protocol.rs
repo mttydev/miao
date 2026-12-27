@@ -752,6 +752,48 @@ pub enum Command {
     DeliveryProof {
         session_id: String,
     },
+    /// Launch 2–3 competing speculative branches forked from one Session's
+    /// closed prefix (sharing KV-cache affinity) into isolated Git worktrees.
+    BranchRaceStart {
+        session_id: String,
+        prompt: String,
+        candidates: Vec<crate::race::RaceCandidateSpec>,
+        #[serde(default)]
+        verify_command: Option<String>,
+    },
+    /// Inspect live status, diff stats, token cost, and cache hit ratio of
+    /// speculative race candidates in one round trip.
+    BranchRaceStatus {
+        candidates: Vec<crate::race::RaceCandidateRef>,
+    },
+    /// Run a verification command (e.g. `bun test`, `cargo test`) inside one
+    /// isolated race candidate's worktree.
+    BranchRaceVerify {
+        worktree_path: String,
+        command: String,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+    },
+    /// Apply the winning race branch's patch onto the parent checkout and
+    /// garbage-collect all race worktrees and losing sessions.
+    BranchRaceAdopt {
+        parent_session_id: String,
+        winner_session_id: String,
+        winner_worktree_path: String,
+        #[serde(default)]
+        cleanup_worktrees: Vec<String>,
+        #[serde(default)]
+        cleanup_sessions: Vec<String>,
+    },
+    /// Cancel and clean up an active or finished speculative race without
+    /// modifying the parent checkout.
+    BranchRaceDiscard {
+        parent_session_id: String,
+        #[serde(default)]
+        cleanup_worktrees: Vec<String>,
+        #[serde(default)]
+        cleanup_sessions: Vec<String>,
+    },
     /// Report opt-in sync configuration and detected external agent sources
     /// (Codex, Antigravity/Gemini, Claude Code, DeepSeek Harness, Cursor/Copilot).
     ExternalSyncStatus {

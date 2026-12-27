@@ -1645,6 +1645,15 @@ impl Tools {
         Ok(())
     }
 
+    /// Release a Session's worktree directory handle so the worktree can be
+    /// removed cleanly on all platforms (including Windows).
+    pub fn unregister_session_root(&self, session: &str) {
+        self.session_roots
+            .write()
+            .unwrap_or_else(|held| held.into_inner())
+            .remove(session);
+    }
+
     /// The branch this workspace's checkout records, so a permission decision can
     /// name the branch a landing action would move.
     pub(crate) fn head(&self) -> crate::branch_discipline::Head {

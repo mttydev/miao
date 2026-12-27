@@ -8,6 +8,7 @@ import {
   type EnginePendingInput,
   type EnginePlanQuota,
   type EngineProviderCatalogRow,
+  type EngineRaceInfo,
   type EngineRecoveryCall,
   type EngineRevertPreview,
   type EngineSessionState,
@@ -55,6 +56,8 @@ import { parseDocumentPreviewFromBase64, type DocumentPreview } from "./doc-prev
 import { DocumentPreviewModal } from "./doc-preview-modal"
 import { TerminalDrawer } from "./terminal-drawer"
 import { DeliveryProofModal } from "./delivery-proof-modal"
+import { BranchRaceModal } from "./branch-race-modal"
+import { loadWorkspaceVerifyCommand } from "./verify-loop"
 import { normalizeWorktreeName } from "./git-workflow"
 import {
   buildResumeInCliCommand,
@@ -113,6 +116,7 @@ import {
   WalletIcon,
   WrenchIcon,
   XIcon,
+  ZapIcon,
 } from "./icons"
 import {
   AttachmentError,
@@ -943,6 +947,8 @@ export function SessionSurface(props: {
   const [planQuota, setPlanQuota] = createSignal<EnginePlanQuota>()
   const [forking, setForking] = createSignal(false)
   const [proofModalOpen, setProofModalOpen] = createSignal(false)
+  const [raceModalOpen, setRaceModalOpen] = createSignal(false)
+  const [activeRace, setActiveRace] = createSignal<EngineRaceInfo | undefined>()
   const [groupState, setGroupStateRaw] = createSignal<SessionGroupState>(loadSessionGroupState())
   const [draftGroupId, setDraftGroupId] = createSignal<string | undefined>()
   const [groupDialog, setGroupDialog] = createSignal<
@@ -5818,6 +5824,21 @@ export function SessionSurface(props: {
                       <ForkIcon class="size-3" />
                       <span>{desktop.isZh() ? "分支" : "Fork"}</span>
                     </button>
+
+                    <button
+                      type="button"
+                      class="hidden h-7 items-center gap-1 rounded-md px-2 text-11-medium transition-colors disabled:opacity-35 sm:inline-flex"
+                      classList={{
+                        "miao-accent-pill": Boolean(activeRace()),
+                        "text-v2-text-text-faint hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base": !activeRace(),
+                      }}
+                      disabled={(!activeRace() && (!selected() || view().running)) || !vcsStatus()?.repository}
+                      onClick={() => setRaceModalOpen(true)}
+                      title={desktop.t("race.title")}
+                    >
+                      <ZapIcon class="size-3" />
+                      <span>{activeRace() ? desktop.t("race.activeButton") : desktop.t("race.button")}</span>
+                    </button>
                   </div>
 
                   <div class="flex shrink-0 items-center gap-1.5">
@@ -6578,7 +6599,6 @@ export function SessionSurface(props: {
           </div>
         </div>
       </Show>
-
       <DeliveryProofModal
         open={proofModalOpen()}
         onClose={() => setProofModalOpen(false)}
@@ -6586,6 +6606,60 @@ export function SessionSurface(props: {
           const sid = selected()
           if (!sid) throw new Error("No active session")
           return reader.deliveryProof(sid)
+        }}
+      />
+      <BranchRaceModal
+        open={raceModalOpen()}
+        onClose={() => setRaceModalOpen(false)}
+        initialPrompt={draft()}
+        initialVerifyCommand={loadWorkspaceVerifyCommand(props.workspace ?? "")}
+        models={catalog()}
+        activeRace={activeRace()}
+        onStartRace={async (input) => {
+          const sid = selected()
+          if (!sid) throw new Error("No active session")
+          const info = await reader.branchRaceStart(sid, input)
+          setActiveRace(info)
+          void refreshSessions()
+          void refreshWorktrees()
+          return info
+        }}
+        onPollStatus={async (race) =>
+          reader.branchRaceStatus(
+            race.candidates.map((cand) => ({
+              session_id: cand.session_id,
+              worktree_path: cand.worktree_path,
+              label: cand.label,
+            })),
+          )
+        }
+        onVerifyCandidate={async (worktreePath, command) => reader.branchRaceVerify(worktreePath, command)}
+        onAdoptWinner={async (race, winnerSessionId, winnerWorktreePath) => {
+          const res = await reader.branchRaceAdopt({
+            parentSessionId: race.parent_session_id,
+            winnerSessionId,
+            winnerWorktreePath,
+            cleanupWorktrees: race.candidates.map((c) => c.worktree_name),
+            cleanupSessions: race.candidates.map((c) => c.session_id),
+          })
+          setActiveRace(undefined)
+          void refreshSessions()
+          void refreshWorktrees()
+          void refreshVcs()
+          return res
+        }}
+        onDiscardRace={async (race) => {
+          await reader.branchRaceDiscard({
+            parentSessionId: race.parent_session_id,
+            cleanupWorktrees: race.candidates.map((c) => c.worktree_name),
+            cleanupSessions: race.candidates.map((c) => c.session_id),
+          })
+          setActiveRace(undefined)
+          void refreshSessions()
+          void refreshWorktrees()
+        }}
+        onOpenBranchSession={(sessionId) => {
+          setSelected(sessionId)
         }}
       />
     </div>
