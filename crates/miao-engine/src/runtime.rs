@@ -3350,6 +3350,71 @@ impl Runtime {
     /// surface. A new Goal revision reopens its accounting window
     /// (`Budgets::refresh` keys on the revision), so the inputs already waiting
     /// in the durable inbox resume instead of stopping again.
+    /// Delegate one prompt to a fresh child Session (AGT-01 slice 1, design:
+    /// specs/worktree-delegate-design.md §3 option A). The child runs in the
+    /// same workspace; per-session worktree isolation is slice 2 behind the
+    /// design note's sign-off. The lineage edge lands so the parent's
+    /// children view shows the worker, and `turns` becomes the child Goal's
+    /// iteration budget — the same bound `from_goal` enforces at provider
+    /// turns.
+    pub async fn delegate(
+        &self,
+        parent: &str,
+        prompt: &str,
+        turns: Option<u64>,
+        title: Option<&str>,
+    ) -> Result<Value, Error> {
+        if self.inner.stop.is_cancelled() {
+            return Err(Error::Closed);
+        }
+        if !self.session_location_matches(parent).await? {
+            return Err(Error::Conflict);
+        }
+        let exists = self.inner.store.exists(parent).await?;
+        if !exists {
+            return Err(Error::Invalid("parent Session does not exist".into()));
+        }
+        let child = format!("ses_{}", uuid::Uuid::new_v4().simple());
+        self.inner.store.ensure(&child).await?;
+        let objective_len = prompt.chars().count().min(160);
+        let objective: String = prompt.chars().take(objective_len).collect();
+        let mut goal = json!({
+            "objective": objective,
+            "status": "active",
+        });
+        if let Some(turns) = turns {
+            goal["budget"] = json!({"iterations": turns});
+        }
+        self.inner
+            .store
+            .update_state(
+                &child,
+                &format!("delegate:{}:{}", parent, crate::approval::now_ms()),
+                crate::state::Mutation::parse("goal", goal)
+                    .map_err(|error| Error::Invalid(error.to_string()))?,
+            )
+            .await?;
+        self.inner.store.record_lineage(parent, &child).await?;
+        let display = title.unwrap_or("delegated task");
+        if let Err(error) = self.inner.store.rename(&child, display).await {
+            let _ = error;
+        }
+        let input = crate::protocol::Input {
+            agent_references: Default::default(),
+            command: None,
+            session_id: child.clone(),
+            input_id: format!("delegate_{}", uuid::Uuid::new_v4().simple()),
+            prompt: prompt.to_owned(),
+            delivery: crate::protocol::Delivery::Steer,
+        };
+        self.admit_with(input, Vec::new(), true).await?;
+        Ok(json!({
+            "session_id": child,
+            "parent_session_id": parent,
+            "budget_turns": turns,
+        }))
+    }
+
     pub async fn raise_goal_budget(&self, session: &str, turns: u64) -> Result<Value, Error> {
         if self.inner.stop.is_cancelled() {
             return Err(Error::Closed);

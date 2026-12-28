@@ -2870,6 +2870,53 @@ impl Store {
         }).await;
     }
 
+    /// Record the delegation edge: `child` is a delegated worker of `parent`.
+    /// Idempotent on an existing edge; both sessions must already exist. The
+    /// parent's current message cursor is stored as the boundary the delegation
+    /// started from, matching the fork convention.
+    pub async fn record_lineage(&self, parent: &str, child: &str) -> Result<(), Error> {
+        let (parent, child) = (parent.to_owned(), child.to_owned());
+        self.call(move |conn| {
+            let parent_exists: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM engine_session WHERE id=?1)",
+                [&parent],
+                |row| row.get(0),
+            )?;
+            if !parent_exists {
+                return Err(Error::Invalid("parent Session does not exist".into()));
+            }
+            let child_exists: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM engine_session WHERE id=?1)",
+                [&child],
+                |row| row.get(0),
+            )?;
+            if !child_exists {
+                return Err(Error::Invalid("child Session does not exist".into()));
+            }
+            let existing: Option<String> = conn
+                .query_row(
+                    "SELECT parent_session_id FROM engine_lineage WHERE session_id=?1",
+                    [&child],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if existing.is_some() {
+                return Ok(());
+            }
+            let seq: u64 = conn.query_row(
+                "SELECT COALESCE(MAX(seq),0) FROM engine_message WHERE session_id=?1",
+                [&parent],
+                |row| row.get(0),
+            )?;
+            conn.execute(
+                "INSERT INTO engine_lineage(session_id,parent_session_id,message_seq) VALUES(?1,?2,?3)",
+                rusqlite::params![child, parent, seq],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn fork(
         &self,
         parent: &str,

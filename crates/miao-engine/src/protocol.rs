@@ -591,6 +591,19 @@ pub enum Command {
     SessionClear {
         session_id: String,
     },
+    /// Delegate one prompt to a fresh child Session with its own turn budget
+    /// (AGT-01 slice 1, same-workspace form; per-session worktree isolation is
+    /// slice 2 behind specs/worktree-delegate-design.md §5). The lineage edge
+    /// lands so the parent's children view shows the worker, and `turns`
+    /// becomes the child Goal's iteration budget.
+    SessionDelegate {
+        session_id: String,
+        prompt: String,
+        #[serde(default)]
+        turns: Option<u64>,
+        #[serde(default)]
+        title: Option<String>,
+    },
     /// Read-only Git state of the Session's workspace (WSP-02). A location that
     /// is not inside a repository answers `{"repository": false}` rather than
     /// failing, because "there is no repository here" is a normal answer.
