@@ -633,29 +633,29 @@ struct LocalView: View {
         .navigationTitle(agent.currentTitle)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                HStack(spacing: 6) {
+            if showsPricingBadgeInTopBar {
+                ToolbarItem(placement: .topBarTrailing) {
                     MiaoPricingBadge(compact: true)
-                    Button {
-                        balancePresented = true
-                        tap()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "creditcard")
-                                .font(.system(size: 10, weight: .semibold))
-                            Text(activeBalanceBadge ?? "余额")
-                                .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                                .lineLimit(1)
-                        }
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(tint.opacity(0.14), in: Capsule())
-                        .foregroundStyle(tint)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("localTopBalance")
-                    .accessibilityLabel("查看余额与配额")
+                        .fixedSize()
                 }
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    balancePresented = true
+                    tap()
+                } label: {
+                    if let badge = activeBalanceBadge {
+                        Text(badge)
+                            .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(tint)
+                            .lineLimit(1)
+                            .fixedSize()
+                    } else {
+                        Image(systemName: "creditcard")
+                    }
+                }
+                .accessibilityIdentifier("localTopBalance")
+                .accessibilityLabel(activeBalanceBadge.map { "查看余额与配额，当前 \($0)" } ?? "查看余额与配额")
             }
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
@@ -772,6 +772,10 @@ struct LocalView: View {
                     .accessibilityLabel("会话列表")
             }
         }
+    }
+
+    private var showsPricingBadgeInTopBar: Bool {
+        !agent.ready || agent.balanceKind(for: agent.provider) == .miaoWallet
     }
 
     private var activeBalanceBadge: String? {
@@ -5558,8 +5562,10 @@ struct MiaoPricingBadge: View {
                         .fill(tint)
                         .frame(width: 5, height: 5)
                     Text(compact ? window.shortLabel : window.badgeLabel)
-                        .font(.system(size: compact ? 11 : 11, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold))
+                        .lineLimit(1)
                 }
+                .fixedSize()
                 .padding(.horizontal, compact ? 7 : 8)
                 .padding(.vertical, 3)
                 .background(tint.opacity(0.14), in: Capsule())
