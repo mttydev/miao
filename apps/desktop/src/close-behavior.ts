@@ -12,6 +12,16 @@ export function isMacPlatform(platform?: string | null): boolean {
   return /mac/i.test(navigator.platform || navigator.userAgent)
 }
 
+export function isWindowsPlatform(platform?: string | null): boolean {
+  if (platform) return /win/i.test(platform)
+  if (typeof navigator === "undefined") return false
+  return /win/i.test(navigator.platform || navigator.userAgent)
+}
+
+export function shouldHideWindowOnClose(platform?: string | null): boolean {
+  return isMacPlatform(platform) || isWindowsPlatform(platform)
+}
+
 export function recommendedCloseAction(platform?: string | null): CloseAction {
   return isMacPlatform(platform) ? "minimize" : "quit"
 }
