@@ -2447,14 +2447,20 @@ final class RemoteSession {
 
     private func latestAssistantPreview() -> String? {
         for message in displayed.reversed() {
-            guard message["info"]?["role"]?.string == "assistant" else { continue }
-            guard let parts = message["parts"]?.array else { continue }
-            let combined = parts
+            let isAssistant = message["type"]?.string == "assistant"
+                || message["info"]?["role"]?.string == "assistant"
+            guard isAssistant else { continue }
+            let parts = message["content"]?.array ?? message["parts"]?.array ?? []
+            let fromParts = parts
                 .filter { $0["type"]?.string == "text" }
                 .compactMap { $0["text"]?.string }
                 .joined(separator: "\n")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            if !combined.isEmpty { return combined }
+            if !fromParts.isEmpty { return fromParts }
+            if let direct = message["text"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !direct.isEmpty {
+                return direct
+            }
         }
         return nil
     }

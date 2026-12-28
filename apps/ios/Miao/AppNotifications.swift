@@ -45,6 +45,76 @@ final class AppNotifications {
         } else {
             self.taskNotificationsEnabled = UserDefaults.standard.bool(forKey: Self.taskNotificationsKey)
         }
+        // Sync foreground state immediately with UIKit lifecycle notifications so
+        // tasks waking from iOS background suspension never race SwiftUI ScenePhase.
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.isForeground = true
+                self?.clearDeliveredNotificationForActiveSession()
+            }
+        }
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.isForeground = true
+                self?.clearDeliveredNotificationForActiveSession()
+            }
+        }
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.isForeground = false
+            }
+        }
+    }
+
+    private var isCurrentlyInForeground: Bool {
+        isForeground || UIApplication.shared.applicationState != .background
+    }
+
+    func shouldSuppressTaskNotification(
+        kind: String,
+        localSessionID: String? = nil,
+        remoteHostID: String? = nil,
+        remoteSessionID: String? = nil
+    ) -> Bool {
+        guard isCurrentlyInForeground else { return false }
+        if kind == "local",
+           let rawID = localSessionID,
+           let id = UUID(uuidString: rawID) {
+            return activeRemoteSessionID == nil && activeLocalSessionID == id
+        }
+        if kind == "remote",
+           let rawHost = remoteHostID,
+           let hostID = UUID(uuidString: rawHost),
+           let sessionID = remoteSessionID {
+            return activeRemoteHostID == hostID && activeRemoteSessionID == sessionID
+        }
+        return false
+    }
+
+    private func clearDeliveredNotificationForActiveSession() {
+        guard AppTestConfiguration.runID == nil else { return }
+        var ids: [String] = []
+        if let hostID = activeRemoteHostID, let sessionID = activeRemoteSessionID {
+            for suffix in ["done", "approval", "question"] {
+                ids.append("miao.task.remote.\(hostID.uuidString).\(sessionID).\(suffix)")
+            }
+        } else if let localID = activeLocalSessionID {
+            ids.append("miao.task.local.\(localID.uuidString)")
+        }
+        guard !ids.isEmpty else { return }
+        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ids)
     }
 
     func bind(_ model: AppModel) {
@@ -106,15 +176,18 @@ final class AppNotifications {
 
     func setForeground(_ foreground: Bool) {
         isForeground = foreground
+        if foreground { clearDeliveredNotificationForActiveSession() }
     }
 
     func setActiveLocalSession(_ sessionID: UUID?) {
         activeLocalSessionID = sessionID
+        if isCurrentlyInForeground { clearDeliveredNotificationForActiveSession() }
     }
 
     func setActiveRemoteSession(hostID: UUID?, sessionID: String?) {
         activeRemoteHostID = hostID
         activeRemoteSessionID = sessionID
+        if isCurrentlyInForeground { clearDeliveredNotificationForActiveSession() }
     }
 
     func openTaskTarget(localSessionID: UUID? = nil, remoteHostID: UUID? = nil, remoteSessionID: String? = nil) {
@@ -127,19 +200,22 @@ final class AppNotifications {
 
     func notifyLocalTaskCompleted(sessionID: UUID, title: String, preview: String?) {
         guard taskNotificationsEnabled, AppTestConfiguration.runID == nil else { return }
-        // Suppress only when user is actively viewing this exact chat in the foreground.
-        if isForeground && activeRemoteSessionID == nil && activeLocalSessionID == sessionID {
+        let localID = sessionID.uuidString
+        // Suppress when user is already returning to or actively viewing this exact chat.
+        if shouldSuppressTaskNotification(kind: "local", localSessionID: localID) {
             return
         }
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let displayTitle = cleanTitle.isEmpty || cleanTitle == "新对话" ? "Miao" : cleanTitle
         let body = Self.formatPreview(preview, fallback: "回复已完成")
-        let identifier = "miao.task.local.\(sessionID.uuidString)"
-        let userInfo: [AnyHashable: Any] = [
-            "miaoTaskKind": "local",
-            "localSessionID": sessionID.uuidString,
-        ]
-        scheduleLocalNotification(identifier: identifier, title: displayTitle, body: body, userInfo: userInfo)
+        let identifier = "miao.task.local.\(localID)"
+        scheduleLocalNotification(
+            identifier: identifier,
+            title: displayTitle,
+            body: body,
+            kind: "local",
+            localSessionID: localID
+        )
     }
 
     func notifyRemoteTaskEvent(
@@ -151,8 +227,9 @@ final class AppNotifications {
     ) {
         guard taskNotificationsEnabled, AppTestConfiguration.runID == nil else { return }
         if model?.isMuted(sessionID) == true { return }
-        // Suppress only when user is actively viewing this exact remote session in the foreground.
-        if isForeground && activeRemoteHostID == hostID && activeRemoteSessionID == sessionID {
+        let hostIDString = hostID.uuidString
+        // Suppress when user is already returning to or actively viewing this exact remote session.
+        if shouldSuppressTaskNotification(kind: "remote", remoteHostID: hostIDString, remoteSessionID: sessionID) {
             return
         }
         let cleanHost = hostLabel.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -180,25 +257,38 @@ final class AppNotifications {
             body = "等待你的回复，点击查看"
             kindSuffix = "question"
         }
-        let identifier = "miao.task.remote.\(hostID.uuidString).\(sessionID).\(kindSuffix)"
-        let userInfo: [AnyHashable: Any] = [
-            "miaoTaskKind": "remote",
-            "remoteHostID": hostID.uuidString,
-            "remoteSessionID": sessionID,
-        ]
-        scheduleLocalNotification(identifier: identifier, title: title, body: body, userInfo: userInfo)
+        let identifier = "miao.task.remote.\(hostIDString).\(sessionID).\(kindSuffix)"
+        scheduleLocalNotification(
+            identifier: identifier,
+            title: title,
+            body: body,
+            kind: "remote",
+            remoteHostID: hostIDString,
+            remoteSessionID: sessionID
+        )
     }
 
     private func scheduleLocalNotification(
         identifier: String,
         title: String,
         body: String,
-        userInfo: [AnyHashable: Any]
+        kind: String,
+        localSessionID: String? = nil,
+        remoteHostID: String? = nil,
+        remoteSessionID: String? = nil
     ) {
         Task {
             let center = UNUserNotificationCenter.current()
             let settings = await center.notificationSettings()
-            await MainActor.run { self.taskAuthorizationStatus = settings.authorizationStatus }
+            self.taskAuthorizationStatus = settings.authorizationStatus
+            if self.shouldSuppressTaskNotification(
+                kind: kind,
+                localSessionID: localSessionID,
+                remoteHostID: remoteHostID,
+                remoteSessionID: remoteSessionID
+            ) {
+                return
+            }
             let allowed: Bool
             switch settings.authorizationStatus {
             case .authorized, .provisional, .ephemeral:
@@ -212,6 +302,18 @@ final class AppNotifications {
                 allowed = false
             }
             guard allowed else { return }
+            if self.shouldSuppressTaskNotification(
+                kind: kind,
+                localSessionID: localSessionID,
+                remoteHostID: remoteHostID,
+                remoteSessionID: remoteSessionID
+            ) {
+                return
+            }
+            var userInfo: [AnyHashable: Any] = ["miaoTaskKind": kind]
+            if let localSessionID { userInfo["localSessionID"] = localSessionID }
+            if let remoteHostID { userInfo["remoteHostID"] = remoteHostID }
+            if let remoteSessionID { userInfo["remoteSessionID"] = remoteSessionID }
             let content = UNMutableNotificationContent()
             content.title = title
             content.body = body
@@ -249,8 +351,20 @@ final class MiaoApplicationDelegate: NSObject, UIApplicationDelegate, UNUserNoti
         _ center: UNUserNotificationCenter,
         willPresent notification: UNNotification
     ) async -> UNNotificationPresentationOptions {
-        if notification.request.content.userInfo["miaoTaskKind"] != nil {
-            return [.banner, .sound]
+        let userInfo = notification.request.content.userInfo
+        if let kind = userInfo["miaoTaskKind"] as? String {
+            let localID = userInfo["localSessionID"] as? String
+            let remoteHostID = userInfo["remoteHostID"] as? String
+            let remoteSessionID = userInfo["remoteSessionID"] as? String
+            let suppressed = await MainActor.run {
+                AppNotifications.shared.shouldSuppressTaskNotification(
+                    kind: kind,
+                    localSessionID: localID,
+                    remoteHostID: remoteHostID,
+                    remoteSessionID: remoteSessionID
+                )
+            }
+            return suppressed ? [] : [.banner, .sound]
         }
         return [.banner, .sound, .badge]
     }
