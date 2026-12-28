@@ -57,7 +57,7 @@ fn is_reference(value: &Value) -> Option<(&str, usize)> {
 /// Store `bytes` under its digest and return the reference object. An existing
 /// file with the same digest is left alone, so repeated payloads — the
 /// permission ruleset, an unchanged instruction block — cost one file total.
-fn put(root: &Path, bytes: &[u8]) -> std::io::Result<Value> {
+pub(crate) fn put(root: &Path, bytes: &[u8]) -> std::io::Result<Value> {
     let digest = hex(&Sha256::digest(bytes));
     let dir = root.join(&digest[..2]);
     std::fs::create_dir_all(&dir)?;

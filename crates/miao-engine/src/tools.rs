@@ -3418,9 +3418,26 @@ impl Tools {
                 }
                 "worktree_list" => Ok(json!(crate::worktree::list(self.engine_root())
                     .map_err(|error| ToolError::External(error.to_string()))?)),
-                "browser_use" => crate::browser::execute_tool(input, &self.root)
-                    .await
-                    .map_err(ToolError::External),
+                "browser_use" => {
+                    let mut output = crate::browser::execute_tool(input, &self.root)
+                        .await
+                        .map_err(ToolError::External)?;
+                    // A screenshot lands in the managed blob store as well, so
+                    // the desktop can rehydrate it after workspace moves; the
+                    // file path stays for anything that reads it directly.
+                    if let Some(path) = output.get("path").and_then(Value::as_str) {
+                        if let Ok(bytes) = std::fs::read(path) {
+                            if let Some(database) = self.codegraph_path() {
+                                if let Ok(reference) =
+                                    crate::blob::put(&crate::blob::root_for(&database), &bytes)
+                                {
+                                    output["blob"] = reference;
+                                }
+                            }
+                        }
+                    }
+                    Ok(output)
+                }
                 "computer_use" => crate::computer_use::execute_tool(input, &self.root)
                     .await
                     .map_err(ToolError::External),
