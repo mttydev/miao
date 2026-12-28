@@ -22,6 +22,7 @@ struct LocalView: View {
     @State private var creatingRemoteForHost: UUID?
     @State private var sceneID = UUID()
     @State private var configuring = false
+    @State private var balancePresented = false
     @State private var sidebarVisible = false
     /// False while the reader is looking further up; then streaming must not
     /// yank the transcript back down.
@@ -169,9 +170,27 @@ struct LocalView: View {
             Button("取消", role: .cancel) {}
         }
         .sheet(isPresented: $configuring) {
-            LocalConfigView(agent: agent)
-                .presentationDragIndicator(.visible)
-                .presentationCornerRadius(28)
+            LocalConfigView(
+                agent: agent,
+                onOpenBalance: {
+                    configuring = false
+                    balancePresented = true
+                }
+            )
+            .presentationDragIndicator(.visible)
+            .presentationCornerRadius(28)
+        }
+        .sheet(isPresented: $balancePresented) {
+            ProviderBalanceSheet(
+                agent: agent,
+                remote: remote,
+                onOpenProviders: {
+                    balancePresented = false
+                    configuring = true
+                }
+            )
+            .presentationDragIndicator(.visible)
+            .presentationCornerRadius(28)
         }
         .fullScreenCover(isPresented: $settingsPresented) {
             MiaoSettingsView(
@@ -398,6 +417,14 @@ struct LocalView: View {
                     agent.applyManagedMiaoWallet(snap)
                 }
             }
+            .task(id: agent.selectedID) {
+                await refreshActiveBalanceIfSupported(force: false)
+            }
+            .onChange(of: agent.busy) { wasBusy, isBusy in
+                if wasBusy && !isBusy {
+                    Task { await refreshActiveBalanceIfSupported(force: true) }
+                }
+            }
             .onChange(of: remote.notificationDestination?.id) { _, _ in
                 if let destination = remote.notificationDestination {
                     remote.notificationDestination = nil
@@ -592,7 +619,28 @@ struct LocalView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                MiaoPricingBadge(compact: true)
+                HStack(spacing: 6) {
+                    MiaoPricingBadge(compact: true)
+                    Button {
+                        balancePresented = true
+                        tap()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "creditcard")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text(activeBalanceBadge ?? "余额")
+                                .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(tint.opacity(0.14), in: Capsule())
+                        .foregroundStyle(tint)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("localTopBalance")
+                    .accessibilityLabel("查看余额与配额")
+                }
             }
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
@@ -629,6 +677,16 @@ struct LocalView: View {
                             Label("选择模型", systemImage: "cpu")
                         } else {
                             Label("模型：\(agent.displayName(forModelID: agent.provider.model, provider: agent.provider))", systemImage: "cpu")
+                        }
+                    }
+                    Button {
+                        balancePresented = true
+                        tap()
+                    } label: {
+                        if let badge = activeBalanceBadge {
+                            Label("余额与配额（\(badge)）", systemImage: "creditcard")
+                        } else {
+                            Label("余额与配额", systemImage: "creditcard")
                         }
                     }
                     if let current = agent.currentSession {
@@ -698,6 +756,31 @@ struct LocalView: View {
                     .accessibilityIdentifier("localSessions")
                     .accessibilityLabel("会话列表")
             }
+        }
+    }
+
+    private var activeBalanceBadge: String? {
+        guard agent.ready else { return remote.walletSnapshot?.formattedHeadlineAmount }
+        let active = agent.provider
+        let kind = agent.balanceKind(for: active)
+        if kind == .miaoWallet {
+            return remote.walletSnapshot?.formattedHeadlineAmount
+        }
+        return agent.providerBalances[active.id]?.compactBadge
+    }
+
+    private func refreshActiveBalanceIfSupported(force: Bool) async {
+        guard agent.ready else { return }
+        let active = agent.provider
+        let kind = agent.balanceKind(for: active)
+        if kind == .miaoWallet {
+            if force || remote.walletSnapshot == nil {
+                await remote.syncMiaoWallet()
+            }
+            return
+        }
+        if ProviderBalance.supportsLiveQuery(for: kind) {
+            await agent.refreshProviderBalance(for: active.id, force: force)
         }
     }
 
@@ -2150,6 +2233,7 @@ private struct LocalComposerView: View {
 
 private struct LocalConfigView: View {
     @Bindable var agent: LocalAgent
+    var onOpenBalance: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @State private var editing: LocalProvider?
@@ -2324,6 +2408,28 @@ private struct LocalConfigView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
+                if let onOpenBalance {
+                    Divider().opacity(0.45).padding(.leading, 16)
+                    Button {
+                        onOpenBalance()
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "creditcard")
+                                .foregroundStyle(Color.accentColor)
+                            Text("查看余额与配额")
+                                .font(.body)
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
             }
             .background(cardBackground, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
             .overlay(
@@ -5452,5 +5558,322 @@ struct MiaoPricingBadge: View {
                 Text("\(window.rateSummary)\n\(window.nextChangeText)\n\n\(window.scheduleNote)")
             }
         }
+    }
+}
+
+private struct ProviderBalanceSheet: View {
+    @Bindable var agent: LocalAgent
+    @Bindable var remote: AppModel
+    let onOpenProviders: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
+    @State private var selectedProviderID: UUID?
+
+    private var activeTarget: LocalProvider? {
+        if let id = selectedProviderID, let match = agent.providers.first(where: { $0.id == id }) {
+            return match
+        }
+        if let id = agent.selectedID, let match = agent.providers.first(where: { $0.id == id }) {
+            return match
+        }
+        return agent.providers.first
+    }
+
+    private func providerDisplayName(_ item: LocalProvider) -> String {
+        let name = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !name.isEmpty { return name }
+        if let preset = LocalPresets.matching(provider: item) { return preset.name }
+        return item.model.isEmpty ? "未命名服务商" : item.model
+    }
+
+    private func authTag(_ item: LocalProvider, kind: ProviderBalanceKind) -> String {
+        if kind == .miaoWallet { return "官方钱包" }
+        switch item.authKind {
+        case .githubCopilotOAuth, .openaiOAuth, .commandCodeOAuth:
+            return "OAuth"
+        case .apiKey:
+            return "API Key"
+        }
+    }
+
+    private func snapshot(for item: LocalProvider, kind: ProviderBalanceKind) -> ProviderBalanceSnapshot? {
+        if kind == .miaoWallet {
+            return remote.walletSnapshot.map { ProviderBalance.fromMiaoWallet($0) }
+        }
+        if let cached = agent.providerBalances[item.id] {
+            return cached
+        }
+        if !ProviderBalance.supportsLiveQuery(for: kind) {
+            return ProviderBalance.consoleOnlySnapshot(kind: kind, baseURL: item.baseURL)
+        }
+        return nil
+    }
+
+    private func isLoading(_ item: LocalProvider, kind: ProviderBalanceKind) -> Bool {
+        if kind == .miaoWallet { return remote.walletBusy }
+        return agent.providerBalanceLoading.contains(item.id)
+    }
+
+    private func errorMessage(for item: LocalProvider, kind: ProviderBalanceKind) -> String? {
+        if kind == .miaoWallet { return remote.walletError }
+        return agent.providerBalanceErrors[item.id]
+    }
+
+    private func refresh(_ item: LocalProvider, force: Bool) async {
+        let kind = agent.balanceKind(for: item)
+        if kind == .miaoWallet {
+            await remote.syncMiaoWallet()
+        } else {
+            await agent.refreshProviderBalance(for: item.id, force: force)
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    if agent.providers.isEmpty {
+                        emptyCard
+                    } else {
+                        if agent.providers.count > 1 {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach(agent.providers) { item in
+                                        let kind = agent.balanceKind(for: item)
+                                        let selected = item.id == activeTarget?.id
+                                        Button {
+                                            selectedProviderID = item.id
+                                            Task { await refresh(item, force: false) }
+                                        } label: {
+                                            HStack(spacing: 5) {
+                                                Text(providerDisplayName(item))
+                                                    .font(.subheadline.weight(selected ? .semibold : .regular))
+                                                    .lineLimit(1)
+                                                Text(authTag(item, kind: kind))
+                                                    .font(.caption2.weight(.medium))
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 2)
+                                                    .background(
+                                                        (selected ? Color.white.opacity(0.22) : Color.secondary.opacity(0.14)),
+                                                        in: Capsule()
+                                                    )
+                                            }
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 8)
+                                            .background(
+                                                selected ? Color.accentColor : Color(uiColor: .secondarySystemGroupedBackground),
+                                                in: Capsule()
+                                            )
+                                            .foregroundStyle(selected ? .white : .primary)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                .padding(.horizontal, 2)
+                            }
+                        }
+
+                        if let target = activeTarget {
+                            balanceDetailCard(for: target)
+                        }
+                    }
+
+                    Button {
+                        onOpenProviders()
+                    } label: {
+                        HStack {
+                            Label("管理服务商与 OAuth 登录", systemImage: "slider.horizontal.3")
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .padding(14)
+                        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(16)
+            }
+            .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
+            .navigationTitle("余额与配额")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .task {
+                if selectedProviderID == nil {
+                    selectedProviderID = agent.selectedID ?? agent.providers.first?.id
+                }
+                if let target = activeTarget {
+                    await refresh(target, force: false)
+                }
+            }
+        }
+    }
+
+    private var emptyCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("尚未配置模型服务商")
+                .font(.headline)
+            Text("登录 miao.biz 账号，或添加第三方 OAuth（GitHub Copilot / ChatGPT Plus / Command Code）与 API Key 后，即可在此查看余额与配额。")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(16)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+
+    @ViewBuilder
+    private func balanceDetailCard(for item: LocalProvider) -> some View {
+        let kind = agent.balanceKind(for: item)
+        let snap = snapshot(for: item, kind: kind)
+        let loading = isLoading(item, kind: kind)
+        let error = errorMessage(for: item, kind: kind)
+        let billingURL = snap?.billingURL ?? ProviderBalance.billingURL(for: kind, baseURL: item.baseURL, walletTopupURL: remote.walletSnapshot?.topupURL)
+        let billingTitle = snap?.billingButtonTitle ?? ProviderBalance.billingActionTitle(for: kind)
+
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text(providerDisplayName(item))
+                            .font(.headline)
+                        Text(authTag(item, kind: kind))
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color.accentColor.opacity(0.14), in: Capsule())
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    if !item.model.isEmpty {
+                        Text("当前模型：\(agent.displayName(forModelID: item.model, provider: item))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                if kind == .miaoWallet {
+                    MiaoPricingBadge(compact: false)
+                }
+            }
+
+            Divider().opacity(0.5)
+
+            if loading && snap == nil {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text("正在查询实时余额与配额…")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 8)
+            } else if let snap {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(snap.headlineLabel)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text(snap.headlineValue)
+                        .font(.system(size: 30, weight: .bold).monospacedDigit())
+                    if let fraction = snap.usedFraction {
+                        ProgressView(value: fraction)
+                            .tint(fraction >= 0.85 ? .red : .orange)
+                    }
+                    Text(snap.detailSummary)
+                        .font(.footnote.monospacedDigit())
+                        .foregroundStyle(.secondary)
+
+                    if !snap.items.isEmpty {
+                        VStack(spacing: 8) {
+                            ForEach(snap.items) { row in
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack {
+                                        Text(row.label)
+                                            .font(.subheadline)
+                                            .foregroundStyle(.secondary)
+                                        Spacer()
+                                        Text(row.value)
+                                            .font(.subheadline.weight(.semibold).monospacedDigit())
+                                    }
+                                    if let p = row.progress {
+                                        ProgressView(value: p)
+                                            .tint(p >= 0.85 ? .red : .accentColor)
+                                    }
+                                    if let note = row.note, !note.isEmpty {
+                                        Text(note)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                .padding(10)
+                                .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            }
+                        }
+                        .padding(.top, 4)
+                    }
+                }
+            } else {
+                Text("点击下方「刷新余额与配额」查询当前服务商的实时额度。")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+
+            if let error, !error.isEmpty {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+
+            HStack(spacing: 10) {
+                if ProviderBalance.supportsLiveQuery(for: kind) {
+                    Button {
+                        Task { await refresh(item, force: true) }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if loading {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "arrow.clockwise")
+                            }
+                            Text(loading ? "查询中…" : "刷新余额")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .foregroundStyle(Color.accentColor)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(loading)
+                }
+
+                if let billingURL {
+                    Button {
+                        openURL(billingURL)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "safari")
+                            Text(billingTitle)
+                                .font(.subheadline.weight(.semibold))
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .foregroundStyle(.white)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(16)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 }

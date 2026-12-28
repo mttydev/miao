@@ -351,6 +351,10 @@ fun MiaoRoot(model: AppModel) {
                         } else {
                             LocalScreen(
                                 agent = agent,
+                                walletSnapshot = model.walletSnapshot,
+                                walletBusy = model.walletBusy,
+                                walletError = model.walletError,
+                                onRefreshWallet = { model.syncMiaoWallet() },
                                 onOpenDrawer = { scope.launch { drawerState.open() } },
                                 onOpenSettings = { showSettings = true },
                                 onOpenAppearance = { showAppearance = true },

@@ -226,6 +226,9 @@ final class LocalAgent {
     private(set) var catalogFetchedAt: Double = 0
     private(set) var catalogLoading = false
     private(set) var oauthModelsRefreshing = false
+    private(set) var providerBalances: [UUID: ProviderBalanceSnapshot] = [:]
+    private(set) var providerBalanceErrors: [UUID: String] = [:]
+    private(set) var providerBalanceLoading: Set<UUID> = []
     private var openaiRefreshTasks: [UUID: Task<LocalProvider, Error>] = [:]
     /// Optional MCP server reachable over HTTP; stdio is unavailable on iOS.
     private(set) var mcpURL: String?
@@ -578,6 +581,70 @@ final class LocalAgent {
     }
 
     static let managedMiaoWalletProviderID = UUID(uuidString: "00000000-0000-4000-8000-6D69616F636E")!
+
+    func balanceKind(for item: LocalProvider) -> ProviderBalanceKind {
+        ProviderBalance.detectKind(
+            authKindWire: item.authKind.rawValue,
+            baseURL: item.baseURL,
+            isManagedMiaoWallet: item.id == Self.managedMiaoWalletProviderID
+        )
+    }
+
+    func refreshProviderBalance(for providerID: UUID, force: Bool = false) async {
+        guard !providerBalanceLoading.contains(providerID) else { return }
+        guard let initial = providers.first(where: { $0.id == providerID }) else { return }
+        let kind = balanceKind(for: initial)
+        if kind == .miaoWallet { return }
+        if !ProviderBalance.supportsLiveQuery(for: kind) {
+            providerBalances[providerID] = ProviderBalance.consoleOnlySnapshot(kind: kind, baseURL: initial.baseURL)
+            providerBalanceErrors[providerID] = nil
+            return
+        }
+        if !force, let cached = providerBalances[providerID],
+           Date().timeIntervalSince(cached.fetchedAt) < 90 {
+            return
+        }
+        providerBalanceLoading.insert(providerID)
+        providerBalanceErrors[providerID] = nil
+        defer { providerBalanceLoading.remove(providerID) }
+
+        var active = initial
+        if active.authKind == .openaiOAuth {
+            if let refreshed = try? await ensureFreshOpenAIToken(for: providerID, force: false) {
+                active = refreshed
+            }
+        }
+        do {
+            let snap = try await ProviderBalance.fetch(
+                kind: kind,
+                baseURL: active.baseURL,
+                apiKey: active.apiKey,
+                oauthAccountID: active.oauthAccountID
+            )
+            providerBalances[providerID] = snap
+            providerBalanceErrors[providerID] = nil
+        } catch ProviderBalanceError.unauthorized where active.authKind == .openaiOAuth && !active.oauthRefreshToken.isEmpty {
+            do {
+                let refreshed = try await ensureFreshOpenAIToken(for: providerID, force: true)
+                let snap = try await ProviderBalance.fetch(
+                    kind: kind,
+                    baseURL: refreshed.baseURL,
+                    apiKey: refreshed.apiKey,
+                    oauthAccountID: refreshed.oauthAccountID
+                )
+                providerBalances[providerID] = snap
+                providerBalanceErrors[providerID] = nil
+            } catch let err as ProviderBalanceError {
+                providerBalanceErrors[providerID] = err.userMessage
+            } catch {
+                providerBalanceErrors[providerID] = "余额查询失败：\(error.localizedDescription)"
+            }
+        } catch let err as ProviderBalanceError {
+            providerBalanceErrors[providerID] = err.userMessage
+        } catch {
+            providerBalanceErrors[providerID] = "余额查询失败：\(error.localizedDescription)"
+        }
+    }
 
     func applyManagedMiaoWallet(_ wallet: MiaoWalletSnapshot) {
         let existing = providers.first { $0.id == Self.managedMiaoWalletProviderID }

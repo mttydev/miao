@@ -20,6 +20,10 @@ import dev.miao.core.JsonValue
 import dev.miao.core.McpClient
 import dev.miao.core.McpException
 import dev.miao.core.MiaoWalletSnapshot
+import dev.miao.core.ProviderBalance
+import dev.miao.core.ProviderBalanceException
+import dev.miao.core.ProviderBalanceKind
+import dev.miao.core.ProviderBalanceSnapshot
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
 import java.io.File
@@ -94,6 +98,12 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
     var catalogProviders by mutableStateOf<Map<String, List<LocalCatalogModel>>>(emptyMap())
         private set
     var catalogRefreshing by mutableStateOf(false)
+        private set
+    var providerBalances by mutableStateOf<Map<String, ProviderBalanceSnapshot>>(emptyMap())
+        private set
+    var providerBalanceErrors by mutableStateOf<Map<String, String>>(emptyMap())
+        private set
+    var providerBalanceLoading by mutableStateOf<Set<String>>(emptySet())
         private set
     var autoAllowTools by mutableStateOf(true)
     var mcpURL by mutableStateOf<String?>(null)
@@ -382,6 +392,68 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                     ),
                 )
             }
+        }
+    }
+
+    fun balanceKind(item: LocalProvider): ProviderBalanceKind =
+        ProviderBalance.detectKind(
+            authKindWire = item.authKind.wire,
+            baseUrl = item.baseURL,
+            isManagedMiaoWallet = item.id == MANAGED_MIAO_WALLET_PROVIDER_ID,
+        )
+
+    suspend fun refreshProviderBalance(providerID: String, force: Boolean = false) {
+        if (providerID in providerBalanceLoading) return
+        val initial = providers.firstOrNull { it.id == providerID } ?: return
+        val kind = balanceKind(initial)
+        if (kind == ProviderBalanceKind.MiaoWallet) return
+        if (!ProviderBalance.supportsLiveQuery(kind)) {
+            providerBalances = providerBalances + (providerID to ProviderBalance.consoleOnlySnapshot(kind, initial.baseURL))
+            providerBalanceErrors = providerBalanceErrors - providerID
+            return
+        }
+        val cached = providerBalances[providerID]
+        if (!force && cached != null && System.currentTimeMillis() - cached.fetchedAtMillis < 90_000L) {
+            return
+        }
+        providerBalanceLoading = providerBalanceLoading + providerID
+        providerBalanceErrors = providerBalanceErrors - providerID
+        try {
+            var active = initial
+            if (active.authKind == LocalProvider.AuthKind.OpenaiOAuth) {
+                active = runCatching { ensureFreshOpenAIToken(providerID, force = false) }.getOrDefault(active)
+            }
+            val snap = try {
+                ProviderBalance.fetch(
+                    kind = kind,
+                    baseUrl = active.baseURL,
+                    apiKey = active.apiKey,
+                    oauthAccountId = active.oauthAccountID,
+                )
+            } catch (err: ProviderBalanceException) {
+                if (err.kind == ProviderBalanceException.Kind.UNAUTHORIZED &&
+                    active.authKind == LocalProvider.AuthKind.OpenaiOAuth &&
+                    active.oauthRefreshToken.isNotBlank()
+                ) {
+                    val refreshed = ensureFreshOpenAIToken(providerID, force = true)
+                    ProviderBalance.fetch(
+                        kind = kind,
+                        baseUrl = refreshed.baseURL,
+                        apiKey = refreshed.apiKey,
+                        oauthAccountId = refreshed.oauthAccountID,
+                    )
+                } else {
+                    throw err
+                }
+            }
+            providerBalances = providerBalances + (providerID to snap)
+            providerBalanceErrors = providerBalanceErrors - providerID
+        } catch (err: ProviderBalanceException) {
+            providerBalanceErrors = providerBalanceErrors + (providerID to err.userMessage)
+        } catch (t: Throwable) {
+            providerBalanceErrors = providerBalanceErrors + (providerID to "余额查询失败：${t.message ?: "请稍后重试"}")
+        } finally {
+            providerBalanceLoading = providerBalanceLoading - providerID
         }
     }
 
