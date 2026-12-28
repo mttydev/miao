@@ -196,6 +196,14 @@ export type EnginePrReviewNote = {
   submitted_at?: string
 }
 
+export type EngineGuideEntry = {
+  kind: string
+  risk: string
+  title: string
+  author?: string
+  url?: string
+}
+
 export type EnginePrDetail = {
   number: number
   title: string
@@ -211,6 +219,7 @@ export type EnginePrDetail = {
   failed_checks: EnginePrCheck[]
   checks: EnginePrCheck[]
   review_notes: EnginePrReviewNote[]
+  guide: EngineGuideEntry[]
   authenticated: boolean
   cached: boolean
 }
