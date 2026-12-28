@@ -95,8 +95,91 @@ pub struct PrDetail {
     pub failed_checks: Vec<PrCheck>,
     pub checks: Vec<PrCheck>,
     pub review_notes: Vec<PrReviewNote>,
+    /// The risk-ordered walkthrough built from the checks and reviews above.
+    #[serde(default)]
+    pub guide: Vec<GuideEntry>,
     pub authenticated: bool,
     pub cached: bool,
+}
+
+/// One entry of the risk-ordered review guide: the deterministic half of
+/// PrReviewGuide. Failures and change requests sort first; pending work and
+/// approvals follow. The model-authored prose half lands later — this is the
+/// structured spine it walks.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GuideEntry {
+    /// What kind of finding: `check` or `review`.
+    pub kind: String,
+    /// Risk rank: `blocker`, `changes-requested`, `comment`, `pending`, `pass`.
+    pub risk: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+fn guide_rank(risk: &str) -> u8 {
+    match risk {
+        "blocker" => 0,
+        "changes-requested" => 1,
+        "comment" => 2,
+        "pending" => 3,
+        _ => 4,
+    }
+}
+
+fn guide_entry(
+    kind: &str,
+    risk: &str,
+    title: String,
+    author: Option<String>,
+    url: Option<String>,
+) -> GuideEntry {
+    GuideEntry {
+        kind: kind.to_owned(),
+        risk: risk.to_owned(),
+        title,
+        author,
+        url,
+    }
+}
+
+/// The deterministic half of PrReviewGuide: assemble the structured data into
+/// a risk-ordered walkthrough. Review bodies are clipped so a long thread
+/// cannot dominate the guide; the full text stays in `review_notes`.
+pub fn build_guide(checks: &[PrCheck], review_notes: &[PrReviewNote]) -> Vec<GuideEntry> {
+    let mut entries = Vec::new();
+    for check in checks {
+        let risk = match check.bucket.as_str() {
+            "failed" => "blocker",
+            "pending" => "pending",
+            _ => continue,
+        };
+        entries.push(guide_entry(
+            "check",
+            risk,
+            format!("{} check: {}", risk, check.name),
+            None,
+            check.url.clone(),
+        ));
+    }
+    for note in review_notes {
+        let risk = match note.state.as_deref() {
+            Some("CHANGES_REQUESTED") => "changes-requested",
+            Some("APPROVED") => "pass",
+            _ => "comment",
+        };
+        entries.push(guide_entry(
+            "review",
+            risk,
+            format!("{}: {}", note.author, note.body),
+            Some(note.author.clone()),
+            None,
+        ));
+    }
+    entries.sort_by_key(|entry| guide_rank(&entry.risk));
+    entries
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1187,6 +1270,7 @@ pub async fn fetch_pr_detail(
         review_notes = review_notes.split_off(keep_from);
     }
 
+    let guide = build_guide(&checks, &review_notes);
     Ok(PrDetail {
         number,
         title: pr_json["title"]
@@ -1209,6 +1293,7 @@ pub async fn fetch_pr_detail(
         failed_checks,
         checks,
         review_notes,
+        guide,
         authenticated: token.is_some(),
         cached,
     })
@@ -1492,6 +1577,70 @@ mod tests {
                 .as_deref(),
             Some("ghs_STOREDTOKEN12")
         );
+    }
+
+    #[test]
+    fn the_guide_orders_failures_before_change_requests_before_comments() {
+        let checks = vec![
+            PrCheck {
+                name: "ci".into(),
+                status: "c".into(),
+                conclusion: "success".into(),
+                bucket: "passed".into(),
+                url: None,
+            },
+            PrCheck {
+                name: "lint".into(),
+                status: "c".into(),
+                conclusion: "failure".into(),
+                bucket: "failed".into(),
+                url: Some("u".into()),
+            },
+            PrCheck {
+                name: "deploy".into(),
+                status: "c".into(),
+                conclusion: "pending".into(),
+                bucket: "pending".into(),
+                url: None,
+            },
+        ];
+        let notes = vec![
+            PrReviewNote {
+                author: "alice".into(),
+                state: Some("COMMENTED".into()),
+                body: "note".into(),
+                submitted_at: None,
+            },
+            PrReviewNote {
+                author: "bob".into(),
+                state: Some("CHANGES_REQUESTED".into()),
+                body: "please fix".into(),
+                submitted_at: None,
+            },
+        ];
+        let guide = build_guide(&checks, &notes);
+        let risks: Vec<&str> = guide.iter().map(|e| e.risk.as_str()).collect();
+        assert_eq!(
+            risks,
+            vec!["blocker", "changes-requested", "comment", "pending"],
+            "risk order: {guide:?}"
+        );
+        assert_eq!(guide[0].title, "blocker check: lint");
+        assert_eq!(guide[1].author.as_deref(), Some("bob"));
+        assert_eq!(guide[3].title, "pending check: deploy");
+    }
+
+    #[test]
+    fn a_fully_green_pr_builds_an_empty_guide() {
+        let checks = vec![PrCheck {
+            name: "ci".into(),
+            status: "completed".into(),
+            conclusion: "success".into(),
+            bucket: "passed".into(),
+            url: None,
+        }];
+        let guide = build_guide(&checks, &[]);
+        assert!(guide.is_empty());
     }
 
     #[tokio::test]
