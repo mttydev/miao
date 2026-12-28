@@ -284,7 +284,7 @@ struct LocalView: View {
     }
 
     @ViewBuilder
-    private var surfaceWithLifecycle: some View {
+    private var surfaceWithQuestionAndAppearance: some View {
         surfaceWithAccountAndMediaSheets
             .sheet(item: $activeLocalQuestion, onDismiss: {
                 if let pending = agent.pendingQuestion {
@@ -352,6 +352,19 @@ struct LocalView: View {
                 }
                 .presentationDetents([.medium])
             }
+            .task(id: agent.selectedID) {
+                await refreshActiveBalanceIfSupported(force: false)
+            }
+            .onChange(of: agent.busy) { wasBusy, isBusy in
+                if wasBusy && !isBusy {
+                    Task { await refreshActiveBalanceIfSupported(force: true) }
+                }
+            }
+    }
+
+    @ViewBuilder
+    private var surfaceWithLifecycle: some View {
+        surfaceWithQuestionAndAppearance
             .onDisappear {
                 dismissComposerToken &+= 1
                 Task { await detachRemote() }
@@ -415,14 +428,6 @@ struct LocalView: View {
             .onChange(of: remote.walletSnapshot) { _, snap in
                 if let snap {
                     agent.applyManagedMiaoWallet(snap)
-                }
-            }
-            .task(id: agent.selectedID) {
-                await refreshActiveBalanceIfSupported(force: false)
-            }
-            .onChange(of: agent.busy) { wasBusy, isBusy in
-                if wasBusy && !isBusy {
-                    Task { await refreshActiveBalanceIfSupported(force: true) }
                 }
             }
             .onChange(of: remote.notificationDestination?.id) { _, _ in
