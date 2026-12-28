@@ -346,35 +346,45 @@ fun LocalScreen(
                 onOpenDrawer = onOpenDrawer,
                 applyStatusBarPadding = applyStatusBarPadding,
             ) {
-                PricingWindowBadge(compact = true)
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = palette.accent.copy(alpha = 0.14f),
-                    modifier = Modifier
-                        .padding(horizontal = 2.dp)
-                        .clip(RoundedCornerShape(999.dp))
-                        .clickable { showBalance = true },
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(3.dp),
-                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                if (!agent.ready || activeKind == ProviderBalanceKind.MiaoWallet) {
+                    PricingWindowBadge(compact = true)
+                }
+                if (activeBalanceBadge != null) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = palette.accent.copy(alpha = 0.14f),
+                        modifier = Modifier
+                            .padding(horizontal = 2.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable { showBalance = true },
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.AccountBalanceWallet,
-                            contentDescription = "查看余额与配额",
-                            tint = palette.accent,
-                            modifier = Modifier.size(12.dp),
-                        )
-                        Text(
-                            text = activeBalanceBadge ?: "余额",
-                            color = palette.accent,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            softWrap = false,
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.AccountBalanceWallet,
+                                contentDescription = "查看余额与配额",
+                                tint = palette.accent,
+                                modifier = Modifier.size(12.dp),
+                            )
+                            Text(
+                                text = activeBalanceBadge,
+                                color = palette.accent,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
                     }
+                } else {
+                    TopBarPillIcon(
+                        icon = Icons.Rounded.AccountBalanceWallet,
+                        contentDescription = "查看余额与配额",
+                        onClick = { showBalance = true },
+                    )
                 }
                 TopBarPillIcon(
                     icon = Icons.Rounded.EditNote,
