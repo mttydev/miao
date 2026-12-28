@@ -363,7 +363,7 @@ struct LocalView: View {
     }
 
     @ViewBuilder
-    private var surfaceWithLifecycle: some View {
+    private var surfaceWithUIStateObservers: some View {
         surfaceWithQuestionAndAppearance
             .onDisappear {
                 dismissComposerToken &+= 1
@@ -399,6 +399,11 @@ struct LocalView: View {
                 if value == .background { dismissComposerToken &+= 1 }
                 Task { await updateRemotePhase(value) }
             }
+    }
+
+    @ViewBuilder
+    private var surfaceWithAccountObservers: some View {
+        surfaceWithUIStateObservers
             .onChange(of: remote.accountSignedIn) { _, signedIn in
                 if !signedIn {
                     agent.bindAccountSync(accountKeyProvider: nil, transport: nil)
@@ -440,6 +445,11 @@ struct LocalView: View {
             .onChange(of: AppNotifications.shared.pendingTaskTarget?.id) { _, _ in
                 consumePendingTaskNotification()
             }
+    }
+
+    @ViewBuilder
+    private var surfaceWithLifecycle: some View {
+        surfaceWithAccountObservers
             .task {
                 AppNotifications.shared.setForeground(phase == .active)
                 AppNotifications.shared.setActiveLocalSession(agent.currentID)
