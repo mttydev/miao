@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
+import android.net.Uri
 import android.util.LruCache
 import java.io.File
 import android.os.Bundle
@@ -47,6 +48,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AccountBalanceWallet
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.AttachFile
@@ -66,6 +68,7 @@ import androidx.compose.material.icons.rounded.Login
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MoreHoriz
+import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
@@ -79,6 +82,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -129,6 +133,10 @@ import dev.miao.app.local.LocalPresets
 import dev.miao.app.local.LocalProvider
 import dev.miao.app.decodeStandardBase64OrNull
 import dev.miao.core.DictationText
+import dev.miao.core.MiaoWalletSnapshot
+import dev.miao.core.ProviderBalance
+import dev.miao.core.ProviderBalanceKind
+import dev.miao.core.ProviderBalanceSnapshot
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -141,6 +149,10 @@ private const val STOP_COOLDOWN_MS = 450L
 @Composable
 fun LocalScreen(
     agent: LocalAgent,
+    walletSnapshot: MiaoWalletSnapshot? = null,
+    walletBusy: Boolean = false,
+    walletError: String? = null,
+    onRefreshWallet: () -> Unit = {},
     onOpenDrawer: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenAppearance: () -> Unit,
@@ -159,6 +171,7 @@ fun LocalScreen(
     var loadingAttachments by remember { mutableStateOf(false) }
     var showMenu by remember { mutableStateOf(false) }
     var showConfig by rememberSaveable { mutableStateOf(false) }
+    var showBalance by rememberSaveable { mutableStateOf(false) }
     var showRename by rememberSaveable { mutableStateOf(false) }
     var showMoveGroup by rememberSaveable { mutableStateOf(false) }
     var selectModalText by remember { mutableStateOf<String?>(null) }
@@ -169,9 +182,44 @@ fun LocalScreen(
     var showAllHistory by remember(agent.currentID) { mutableStateOf(false) }
     var followsLatest by remember(agent.currentID) { mutableStateOf(true) }
     var lastAutoScrollMs by remember { mutableLongStateOf(0L) }
+    var wasBusy by remember { mutableStateOf(false) }
+
+    val activeProvider = agent.provider
+    val activeKind = remember(activeProvider.id, activeProvider.authKind, activeProvider.baseURL) {
+        agent.balanceKind(activeProvider)
+    }
+    val activeBalanceBadge: String? = when {
+        !agent.ready -> walletSnapshot?.formattedHeadlineAmount
+        activeKind == ProviderBalanceKind.MiaoWallet -> walletSnapshot?.formattedHeadlineAmount
+        else -> agent.providerBalances[activeProvider.id]?.compactBadge
+    }
 
     LaunchedEffect(onOpenConfigExternal) {
         if (onOpenConfigExternal) showConfig = true
+    }
+
+    LaunchedEffect(agent.selectedID, agent.ready) {
+        if (!agent.ready) return@LaunchedEffect
+        val current = agent.provider
+        val kind = agent.balanceKind(current)
+        if (kind == ProviderBalanceKind.MiaoWallet) {
+            if (walletSnapshot == null) onRefreshWallet()
+        } else if (ProviderBalance.supportsLiveQuery(kind)) {
+            agent.refreshProviderBalance(current.id, force = false)
+        }
+    }
+
+    LaunchedEffect(agent.busy) {
+        if (wasBusy && !agent.busy && agent.ready) {
+            val current = agent.provider
+            val kind = agent.balanceKind(current)
+            if (kind == ProviderBalanceKind.MiaoWallet) {
+                onRefreshWallet()
+            } else if (ProviderBalance.supportsLiveQuery(kind)) {
+                agent.refreshProviderBalance(current.id, force = true)
+            }
+        }
+        wasBusy = agent.busy
     }
 
     // Reset transient speech/loading state when switching sessions.
@@ -299,6 +347,35 @@ fun LocalScreen(
                 applyStatusBarPadding = applyStatusBarPadding,
             ) {
                 PricingWindowBadge(compact = true)
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = palette.accent.copy(alpha = 0.14f),
+                    modifier = Modifier
+                        .padding(horizontal = 2.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable { showBalance = true },
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.AccountBalanceWallet,
+                            contentDescription = "查看余额与配额",
+                            tint = palette.accent,
+                            modifier = Modifier.size(12.dp),
+                        )
+                        Text(
+                            text = activeBalanceBadge ?: "余额",
+                            color = palette.accent,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                }
                 TopBarPillIcon(
                     icon = Icons.Rounded.EditNote,
                     contentDescription = "新对话",
@@ -318,6 +395,16 @@ fun LocalScreen(
                             },
                             leadingIcon = { Icon(Icons.Rounded.Tune, contentDescription = null) },
                             onClick = { showMenu = false; showConfig = true },
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    if (activeBalanceBadge != null) "余额与配额（$activeBalanceBadge）"
+                                    else "余额与配额",
+                                )
+                            },
+                            leadingIcon = { Icon(Icons.Rounded.AccountBalanceWallet, contentDescription = null) },
+                            onClick = { showMenu = false; showBalance = true },
                         )
                         if (currentSession != null) {
                             DropdownMenuItem(
@@ -681,10 +768,30 @@ fun LocalScreen(
     if (showConfig) {
         LocalConfigSheet(
             agent = agent,
+            onOpenBalance = {
+                showConfig = false
+                onConfigClosed()
+                showBalance = true
+            },
             onDismiss = {
                 showConfig = false
                 onConfigClosed()
             },
+        )
+    }
+
+    if (showBalance) {
+        ProviderBalanceSheet(
+            agent = agent,
+            walletSnapshot = walletSnapshot,
+            walletBusy = walletBusy,
+            walletError = walletError,
+            onRefreshWallet = onRefreshWallet,
+            onOpenProviders = {
+                showBalance = false
+                showConfig = true
+            },
+            onDismiss = { showBalance = false },
         )
     }
 
@@ -1397,7 +1504,11 @@ private fun LocalSpeechCapture(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun LocalConfigSheet(agent: LocalAgent, onDismiss: () -> Unit) {
+internal fun LocalConfigSheet(
+    agent: LocalAgent,
+    onOpenBalance: (() -> Unit)? = null,
+    onDismiss: () -> Unit,
+) {
     val palette = LocalMiaoPalette.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var editing by remember { mutableStateOf<LocalProvider?>(null) }
@@ -1524,6 +1635,30 @@ internal fun LocalConfigSheet(agent: LocalAgent, onDismiss: () -> Unit) {
                                 color = palette.accent,
                                 fontWeight = FontWeight.Medium,
                             )
+                        }
+                        if (onOpenBalance != null) {
+                            HorizontalDivider(color = palette.hairline, modifier = Modifier.padding(horizontal = 16.dp))
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(onClick = onOpenBalance)
+                                    .padding(horizontal = 16.dp, vertical = 11.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    Icons.Rounded.AccountBalanceWallet,
+                                    contentDescription = null,
+                                    tint = palette.accent,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Text(
+                                    text = "查看服务商余额与配额",
+                                    fontSize = 13.5.sp,
+                                    color = palette.primaryText,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
                         }
                     }
                 }
@@ -1804,5 +1939,380 @@ internal fun LocalConfigSheet(agent: LocalAgent, onDismiss: () -> Unit) {
                 }
             },
         )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ProviderBalanceSheet(
+    agent: LocalAgent,
+    walletSnapshot: MiaoWalletSnapshot?,
+    walletBusy: Boolean,
+    walletError: String?,
+    onRefreshWallet: () -> Unit,
+    onOpenProviders: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val palette = LocalMiaoPalette.current
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var selectedProviderId by remember { mutableStateOf(agent.selectedID ?: agent.providers.firstOrNull()?.id) }
+
+    val target = agent.providers.firstOrNull { it.id == selectedProviderId }
+        ?: agent.providers.firstOrNull { it.id == agent.selectedID }
+        ?: agent.providers.firstOrNull()
+
+    fun displayName(item: LocalProvider): String {
+        val trimmed = item.name.trim()
+        if (trimmed.isNotEmpty()) return trimmed
+        LocalPresets.matching(item)?.let { return it.name }
+        return item.model.ifBlank { "未命名服务商" }
+    }
+
+    fun authTag(item: LocalProvider, kind: ProviderBalanceKind): String = when {
+        kind == ProviderBalanceKind.MiaoWallet -> "官方钱包"
+        item.isOAuth -> "OAuth"
+        else -> "API Key"
+    }
+
+    fun refresh(item: LocalProvider, force: Boolean) {
+        val kind = agent.balanceKind(item)
+        if (kind == ProviderBalanceKind.MiaoWallet) {
+            onRefreshWallet()
+        } else {
+            scope.launch { agent.refreshProviderBalance(item.id, force = force) }
+        }
+    }
+
+    LaunchedEffect(target?.id) {
+        val current = target ?: return@LaunchedEffect
+        val kind = agent.balanceKind(current)
+        if (kind == ProviderBalanceKind.MiaoWallet) {
+            if (walletSnapshot == null) onRefreshWallet()
+        } else {
+            agent.refreshProviderBalance(current.id, force = false)
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = palette.groupedBackground,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Text(
+                "余额与配额",
+                fontSize = 18.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.primaryText,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            if (agent.providers.isEmpty()) {
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = palette.cardBackground,
+                    border = BorderStroke(0.75.dp, palette.hairline),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("尚未配置模型服务商", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = palette.primaryText)
+                        Text(
+                            "登录 miao.biz 账号，或添加第三方 OAuth（GitHub Copilot / ChatGPT Plus / Command Code）与 API Key 后，即可在此查看余额与配额。",
+                            fontSize = 13.sp,
+                            color = palette.secondaryText,
+                            lineHeight = 19.sp,
+                        )
+                    }
+                }
+            } else {
+                if (agent.providers.size > 1) {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(agent.providers, key = { it.id }) { item ->
+                            val kind = agent.balanceKind(item)
+                            val selected = item.id == target?.id
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (selected) palette.accent else palette.cardBackground,
+                                border = if (selected) null else BorderStroke(0.75.dp, palette.hairline),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable {
+                                        selectedProviderId = item.id
+                                        refresh(item, force = false)
+                                    },
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    Text(
+                                        text = displayName(item),
+                                        fontSize = 13.sp,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = if (selected) Color.White else palette.primaryText,
+                                        maxLines = 1,
+                                    )
+                                    Surface(
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = if (selected) Color.White.copy(alpha = 0.22f) else palette.subtleFill,
+                                    ) {
+                                        Text(
+                                            text = authTag(item, kind),
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = if (selected) Color.White else palette.secondaryText,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (target != null) {
+                    val kind = agent.balanceKind(target)
+                    val snap: ProviderBalanceSnapshot? = when {
+                        kind == ProviderBalanceKind.MiaoWallet -> walletSnapshot?.let { ProviderBalance.fromMiaoWallet(it) }
+                        agent.providerBalances[target.id] != null -> agent.providerBalances[target.id]
+                        !ProviderBalance.supportsLiveQuery(kind) -> ProviderBalance.consoleOnlySnapshot(kind, target.baseURL)
+                        else -> null
+                    }
+                    val loading = if (kind == ProviderBalanceKind.MiaoWallet) walletBusy else target.id in agent.providerBalanceLoading
+                    val error = if (kind == ProviderBalanceKind.MiaoWallet) walletError else agent.providerBalanceErrors[target.id]
+                    val billingUrl = snap?.billingUrl
+                        ?: ProviderBalance.billingUrl(kind, target.baseURL, walletSnapshot?.topupUrl)
+                    val billingTitle = snap?.billingButtonTitle ?: ProviderBalance.billingActionTitle(kind)
+
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = palette.cardBackground,
+                        border = BorderStroke(0.75.dp, palette.hairline),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.Top,
+                            ) {
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Text(
+                                            text = displayName(target),
+                                            fontSize = 16.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = palette.primaryText,
+                                        )
+                                        Surface(
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = palette.accent.copy(alpha = 0.14f),
+                                        ) {
+                                            Text(
+                                                text = authTag(target, kind),
+                                                fontSize = 10.5.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = palette.accent,
+                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                            )
+                                        }
+                                    }
+                                    if (target.model.isNotBlank()) {
+                                        Text(
+                                            text = "当前模型：${agent.displayName(target.model, target)}",
+                                            fontSize = 12.sp,
+                                            color = palette.secondaryText,
+                                        )
+                                    }
+                                }
+                                if (kind == ProviderBalanceKind.MiaoWallet) {
+                                    PricingWindowBadge(compact = false)
+                                }
+                            }
+
+                            HorizontalDivider(color = palette.hairline)
+
+                            if (loading && snap == null) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    modifier = Modifier.padding(vertical = 8.dp),
+                                ) {
+                                    CircularProgressIndicator(strokeWidth = 2.dp, color = palette.accent, modifier = Modifier.size(18.dp))
+                                    Text("正在查询实时余额与配额…", fontSize = 13.5.sp, color = palette.secondaryText)
+                                }
+                            } else if (snap != null) {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text(snap.headlineLabel, fontSize = 12.sp, color = palette.secondaryText)
+                                    Text(
+                                        text = snap.headlineValue,
+                                        fontSize = 28.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = palette.primaryText,
+                                    )
+                                    snap.usedFraction?.let { fraction ->
+                                        LinearProgressIndicator(
+                                            progress = { fraction.coerceIn(0f, 1f) },
+                                            color = if (fraction >= 0.85f) MiaoRed else MiaoOrange,
+                                            trackColor = palette.groupedBackground,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(6.dp)
+                                                .clip(RoundedCornerShape(3.dp)),
+                                        )
+                                    }
+                                    Text(snap.detailSummary, fontSize = 12.5.sp, color = palette.secondaryText)
+
+                                    if (snap.items.isNotEmpty()) {
+                                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            snap.items.forEach { row ->
+                                                Surface(
+                                                    shape = RoundedCornerShape(12.dp),
+                                                    color = palette.groupedBackground,
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                ) {
+                                                    Column(
+                                                        modifier = Modifier.padding(10.dp),
+                                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                                    ) {
+                                                        Row(
+                                                            modifier = Modifier.fillMaxWidth(),
+                                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                                        ) {
+                                                            Text(row.label, fontSize = 13.sp, color = palette.secondaryText)
+                                                            Text(
+                                                                row.value,
+                                                                fontSize = 13.sp,
+                                                                fontWeight = FontWeight.SemiBold,
+                                                                color = palette.primaryText,
+                                                            )
+                                                        }
+                                                        row.progress?.let { p ->
+                                                            LinearProgressIndicator(
+                                                                progress = { p.coerceIn(0f, 1f) },
+                                                                color = if (p >= 0.85f) MiaoRed else palette.accent,
+                                                                trackColor = palette.cardBackground,
+                                                                modifier = Modifier
+                                                                    .fillMaxWidth()
+                                                                    .height(5.dp)
+                                                                    .clip(RoundedCornerShape(3.dp)),
+                                                            )
+                                                        }
+                                                        row.note?.takeIf(String::isNotBlank)?.let { note ->
+                                                            Text(note, fontSize = 11.5.sp, color = palette.secondaryText)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                Text(
+                                    "点击下方「刷新余额」查询当前服务商的实时额度。",
+                                    fontSize = 13.5.sp,
+                                    color = palette.secondaryText,
+                                )
+                            }
+
+                            if (!error.isNullOrBlank()) {
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = MiaoRed.copy(alpha = 0.08f),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(
+                                        text = error,
+                                        fontSize = 12.5.sp,
+                                        color = MiaoRed,
+                                        modifier = Modifier.padding(10.dp),
+                                    )
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                if (ProviderBalance.supportsLiveQuery(kind)) {
+                                    OutlinedButton(
+                                        onClick = { refresh(target, force = true) },
+                                        enabled = !loading,
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier.weight(1f),
+                                    ) {
+                                        if (loading) {
+                                            CircularProgressIndicator(
+                                                strokeWidth = 2.dp,
+                                                color = palette.accent,
+                                                modifier = Modifier.size(14.dp),
+                                            )
+                                        } else {
+                                            Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        }
+                                        Spacer(Modifier.size(6.dp))
+                                        Text(if (loading) "查询中…" else "刷新余额", maxLines = 1)
+                                    }
+                                }
+                                if (!billingUrl.isNullOrBlank()) {
+                                    BlueDoneButton(
+                                        label = billingTitle,
+                                        modifier = Modifier.weight(1.25f),
+                                    ) {
+                                        runCatching {
+                                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(billingUrl)))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = palette.cardBackground,
+                border = BorderStroke(0.75.dp, palette.hairline),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .clickable(onClick = onOpenProviders),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(Icons.Rounded.Tune, contentDescription = null, tint = palette.accent, modifier = Modifier.size(18.dp))
+                    Text(
+                        "管理服务商与 OAuth 登录",
+                        fontSize = 14.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = palette.primaryText,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Icon(Icons.Rounded.OpenInNew, contentDescription = null, tint = palette.secondaryText, modifier = Modifier.size(16.dp))
+                }
+            }
+        }
     }
 }
