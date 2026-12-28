@@ -1148,11 +1148,7 @@ pub fn run() {
     let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             // Focus existing window when another instance is launched
-            if let Some(window) = app.get_webview_window(MainWindow::LABEL) {
-                let _ = window.show();
-                let _ = window.unminimize();
-                let _ = window.set_focus();
-            }
+            restore_main_window(app);
         }))
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_os::init())
@@ -1188,6 +1184,10 @@ pub fn run() {
             handle.manage(PickedFilesState::default());
 
             builder.mount_events(&handle);
+            #[cfg(target_os = "windows")]
+            if let Err(err) = setup_windows_tray(app) {
+                tracing::warn!(error = %err, "Failed to initialize Windows system tray");
+            }
             tauri::async_runtime::spawn(initialize(handle));
 
             Ok(())
@@ -1208,11 +1208,7 @@ pub fn run() {
             } = event
             {
                 if !has_visible_windows {
-                    if let Some(window) = app.get_webview_window(MainWindow::LABEL) {
-                        let _ = window.show();
-                        let _ = window.unminimize();
-                        let _ = window.set_focus();
-                    }
+                    restore_main_window(app);
                 }
             }
             if let RunEvent::Exit = event {
@@ -1221,6 +1217,58 @@ pub fn run() {
                 kill_sidecar(app.clone());
             }
         });
+}
+
+fn restore_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window(MainWindow::LABEL) {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn setup_windows_tray(app: &tauri::App) -> tauri::Result<()> {
+    use tauri::menu::{Menu, MenuItem};
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+    let show_item = MenuItem::with_id(app, "tray-show", "显示 MiaoDesktop", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "tray-quit", "退出 MiaoDesktop", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+
+    let mut builder = TrayIconBuilder::with_id("miao-tray")
+        .tooltip("MiaoDesktop")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "tray-show" => restore_main_window(app),
+            "tray-quit" => {
+                kill_sidecar(app.clone());
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| match event {
+            TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            }
+            | TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } => {
+                restore_main_window(tray.app_handle());
+            }
+            _ => {}
+        });
+
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+
+    let _ = builder.build(app)?;
+    Ok(())
 }
 
 fn make_specta_builder() -> tauri_specta::Builder<tauri::Wry> {

@@ -14,9 +14,11 @@ import { SessionSurface } from "./session-surface"
 import type { DesktopAttachment } from "./attachments"
 import {
   isMacPlatform,
+  isWindowsPlatform,
   readCloseBehavior,
   recommendedCloseAction,
   resolveCloseDecision,
+  shouldHideWindowOnClose,
   writeCloseBehavior,
   type CloseAction,
   type CloseBehavior,
@@ -95,9 +97,10 @@ function Desktop() {
   }
 
   const macPlatform = () => isMacPlatform(appInfo()?.platform)
+  const windowsPlatform = () => isWindowsPlatform(appInfo()?.platform)
 
   const hideOrMinimizeWindow = async (win: ReturnType<typeof getCurrentWindow>) => {
-    if (macPlatform()) {
+    if (shouldHideWindowOnClose(appInfo()?.platform)) {
       await win.hide()
       return
     }
@@ -479,6 +482,7 @@ function Desktop() {
       <CloseConfirmDialog
         open={closePromptOpen()}
         isMac={macPlatform()}
+        isWindows={windowsPlatform()}
         remember={rememberCloseChoice()}
         onToggleRemember={setRememberCloseChoice}
         onChoose={(action) => void runCloseAction(action, rememberCloseChoice())}
@@ -491,6 +495,7 @@ function Desktop() {
 function CloseConfirmDialog(props: {
   open: boolean
   isMac: boolean
+  isWindows: boolean
   remember: boolean
   onToggleRemember: (next: boolean) => void
   onChoose: (action: CloseAction) => void
@@ -523,7 +528,11 @@ function CloseConfirmDialog(props: {
         >
           <h2 class="text-15-medium text-v2-text-text-base">{desktop.t("closeDialog.title")}</h2>
           <p class="mt-2 text-12-regular leading-relaxed text-v2-text-text-muted">
-            {props.isMac ? desktop.t("closeDialog.descMac") : desktop.t("closeDialog.descOther")}
+            {props.isMac
+              ? desktop.t("closeDialog.descMac")
+              : props.isWindows
+                ? desktop.t("closeDialog.descWindows")
+                : desktop.t("closeDialog.descOther")}
           </p>
 
           <label class="mt-4 flex cursor-pointer select-none items-center gap-2 text-12-regular text-v2-text-text-muted">
@@ -567,7 +576,11 @@ function CloseConfirmDialog(props: {
               onClick={() => props.onChoose("minimize")}
             >
               <span>
-                {props.isMac ? desktop.t("closeDialog.minimizeMac") : desktop.t("closeDialog.minimizeOther")}
+                {props.isMac
+                  ? desktop.t("closeDialog.minimizeMac")
+                  : props.isWindows
+                    ? desktop.t("closeDialog.minimizeWindows")
+                    : desktop.t("closeDialog.minimizeOther")}
               </span>
               <Show when={recommended() === "minimize"}>
                 <span class="rounded-full bg-white/20 px-1.5 py-0.5 text-[10px]">

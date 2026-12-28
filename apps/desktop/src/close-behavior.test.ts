@@ -2,9 +2,11 @@ import { describe, expect, test } from "bun:test"
 import {
   CLOSE_BEHAVIOR_STORAGE_KEY,
   isMacPlatform,
+  isWindowsPlatform,
   readCloseBehavior,
   recommendedCloseAction,
   resolveCloseDecision,
+  shouldHideWindowOnClose,
   writeCloseBehavior,
 } from "./close-behavior"
 
@@ -40,12 +42,23 @@ describe("close-behavior", () => {
     expect(readCloseBehavior(store)).toBe("ask")
   })
 
-  test("recommends minimize on macOS", () => {
+  test("recommends minimize on macOS and hides to Dock/Tray on macOS & Windows", () => {
     expect(isMacPlatform("macos")).toBe(true)
     expect(isMacPlatform("darwin")).toBe(true)
     expect(isMacPlatform("windows")).toBe(false)
+    expect(isWindowsPlatform("windows")).toBe(true)
+    expect(isWindowsPlatform("win32")).toBe(true)
+    expect(isWindowsPlatform("linux")).toBe(false)
+    expect(shouldHideWindowOnClose("macos")).toBe(true)
+    expect(shouldHideWindowOnClose("windows")).toBe(true)
+    expect(shouldHideWindowOnClose("linux")).toBe(false)
     expect(recommendedCloseAction("macos")).toBe("minimize")
     expect(recommendedCloseAction("windows")).toBe("quit")
+  })
+
+  test("Windows Tauri manifest enables tray-icon for minimize-to-tray", async () => {
+    const cargoToml = await Bun.file(new URL("../src-tauri/Cargo.toml", import.meta.url)).text()
+    expect(cargoToml).toContain('features = ["tray-icon"]')
   })
 
   test("Tauri default capability allows destroy, close, minimize, and hide for window close handling", async () => {
