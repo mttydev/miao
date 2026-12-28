@@ -79,6 +79,24 @@ distribution staple lives on the DMG (the pipeline's chosen form), so first
 launches from the mounted DMG are covered; a copied-out app relies on the
 online notarization check.
 
+## RELEASE-02 — v0.5.54 macOS verification (current Latest)
+
+Same machine and commands as RELEASE-01; archive rebuilt via the 16-way ranged
+download and matched against the published `.sha256`
+(`27a568fd5e14854d6a7d27dc4882810c7bff8217b5f777c3b0cde88abee33dea`) exactly.
+
+| criterion | command | observed |
+| --- | --- | --- |
+| version | `defaults read ... CFBundleShortVersionString` | 0.5.54 |
+| signature | `codesign -vv --deep <app>` | valid; TeamIdentifier `9LJ9A465L9` |
+| Gatekeeper | `spctl -a -vv <app>` | accepted, `source=Notarized Developer ID` |
+| staple (DMG) | `xcrun stapler validate <dmg>` | "The validate action worked!" |
+| staple (app) | `xcrun stapler validate <app>` | no ticket on the app bundle — same DMG-staple split as 0.5.53, no regression |
+
+Conclusion: the signing/notarization/DMG-staple pipeline is stable across
+consecutive releases; the app-bundle staple gap persists by design and remains
+a recorded finding.
+
 ## WORKFLOW — pre-existing failures (recorded, not caused by this batch)
 
 `pr-standards` and `pr-management` startup_fail on every run in both
