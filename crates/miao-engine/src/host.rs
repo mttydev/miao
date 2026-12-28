@@ -326,6 +326,16 @@ impl Host {
             Command::Usage { session_id } => runtime.store().usage_report(&session_id).await,
             Command::UsageHourly { hours } => runtime.store().usage_hourly(hours).await,
             Command::Quota => runtime.quota().await,
+            Command::SessionDelegate {
+                session_id,
+                prompt,
+                turns,
+                title,
+            } => {
+                runtime
+                    .delegate(&session_id, &prompt, turns, title.as_deref())
+                    .await
+            }
             Command::VcsStatus { session_id } => runtime.store().vcs_status(&session_id).await,
             Command::VcsDiff { session_id, path } => {
                 runtime.store().vcs_diff(&session_id, &path).await
