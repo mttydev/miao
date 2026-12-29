@@ -386,6 +386,10 @@ final class AppNotifications {
     }
 }
 
+private struct NotificationCompletionBox<Value>: @unchecked Sendable {
+    let value: Value
+}
+
 @MainActor
 final class MiaoApplicationDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
@@ -394,48 +398,81 @@ final class MiaoApplicationDelegate: NSObject, UIApplicationDelegate, UNUserNoti
     }
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter,
-        willPresent notification: UNNotification
-    ) async -> UNNotificationPresentationOptions {
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
         let userInfo = notification.request.content.userInfo
-        if let kind = userInfo["miaoTaskKind"] as? String {
-            let localID = userInfo["localSessionID"] as? String
-            let remoteHostID = userInfo["remoteHostID"] as? String
-            let remoteSessionID = userInfo["remoteSessionID"] as? String
-            let suppressed = await MainActor.run {
-                AppNotifications.shared.shouldSuppressTaskNotification(
+        let kind = userInfo["miaoTaskKind"] as? String
+        let localID = userInfo["localSessionID"] as? String
+        let remoteHostID = userInfo["remoteHostID"] as? String
+        let remoteSessionID = userInfo["remoteSessionID"] as? String
+        let box = NotificationCompletionBox(value: completionHandler)
+        let deliver: @MainActor @Sendable () -> Void = {
+            let options: UNNotificationPresentationOptions
+            if let kind {
+                let suppressed = AppNotifications.shared.shouldSuppressTaskNotification(
                     kind: kind,
                     localSessionID: localID,
                     remoteHostID: remoteHostID,
                     remoteSessionID: remoteSessionID
                 )
+                options = suppressed ? [] : [.banner, .sound]
+            } else {
+                options = [.banner, .sound, .badge]
             }
-            return suppressed ? [] : [.banner, .sound]
+            box.value(options)
         }
-        return [.banner, .sound, .badge]
+        if Thread.isMainThread {
+            MainActor.assumeIsolated(deliver)
+        } else {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated(deliver)
+            }
+        }
     }
-    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
-        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier else { return }
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        let isDefaultAction = response.actionIdentifier == UNNotificationDefaultActionIdentifier
         let userInfo = response.notification.request.content.userInfo
-        if let kind = userInfo["miaoTaskKind"] as? String {
-            if kind == "local",
-               let rawID = userInfo["localSessionID"] as? String,
-               let id = UUID(uuidString: rawID) {
-                await MainActor.run { AppNotifications.shared.openTaskTarget(localSessionID: id) }
-                return
-            }
-            if kind == "remote",
-               let rawHost = userInfo["remoteHostID"] as? String,
-               let hostID = UUID(uuidString: rawHost),
-               let sessionID = userInfo["remoteSessionID"] as? String,
-               !sessionID.isEmpty {
-                await MainActor.run {
-                    AppNotifications.shared.openTaskTarget(remoteHostID: hostID, remoteSessionID: sessionID)
+        let kind = userInfo["miaoTaskKind"] as? String
+        let rawLocalID = userInfo["localSessionID"] as? String
+        let rawRemoteHostID = userInfo["remoteHostID"] as? String
+        let remoteSessionID = userInfo["remoteSessionID"] as? String
+        let signalID = userInfo["signalID"] as? String
+        let box = NotificationCompletionBox(value: completionHandler)
+        let deliver: @MainActor @Sendable () -> Void = {
+            defer { box.value() }
+            guard isDefaultAction else { return }
+            if let kind {
+                if kind == "local",
+                   let rawLocalID,
+                   let id = UUID(uuidString: rawLocalID) {
+                    AppNotifications.shared.openTaskTarget(localSessionID: id)
+                    return
                 }
-                return
+                if kind == "remote",
+                   let rawRemoteHostID,
+                   let hostID = UUID(uuidString: rawRemoteHostID),
+                   let remoteSessionID,
+                   !remoteSessionID.isEmpty {
+                    AppNotifications.shared.openTaskTarget(remoteHostID: hostID, remoteSessionID: remoteSessionID)
+                    return
+                }
+            }
+            if let signalID {
+                AppNotifications.shared.open(signalID)
             }
         }
-        guard let signalID = userInfo["signalID"] as? String else { return }
-        await MainActor.run { AppNotifications.shared.open(signalID) }
+        if Thread.isMainThread {
+            MainActor.assumeIsolated(deliver)
+        } else {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated(deliver)
+            }
+        }
     }
     func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
         AppNotifications.shared.received(deviceToken)
