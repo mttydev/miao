@@ -1,4 +1,5 @@
 import AVFoundation
+import BackgroundTasks
 import Compression
 import CryptoKit
 import Foundation
@@ -362,9 +363,11 @@ final class LocalAgent {
     private var foregroundStreamTasks: [UUID: Task<Reply, Error>] = [:]
     private var sessionGenerations: [UUID: Int] = [:]
     private var handoffRequestedGenerations: [UUID: Int] = [:]
+    private var foregroundReclaimGenerations: [UUID: Int] = [:]
     private var activeBackgroundJobIDs: [UUID: String] = [:]
     private var pendingFinalizationJobIDs: [UUID: String] = [:]
     private var backgroundHandoffWatcher: Task<Void, Never>?
+    private var foregroundReclaimTask: Task<Void, Never>?
     private var isAppInBackground = false
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     /// Set when an existing on-disk file could not be read during startup (for
@@ -391,6 +394,9 @@ final class LocalAgent {
         importFromEnvironment()
         BackgroundLLMManager.shared.registerPendingCompletionObserver { [weak self] in
             self?.ingestPendingBackgroundCompletions()
+        }
+        ContinuedTurnCoordinator.shared.onExpired = { [weak self] in
+            self?.handleContinuedProcessingExpired()
         }
         NotificationCenter.default.addObserver(
             forName: UIApplication.didEnterBackgroundNotification,
@@ -1290,6 +1296,8 @@ final class LocalAgent {
         runningSessionIDs.insert(sessionID)
         AppNotifications.shared.ensureTaskNotificationPermissionIfNeeded()
         beginBackgroundRun()
+        let sessionTitle = sessions.first(where: { $0.id == sessionID })?.title ?? "Miao"
+        ContinuedTurnCoordinator.shared.beginTurn(title: sessionTitle)
         sessionTasks[sessionID] = Task { [weak self] in
             guard let self else { return }
             await self.run(
@@ -1455,6 +1463,7 @@ final class LocalAgent {
     func stop(sessionID: UUID) {
         sessionGenerations[sessionID, default: 0] += 1
         handoffRequestedGenerations.removeValue(forKey: sessionID)
+        foregroundReclaimGenerations.removeValue(forKey: sessionID)
         foregroundStreamTasks.removeValue(forKey: sessionID)?.cancel()
         if let bgJobID = activeBackgroundJobIDs.removeValue(forKey: sessionID) {
             BackgroundLLMManager.shared.cancel(jobID: bgJobID)
@@ -1535,6 +1544,8 @@ final class LocalAgent {
 
     private func handleDidEnterBackground() {
         isAppInBackground = true
+        foregroundReclaimTask?.cancel()
+        foregroundReclaimTask = nil
         if !runningSessionIDs.isEmpty || draftBusy {
             beginBackgroundRun()
         }
@@ -1546,17 +1557,61 @@ final class LocalAgent {
         backgroundHandoffWatcher?.cancel()
         backgroundHandoffWatcher = nil
         ingestPendingBackgroundCompletions()
+        scheduleForegroundReclaimIfNeeded()
+    }
+
+    private func handleContinuedProcessingExpired() {
+        guard isAppInBackground, !runningSessionIDs.isEmpty else { return }
+        triggerBackgroundHandoffForActiveForegroundSessions()
+    }
+
+    /// Background `URLSession` tasks started while the app was already in the
+    /// background are forced by iOS to `isDiscretionary = true` and may stay parked
+    /// indefinitely on battery power. When the user returns to foreground, reclaim
+    /// any unfinished background job back to live foreground streaming right away.
+    private func scheduleForegroundReclaimIfNeeded() {
+        guard !activeBackgroundJobIDs.isEmpty else { return }
+        foregroundReclaimTask?.cancel()
+        foregroundReclaimTask = Task { @MainActor [weak self] in
+            defer { self?.foregroundReclaimTask = nil }
+            guard let self else { return }
+            let immediateIDs = self.activeBackgroundJobIDs.compactMap { sessionID, jobID -> (UUID, String)? in
+                BackgroundLLMManager.shared.receivedBytes(for: jobID) == 0 ? (sessionID, jobID) : nil
+            }
+            for (sessionID, jobID) in immediateIDs {
+                self.reclaimBackgroundJobToForeground(sessionID: sessionID, jobID: jobID)
+            }
+            guard !self.activeBackgroundJobIDs.isEmpty else { return }
+            try? await Task.sleep(for: .milliseconds(900))
+            guard !Task.isCancelled, !self.isAppInBackground else { return }
+            for (sessionID, jobID) in self.activeBackgroundJobIDs {
+                self.reclaimBackgroundJobToForeground(sessionID: sessionID, jobID: jobID)
+            }
+        }
+    }
+
+    private func reclaimBackgroundJobToForeground(sessionID: UUID, jobID: String) {
+        guard activeBackgroundJobIDs[sessionID] == jobID,
+              let generation = sessionGenerations[sessionID]
+        else { return }
+        foregroundReclaimGenerations[sessionID] = generation
+        BackgroundLLMManager.shared.cancel(jobID: jobID)
     }
 
     private func startBackgroundHandoffWatcherIfNeeded() {
         guard isAppInBackground, !runningSessionIDs.isEmpty, backgroundHandoffWatcher == nil else { return }
-        let enteredAt = Date()
         backgroundHandoffWatcher = Task { @MainActor [weak self] in
             defer { self?.backgroundHandoffWatcher = nil }
             while let self, self.isAppInBackground, !self.runningSessionIDs.isEmpty, !Task.isCancelled {
+                // On iOS 26+, BGContinuedProcessingTask keeps the live foreground stream
+                // running smoothly for minutes without cutting mid-sentence or triggering
+                // nsurlsessiond's background discretionary delay.
+                if ContinuedTurnCoordinator.shared.isActive {
+                    try? await Task.sleep(for: .milliseconds(500))
+                    continue
+                }
                 let remaining = UIApplication.shared.backgroundTimeRemaining
-                let elapsed = Date().timeIntervalSince(enteredAt)
-                if (remaining.isFinite && remaining <= 14.0) || elapsed >= 12.0 {
+                if remaining.isFinite && remaining <= 5.0 {
                     self.triggerBackgroundHandoffForActiveForegroundSessions()
                     return
                 }
@@ -1633,6 +1688,9 @@ final class LocalAgent {
         guard runningSessionIDs.isEmpty && !draftBusy else { return }
         backgroundHandoffWatcher?.cancel()
         backgroundHandoffWatcher = nil
+        foregroundReclaimTask?.cancel()
+        foregroundReclaimTask = nil
+        ContinuedTurnCoordinator.shared.endTurn(success: true)
         endBackgroundRun()
     }
 
@@ -1816,7 +1874,8 @@ final class LocalAgent {
         while true {
             guard isActiveRun(generation: generation, sessionID: sessionID), !Task.isCancelled else { throw CancellationError() }
             let beforeCount = sessions.first(where: { $0.id == sessionID })?.messages.count ?? 0
-            let shouldUseBackground = isAppInBackground || handoffRequestedGenerations[sessionID] == generation
+            let shouldUseBackground = (isAppInBackground && !ContinuedTurnCoordinator.shared.isActive)
+                || handoffRequestedGenerations[sessionID] == generation
             do {
                 if shouldUseBackground {
                     handoffRequestedGenerations.removeValue(forKey: sessionID)
@@ -1852,6 +1911,18 @@ final class LocalAgent {
                     streamTask.cancel()
                 }
             } catch {
+                if foregroundReclaimGenerations[sessionID] == generation,
+                   isActiveRun(generation: generation, sessionID: sessionID),
+                   !Task.isCancelled {
+                    foregroundReclaimGenerations.removeValue(forKey: sessionID)
+                    let latestPartial = streamingTexts[sessionID] ?? accumulatedPrefix
+                    if !latestPartial.isEmpty {
+                        accumulatedPrefix = latestPartial
+                    }
+                    sessionTransientStatuses[sessionID] = "正在继续生成…"
+                    useFreshConnection = true
+                    continue
+                }
                 if handoffRequestedGenerations[sessionID] == generation,
                    isActiveRun(generation: generation, sessionID: sessionID),
                    !Task.isCancelled {
@@ -1963,6 +2034,7 @@ final class LocalAgent {
         }
         streamingTexts[sessionID] = text
         streamed = true
+        ContinuedTurnCoordinator.shared.updateProgress(charCount: text.count)
     }
 
     private func buildChatCompletionsRequest(
@@ -7643,6 +7715,12 @@ final class BackgroundLLMManager: NSObject, URLSessionTaskDelegate, URLSessionDa
         }
     }
 
+    func receivedBytes(for jobID: String) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return buffersByJobID[jobID]?.count ?? 0
+    }
+
     func cancel(jobID: String) {
         lock.lock()
         let task = activeTasksByJobID.removeValue(forKey: jobID)
@@ -7910,4 +7988,142 @@ final class BackgroundLLMManager: NSObject, URLSessionTaskDelegate, URLSessionDa
             }
         }
     }
+}
+
+/// Manages an iOS 26+ `BGContinuedProcessingTask` for active local LLM turns so
+/// user-initiated streaming generations continue smoothly in the background for
+/// minutes without cutting off at 30s or hitting `nsurlsessiond`'s background
+/// discretionary deferral.
+@MainActor
+final class ContinuedTurnCoordinator {
+    static let shared = ContinuedTurnCoordinator()
+
+    var onExpired: (() -> Void)?
+
+    private var registered = false
+    private var turnActive = false
+    private var lastSubtitleUpdateAt: CFAbsoluteTime = 0
+    private var activeTitle = "Miao 正在回复"
+    private var activeTaskBox: AnyObject?
+
+    private static var taskIdentifier: String {
+        let bundleID = Bundle.main.bundleIdentifier ?? "dev.miao.remote"
+        return "\(bundleID).local-turn.active"
+    }
+
+    private init() {}
+
+    var isActive: Bool {
+        activeTaskBox != nil
+    }
+
+    func registerIfSupported() {
+        guard !registered, AppTestConfiguration.runID == nil else { return }
+        registered = true
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            _ = BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.taskIdentifier, using: .main) { task in
+                guard let continuedTask = task as? BGContinuedProcessingTask else {
+                    task.setTaskCompleted(success: false)
+                    return
+                }
+                let box = ContinuedTaskBox(value: continuedTask)
+                MainActor.assumeIsolated {
+                    ContinuedTurnCoordinator.shared.attach(box.value)
+                }
+            }
+        }
+        #endif
+    }
+
+    func beginTurn(title: String) {
+        guard AppTestConfiguration.runID == nil else { return }
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displaySubtitle = cleanTitle.isEmpty || cleanTitle == "新对话" ? "正在生成回复…" : cleanTitle
+        activeTitle = "Miao 正在回复"
+        turnActive = true
+        lastSubtitleUpdateAt = 0
+
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            if let existing = activeTaskBox as? BGContinuedProcessingTask {
+                existing.updateTitle(activeTitle, subtitle: displaySubtitle)
+                return
+            }
+            guard UIApplication.shared.applicationState != .background else { return }
+            let request = BGContinuedProcessingTaskRequest(
+                identifier: Self.taskIdentifier,
+                title: activeTitle,
+                subtitle: displaySubtitle
+            )
+            request.strategy = .fail
+            try? BGTaskScheduler.shared.submit(request)
+        }
+        #endif
+    }
+
+    func updateProgress(charCount: Int) {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            guard let task = activeTaskBox as? BGContinuedProcessingTask else { return }
+            let now = CFAbsoluteTimeGetCurrent()
+            guard now - lastSubtitleUpdateAt >= 1.0 else { return }
+            lastSubtitleUpdateAt = now
+            let pct = min(95, max(10, 10 + Int64(Double(charCount) / 35.0)))
+            task.progress.totalUnitCount = 100
+            task.progress.completedUnitCount = pct
+            task.updateTitle(activeTitle, subtitle: "已生成 \(charCount) 字…")
+        }
+        #endif
+    }
+
+    func endTurn(success: Bool) {
+        turnActive = false
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            if let task = activeTaskBox as? BGContinuedProcessingTask {
+                activeTaskBox = nil
+                if success {
+                    task.progress.totalUnitCount = 100
+                    task.progress.completedUnitCount = 100
+                }
+                task.setTaskCompleted(success: success)
+            }
+            BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.taskIdentifier)
+        }
+        #endif
+    }
+
+    #if compiler(>=6.2)
+    @available(iOS 26.0, *)
+    private struct ContinuedTaskBox: @unchecked Sendable {
+        let value: BGContinuedProcessingTask
+    }
+
+    @available(iOS 26.0, *)
+    private func attach(_ task: BGContinuedProcessingTask) {
+        guard turnActive else {
+            task.progress.totalUnitCount = 100
+            task.progress.completedUnitCount = 100
+            task.setTaskCompleted(success: true)
+            return
+        }
+        activeTaskBox = task
+        task.progress.totalUnitCount = 100
+        task.progress.completedUnitCount = 5
+        task.expirationHandler = {
+            Task { @MainActor in
+                ContinuedTurnCoordinator.shared.handleExpiration()
+            }
+        }
+    }
+
+    @available(iOS 26.0, *)
+    private func handleExpiration() {
+        guard let task = activeTaskBox as? BGContinuedProcessingTask else { return }
+        activeTaskBox = nil
+        task.setTaskCompleted(success: false)
+        onExpired?()
+    }
+    #endif
 }
