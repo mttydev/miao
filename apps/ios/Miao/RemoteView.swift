@@ -5864,6 +5864,23 @@ struct MiaoSettingsView: View {
                 }
             }
 
+            if #available(iOS 26.0, *) {
+                let liveActivityBinding = Binding<Bool>(
+                    get: { ContinuedTurnCoordinator.shared.liveActivityEnabled },
+                    set: { ContinuedTurnCoordinator.shared.liveActivityEnabled = $0 }
+                )
+                Toggle(isOn: liveActivityBinding) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        settingsRowLabel("灵动岛后台提示", icon: "platter.filled.top.iphone", color: .blue)
+                        Text("切出软件时在灵动岛显示生成状态并保持长回复不断线")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.leading, 38)
+                    }
+                }
+                .accessibilityIdentifier("liveActivityToggle")
+            }
+
             Toggle(isOn: $keepAwake) {
                 settingsRowLabel("对话时防止自动锁屏", icon: "sun.max.fill", color: .yellow)
             }
