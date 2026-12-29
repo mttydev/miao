@@ -34,12 +34,13 @@ final class AppNotifications {
     private weak var model: AppModel?
     private var pendingSignal: String?
 
-    var isForeground = true
+    var isForeground = false
     var activeLocalSessionID: UUID?
     var activeRemoteHostID: UUID?
     var activeRemoteSessionID: String?
 
     private init() {
+        self.isForeground = UIApplication.shared.applicationState != .background
         if UserDefaults.standard.object(forKey: Self.taskNotificationsKey) == nil {
             self.taskNotificationsEnabled = true
         } else {
@@ -150,6 +151,24 @@ final class AppNotifications {
         taskAuthorizationStatus = settings.authorizationStatus
     }
 
+    func ensureTaskNotificationPermissionIfNeeded() {
+        guard taskNotificationsEnabled,
+              AppTestConfiguration.runID == nil,
+              UIApplication.shared.applicationState == .active
+        else { return }
+        Task {
+            let center = UNUserNotificationCenter.current()
+            let settings = await center.notificationSettings()
+            self.taskAuthorizationStatus = settings.authorizationStatus
+            guard settings.authorizationStatus == .notDetermined else { return }
+            let granted = (try? await center.requestAuthorization(options: [.alert, .sound, .badge])) ?? false
+            await self.refreshTaskAuthorizationStatus()
+            if !granted {
+                self.taskNotificationsEnabled = false
+            }
+        }
+    }
+
     @discardableResult
     func setTaskNotificationsEnabled(_ enabled: Bool) async -> Bool {
         taskNotificationsEnabled = enabled
@@ -199,6 +218,12 @@ final class AppNotifications {
     }
 
     func notifyLocalTaskCompleted(sessionID: UUID, title: String, preview: String?) {
+        Task {
+            await notifyLocalTaskCompletedAsync(sessionID: sessionID, title: title, preview: preview)
+        }
+    }
+
+    func notifyLocalTaskCompletedAsync(sessionID: UUID, title: String, preview: String?) async {
         guard taskNotificationsEnabled, AppTestConfiguration.runID == nil else { return }
         let localID = sessionID.uuidString
         // Suppress when user is already returning to or actively viewing this exact chat.
@@ -209,7 +234,7 @@ final class AppNotifications {
         let displayTitle = cleanTitle.isEmpty || cleanTitle == "新对话" ? "Miao" : cleanTitle
         let body = Self.formatPreview(preview, fallback: "回复已完成")
         let identifier = "miao.task.local.\(localID)"
-        scheduleLocalNotification(
+        await scheduleLocalNotificationAsync(
             identifier: identifier,
             title: displayTitle,
             body: body,
@@ -278,53 +303,73 @@ final class AppNotifications {
         remoteSessionID: String? = nil
     ) {
         Task {
-            let center = UNUserNotificationCenter.current()
-            let settings = await center.notificationSettings()
-            self.taskAuthorizationStatus = settings.authorizationStatus
-            if self.shouldSuppressTaskNotification(
+            await scheduleLocalNotificationAsync(
+                identifier: identifier,
+                title: title,
+                body: body,
                 kind: kind,
                 localSessionID: localSessionID,
                 remoteHostID: remoteHostID,
                 remoteSessionID: remoteSessionID
-            ) {
-                return
-            }
-            let allowed: Bool
-            switch settings.authorizationStatus {
-            case .authorized, .provisional, .ephemeral:
-                allowed = true
-            case .notDetermined:
-                // Request once softly when a task actually finishes (like ChatGPT).
-                let granted = (try? await center.requestAuthorization(options: [.alert, .sound, .badge])) ?? false
-                await self.refreshTaskAuthorizationStatus()
-                allowed = granted
-            default:
-                allowed = false
-            }
-            guard allowed else { return }
-            if self.shouldSuppressTaskNotification(
-                kind: kind,
-                localSessionID: localSessionID,
-                remoteHostID: remoteHostID,
-                remoteSessionID: remoteSessionID
-            ) {
-                return
-            }
-            var userInfo: [AnyHashable: Any] = ["miaoTaskKind": kind]
-            if let localSessionID { userInfo["localSessionID"] = localSessionID }
-            if let remoteHostID { userInfo["remoteHostID"] = remoteHostID }
-            if let remoteSessionID { userInfo["remoteSessionID"] = remoteSessionID }
-            let content = UNMutableNotificationContent()
-            content.title = title
-            content.body = body
-            content.sound = .default
-            content.userInfo = userInfo
-            if #available(iOS 15.0, *) {
-                content.interruptionLevel = .active
-            }
-            let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
-            try? await center.add(request)
+            )
         }
+    }
+
+    private func scheduleLocalNotificationAsync(
+        identifier: String,
+        title: String,
+        body: String,
+        kind: String,
+        localSessionID: String? = nil,
+        remoteHostID: String? = nil,
+        remoteSessionID: String? = nil
+    ) async {
+        let center = UNUserNotificationCenter.current()
+        let settings = await center.notificationSettings()
+        self.taskAuthorizationStatus = settings.authorizationStatus
+        if self.shouldSuppressTaskNotification(
+            kind: kind,
+            localSessionID: localSessionID,
+            remoteHostID: remoteHostID,
+            remoteSessionID: remoteSessionID
+        ) {
+            return
+        }
+        let allowed: Bool
+        switch settings.authorizationStatus {
+        case .authorized, .provisional, .ephemeral:
+            allowed = true
+        case .notDetermined:
+            // Request once softly when a task actually finishes (like ChatGPT).
+            let granted = (try? await center.requestAuthorization(options: [.alert, .sound, .badge])) ?? false
+            await self.refreshTaskAuthorizationStatus()
+            allowed = granted
+        default:
+            allowed = false
+        }
+        guard allowed else { return }
+        if self.shouldSuppressTaskNotification(
+            kind: kind,
+            localSessionID: localSessionID,
+            remoteHostID: remoteHostID,
+            remoteSessionID: remoteSessionID
+        ) {
+            return
+        }
+        var userInfo: [AnyHashable: Any] = ["miaoTaskKind": kind]
+        if let localSessionID { userInfo["localSessionID"] = localSessionID }
+        if let remoteHostID { userInfo["remoteHostID"] = remoteHostID }
+        if let remoteSessionID { userInfo["remoteSessionID"] = remoteSessionID }
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = .default
+        content.userInfo = userInfo
+        if #available(iOS 15.0, *) {
+            content.interruptionLevel = .active
+        }
+        let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
+        try? await center.add(request)
     }
 
     nonisolated static func formatPreview(_ raw: String?, fallback: String) -> String {
@@ -399,6 +444,10 @@ final class MiaoApplicationDelegate: NSObject, UIApplicationDelegate, UNUserNoti
         AppNotifications.shared.failed()
     }
     func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String, completionHandler: @escaping () -> Void) {
+        if identifier == BackgroundLLMManager.sessionIdentifier {
+            BackgroundLLMManager.shared.handleBackgroundEvents(identifier: identifier, completionHandler: completionHandler)
+            return
+        }
         BackgroundUploadManager.shared.handleBackgroundEvents(identifier: identifier, completionHandler: completionHandler)
     }
 }

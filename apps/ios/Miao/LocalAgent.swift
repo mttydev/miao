@@ -359,7 +359,13 @@ final class LocalAgent {
     /// never escape the app's own storage.
     let workspace: URL
     private var sessionTasks: [UUID: Task<Void, Never>] = [:]
+    private var foregroundStreamTasks: [UUID: Task<Reply, Error>] = [:]
     private var sessionGenerations: [UUID: Int] = [:]
+    private var handoffRequestedGenerations: [UUID: Int] = [:]
+    private var activeBackgroundJobIDs: [UUID: String] = [:]
+    private var pendingFinalizationJobIDs: [UUID: String] = [:]
+    private var backgroundHandoffWatcher: Task<Void, Never>?
+    private var isAppInBackground = false
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     /// Set when an existing on-disk file could not be read during startup (for
     /// example, iOS prewarming the app while the device is locked under the old
@@ -378,9 +384,32 @@ final class LocalAgent {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         workspace = support.appendingPathComponent("LocalAgent/workspace", isDirectory: true)
         try? FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+        isAppInBackground = UIApplication.shared.applicationState == .background
         load()
+        ingestPendingBackgroundCompletions()
         loadCachedCatalog()
         importFromEnvironment()
+        BackgroundLLMManager.shared.registerPendingCompletionObserver { [weak self] in
+            self?.ingestPendingBackgroundCompletions()
+        }
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleDidEnterBackground()
+            }
+        }
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleWillEnterForeground()
+            }
+        }
     }
 
     var ready: Bool { !provider.model.isEmpty && !provider.apiKey.isEmpty && !provider.baseURL.isEmpty }
@@ -857,9 +886,13 @@ final class LocalAgent {
     /// Retries loading any file that was blocked during locked-screen startup or
     /// iOS app prewarming once protected data becomes available.
     func reloadProtectedDataIfNeeded() {
-        guard configLoadBlocked || groupsLoadBlocked || historyLoadBlocked else { return }
+        guard configLoadBlocked || groupsLoadBlocked || historyLoadBlocked else {
+            ingestPendingBackgroundCompletions()
+            return
+        }
         let pendingNonEmpty = sessions.filter { !$0.messages.isEmpty }
         load()
+        ingestPendingBackgroundCompletions()
         if !historyLoadBlocked, !pendingNonEmpty.isEmpty {
             let existingIDs = Set(sessions.map(\.id))
             let missing = pendingNonEmpty.filter { !existingIDs.contains($0.id) }
@@ -1255,6 +1288,7 @@ final class LocalAgent {
         sessionErrors[sessionID] = nil
         sessionTransientStatuses.removeValue(forKey: sessionID)
         runningSessionIDs.insert(sessionID)
+        AppNotifications.shared.ensureTaskNotificationPermissionIfNeeded()
         beginBackgroundRun()
         sessionTasks[sessionID] = Task { [weak self] in
             guard let self else { return }
@@ -1268,20 +1302,22 @@ final class LocalAgent {
                 self.sessionTransientStatuses.removeValue(forKey: sessionID)
                 self.runningSessionIDs.remove(sessionID)
                 self.sessionTasks.removeValue(forKey: sessionID)
+                self.handoffRequestedGenerations.removeValue(forKey: sessionID)
                 if !Task.isCancelled, self.sessionErrors[sessionID] == nil,
                    let finished = self.sessions.first(where: { $0.id == sessionID }),
                    let lastAssistant = finished.messages.last,
                    lastAssistant.role == .assistant {
-                    AppNotifications.shared.notifyLocalTaskCompleted(
+                    await AppNotifications.shared.notifyLocalTaskCompletedAsync(
                         sessionID: sessionID,
                         title: finished.title,
                         preview: lastAssistant.text
                     )
                 }
-                self.endBackgroundRunIfIdle()
                 self.markSessionDirty(sessionID)
                 self.scheduleChatSync(delayMs: 800)
             }
+            self.finalizeBackgroundJobIfNeeded(for: sessionID)
+            self.endBackgroundRunIfIdle()
         }
     }
 
@@ -1418,6 +1454,12 @@ final class LocalAgent {
 
     func stop(sessionID: UUID) {
         sessionGenerations[sessionID, default: 0] += 1
+        handoffRequestedGenerations.removeValue(forKey: sessionID)
+        foregroundStreamTasks.removeValue(forKey: sessionID)?.cancel()
+        if let bgJobID = activeBackgroundJobIDs.removeValue(forKey: sessionID) {
+            BackgroundLLMManager.shared.cancel(jobID: bgJobID)
+        }
+        finalizeBackgroundJobIfNeeded(for: sessionID)
         commitStreamingDraftIfNeeded(for: sessionID)
         sessionDecisions.removeValue(forKey: sessionID)?.resume(returning: false)
         sessionApprovals.removeValue(forKey: sessionID)
@@ -1491,10 +1533,94 @@ final class LocalAgent {
         }
     }
 
+    private func handleDidEnterBackground() {
+        isAppInBackground = true
+        startBackgroundHandoffWatcherIfNeeded()
+    }
+
+    private func handleWillEnterForeground() {
+        isAppInBackground = false
+        backgroundHandoffWatcher?.cancel()
+        backgroundHandoffWatcher = nil
+        ingestPendingBackgroundCompletions()
+    }
+
+    private func startBackgroundHandoffWatcherIfNeeded() {
+        guard isAppInBackground, !runningSessionIDs.isEmpty, backgroundHandoffWatcher == nil else { return }
+        let enteredAt = Date()
+        backgroundHandoffWatcher = Task { @MainActor [weak self] in
+            defer { self?.backgroundHandoffWatcher = nil }
+            while let self, self.isAppInBackground, !self.runningSessionIDs.isEmpty, !Task.isCancelled {
+                let remaining = UIApplication.shared.backgroundTimeRemaining
+                let elapsed = Date().timeIntervalSince(enteredAt)
+                if (remaining.isFinite && remaining <= 14.0) || elapsed >= 12.0 {
+                    self.triggerBackgroundHandoffForActiveForegroundSessions()
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+        }
+    }
+
+    private func triggerBackgroundHandoffForActiveForegroundSessions() {
+        for sessionID in runningSessionIDs {
+            guard activeBackgroundJobIDs[sessionID] == nil,
+                  let streamTask = foregroundStreamTasks[sessionID],
+                  let generation = sessionGenerations[sessionID]
+            else { continue }
+            handoffRequestedGenerations[sessionID] = generation
+            streamTask.cancel()
+        }
+    }
+
+    private func finalizeBackgroundJobIfNeeded(for sessionID: UUID) {
+        if let jobID = pendingFinalizationJobIDs.removeValue(forKey: sessionID) {
+            BackgroundLLMManager.shared.markJobFinalized(jobID)
+        }
+    }
+
+    private func releaseBackgroundAssertionIfHandedOff() {
+        guard isAppInBackground, !draftBusy, foregroundStreamTasks.isEmpty, !activeBackgroundJobIDs.isEmpty else { return }
+        endBackgroundRun()
+    }
+
+    private func ingestPendingBackgroundCompletions() {
+        guard !historyLoadBlocked else { return }
+        let completions = BackgroundLLMManager.shared.drainPendingCompletions()
+        guard !completions.isEmpty else { return }
+        var changed = false
+        for item in completions {
+            guard let sIdx = sessions.firstIndex(where: { $0.id == item.sessionID }) else { continue }
+            if let last = sessions[sIdx].messages.last,
+               last.role == .assistant,
+               last.text == item.text {
+                continue
+            }
+            streamingTexts.removeValue(forKey: item.sessionID)
+            sessionTransientStatuses.removeValue(forKey: item.sessionID)
+            sessions[sIdx].messages.append(
+                LocalMessage(
+                    role: .assistant,
+                    text: item.text,
+                    images: item.generatedImages,
+                    files: item.writtenFiles
+                )
+            )
+            sessions[sIdx].updated = Date(timeIntervalSince1970: item.completedAt)
+            markSessionDirty(item.sessionID)
+            changed = true
+        }
+        if changed {
+            persist()
+            scheduleChatSync(delayMs: 800)
+        }
+    }
+
     private func beginBackgroundRun() {
         guard backgroundTaskID == .invalid else { return }
         backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "miao.local.turn") { [weak self] in
             Task { @MainActor [weak self] in
+                self?.triggerBackgroundHandoffForActiveForegroundSessions()
                 self?.endBackgroundRun()
             }
         }
@@ -1502,6 +1628,8 @@ final class LocalAgent {
 
     private func endBackgroundRunIfIdle() {
         guard runningSessionIDs.isEmpty && !draftBusy else { return }
+        backgroundHandoffWatcher?.cancel()
+        backgroundHandoffWatcher = nil
         endBackgroundRun()
     }
 
@@ -1530,7 +1658,9 @@ final class LocalAgent {
                 let reply = try await completeWithRetry(
                     generation: generation,
                     sessionID: sessionID,
-                    initialPrefix: step == 0 ? initialContinuationPrefix : nil
+                    initialPrefix: step == 0 ? initialContinuationPrefix : nil,
+                    writtenFiles: turnWrittenFiles,
+                    generatedImages: turnGeneratedImages
                 )
                 guard isActiveRun(generation: generation, sessionID: sessionID), !Task.isCancelled else { return }
                 sessionTransientStatuses.removeValue(forKey: sessionID)
@@ -1607,8 +1737,8 @@ final class LocalAgent {
         }
     }
 
-    private struct ToolCall { let id: String; let name: String; let arguments: String }
-    private struct Reply { let text: String; let tools: [ToolCall]; let streamed: Bool }
+    private struct ToolCall: Sendable { let id: String; let name: String; let arguments: String }
+    private struct Reply: Sendable { let text: String; let tools: [ToolCall]; let streamed: Bool }
 
     private static func isCancellationError(_ error: Error) -> Bool {
         if error is CancellationError { return true }
@@ -1666,7 +1796,9 @@ final class LocalAgent {
     private func completeWithRetry(
         generation: Int,
         sessionID: UUID,
-        initialPrefix: String? = nil
+        initialPrefix: String? = nil,
+        writtenFiles: [String] = [],
+        generatedImages: [String] = []
     ) async throws -> Reply {
         let maxPreTokenAttempts = 4
         let maxAutoContinuations = 3
@@ -1681,14 +1813,52 @@ final class LocalAgent {
         while true {
             guard isActiveRun(generation: generation, sessionID: sessionID), !Task.isCancelled else { throw CancellationError() }
             let beforeCount = sessions.first(where: { $0.id == sessionID })?.messages.count ?? 0
+            let shouldUseBackground = isAppInBackground || handoffRequestedGenerations[sessionID] == generation
             do {
-                return try await complete(
-                    generation: generation,
-                    sessionID: sessionID,
-                    continuationPrefix: accumulatedPrefix.isEmpty ? nil : accumulatedPrefix,
-                    freshConnection: useFreshConnection
-                )
+                if shouldUseBackground {
+                    handoffRequestedGenerations.removeValue(forKey: sessionID)
+                    sessionTransientStatuses[sessionID] = "正在后台继续生成…"
+                    return try await completeInBackground(
+                        generation: generation,
+                        sessionID: sessionID,
+                        continuationPrefix: accumulatedPrefix.isEmpty ? nil : accumulatedPrefix,
+                        writtenFiles: writtenFiles,
+                        generatedImages: generatedImages
+                    )
+                }
+                let prefixSnapshot = accumulatedPrefix.isEmpty ? nil : accumulatedPrefix
+                let freshSnapshot = useFreshConnection
+                let streamTask = Task<Reply, Error> { @MainActor [weak self] in
+                    guard let self else { throw CancellationError() }
+                    return try await self.complete(
+                        generation: generation,
+                        sessionID: sessionID,
+                        continuationPrefix: prefixSnapshot,
+                        freshConnection: freshSnapshot
+                    )
+                }
+                foregroundStreamTasks[sessionID] = streamTask
+                defer {
+                    if foregroundStreamTasks[sessionID] == streamTask {
+                        foregroundStreamTasks.removeValue(forKey: sessionID)
+                    }
+                }
+                return try await withTaskCancellationHandler {
+                    try await streamTask.value
+                } onCancel: {
+                    streamTask.cancel()
+                }
             } catch {
+                if handoffRequestedGenerations[sessionID] == generation,
+                   isActiveRun(generation: generation, sessionID: sessionID),
+                   !Task.isCancelled {
+                    let latestPartial = streamingTexts[sessionID] ?? accumulatedPrefix
+                    if !latestPartial.isEmpty {
+                        accumulatedPrefix = latestPartial
+                    }
+                    useFreshConnection = true
+                    continue
+                }
                 let currentCount = sessions.first(where: { $0.id == sessionID })?.messages.count ?? 0
                 guard isActiveRun(generation: generation, sessionID: sessionID),
                       !Task.isCancelled,
@@ -1784,6 +1954,230 @@ final class LocalAgent {
         streamed = true
     }
 
+    private func buildChatCompletionsRequest(
+        _ active: LocalProvider,
+        sessionID: UUID,
+        continuationPrefix: String?
+    ) throws -> (request: URLRequest, bodyData: Data) {
+        var request = URLRequest(url: try endpoint(for: active))
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "content-type")
+        request.setValue("text/event-stream", forHTTPHeaderField: "accept")
+        request.setValue("no-cache", forHTTPHeaderField: "cache-control")
+        request.setValue("Bearer \(active.apiKey)", forHTTPHeaderField: "authorization")
+        if active.authKind == .githubCopilotOAuth {
+            request.setValue("2026-06-01", forHTTPHeaderField: "X-GitHub-Api-Version")
+            request.setValue("miao/ios", forHTTPHeaderField: "User-Agent")
+            request.setValue("conversation-edits", forHTTPHeaderField: "Openai-Intent")
+        } else if active.authKind == .commandCodeOAuth {
+            request.setValue(LocalOAuthClient.commandCodeCLIVersion, forHTTPHeaderField: "x-command-code-version")
+        }
+        request.timeoutInterval = 600
+        var chatBody: [String: Any] = [
+            "model": active.model,
+            "messages": wireMessages(for: sessionID, continuationPrefix: continuationPrefix),
+            "tools": toolDefinitions(),
+            "stream": true,
+        ]
+        let effort = active.reasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !effort.isEmpty {
+            chatBody["reasoning_effort"] = effort
+        }
+        let tier = active.serviceTier.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tier.isEmpty && supportsServiceTier(for: active) {
+            chatBody["service_tier"] = tier
+        }
+        let bodyData = try JSONSerialization.data(withJSONObject: chatBody)
+        return (request, bodyData)
+    }
+
+    private func buildOpenAIResponsesRequest(
+        _ active: LocalProvider,
+        sessionID: UUID,
+        continuationPrefix: String?
+    ) throws -> (request: URLRequest, bodyData: Data) {
+        let base = active.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetString = base.hasSuffix("/responses")
+            ? base
+            : (base.isEmpty ? "https://chatgpt.com/backend-api/codex/responses" : "\(base.trimmingCharacters(in: CharacterSet(charactersIn: "/")))/responses")
+        guard let url = URL(string: targetString) else { throw LocalAgentError.badEndpoint }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "content-type")
+        request.setValue("text/event-stream", forHTTPHeaderField: "accept")
+        request.setValue("no-cache", forHTTPHeaderField: "cache-control")
+        request.setValue("Bearer \(active.apiKey)", forHTTPHeaderField: "authorization")
+        request.setValue("miao", forHTTPHeaderField: "originator")
+        request.setValue("miao/ios", forHTTPHeaderField: "User-Agent")
+        if !active.oauthAccountID.isEmpty {
+            request.setValue(active.oauthAccountID, forHTTPHeaderField: "ChatGPT-Account-Id")
+        }
+        request.timeoutInterval = 600
+
+        let responsesTools: [[String: Any]] = toolDefinitions().compactMap { item in
+            guard let fn = item["function"] as? [String: Any],
+                  let name = fn["name"] as? String else { return nil }
+            return [
+                "type": "function",
+                "name": name,
+                "description": fn["description"] as? String ?? "",
+                "parameters": fn["parameters"] ?? ["type": "object", "properties": [:]],
+            ]
+        }
+
+        let sessionMessages = sessions.first(where: { $0.id == sessionID })?.messages ?? []
+        var inputItems: [[String: Any]] = sessionMessages.map { msg in
+            switch msg.role {
+            case .user:
+                let wireText = msg.wireText
+                let wireImages = msg.allWireImages
+                if wireImages.isEmpty {
+                    return ["role": "user", "content": [["type": "input_text", "text": wireText]]]
+                }
+                var content: [[String: Any]] = [["type": "input_text", "text": wireText]]
+                for image in wireImages {
+                    content.append(["type": "input_image", "image_url": "data:image/jpeg;base64,\(image)"])
+                }
+                return ["role": "user", "content": content]
+            case .assistant:
+                return ["role": "assistant", "content": [["type": "output_text", "text": msg.text]]]
+            case .tool:
+                return ["role": "user", "content": [["type": "input_text", "text": "[\(msg.toolName ?? "tool")] \(msg.text)"]]]
+            }
+        }
+        if let prefix = continuationPrefix, !prefix.isEmpty {
+            inputItems.append(["role": "assistant", "content": [["type": "output_text", "text": prefix]]])
+            inputItems.append(["role": "user", "content": [["type": "input_text", "text": Self.continuationInstruction(for: prefix)]]])
+        }
+
+        var responsesBody: [String: Any] = [
+            "model": active.model,
+            "instructions": systemPromptText(),
+            "input": inputItems,
+            "tools": responsesTools,
+            "store": false,
+            "stream": true,
+        ]
+        let effort = active.reasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !effort.isEmpty {
+            responsesBody["reasoning"] = ["effort": effort]
+        }
+        let tier = active.serviceTier.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tier.isEmpty {
+            responsesBody["service_tier"] = tier
+        }
+        let bodyData = try JSONSerialization.data(withJSONObject: responsesBody)
+        return (request, bodyData)
+    }
+
+    private func completeInBackground(
+        generation: Int,
+        sessionID: UUID,
+        continuationPrefix: String?,
+        writtenFiles: [String],
+        generatedImages: [String]
+    ) async throws -> Reply {
+        var active = provider
+        let apiFormat: BackgroundLLMJob.APIFormat
+        if active.authKind == .openaiOAuth {
+            active = try await ensureFreshOpenAIToken(for: active.id, force: false)
+            apiFormat = .openaiResponses
+        } else {
+            apiFormat = .chatCompletions
+        }
+
+        do {
+            return try await runSingleBackgroundCompletion(
+                active: active,
+                apiFormat: apiFormat,
+                generation: generation,
+                sessionID: sessionID,
+                continuationPrefix: continuationPrefix,
+                writtenFiles: writtenFiles,
+                generatedImages: generatedImages
+            )
+        } catch let LocalAgentError.provider(status, _) where status == 401 && active.authKind == .openaiOAuth && !active.oauthRefreshToken.isEmpty {
+            let refreshed = try await ensureFreshOpenAIToken(for: active.id, force: true)
+            return try await runSingleBackgroundCompletion(
+                active: refreshed,
+                apiFormat: .openaiResponses,
+                generation: generation,
+                sessionID: sessionID,
+                continuationPrefix: continuationPrefix,
+                writtenFiles: writtenFiles,
+                generatedImages: generatedImages
+            )
+        }
+    }
+
+    private func runSingleBackgroundCompletion(
+        active: LocalProvider,
+        apiFormat: BackgroundLLMJob.APIFormat,
+        generation: Int,
+        sessionID: UUID,
+        continuationPrefix: String?,
+        writtenFiles: [String],
+        generatedImages: [String]
+    ) async throws -> Reply {
+        let built: (request: URLRequest, bodyData: Data)
+        switch apiFormat {
+        case .chatCompletions:
+            built = try buildChatCompletionsRequest(active, sessionID: sessionID, continuationPrefix: continuationPrefix)
+        case .openaiResponses:
+            built = try buildOpenAIResponsesRequest(active, sessionID: sessionID, continuationPrefix: continuationPrefix)
+        }
+
+        let jobID = UUID().uuidString
+        let sessionTitle = sessions.first(where: { $0.id == sessionID })?.title ?? "Miao"
+        finalizeBackgroundJobIfNeeded(for: sessionID)
+        activeBackgroundJobIDs[sessionID] = jobID
+        defer {
+            if activeBackgroundJobIDs[sessionID] == jobID {
+                activeBackgroundJobIDs.removeValue(forKey: sessionID)
+            }
+            pendingFinalizationJobIDs[sessionID] = jobID
+        }
+
+        let bgReply = try await BackgroundLLMManager.shared.run(
+            jobID: jobID,
+            request: built.request,
+            bodyData: built.bodyData,
+            sessionID: sessionID,
+            sessionTitle: sessionTitle,
+            generation: generation,
+            apiFormat: apiFormat,
+            continuationPrefix: continuationPrefix ?? "",
+            writtenFiles: writtenFiles,
+            generatedImages: generatedImages,
+            onTaskResumed: { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.releaseBackgroundAssertionIfHandedOff()
+                }
+            },
+            onPartialText: { [weak self] partial in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isActiveRun(generation: generation, sessionID: sessionID) else { return }
+                    var streamedFlag = true
+                    self.flushStreamedAssistantText(partial, streamed: &streamedFlag, generation: generation, sessionID: sessionID)
+                }
+            }
+        )
+
+        let mappedTools = bgReply.tools.map { ToolCall(id: $0.id, name: $0.name, arguments: $0.arguments) }
+        if !mappedTools.isEmpty {
+            if bgReply.text.isEmpty, isActiveRun(generation: generation, sessionID: sessionID) {
+                clearStreamingDraft(for: sessionID)
+            }
+            return Reply(text: bgReply.text, tools: mappedTools, streamed: false)
+        }
+        return Reply(
+            text: bgReply.text.isEmpty ? "（模型没有返回内容）" : bgReply.text,
+            tools: [],
+            streamed: false
+        )
+    }
+
     /// Streams the provider response so text appears as it arrives, and folds
     /// indexed tool-call deltas back into ordered calls. Supports standard
     /// OpenAI `/chat/completions`, GitHub Copilot OAuth, ChatGPT OAuth Responses API,
@@ -1818,35 +2212,9 @@ final class LocalAgent {
             }
         }
 
-        var request = URLRequest(url: try endpoint(for: active))
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "content-type")
-        request.setValue("text/event-stream", forHTTPHeaderField: "accept")
-        request.setValue("no-cache", forHTTPHeaderField: "cache-control")
-        request.setValue("Bearer \(active.apiKey)", forHTTPHeaderField: "authorization")
-        if active.authKind == .githubCopilotOAuth {
-            request.setValue("2026-06-01", forHTTPHeaderField: "X-GitHub-Api-Version")
-            request.setValue("miao/ios", forHTTPHeaderField: "User-Agent")
-            request.setValue("conversation-edits", forHTTPHeaderField: "Openai-Intent")
-        } else if active.authKind == .commandCodeOAuth {
-            request.setValue(LocalOAuthClient.commandCodeCLIVersion, forHTTPHeaderField: "x-command-code-version")
-        }
-        request.timeoutInterval = 600
-        var chatBody: [String: Any] = [
-            "model": active.model,
-            "messages": wireMessages(for: sessionID, continuationPrefix: continuationPrefix),
-            "tools": toolDefinitions(),
-            "stream": true,
-        ]
-        let effort = active.reasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !effort.isEmpty {
-            chatBody["reasoning_effort"] = effort
-        }
-        let tier = active.serviceTier.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !tier.isEmpty && supportsServiceTier(for: active) {
-            chatBody["service_tier"] = tier
-        }
-        request.httpBody = try JSONSerialization.data(withJSONObject: chatBody)
+        let built = try buildChatCompletionsRequest(active, sessionID: sessionID, continuationPrefix: continuationPrefix)
+        var request = built.request
+        request.httpBody = built.bodyData
         let activeSession: URLSession = freshConnection
             ? URLSession(configuration: Self.makeStreamingConfiguration(ephemeral: true))
             : streamingSession
@@ -1958,78 +2326,9 @@ final class LocalAgent {
         continuationPrefix: String? = nil,
         freshConnection: Bool = false
     ) async throws -> Reply {
-        let base = active.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        let targetString = base.hasSuffix("/responses")
-            ? base
-            : (base.isEmpty ? "https://chatgpt.com/backend-api/codex/responses" : "\(base.trimmingCharacters(in: CharacterSet(charactersIn: "/")))/responses")
-        guard let url = URL(string: targetString) else { throw LocalAgentError.badEndpoint }
-
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "content-type")
-        request.setValue("text/event-stream", forHTTPHeaderField: "accept")
-        request.setValue("no-cache", forHTTPHeaderField: "cache-control")
-        request.setValue("Bearer \(active.apiKey)", forHTTPHeaderField: "authorization")
-        request.setValue("miao", forHTTPHeaderField: "originator")
-        request.setValue("miao/ios", forHTTPHeaderField: "User-Agent")
-        if !active.oauthAccountID.isEmpty {
-            request.setValue(active.oauthAccountID, forHTTPHeaderField: "ChatGPT-Account-Id")
-        }
-        request.timeoutInterval = 600
-
-        let responsesTools: [[String: Any]] = toolDefinitions().compactMap { item in
-            guard let fn = item["function"] as? [String: Any],
-                  let name = fn["name"] as? String else { return nil }
-            return [
-                "type": "function",
-                "name": name,
-                "description": fn["description"] as? String ?? "",
-                "parameters": fn["parameters"] ?? ["type": "object", "properties": [:]],
-            ]
-        }
-
-        let sessionMessages = sessions.first(where: { $0.id == sessionID })?.messages ?? []
-        var inputItems: [[String: Any]] = sessionMessages.map { msg in
-            switch msg.role {
-            case .user:
-                let wireText = msg.wireText
-                let wireImages = msg.allWireImages
-                if wireImages.isEmpty {
-                    return ["role": "user", "content": [["type": "input_text", "text": wireText]]]
-                }
-                var content: [[String: Any]] = [["type": "input_text", "text": wireText]]
-                for image in wireImages {
-                    content.append(["type": "input_image", "image_url": "data:image/jpeg;base64,\(image)"])
-                }
-                return ["role": "user", "content": content]
-            case .assistant:
-                return ["role": "assistant", "content": [["type": "output_text", "text": msg.text]]]
-            case .tool:
-                return ["role": "user", "content": [["type": "input_text", "text": "[\(msg.toolName ?? "tool")] \(msg.text)"]]]
-            }
-        }
-        if let prefix = continuationPrefix, !prefix.isEmpty {
-            inputItems.append(["role": "assistant", "content": [["type": "output_text", "text": prefix]]])
-            inputItems.append(["role": "user", "content": [["type": "input_text", "text": Self.continuationInstruction(for: prefix)]]])
-        }
-
-        var responsesBody: [String: Any] = [
-            "model": active.model,
-            "instructions": systemPromptText(),
-            "input": inputItems,
-            "tools": responsesTools,
-            "store": false,
-            "stream": true,
-        ]
-        let effort = active.reasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !effort.isEmpty {
-            responsesBody["reasoning"] = ["effort": effort]
-        }
-        let tier = active.serviceTier.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !tier.isEmpty {
-            responsesBody["service_tier"] = tier
-        }
-        request.httpBody = try JSONSerialization.data(withJSONObject: responsesBody)
+        let built = try buildOpenAIResponsesRequest(active, sessionID: sessionID, continuationPrefix: continuationPrefix)
+        var request = built.request
+        request.httpBody = built.bodyData
 
         let activeSession: URLSession = freshConnection
             ? URLSession(configuration: Self.makeStreamingConfiguration(ephemeral: true))
@@ -4413,7 +4712,7 @@ final class LocalAgent {
     }
 }
 
-enum LocalAgentError: Error {
+enum LocalAgentError: Error, Sendable {
     case badEndpoint, badResponse, outsideWorkspace
     case provider(Int, String)
     case toolFailed(String)
@@ -6884,5 +7183,673 @@ private final class OffscreenWebImageRenderer: NSObject, WKNavigationDelegate {
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         finish(with: .failure(LocalAgentError.toolFailed("图片渲染进程异常终止")))
+    }
+}
+
+struct BackgroundLLMToolCall: Codable, Sendable, Equatable {
+    let id: String
+    let name: String
+    let arguments: String
+}
+
+struct BackgroundLLMReply: Sendable {
+    let text: String
+    let tools: [BackgroundLLMToolCall]
+}
+
+struct BackgroundLLMJob: Codable, Sendable {
+    enum APIFormat: String, Codable, Sendable {
+        case chatCompletions
+        case openaiResponses
+    }
+
+    let jobID: String
+    let sessionID: UUID
+    let sessionTitle: String
+    let generation: Int
+    let apiFormat: APIFormat
+    let continuationPrefix: String
+    let writtenFiles: [String]
+    let generatedImages: [String]
+    let requestBodyPath: String
+    let createdAt: TimeInterval
+}
+
+struct PendingBackgroundCompletion: Codable, Sendable {
+    let jobID: String
+    let sessionID: UUID
+    let sessionTitle: String
+    let text: String
+    let writtenFiles: [String]
+    let generatedImages: [String]
+    let completedAt: TimeInterval
+}
+
+enum BackgroundLLMParser {
+    nonisolated static func parse(
+        data: Data,
+        apiFormat: BackgroundLLMJob.APIFormat,
+        continuationPrefix: String
+    ) throws -> BackgroundLLMReply {
+        switch apiFormat {
+        case .chatCompletions:
+            return try parseChatCompletions(data: data, continuationPrefix: continuationPrefix)
+        case .openaiResponses:
+            return try parseOpenAIResponses(data: data, continuationPrefix: continuationPrefix)
+        }
+    }
+
+    nonisolated static func extractPartialText(
+        data: Data,
+        apiFormat: BackgroundLLMJob.APIFormat,
+        continuationPrefix: String
+    ) -> String? {
+        guard let reply = try? parse(data: data, apiFormat: apiFormat, continuationPrefix: continuationPrefix),
+              !reply.text.isEmpty
+        else { return nil }
+        return reply.text
+    }
+
+    nonisolated static func parseChatCompletions(
+        data: Data,
+        continuationPrefix: String
+    ) throws -> BackgroundLLMReply {
+        let raw = String(decoding: data, as: UTF8.self)
+        var deltaText = ""
+        var builders: [Int: (id: String?, name: String, arguments: String)] = [:]
+        var parsedSSE = false
+
+        for rawLine in raw.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard line.hasPrefix("data:") else { continue }
+            parsedSSE = true
+            let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+            if payload == "[DONE]" { break }
+            guard let object = try? JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any] else {
+                continue
+            }
+            if let err = object["error"] as? [String: Any],
+               let msg = err["message"] as? String, !msg.isEmpty {
+                throw LocalAgentError.provider(500, msg)
+            }
+            guard let choices = object["choices"] as? [[String: Any]],
+                  let first = choices.first
+            else { continue }
+            if let delta = first["delta"] as? [String: Any] {
+                if let piece = delta["content"] as? String, !piece.isEmpty {
+                    deltaText += piece
+                }
+                if let calls = delta["tool_calls"] as? [[String: Any]] {
+                    for call in calls {
+                        let index = call["index"] as? Int ?? 0
+                        var entry = builders[index] ?? (id: nil, name: "", arguments: "")
+                        if let id = call["id"] as? String, !id.isEmpty { entry.id = id }
+                        if let function = call["function"] as? [String: Any] {
+                            if let name = function["name"] as? String, !name.isEmpty {
+                                if entry.name.isEmpty { entry.name = name }
+                                else if name != entry.name { entry.name += name }
+                            }
+                            if let arguments = function["arguments"] as? String { entry.arguments += arguments }
+                        }
+                        builders[index] = entry
+                    }
+                }
+            }
+        }
+
+        if !parsedSSE,
+           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let err = object["error"] as? [String: Any],
+               let msg = err["message"] as? String, !msg.isEmpty {
+                throw LocalAgentError.provider(500, msg)
+            }
+            if let choices = object["choices"] as? [[String: Any]],
+               let first = choices.first,
+               let message = first["message"] as? [String: Any] {
+                if let content = message["content"] as? String {
+                    deltaText = content
+                }
+                if let calls = message["tool_calls"] as? [[String: Any]] {
+                    for (idx, call) in calls.enumerated() {
+                        let id = call["id"] as? String
+                        let fn = call["function"] as? [String: Any]
+                        let name = fn?["name"] as? String ?? ""
+                        let args = fn?["arguments"] as? String ?? "{}"
+                        builders[idx] = (id: id, name: name, arguments: args)
+                    }
+                }
+            }
+        }
+
+        let finalText = continuationPrefix.isEmpty
+            ? deltaText
+            : LocalAgent.mergeContinuation(prefix: continuationPrefix, continuation: deltaText)
+        let tools: [BackgroundLLMToolCall] = builders.keys.sorted().compactMap { index in
+            guard let entry = builders[index], !entry.name.isEmpty else { return nil }
+            let trimmedArgs = entry.arguments.trimmingCharacters(in: .whitespacesAndNewlines)
+            return BackgroundLLMToolCall(
+                id: entry.id ?? UUID().uuidString,
+                name: entry.name,
+                arguments: trimmedArgs.isEmpty ? "{}" : trimmedArgs
+            )
+        }
+        return BackgroundLLMReply(text: finalText, tools: tools)
+    }
+
+    nonisolated static func parseOpenAIResponses(
+        data: Data,
+        continuationPrefix: String
+    ) throws -> BackgroundLLMReply {
+        let raw = String(decoding: data, as: UTF8.self)
+        var deltaText = ""
+        var callOrder: [String] = []
+        var callsByItemID: [String: (callID: String, name: String, arguments: String)] = [:]
+        var parsedSSE = false
+
+        for rawLine in raw.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard line.hasPrefix("data:") else { continue }
+            parsedSSE = true
+            let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+            if payload == "[DONE]" { break }
+            guard let event = try? JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any],
+                  let eventType = event["type"] as? String
+            else { continue }
+
+            switch eventType {
+            case "response.output_text.delta":
+                if let delta = event["delta"] as? String, !delta.isEmpty {
+                    deltaText += delta
+                }
+            case "response.output_text.done":
+                if deltaText.isEmpty, let full = event["text"] as? String, !full.isEmpty {
+                    deltaText = full
+                }
+            case "response.output_item.added":
+                if let item = event["item"] as? [String: Any],
+                   item["type"] as? String == "function_call" {
+                    let itemID = (item["id"] as? String) ?? (item["call_id"] as? String) ?? UUID().uuidString
+                    let callID = (item["call_id"] as? String) ?? itemID
+                    let name = item["name"] as? String ?? ""
+                    let args = item["arguments"] as? String ?? ""
+                    if callsByItemID[itemID] == nil { callOrder.append(itemID) }
+                    callsByItemID[itemID] = (callID: callID, name: name, arguments: args)
+                }
+            case "response.function_call_arguments.delta":
+                if let itemID = event["item_id"] as? String,
+                   let delta = event["delta"] as? String {
+                    var entry = callsByItemID[itemID] ?? (callID: itemID, name: "", arguments: "")
+                    if callsByItemID[itemID] == nil { callOrder.append(itemID) }
+                    entry.arguments += delta
+                    callsByItemID[itemID] = entry
+                }
+            case "response.output_item.done":
+                if let item = event["item"] as? [String: Any],
+                   item["type"] as? String == "function_call" {
+                    let itemID = (item["id"] as? String) ?? (item["call_id"] as? String) ?? UUID().uuidString
+                    let callID = (item["call_id"] as? String) ?? itemID
+                    let name = item["name"] as? String ?? callsByItemID[itemID]?.name ?? ""
+                    let args = item["arguments"] as? String ?? callsByItemID[itemID]?.arguments ?? "{}"
+                    if callsByItemID[itemID] == nil { callOrder.append(itemID) }
+                    callsByItemID[itemID] = (callID: callID, name: name, arguments: args)
+                }
+            case "response.completed", "response.done", "response.incomplete":
+                if deltaText.isEmpty,
+                   let resp = event["response"] as? [String: Any],
+                   let output = resp["output"] as? [[String: Any]] {
+                    let fallback = output.compactMap { item -> String? in
+                        guard let content = item["content"] as? [[String: Any]] else { return nil }
+                        let parts = content.compactMap { $0["text"] as? String }
+                        return parts.isEmpty ? nil : parts.joined()
+                    }.joined(separator: "\n")
+                    if !fallback.isEmpty {
+                        deltaText = fallback
+                    }
+                }
+            case "response.failed", "error":
+                let errObj = (event["response"] as? [String: Any])?["error"] as? [String: Any]
+                    ?? event["error"] as? [String: Any]
+                let msg = (errObj?["message"] as? String)
+                    ?? (event["message"] as? String)
+                    ?? "ChatGPT 返回异常"
+                throw LocalAgentError.provider(500, msg)
+            default:
+                break
+            }
+        }
+
+        if !parsedSSE,
+           let resp = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let err = resp["error"] as? [String: Any],
+               let msg = err["message"] as? String, !msg.isEmpty {
+                throw LocalAgentError.provider(500, msg)
+            }
+            if let output = resp["output"] as? [[String: Any]] {
+                let fallback = output.compactMap { item -> String? in
+                    guard let content = item["content"] as? [[String: Any]] else { return nil }
+                    let parts = content.compactMap { $0["text"] as? String }
+                    return parts.isEmpty ? nil : parts.joined()
+                }.joined(separator: "\n")
+                if !fallback.isEmpty {
+                    deltaText = fallback
+                }
+            }
+        }
+
+        let finalText = continuationPrefix.isEmpty
+            ? deltaText
+            : LocalAgent.mergeContinuation(prefix: continuationPrefix, continuation: deltaText)
+        let tools: [BackgroundLLMToolCall] = callOrder.compactMap { itemID in
+            guard let entry = callsByItemID[itemID], !entry.name.isEmpty else { return nil }
+            let trimmedArgs = entry.arguments.trimmingCharacters(in: .whitespacesAndNewlines)
+            return BackgroundLLMToolCall(
+                id: entry.callID,
+                name: entry.name,
+                arguments: trimmedArgs.isEmpty ? "{}" : trimmedArgs
+            )
+        }
+        return BackgroundLLMReply(text: finalText, tools: tools)
+    }
+}
+
+/// System-managed `URLSessionConfiguration.background` runner for local LLM
+/// completions so long generations (>30s, such as novel chapters or deep
+/// reasoning) keep running inside `nsurlsessiond` after the user switches away
+/// or locks the screen, then wake Miao to persist the reply and fire a local
+/// completion notification outside the app.
+final class BackgroundLLMManager: NSObject, URLSessionTaskDelegate, URLSessionDataDelegate, @unchecked Sendable {
+    static let shared = BackgroundLLMManager()
+    static let sessionIdentifier = "dev.miao.local.bg-llm"
+
+    private static let writeOptions: Data.WritingOptions = [
+        .atomic,
+        .completeFileProtectionUntilFirstUserAuthentication,
+    ]
+
+    private let lock = NSLock()
+    private var jobsByID: [String: BackgroundLLMJob] = [:]
+    private var continuationsByJobID: [String: CheckedContinuation<BackgroundLLMReply, Error>] = [:]
+    private var partialHandlersByJobID: [String: @Sendable (String) -> Void] = [:]
+    private var lastPartialEmitAt: [String: CFAbsoluteTime] = [:]
+    private var activeTasksByJobID: [String: URLSessionUploadTask] = [:]
+    private var buffersByJobID: [String: Data] = [:]
+    private var finalizingJobIDs: Set<String> = []
+    private var waitingFinishIdentifiers: Set<String> = []
+
+    @MainActor private var completionHandlers: [String: () -> Void] = [:]
+    @MainActor private var pendingCompletionObserver: (() -> Void)?
+
+    private lazy var session: URLSession = {
+        let config = URLSessionConfiguration.background(withIdentifier: Self.sessionIdentifier)
+        config.isDiscretionary = false
+        config.sessionSendsLaunchEvents = true
+        config.waitsForConnectivity = true
+        config.allowsExpensiveNetworkAccess = true
+        config.allowsConstrainedNetworkAccess = true
+        config.timeoutIntervalForRequest = 300
+        config.timeoutIntervalForResource = 900
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 1
+        return URLSession(configuration: config, delegate: self, delegateQueue: queue)
+    }()
+
+    private static var baseDirectory: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("LocalAgent", isDirectory: true)
+    }
+    private static var bodiesDirectory: URL {
+        baseDirectory.appendingPathComponent("bg-llm-bodies", isDirectory: true)
+    }
+    private static var jobsURL: URL {
+        baseDirectory.appendingPathComponent("bg-llm-jobs.json")
+    }
+    private static var pendingCompletionsURL: URL {
+        baseDirectory.appendingPathComponent("bg-llm-completions.json")
+    }
+
+    private override init() {
+        super.init()
+        loadPersistedJobsLocked()
+    }
+
+    @MainActor
+    func registerPendingCompletionObserver(_ observer: @escaping () -> Void) {
+        pendingCompletionObserver = observer
+    }
+
+    @MainActor
+    func handleBackgroundEvents(identifier: String, completionHandler: @escaping () -> Void) {
+        guard identifier == Self.sessionIdentifier else {
+            completionHandler()
+            return
+        }
+        completionHandlers[identifier] = completionHandler
+        _ = session
+        // Safety deadline so iOS's background completion handler can never leak.
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(20))
+            self?.finishBackgroundEvents(identifier: identifier)
+        }
+    }
+
+    @MainActor
+    private func finishBackgroundEvents(identifier: String) {
+        guard let handler = completionHandlers.removeValue(forKey: identifier) else { return }
+        handler()
+    }
+
+    func run(
+        jobID: String,
+        request: URLRequest,
+        bodyData: Data,
+        sessionID: UUID,
+        sessionTitle: String,
+        generation: Int,
+        apiFormat: BackgroundLLMJob.APIFormat,
+        continuationPrefix: String,
+        writtenFiles: [String],
+        generatedImages: [String],
+        onTaskResumed: @escaping @Sendable () -> Void,
+        onPartialText: @escaping @Sendable (String) -> Void
+    ) async throws -> BackgroundLLMReply {
+        let bodyFileURL = try stageBodyFile(jobID: jobID, data: bodyData)
+        var uploadRequest = request
+        uploadRequest.httpBody = nil
+        uploadRequest.httpBodyStream = nil
+
+        let job = BackgroundLLMJob(
+            jobID: jobID,
+            sessionID: sessionID,
+            sessionTitle: sessionTitle,
+            generation: generation,
+            apiFormat: apiFormat,
+            continuationPrefix: continuationPrefix,
+            writtenFiles: writtenFiles,
+            generatedImages: generatedImages,
+            requestBodyPath: bodyFileURL.path,
+            createdAt: Date().timeIntervalSince1970
+        )
+
+        let task = session.uploadTask(with: uploadRequest, fromFile: bodyFileURL)
+        task.taskDescription = jobID
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                lock.lock()
+                jobsByID[jobID] = job
+                continuationsByJobID[jobID] = continuation
+                partialHandlersByJobID[jobID] = onPartialText
+                activeTasksByJobID[jobID] = task
+                buffersByJobID[jobID] = Data()
+                persistJobsLocked()
+                lock.unlock()
+                task.resume()
+                onTaskResumed()
+            }
+        } onCancel: {
+            self.cancel(jobID: jobID)
+        }
+    }
+
+    func cancel(jobID: String) {
+        lock.lock()
+        let task = activeTasksByJobID.removeValue(forKey: jobID)
+        let continuation = continuationsByJobID.removeValue(forKey: jobID)
+        let job = jobsByID.removeValue(forKey: jobID)
+        partialHandlersByJobID.removeValue(forKey: jobID)
+        lastPartialEmitAt.removeValue(forKey: jobID)
+        buffersByJobID.removeValue(forKey: jobID)
+        persistJobsLocked()
+        lock.unlock()
+
+        task?.cancel()
+        if let path = job?.requestBodyPath {
+            try? FileManager.default.removeItem(atPath: path)
+        }
+        continuation?.resume(throwing: CancellationError())
+        markJobFinalized(jobID)
+    }
+
+    func markJobFinalized(_ jobID: String) {
+        lock.lock()
+        let removed = finalizingJobIDs.remove(jobID) != nil
+        var identifiersToFinish: [String] = []
+        if removed, finalizingJobIDs.isEmpty, !waitingFinishIdentifiers.isEmpty {
+            identifiersToFinish = Array(waitingFinishIdentifiers)
+            waitingFinishIdentifiers.removeAll()
+        }
+        lock.unlock()
+
+        if !identifiersToFinish.isEmpty {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                for identifier in identifiersToFinish {
+                    self.finishBackgroundEvents(identifier: identifier)
+                }
+            }
+        }
+    }
+
+    func drainPendingCompletions() -> [PendingBackgroundCompletion] {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let data = try? Data(contentsOf: Self.pendingCompletionsURL),
+              let items = try? JSONDecoder().decode([PendingBackgroundCompletion].self, from: data),
+              !items.isEmpty
+        else { return [] }
+        try? FileManager.default.removeItem(at: Self.pendingCompletionsURL)
+        return items
+    }
+
+    private func appendPendingCompletion(_ item: PendingBackgroundCompletion) {
+        lock.lock()
+        defer { lock.unlock() }
+        var items: [PendingBackgroundCompletion] = []
+        if let data = try? Data(contentsOf: Self.pendingCompletionsURL),
+           let existing = try? JSONDecoder().decode([PendingBackgroundCompletion].self, from: data) {
+            items = existing
+        }
+        if !items.contains(where: { $0.jobID == item.jobID }) {
+            items.append(item)
+            try? FileManager.default.createDirectory(at: Self.baseDirectory, withIntermediateDirectories: true)
+            if let encoded = try? JSONEncoder().encode(items) {
+                try? encoded.write(to: Self.pendingCompletionsURL, options: Self.writeOptions)
+            }
+        }
+    }
+
+    private func stageBodyFile(jobID: String, data: Data) throws -> URL {
+        try FileManager.default.createDirectory(at: Self.bodiesDirectory, withIntermediateDirectories: true)
+        let dest = Self.bodiesDirectory.appendingPathComponent("\(jobID).json")
+        if FileManager.default.fileExists(atPath: dest.path) {
+            try? FileManager.default.removeItem(at: dest)
+        }
+        try data.write(to: dest, options: Self.writeOptions)
+        return dest
+    }
+
+    private func loadPersistedJobsLocked() {
+        guard let data = try? Data(contentsOf: Self.jobsURL),
+              let stored = try? JSONDecoder().decode([String: BackgroundLLMJob].self, from: data)
+        else { return }
+        let cutoff = Date().timeIntervalSince1970 - 6 * 3600
+        var active: [String: BackgroundLLMJob] = [:]
+        for (id, job) in stored {
+            if job.createdAt >= cutoff {
+                active[id] = job
+            } else {
+                try? FileManager.default.removeItem(atPath: job.requestBodyPath)
+            }
+        }
+        jobsByID = active
+        if active.count != stored.count {
+            persistJobsLocked()
+        }
+    }
+
+    private func persistJobsLocked() {
+        try? FileManager.default.createDirectory(at: Self.baseDirectory, withIntermediateDirectories: true)
+        if jobsByID.isEmpty {
+            try? FileManager.default.removeItem(at: Self.jobsURL)
+            return
+        }
+        if let data = try? JSONEncoder().encode(jobsByID) {
+            try? data.write(to: Self.jobsURL, options: Self.writeOptions)
+        }
+    }
+
+    // MARK: URLSessionDataDelegate & URLSessionTaskDelegate
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard let jobID = dataTask.taskDescription, !jobID.isEmpty else { return }
+        lock.lock()
+        buffersByJobID[jobID, default: Data()].append(data)
+        let job = jobsByID[jobID]
+        let partialHandler = partialHandlersByJobID[jobID]
+        let now = CFAbsoluteTimeGetCurrent()
+        let shouldEmit = partialHandler != nil && (now - (lastPartialEmitAt[jobID] ?? 0) >= 0.15)
+        let snapshotData: Data? = shouldEmit ? buffersByJobID[jobID] : nil
+        if shouldEmit {
+            lastPartialEmitAt[jobID] = now
+        }
+        lock.unlock()
+
+        if let job, let partialHandler, let snapshotData,
+           let partialText = BackgroundLLMParser.extractPartialText(
+               data: snapshotData,
+               apiFormat: job.apiFormat,
+               continuationPrefix: job.continuationPrefix
+           ) {
+            partialHandler(partialText)
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard let jobID = task.taskDescription, !jobID.isEmpty else { return }
+        lock.lock()
+        let job = jobsByID.removeValue(forKey: jobID)
+        let continuation = continuationsByJobID.removeValue(forKey: jobID)
+        partialHandlersByJobID.removeValue(forKey: jobID)
+        lastPartialEmitAt.removeValue(forKey: jobID)
+        activeTasksByJobID.removeValue(forKey: jobID)
+        let body = buffersByJobID.removeValue(forKey: jobID) ?? Data()
+        persistJobsLocked()
+        if job != nil || continuation != nil {
+            finalizingJobIDs.insert(jobID)
+        }
+        lock.unlock()
+
+        if let path = job?.requestBodyPath {
+            try? FileManager.default.removeItem(atPath: path)
+        }
+
+        let result: Result<BackgroundLLMReply, Error>
+        if let error {
+            result = .failure(error)
+        } else if let http = task.response as? HTTPURLResponse {
+            if (200..<300).contains(http.statusCode) {
+                if let job {
+                    do {
+                        let parsed = try BackgroundLLMParser.parse(
+                            data: body,
+                            apiFormat: job.apiFormat,
+                            continuationPrefix: job.continuationPrefix
+                        )
+                        result = .success(parsed)
+                    } catch {
+                        result = .failure(error)
+                    }
+                } else {
+                    result = .failure(LocalAgentError.badResponse)
+                }
+            } else {
+                result = .failure(LocalAgentError.provider(http.statusCode, String(decoding: body.prefix(400), as: UTF8.self)))
+            }
+        } else {
+            result = .failure(LocalAgentError.badResponse)
+        }
+
+        if let continuation {
+            // App remained alive (suspended in memory); resume LocalAgent's active
+            // run loop so it persists, syncs, schedules the completion notification,
+            // and calls markJobFinalized(jobID). Arm a safety deadline so iOS's
+            // background completion handler can never stall.
+            switch result {
+            case .success(let reply):
+                continuation.resume(returning: reply)
+            case .failure(let failure):
+                continuation.resume(throwing: failure)
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 12) { [weak self] in
+                self?.markJobFinalized(jobID)
+            }
+            return
+        }
+
+        // Cold background relaunch: app was evicted from memory while nsurlsessiond
+        // completed the request. Persist the reply so LocalAgent ingests it cleanly
+        // and fire the completion notification immediately while still in background.
+        guard let job else {
+            markJobFinalized(jobID)
+            return
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.markJobFinalized(jobID) }
+            let finalText: String
+            switch result {
+            case .success(let reply):
+                let trimmed = reply.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    finalText = reply.text
+                } else if !reply.tools.isEmpty {
+                    finalText = job.continuationPrefix.isEmpty
+                        ? "（后台需要继续执行本地工具，打开 Miao 后可继续）"
+                        : job.continuationPrefix
+                } else {
+                    finalText = job.continuationPrefix.isEmpty ? "（模型没有返回内容）" : job.continuationPrefix
+                }
+            case .failure:
+                guard !job.continuationPrefix.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    return
+                }
+                finalText = job.continuationPrefix
+            }
+
+            let pending = PendingBackgroundCompletion(
+                jobID: job.jobID,
+                sessionID: job.sessionID,
+                sessionTitle: job.sessionTitle,
+                text: finalText,
+                writtenFiles: job.writtenFiles,
+                generatedImages: job.generatedImages,
+                completedAt: Date().timeIntervalSince1970
+            )
+            self.appendPendingCompletion(pending)
+            self.pendingCompletionObserver?()
+            await AppNotifications.shared.notifyLocalTaskCompletedAsync(
+                sessionID: job.sessionID,
+                title: job.sessionTitle,
+                preview: finalText
+            )
+        }
+    }
+
+    func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
+        guard let identifier = session.configuration.identifier else { return }
+        lock.lock()
+        let readyNow = finalizingJobIDs.isEmpty
+        if !readyNow {
+            waitingFinishIdentifiers.insert(identifier)
+        }
+        lock.unlock()
+
+        if readyNow {
+            Task { @MainActor [weak self] in
+                self?.finishBackgroundEvents(identifier: identifier)
+            }
+        }
     }
 }
