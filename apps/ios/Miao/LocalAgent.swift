@@ -1576,7 +1576,16 @@ final class LocalAgent {
 
     private func handleContinuedProcessingExpired() {
         guard isAppInBackground, !runningSessionIDs.isEmpty else { return }
-        triggerBackgroundHandoffForActiveForegroundSessions()
+        // Do NOT prematurely cancel an actively streaming socket just because
+        // BGContinuedProcessingTask expired; acquire a fresh background-task
+        // grace window and let the watcher hand off only when remaining time
+        // is actually about to run out (<= 5s).
+        beginBackgroundRun()
+        startBackgroundHandoffWatcherIfNeeded()
+        let remaining = UIApplication.shared.backgroundTimeRemaining
+        if remaining.isFinite && remaining <= 5.0 {
+            triggerBackgroundHandoffForActiveForegroundSessions()
+        }
     }
 
     /// Background `URLSession` tasks started while the app was already in the
@@ -1692,8 +1701,14 @@ final class LocalAgent {
         guard backgroundTaskID == .invalid else { return }
         backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "miao.local.turn") { [weak self] in
             Task { @MainActor [weak self] in
-                self?.triggerBackgroundHandoffForActiveForegroundSessions()
-                self?.endBackgroundRun()
+                guard let self else { return }
+                // If iOS 26+ BGContinuedProcessingTask is actively keeping the app alive,
+                // the ~30s UIApplication background assertion expiring must NOT cancel
+                // our healthy live SSE stream!
+                if !ContinuedTurnCoordinator.shared.isActive {
+                    self.triggerBackgroundHandoffForActiveForegroundSessions()
+                }
+                self.endBackgroundRun()
             }
         }
     }
@@ -1875,9 +1890,9 @@ final class LocalAgent {
         writtenFiles: [String] = [],
         generatedImages: [String] = []
     ) async throws -> Reply {
-        let maxPreTokenAttempts = 4
-        let maxAutoContinuations = 3
-        let maxContinuationRetries = 2
+        let maxPreTokenAttempts = 6
+        let maxAutoContinuations = 6
+        let maxContinuationRetries = 3
 
         var accumulatedPrefix = initialPrefix ?? ""
         var preTokenAttempts = 0
@@ -1888,8 +1903,12 @@ final class LocalAgent {
         while true {
             guard isActiveRun(generation: generation, sessionID: sessionID), !Task.isCancelled else { throw CancellationError() }
             let beforeCount = sessions.first(where: { $0.id == sessionID })?.messages.count ?? 0
-            let shouldUseBackground = (isAppInBackground && !ContinuedTurnCoordinator.shared.isActive)
-                || handoffRequestedGenerations[sessionID] == generation
+            let remainingBg = UIApplication.shared.backgroundTimeRemaining
+            let lowBackgroundTime = isAppInBackground
+                && !ContinuedTurnCoordinator.shared.isActive
+                && remainingBg.isFinite
+                && remainingBg <= 6.0
+            let shouldUseBackground = handoffRequestedGenerations[sessionID] == generation || lowBackgroundTime
             do {
                 if shouldUseBackground {
                     handoffRequestedGenerations.removeValue(forKey: sessionID)
