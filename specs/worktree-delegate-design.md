@@ -51,11 +51,21 @@ Session 增加一个可选的 **location 覆盖**，仅允许指向 `.miao-workt
 - 失败隔离：单 worker 失败只失败自己，不拖垮兄弟 worker。
 - 审计：子会话在 children 谱系与各自 transcript 中完整留痕，父会话聚合时只引用不复制。
 
-## 5. 需要定夺的点
+## 5. 决策记录（2026-12-28 owner 授权按设计建议执行）
 
-1. 选项 B 的受限 per-session Location 是否放行（§2 的收窄边界是否可接受）。
-2. 切片 1 是否先以选项 A 形态落地（编排价值先行，隔离随后），或等切片 2 一次到位。
-3. 子会话的默认模型/账户是否继承父（建议：继承父，delegate 请求可显式覆盖）。
+1. 选项 B **放行**：受限 per-session Location 仅允许 `.miao-worktrees/<name>/`，仅 delegate 创建与回收。
+2. 切片 1 **先以选项 A 落地**：#3857 已合并（SessionDelegate 同工作区编排），切片 2 加隔离。
+3. 子会话模型/账户**继承父**，delegate 请求可显式覆盖。
+
+## 7. 切片 2 实施要点（下一会话第一项）
+
+核心改动：把工具分发从 `ToolCtx.root`（进程级固定）改为按会话 `engine_location` 解析。
+
+- `SessionDelegate` 处理链：`worktree::create(root, name)` → `INSERT INTO engine_location` (child → worktree_path) → 子会话 admit。
+- 工具分发：`self.store.location(session_id)` 替代 `self.root`，已有会话（location = 引擎根）行为不变。
+- 回收：子会话 Remove → `worktree::remove` + lineage 清理；孤儿 worktree 走现有 worktree 清理机制。
+- 非 git 目录显式降级：`SessionDelegate` 在无 git 仓库时回答 `worktree_isolation_unavailable`，子会话退回同工作区。
+- 验收：两个 delegate worker 并行改同一文件互不覆盖；取消父会话后全部子 worker 进程树终止；孤儿 worktree 被清理机制识别。
 
 ## 6. 验收门禁（落地时必须带）
 
