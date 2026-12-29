@@ -1535,6 +1535,9 @@ final class LocalAgent {
 
     private func handleDidEnterBackground() {
         isAppInBackground = true
+        if !runningSessionIDs.isEmpty || draftBusy {
+            beginBackgroundRun()
+        }
         startBackgroundHandoffWatcherIfNeeded()
     }
 
@@ -1852,6 +1855,7 @@ final class LocalAgent {
                 if handoffRequestedGenerations[sessionID] == generation,
                    isActiveRun(generation: generation, sessionID: sessionID),
                    !Task.isCancelled {
+                    handoffRequestedGenerations.removeValue(forKey: sessionID)
                     let latestPartial = streamingTexts[sessionID] ?? accumulatedPrefix
                     if !latestPartial.isEmpty {
                         accumulatedPrefix = latestPartial
@@ -1903,7 +1907,8 @@ final class LocalAgent {
             switch urlError.code {
             case .timedOut, .networkConnectionLost, .notConnectedToInternet,
                  .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed,
-                 .secureConnectionFailed, .dataNotAllowed, .cannotParseResponse:
+                 .secureConnectionFailed, .dataNotAllowed, .cannotParseResponse,
+                 .backgroundSessionWasDisconnected, .callIsActive:
                 return true
             default:
                 return false
@@ -1921,6 +1926,8 @@ final class LocalAgent {
                 NSURLErrorSecureConnectionFailed,
                 NSURLErrorDataNotAllowed,
                 NSURLErrorCannotParseResponse,
+                NSURLErrorBackgroundSessionWasDisconnected,
+                NSURLErrorCallIsActive,
             ]
             if retryableCodes.contains(nsError.code) {
                 return true
@@ -1934,6 +1941,10 @@ final class LocalAgent {
                 POSIXErrorCode.ECONNABORTED.rawValue,
                 POSIXErrorCode.ENETDOWN.rawValue,
                 POSIXErrorCode.ENETRESET.rawValue,
+                POSIXErrorCode.ENETUNREACH.rawValue,
+                POSIXErrorCode.EHOSTUNREACH.rawValue,
+                POSIXErrorCode.ENOTCONN.rawValue,
+                POSIXErrorCode.ESHUTDOWN.rawValue,
             ]
             if retryablePosix.contains(Int32(nsError.code)) {
                 return true
@@ -2235,6 +2246,7 @@ final class LocalAgent {
         var builders: [Int: (id: String?, name: String, arguments: String)] = [:]
         var streamed = false
         var sawFinishReason = false
+        var sawDone = false
         var lastFlushAt: CFAbsoluteTime = 0
         var dirtyText = false
         let mergedText: (String) -> String = { delta in
@@ -2243,10 +2255,19 @@ final class LocalAgent {
 
         do {
             for try await line in bytes.lines {
-                if !isActiveRun(generation: generation, sessionID: sessionID) || Task.isCancelled { break }
+                if !isActiveRun(generation: generation, sessionID: sessionID) { break }
+                if Task.isCancelled {
+                    if dirtyText, !deltaText.isEmpty {
+                        flushStreamedAssistantText(mergedText(deltaText), streamed: &streamed, generation: generation, sessionID: sessionID)
+                    }
+                    throw CancellationError()
+                }
                 guard line.hasPrefix("data:") else { continue }
                 let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-                if payload == "[DONE]" { break }
+                if payload == "[DONE]" {
+                    sawDone = true
+                    break
+                }
                 guard let object = try? JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any],
                       let choices = object["choices"] as? [[String: Any]],
                       let first = choices.first
@@ -2287,17 +2308,29 @@ final class LocalAgent {
             if dirtyText, !deltaText.isEmpty {
                 flushStreamedAssistantText(mergedText(deltaText), streamed: &streamed, generation: generation, sessionID: sessionID)
             }
-            if sawFinishReason && (!deltaText.isEmpty || !builders.isEmpty || !prefix.isEmpty) {
+            if (sawFinishReason || sawDone) && (!deltaText.isEmpty || !builders.isEmpty || !prefix.isEmpty) {
                 // Stream already delivered finish_reason before the socket closed.
             } else {
                 throw error
             }
         }
 
-        let finalText = mergedText(deltaText)
         if dirtyText, !deltaText.isEmpty {
-            flushStreamedAssistantText(finalText, streamed: &streamed, generation: generation, sessionID: sessionID)
+            flushStreamedAssistantText(mergedText(deltaText), streamed: &streamed, generation: generation, sessionID: sessionID)
+            dirtyText = false
         }
+        if Task.isCancelled && !sawFinishReason && !sawDone {
+            throw CancellationError()
+        }
+        if isActiveRun(generation: generation, sessionID: sessionID),
+           !sawFinishReason, !sawDone, builders.isEmpty,
+           (isAppInBackground || deltaText.isEmpty) {
+            // Transport closed with premature EOF (e.g. iOS reclaiming foreground socket
+            // when switching apps) before the model emitted finish_reason or [DONE].
+            throw URLError(.networkConnectionLost)
+        }
+
+        let finalText = mergedText(deltaText)
 
         let tools: [ToolCall] = builders.keys.sorted().compactMap { index in
             guard let entry = builders[index], !entry.name.isEmpty else { return nil }
@@ -2359,7 +2392,13 @@ final class LocalAgent {
 
         do {
             for try await line in bytes.lines {
-                if !isActiveRun(generation: generation, sessionID: sessionID) || Task.isCancelled { break }
+                if !isActiveRun(generation: generation, sessionID: sessionID) { break }
+                if Task.isCancelled {
+                    if dirtyText, !deltaText.isEmpty {
+                        flushStreamedAssistantText(mergedText(deltaText), streamed: &streamed, generation: generation, sessionID: sessionID)
+                    }
+                    throw CancellationError()
+                }
                 guard line.hasPrefix("data:") else { continue }
                 let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
                 if payload == "[DONE]" {
@@ -2460,10 +2499,21 @@ final class LocalAgent {
             }
         }
 
-        let finalText = mergedText(deltaText)
         if dirtyText, !deltaText.isEmpty {
-            flushStreamedAssistantText(finalText, streamed: &streamed, generation: generation, sessionID: sessionID)
+            flushStreamedAssistantText(mergedText(deltaText), streamed: &streamed, generation: generation, sessionID: sessionID)
+            dirtyText = false
         }
+        if Task.isCancelled && !streamFinished {
+            throw CancellationError()
+        }
+        if isActiveRun(generation: generation, sessionID: sessionID),
+           !streamFinished, callOrder.isEmpty {
+            // Responses API SSE always terminates with response.completed/done/incomplete
+            // or [DONE]. Exiting without it means the connection truncated prematurely.
+            throw URLError(.networkConnectionLost)
+        }
+
+        let finalText = mergedText(deltaText)
 
         let tools: [ToolCall] = callOrder.compactMap { itemID in
             guard let entry = callsByItemID[itemID], !entry.name.isEmpty else { return nil }
@@ -7731,7 +7781,7 @@ final class BackgroundLLMManager: NSObject, URLSessionTaskDelegate, URLSessionDa
         lock.lock()
         let job = jobsByID.removeValue(forKey: jobID)
         let continuation = continuationsByJobID.removeValue(forKey: jobID)
-        partialHandlersByJobID.removeValue(forKey: jobID)
+        let partialHandler = partialHandlersByJobID.removeValue(forKey: jobID)
         lastPartialEmitAt.removeValue(forKey: jobID)
         activeTasksByJobID.removeValue(forKey: jobID)
         let body = buffersByJobID.removeValue(forKey: jobID) ?? Data()
@@ -7747,6 +7797,14 @@ final class BackgroundLLMManager: NSObject, URLSessionTaskDelegate, URLSessionDa
 
         let result: Result<BackgroundLLMReply, Error>
         if let error {
+            if let job, let partialHandler, !body.isEmpty,
+               let partialText = BackgroundLLMParser.extractPartialText(
+                   data: body,
+                   apiFormat: job.apiFormat,
+                   continuationPrefix: job.continuationPrefix
+               ) {
+                partialHandler(partialText)
+            }
             result = .failure(error)
         } else if let http = task.response as? HTTPURLResponse {
             if (200..<300).contains(http.statusCode) {
