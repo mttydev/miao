@@ -1318,6 +1318,73 @@ fn miao_wallet_logout_marker_path() -> Result<PathBuf, String> {
     Ok(data_dir_path()?.join(".miao-wallet-logged-out"))
 }
 
+enum WalletSyncError {
+    Unauthorized(String),
+    Transient(String),
+}
+
+impl WalletSyncError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Unauthorized(msg) | Self::Transient(msg) => msg,
+        }
+    }
+}
+
+fn load_cached_miao_wallet_status(
+    hub_url: &str,
+    fallback_user_name: Option<&str>,
+    source: &str,
+) -> Option<MiaoAccountStatus> {
+    let db_path = credential_db_path().ok()?;
+    if !db_path.exists() {
+        return None;
+    }
+    let raw = open_credential_db(&db_path)
+        .ok()
+        .and_then(|conn| {
+            conn.query_row(
+                "SELECT value FROM credential WHERE integration_id = ?1 AND COALESCE(label, '') = '' AND active = 1 LIMIT 1",
+                rusqlite::params![MIAO_CN_INTEGRATION],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+        })?;
+    let parsed: Value = serde_json::from_str(&raw).ok()?;
+    let meta = parsed.get("metadata").unwrap_or(&Value::Null);
+    let user_name = meta
+        .get("accountID")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or(fallback_user_name)
+        .unwrap_or("miao-user")
+        .to_string();
+    let currency = meta
+        .get("currency")
+        .and_then(Value::as_str)
+        .unwrap_or("CNY")
+        .to_string();
+    let used = meta.get("used").and_then(Value::as_f64).unwrap_or(0.0);
+    let limit = meta.get("limit").and_then(Value::as_f64);
+    let topup_url = meta
+        .get("topupURL")
+        .and_then(Value::as_str)
+        .unwrap_or("https://miao.biz/zh/account/topup/")
+        .to_string();
+    Some(MiaoAccountStatus {
+        connected: true,
+        user_name: Some(user_name),
+        hub_url: hub_url.to_string(),
+        currency,
+        used,
+        limit,
+        models: Vec::new(),
+        topup_url,
+        source: source.to_string(),
+        newly_synced: false,
+    })
+}
+
 async fn sync_miao_wallet_with_auth(
     auth_header: &str,
     hub_url: &str,
@@ -1325,17 +1392,17 @@ async fn sync_miao_wallet_with_auth(
     device_name: Option<&str>,
     source: &str,
     store_bearer: Option<&str>,
-) -> Result<MiaoAccountStatus, String> {
+) -> Result<MiaoAccountStatus, WalletSyncError> {
     let client = reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .timeout(Duration::from_secs(20))
         .build()
-        .map_err(|e| format!("Failed to initialize HTTP client: {e}"))?;
+        .map_err(|e| WalletSyncError::Transient(format!("Failed to initialize HTTP client: {e}")))?;
 
     let body = serde_json::to_string(&json!({
         "deviceName": device_name.filter(|s| !s.trim().is_empty()).unwrap_or("desktop"),
     }))
-    .map_err(|e| format!("Failed to encode request: {e}"))?;
+    .map_err(|e| WalletSyncError::Transient(format!("Failed to encode request: {e}")))?;
 
     let resp = client
         .post(format!("{wallet_origin}/portal/api/client-key"))
@@ -1345,7 +1412,7 @@ async fn sync_miao_wallet_with_auth(
         .body(body)
         .send()
         .await
-        .map_err(|e| format!("Failed to reach {wallet_origin}: {e}"))?;
+        .map_err(|e| WalletSyncError::Transient(format!("Failed to reach {wallet_origin}: {e}")))?;
 
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
@@ -1355,14 +1422,20 @@ async fn sync_miao_wallet_with_auth(
             .get("error")
             .and_then(Value::as_str)
             .unwrap_or("wallet_sync_failed");
-        return Err(format!("miao.biz wallet sync failed ({status}): {code}"));
+        let msg = format!("miao.biz wallet sync failed ({status}): {code}");
+        if status.as_u16() == 401 || status.as_u16() == 403 {
+            return Err(WalletSyncError::Unauthorized(msg));
+        }
+        return Err(WalletSyncError::Transient(msg));
     }
 
     let api_key = payload
         .get("apiKey")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "miao.biz returned an empty wallet API key".to_string())?;
+        .ok_or_else(|| {
+            WalletSyncError::Transient("miao.biz returned an empty wallet API key".to_string())
+        })?;
     let integration = payload
         .get("providerId")
         .and_then(Value::as_str)
@@ -1406,7 +1479,7 @@ async fn sync_miao_wallet_with_auth(
         .unwrap_or("https://miao.biz/zh/account/topup/")
         .to_string();
 
-    let db_path = credential_db_path()?;
+    let db_path = credential_db_path().map_err(WalletSyncError::Transient)?;
     let previous_key: Option<String> = if db_path.exists() {
         open_credential_db(&db_path)
             .ok()
@@ -1438,16 +1511,17 @@ async fn sync_miao_wallet_with_auth(
             "topupURL": topup_url,
         }
     });
-    upsert_credential_in(&db_path, integration, "", &stored)?;
+    upsert_credential_in(&db_path, integration, "", &stored).map_err(WalletSyncError::Transient)?;
 
-    let config_dir = config_dir_path()?;
+    let config_dir = config_dir_path().map_err(WalletSyncError::Transient)?;
     merge_custom_provider_in(
         &config_dir,
         integration,
         Some(base_url),
         Some(api_type),
         Some(&models),
-    )?;
+    )
+    .map_err(WalletSyncError::Transient)?;
 
     if let Some(bearer) = store_bearer {
         let _ = persist_miao_account_token(hub_url, bearer, &user_name);
@@ -1484,11 +1558,12 @@ pub async fn sync_miao_account_wallet() -> Result<MiaoAccountStatus, String> {
             .get("token")
             .and_then(Value::as_str)
             .unwrap_or("");
+        let cached_user_name = parsed.get("userName").and_then(Value::as_str);
         if !token.is_empty()
             && let Some(wallet_origin) = wallet_origin_for_hub(hub_url)
         {
             let dev = default_device_name();
-            if let Ok(status) = sync_miao_wallet_with_auth(
+            match sync_miao_wallet_with_auth(
                 &format!("Bearer {token}"),
                 hub_url,
                 wallet_origin,
@@ -1498,7 +1573,21 @@ pub async fn sync_miao_account_wallet() -> Result<MiaoAccountStatus, String> {
             )
             .await
             {
-                return Ok(status);
+                Ok(status) => return Ok(status),
+                Err(WalletSyncError::Transient(msg)) => {
+                    // Never revert a signed-in Desktop UI back to logged-out on transient
+                    // network/server hiccups: keep cached wallet metadata if present, or
+                    // surface the transient error so the caller preserves its current state.
+                    if let Some(cached) =
+                        load_cached_miao_wallet_status(hub_url, cached_user_name, "account-token-cached")
+                    {
+                        return Ok(cached);
+                    }
+                    return Err(msg);
+                }
+                Err(WalletSyncError::Unauthorized(_)) => {
+                    // Session token is genuinely revoked/expired; fall through.
+                }
             }
         }
     }
@@ -1526,7 +1615,7 @@ pub async fn sync_miao_account_wallet() -> Result<MiaoAccountStatus, String> {
         if !host_token.is_empty()
             && let Some(wallet_origin) = wallet_origin_for_hub(hub_url)
         {
-            if let Ok(status) = sync_miao_wallet_with_auth(
+            match sync_miao_wallet_with_auth(
                 &format!("Host {host_token}"),
                 hub_url,
                 wallet_origin,
@@ -1536,7 +1625,16 @@ pub async fn sync_miao_account_wallet() -> Result<MiaoAccountStatus, String> {
             )
             .await
             {
-                return Ok(status);
+                Ok(status) => return Ok(status),
+                Err(WalletSyncError::Transient(msg)) => {
+                    if let Some(cached) =
+                        load_cached_miao_wallet_status(hub_url, host_name, "remote-host-cached")
+                    {
+                        return Ok(cached);
+                    }
+                    return Err(msg);
+                }
+                Err(WalletSyncError::Unauthorized(_)) => {}
             }
         }
     }
@@ -1640,6 +1738,75 @@ pub async fn login_miao_account_github() -> Result<MiaoAccountStatus, String> {
         Some(token),
     )
     .await
+    .map_err(WalletSyncError::into_message)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn login_miao_account_email(
+    email: String,
+    password: String,
+) -> Result<MiaoAccountStatus, String> {
+    let clean_email = email.trim();
+    if clean_email.is_empty() || password.is_empty() {
+        return Err("请输入邮箱和密码".to_string());
+    }
+
+    let client = reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| format!("Failed to initialize HTTP client: {e}"))?;
+
+    let body = serde_json::to_string(&json!({
+        "email": clean_email,
+        "password": password,
+        "client": "desktop",
+    }))
+    .map_err(|e| format!("Failed to encode login request: {e}"))?;
+
+    let resp = client
+        .post(format!("{MIAO_CN_HUB_ORIGIN}/api/auth/email/login-password"))
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to contact hub.miao.biz: {e}"))?;
+
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    if !status.is_success() {
+        let code = parsed
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or("login_failed");
+        let msg = match code {
+            "invalid_credentials" => "邮箱或密码错误",
+            "invalid_email" => "邮箱格式不正确",
+            other => other,
+        };
+        return Err(msg.to_string());
+    }
+
+    let token = parsed
+        .get("token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "hub.miao.biz returned an empty token".to_string())?;
+
+    let dev = default_device_name();
+    sync_miao_wallet_with_auth(
+        &format!("Bearer {token}"),
+        MIAO_CN_HUB_ORIGIN,
+        MIAO_CN_WALLET_ORIGIN,
+        Some(&dev),
+        "account-token",
+        Some(token),
+    )
+    .await
+    .map_err(WalletSyncError::into_message)
 }
 
 #[tauri::command]
@@ -1707,6 +1874,7 @@ pub async fn login_miao_account_phone(
         Some(token),
     )
     .await
+    .map_err(WalletSyncError::into_message)
 }
 
 #[tauri::command]

@@ -1764,22 +1764,29 @@ pub(crate) async fn request_with_retry(
             && last_failure_detail
                 .as_deref()
                 .is_some_and(image_parse_transient);
-        let retryable = matches!(error, ProviderError::Transport(_))
-            || matches!(error, ProviderError::Http(status, _) if retryable_status(status))
-            || transient_image_parse;
         // Carry the reason so a client can show why the attempt was retried.
         // The status code is the HTTP one when there was one.
         let (reason, status) = match &error {
             ProviderError::Http(status, _) => (error.to_string(), Some(*status)),
             other => (other.to_string(), None),
         };
+        let cause = retry_cause(status, last_failure_detail.as_deref());
+        // A 429 whose body explicitly reports an exhausted account balance /
+        // quota (e.g. `quota_exceeded`, `insufficient_quota`, `余额不足`) is
+        // deterministic: retrying every few seconds only spins the UI without
+        // ever refilling the wallet. Fail fast so the user sees the balance
+        // error immediately instead of waiting out the whole retry window.
+        let quota_exhausted = status == Some(429) && cause == "account_quota";
+        let retryable = matches!(error, ProviderError::Transport(_))
+            || (matches!(error, ProviderError::Http(status, _) if retryable_status(status))
+                && !quota_exhausted)
+            || transient_image_parse;
         // The window starts at the first failure, so a slow first attempt is
         // charged to the watchdogs rather than to the retries that follow.
         if retryable || matches!(error, ProviderError::Http(400, _)) {
             scope.budget.note_failure(&reason);
             scope.budget.arm();
         }
-        let cause = retry_cause(status, last_failure_detail.as_deref());
         // An endpoint refusing a request that no longer fits its window is
         // deterministic: the runner learns the window, asks for a compaction,
         // and retries with a bounded request. Replaying the identical body here
@@ -2450,6 +2457,45 @@ mod retry_tests {
         assert_eq!(retry_cause(Some(503), None), "upstream");
         assert_eq!(retry_cause(None, None), "transport");
         assert_eq!(retry_cause(Some(400), Some("bad model id")), "unknown");
+    }
+
+    #[tokio::test]
+    async fn a_429_account_quota_exhaustion_fails_fast_without_retrying() {
+        let attempts = Arc::new(Mutex::new(0usize));
+        let counter = attempts.clone();
+        let router = Router::new().route(
+            "/fixture",
+            post(move || {
+                let counter = counter.clone();
+                async move {
+                    *counter.lock().unwrap() += 1;
+                    let mut response = Response::new(Body::from(
+                        r#"{"error":{"type":"quota_exceeded","message":"insufficient quota"}}"#,
+                    ));
+                    *response.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+                    response
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/fixture", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let (outcome, notices) = drive(&endpoint, Duration::from_secs(10)).await;
+        assert!(
+            matches!(outcome, Err(ProviderError::Http(429, _))),
+            "expected immediate 429 error, got {outcome:?}"
+        );
+        assert_eq!(
+            *attempts.lock().unwrap(),
+            1,
+            "exhausted wallet quota must fail fast on attempt 1 instead of spinning"
+        );
+        assert!(
+            delays(&notices).is_empty(),
+            "exhausted wallet quota must emit no provider.retry notices: {notices:?}"
+        );
+        server.abort();
     }
 
     #[test]

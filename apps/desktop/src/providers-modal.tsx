@@ -25,7 +25,12 @@ import {
   filterProviderDirectory,
   parseCustomModelIds,
 } from "./model-search"
-import { pickAutoSyncedWalletModel, summarizeMiaoWallet } from "./wallet"
+import {
+  pickAutoSyncedWalletModel,
+  readCachedMiaoWallet,
+  summarizeMiaoWallet,
+  writeCachedMiaoWallet,
+} from "./wallet"
 
 export type StoredCredentialSummary = {
   id: string
@@ -92,6 +97,7 @@ export type ProviderBridge = {
   cancelProviderOAuth: (flowId: string) => Promise<void>
   syncMiaoAccountWallet: () => Promise<MiaoAccountStatus>
   loginMiaoAccountGithub: () => Promise<MiaoAccountStatus>
+  loginMiaoAccountEmail: (email: string, password: string) => Promise<MiaoAccountStatus>
   loginMiaoAccountPhone: (phone: string, password: string) => Promise<MiaoAccountStatus>
   logoutMiaoAccountWallet: () => Promise<void>
   openExternalUrl: (url: string) => Promise<void>
@@ -145,8 +151,17 @@ export function ProvidersPanel(props: {
   const [confirmRemoveId, setConfirmRemoveId] = createSignal<string>()
   const [keyForm, setKeyForm] = createSignal<KeyFormState>()
   const [oauth, setOauth] = createSignal<OAuthModalState>()
-  const [miaoWallet, setMiaoWallet] = createSignal<MiaoAccountStatus>()
+  const [miaoWallet, setMiaoWallet] = createSignal<MiaoAccountStatus | undefined>(readCachedMiaoWallet())
   const [miaoBusy, setMiaoBusy] = createSignal(false)
+  const [miaoPwdOpen, setMiaoPwdOpen] = createSignal(false)
+  const [miaoAccountInput, setMiaoAccountInput] = createSignal("")
+  const [miaoPasswordInput, setMiaoPasswordInput] = createSignal("")
+
+  const applyMiaoWallet = (next: MiaoAccountStatus | undefined) => {
+    setMiaoWallet(next)
+    writeCachedMiaoWallet(next)
+    props.onWalletChange?.(next)
+  }
 
   let pollTimer: ReturnType<typeof setTimeout> | undefined
   let activeFlowId: string | undefined
@@ -176,8 +191,7 @@ export function ProvidersPanel(props: {
       setCredentials(creds)
       setCustomProviders(customs)
       if (wallet) {
-        setMiaoWallet(wallet)
-        props.onWalletChange?.(wallet)
+        applyMiaoWallet(wallet)
       }
       if (wallet?.newly_synced) {
         await props.bridge.reloadEngine().catch(() => {})
@@ -193,8 +207,39 @@ export function ProvidersPanel(props: {
     setNotice(undefined)
     try {
       const res = await props.bridge.loginMiaoAccountGithub()
-      setMiaoWallet(res)
-      props.onWalletChange?.(res)
+      applyMiaoWallet(res)
+      setMiaoPwdOpen(false)
+      await triggerReload(desktop.t("providers.miaoWalletSynced"))
+      const picked = pickAutoSyncedWalletModel(res, props.models, props.currentModelValue, props.rowValue, true)
+      if (picked) props.onSelectModel?.(picked)
+    } catch (err) {
+      setNotice({ tone: "error", text: err instanceof Error ? err.message : String(err) })
+    } finally {
+      setMiaoBusy(false)
+    }
+  }
+
+  const handleMiaoPasswordLogin = async (event: SubmitEvent) => {
+    event.preventDefault()
+    if (miaoBusy()) return
+    const account = miaoAccountInput().trim()
+    const password = miaoPasswordInput()
+    if (!account || !password) {
+      setNotice({
+        tone: "error",
+        text: desktop.isZh() ? "请输入邮箱或手机号以及密码" : "Please enter your email or phone and password",
+      })
+      return
+    }
+    setMiaoBusy(true)
+    setNotice(undefined)
+    try {
+      const res = account.includes("@")
+        ? await props.bridge.loginMiaoAccountEmail(account, password)
+        : await props.bridge.loginMiaoAccountPhone(account, password)
+      applyMiaoWallet(res)
+      setMiaoPasswordInput("")
+      setMiaoPwdOpen(false)
       await triggerReload(desktop.t("providers.miaoWalletSynced"))
       const picked = pickAutoSyncedWalletModel(res, props.models, props.currentModelValue, props.rowValue, true)
       if (picked) props.onSelectModel?.(picked)
@@ -210,8 +255,7 @@ export function ProvidersPanel(props: {
     setNotice(undefined)
     try {
       const res = await props.bridge.syncMiaoAccountWallet()
-      setMiaoWallet(res)
-      props.onWalletChange?.(res)
+      applyMiaoWallet(res)
       if (res.connected) {
         await triggerReload(desktop.t("providers.miaoWalletSynced"))
       }
@@ -227,8 +271,7 @@ export function ProvidersPanel(props: {
     setNotice(undefined)
     try {
       await props.bridge.logoutMiaoAccountWallet()
-      setMiaoWallet(undefined)
-      props.onWalletChange?.(undefined)
+      applyMiaoWallet(undefined)
       await triggerReload(desktop.t("providers.miaoWalletLoggedOut"))
     } catch (err) {
       setNotice({ tone: "error", text: err instanceof Error ? err.message : String(err) })
@@ -409,8 +452,7 @@ export function ProvidersPanel(props: {
     try {
       if (integration === "miao-cn") {
         await props.bridge.logoutMiaoAccountWallet()
-        setMiaoWallet(undefined)
-        props.onWalletChange?.(undefined)
+        applyMiaoWallet(undefined)
       } else {
         await props.bridge.removeProviderCredential(integration, credentialId)
       }
@@ -599,14 +641,24 @@ export function ProvidersPanel(props: {
               <Show
                 when={miaoWallet()?.connected}
                 fallback={
-                  <button
-                    type="button"
-                    disabled={miaoBusy() || reloading()}
-                    class="miao-press rounded-lg miao-accent-bg px-2.5 py-1.5 text-11-medium text-white hover:opacity-90 disabled:opacity-40"
-                    onClick={() => void handleMiaoGithubLogin()}
-                  >
-                    {miaoBusy() ? desktop.t("providers.miaoWalletSigningIn") : desktop.t("providers.miaoWalletGithub")}
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      disabled={miaoBusy() || reloading()}
+                      class="miao-press rounded-lg border border-v2-border-border-muted bg-v2-background-bg-base px-2.5 py-1.5 text-11-medium text-v2-text-text-base hover:bg-v2-background-bg-layer-01 disabled:opacity-40"
+                      onClick={() => setMiaoPwdOpen((v) => !v)}
+                    >
+                      {desktop.t("providers.miaoWalletPhone")}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={miaoBusy() || reloading()}
+                      class="miao-press rounded-lg miao-accent-bg px-2.5 py-1.5 text-11-medium text-white hover:opacity-90 disabled:opacity-40"
+                      onClick={() => void handleMiaoGithubLogin()}
+                    >
+                      {miaoBusy() ? desktop.t("providers.miaoWalletSigningIn") : desktop.t("providers.miaoWalletGithub")}
+                    </button>
+                  </>
                 }
               >
                 <button
@@ -636,6 +688,58 @@ export function ProvidersPanel(props: {
               </Show>
             </div>
           </div>
+
+          <Show when={!miaoWallet()?.connected && miaoPwdOpen()}>
+            <form
+              class="flex flex-col gap-2 border-t border-v2-border-border-muted/60 pt-2.5"
+              onSubmit={(event) => void handleMiaoPasswordLogin(event)}
+            >
+              <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <input
+                  type="text"
+                  required
+                  autocomplete="username"
+                  class="rounded-lg border border-v2-border-border-muted bg-v2-background-bg-base px-2.5 py-1.5 text-12-regular outline-none placeholder:text-v2-text-text-faint focus:border-v2-border-border-strong"
+                  placeholder={desktop.t("providers.miaoWalletPhonePlaceholder")}
+                  value={miaoAccountInput()}
+                  onInput={(e) => setMiaoAccountInput(e.currentTarget.value)}
+                />
+                <input
+                  type="password"
+                  required
+                  autocomplete="current-password"
+                  class="rounded-lg border border-v2-border-border-muted bg-v2-background-bg-base px-2.5 py-1.5 text-12-regular outline-none placeholder:text-v2-text-text-faint focus:border-v2-border-border-strong"
+                  placeholder={desktop.t("providers.miaoWalletPwdPlaceholder")}
+                  value={miaoPasswordInput()}
+                  onInput={(e) => setMiaoPasswordInput(e.currentTarget.value)}
+                />
+              </div>
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <span class="text-[10.5px] text-v2-text-text-faint">
+                  {desktop.t("providers.miaoWalletAccountHint")}
+                </span>
+                <button
+                  type="submit"
+                  disabled={miaoBusy() || reloading()}
+                  class="miao-press shrink-0 rounded-lg miao-accent-bg px-3 py-1.5 text-11-medium text-white hover:opacity-90 disabled:opacity-40"
+                >
+                  {miaoBusy() ? desktop.t("providers.miaoWalletSigningIn") : desktop.t("providers.miaoWalletSubmit")}
+                </button>
+              </div>
+            </form>
+          </Show>
+
+          <Show
+            when={
+              miaoWallet()?.connected &&
+              typeof miaoWallet()?.limit === "number" &&
+              (miaoWallet()!.limit ?? 0) - Math.max(0, miaoWallet()!.used) <= 1e-6
+            }
+          >
+            <div class="rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[10.5px] leading-relaxed text-v2-text-text-muted">
+              {desktop.t("providers.miaoWalletZeroBalanceHint")}
+            </div>
+          </Show>
         </div>
 
         <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
