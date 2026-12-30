@@ -1,6 +1,6 @@
 {
   "$schema": "https://json.schemastore.org/package.json",
-  "version": "0.5.55",
+  "version": "0.5.56",
   "name": "@miao/effect-drizzle-sqlite",
   "type": "module",
   "license": "MIT",
