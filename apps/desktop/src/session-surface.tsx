@@ -233,7 +233,15 @@ import {
   type DesktopUpdateCheck,
   type SettingsTab,
 } from "./settings-modal"
-import { getMiaoPricingWindow, pickAutoSyncedWalletModel, summarizeMiaoWallet } from "./wallet"
+import {
+  getMiaoPricingWindow,
+  isMiaoWalletDepleted,
+  isQuotaExhaustedMessage,
+  pickAutoSyncedWalletModel,
+  readCachedMiaoWallet,
+  summarizeMiaoWallet,
+  writeCachedMiaoWallet,
+} from "./wallet"
 
 const isMac = navigator.userAgent.includes("Macintosh")
 const isWindows = navigator.userAgent.includes("Windows")
@@ -616,7 +624,11 @@ export function SessionSurface(props: {
   const [dialog, setDialog] = createSignal<{ kind: "rename" | "delete"; session: EngineSessionSummary; title: string }>()
   const [catalog, setCatalog] = createSignal<EngineModelRow[]>([])
   const [providerCatalog, setProviderCatalog] = createSignal<EngineProviderCatalogRow[]>([])
-  const [miaoWallet, setMiaoWallet] = createSignal<MiaoAccountStatus>()
+  const [miaoWallet, setMiaoWalletState] = createSignal<MiaoAccountStatus | undefined>(readCachedMiaoWallet())
+  const setMiaoWallet = (next: MiaoAccountStatus | undefined) => {
+    setMiaoWalletState(next)
+    writeCachedMiaoWallet(next)
+  }
   const [miaoWalletBusy, setMiaoWalletBusy] = createSignal(false)
   const [remoteControl, setRemoteControl] = createSignal<DesktopRemoteControlStatus>()
   const [remoteControlBusy, setRemoteControlBusy] = createSignal(false)
@@ -1975,6 +1987,24 @@ export function SessionSurface(props: {
     }
   }
 
+  let lastWalletFocusRefreshAt = 0
+  onMount(() => {
+    const refreshOnReturn = () => {
+      if (document.visibilityState === "hidden") return
+      if (!miaoWallet()?.connected) return
+      const now = Date.now()
+      if (now - lastWalletFocusRefreshAt < 5000) return
+      lastWalletFocusRefreshAt = now
+      void refreshMiaoWallet(false)
+    }
+    window.addEventListener("focus", refreshOnReturn)
+    document.addEventListener("visibilitychange", refreshOnReturn)
+    onCleanup(() => {
+      window.removeEventListener("focus", refreshOnReturn)
+      document.removeEventListener("visibilitychange", refreshOnReturn)
+    })
+  })
+
   let miaoWalletInitialSyncDone = false
   createEffect(() => {
     if (miaoWalletInitialSyncDone) return
@@ -2026,7 +2056,9 @@ export function SessionSurface(props: {
       includeGlobal
         ? props.providerBridge
             .syncMiaoAccountWallet()
-            .then((w) => setMiaoWallet(w))
+            .then((w) => {
+              if (w.connected || w.source === "none") setMiaoWallet(w)
+            })
             .catch(() => {})
         : Promise.resolve(),
     ])
@@ -3080,6 +3112,22 @@ export function SessionSurface(props: {
     setError(undefined)
     setBusy(true)
     try {
+      // Pre-flight guard for miao.biz prepaid wallet: if balance is 0.00, do a
+      // quick live sync (in case the user just topped up in the browser) and
+      // block submission cleanly instead of spinning in a 429 retry loop.
+      if (isMiaoWalletDepleted(miaoWallet(), activeProvider())) {
+        const freshWallet = await props.providerBridge.syncMiaoAccountWallet().catch(() => miaoWallet())
+        if (freshWallet && (freshWallet.connected || freshWallet.source === "none")) {
+          setMiaoWallet(freshWallet)
+        }
+        if (isMiaoWalletDepleted(freshWallet ?? miaoWallet(), activeProvider())) {
+          const accountLabel = (freshWallet ?? miaoWallet())?.user_name || "miao.biz"
+          setError(desktop.t("wallet.depletedError", { account: accountLabel }))
+          setInspectorTab("usage")
+          setInspectorOpen(true)
+          return
+        }
+      }
       const sessionID = await ensureSession(trimmed || currentAttached[0]?.name || composedPrompt)
       if (!sessionID) return
       await applyRememberedModelIfNeeded(sessionID, state())
@@ -4678,10 +4726,32 @@ export function SessionSurface(props: {
                   <div class="miao-hero-delay-1 mt-8 w-full">
                     <Show when={error()}>
                       {(message) => (
-                        <div class="miao-rust-surface mb-3 flex items-start gap-2 rounded-xl border px-3 py-2 text-11-regular">
+                        <div class="miao-rust-surface mb-3 flex flex-wrap items-center gap-2 rounded-xl border px-3 py-2 text-11-regular">
                           <span class="min-w-0 flex-1 break-words" role="alert">
                             {message()}
                           </span>
+                          <Show when={isQuotaExhaustedMessage(message())}>
+                            <div class="flex shrink-0 items-center gap-1.5">
+                              <button
+                                type="button"
+                                class="miao-press rounded-lg border border-current/25 px-2 py-0.5 text-[10.5px] font-medium hover:bg-black/5"
+                                onClick={() => setProvidersOpen(true)}
+                              >
+                                {desktop.t("wallet.switchAccount")}
+                              </button>
+                              <button
+                                type="button"
+                                class="miao-press rounded-lg miao-accent-bg px-2.5 py-0.5 text-[10.5px] font-medium text-white hover:opacity-90"
+                                onClick={() =>
+                                  props.onOpenExternal?.(
+                                    miaoWallet()?.topup_url || "https://miao.biz/zh/account/topup/",
+                                  )
+                                }
+                              >
+                                {desktop.t("wallet.topupNow")}
+                              </button>
+                            </div>
+                          </Show>
                           <button
                             type="button"
                             class="shrink-0 opacity-70 hover:opacity-100"
@@ -5391,10 +5461,32 @@ export function SessionSurface(props: {
             {/* Error Banner */}
             <Show when={error()}>
               {(message) => (
-                <div class="miao-rust-surface mx-6 mb-2 flex items-start gap-2 rounded-xl border px-3 py-2 text-11-regular">
+                <div class="miao-rust-surface mx-6 mb-2 flex flex-wrap items-center gap-2 rounded-xl border px-3 py-2 text-11-regular">
                   <span class="min-w-0 flex-1 break-words" role="alert">
                     {message()}
                   </span>
+                  <Show when={isQuotaExhaustedMessage(message())}>
+                    <div class="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        class="miao-press rounded-lg border border-current/25 px-2 py-0.5 text-[10.5px] font-medium hover:bg-black/5"
+                        onClick={() => setProvidersOpen(true)}
+                      >
+                        {desktop.t("wallet.switchAccount")}
+                      </button>
+                      <button
+                        type="button"
+                        class="miao-press rounded-lg miao-accent-bg px-2.5 py-0.5 text-[10.5px] font-medium text-white hover:opacity-90"
+                        onClick={() =>
+                          props.onOpenExternal?.(
+                            miaoWallet()?.topup_url || "https://miao.biz/zh/account/topup/",
+                          )
+                        }
+                      >
+                        {desktop.t("wallet.topupNow")}
+                      </button>
+                    </div>
+                  </Show>
                   <button
                     type="button"
                     class="shrink-0 opacity-70 hover:opacity-100"

@@ -1311,6 +1311,7 @@ fn make_specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             providers::open_external_url,
             providers::sync_miao_account_wallet,
             providers::login_miao_account_github,
+            providers::login_miao_account_email,
             providers::login_miao_account_phone,
             providers::logout_miao_account_wallet,
             providers::get_remote_control_status,

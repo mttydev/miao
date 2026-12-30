@@ -2174,7 +2174,7 @@ export function InspectorPanel(props: InspectorProps) {
                           class="miao-press rounded-lg border border-v2-border-border-strong/80 bg-v2-background-bg-deep px-2.5 py-1.5 text-11-medium text-v2-text-text-base hover:bg-v2-background-bg-layer-01"
                           onClick={() => props.onOpenProviders?.()}
                         >
-                          {desktop.t("wallet.moreOptions")}
+                          {desktop.t("providers.miaoWalletPhone")}
                         </button>
                       </Show>
                       <Show when={props.onLoginMiaoGithub}>
@@ -2194,12 +2194,22 @@ export function InspectorPanel(props: InspectorProps) {
                 >
                   {(wallet) => {
                     const summary = () => summarizeMiaoWallet(wallet(), desktop.isZh())
+                    const depleted = () =>
+                      summary().remaining !== undefined && (summary().remaining ?? 0) <= 1e-6
                     return (
                       <div class="mt-2.5 flex flex-col gap-2 border-t border-v2-border-border-muted/60 pt-2.5">
                         <div class="flex items-center justify-between gap-2 text-[11px]">
                           <span class="text-v2-text-text-muted">{summary().headlineLabel}</span>
                           <div class="flex items-center gap-1.5 font-mono">
-                            <span class="font-medium text-v2-text-text-base">{summary().headlineAmount}</span>
+                            <span
+                              class="font-medium"
+                              classList={{
+                                "text-amber-600 dark:text-amber-400": depleted(),
+                                "text-v2-text-text-base": !depleted(),
+                              }}
+                            >
+                              {summary().headlineAmount}
+                            </span>
                             <span
                               class="inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium leading-none"
                               style={{
@@ -2218,6 +2228,11 @@ export function InspectorPanel(props: InspectorProps) {
                             <span>{desktop.t("wallet.modelsReady", { count: wallet().models.length })}</span>
                           </Show>
                         </div>
+                        <Show when={depleted()}>
+                          <p class="rounded-lg border border-amber-500/35 bg-amber-500/10 px-2 py-1.5 text-[10.5px] leading-relaxed text-v2-text-text-muted">
+                            {desktop.t("providers.miaoWalletZeroBalanceHint")}
+                          </p>
+                        </Show>
                         <div class="mt-0.5 flex flex-wrap items-center gap-1.5">
                           <Show when={props.onOpenProviders}>
                             <button
@@ -2225,17 +2240,22 @@ export function InspectorPanel(props: InspectorProps) {
                               class="miao-press rounded-lg border border-v2-border-border-strong/80 bg-v2-background-bg-deep px-2.5 py-1.5 text-11-medium text-v2-text-text-base hover:bg-v2-background-bg-layer-01"
                               onClick={() => props.onOpenProviders?.()}
                             >
-                              {desktop.t("wallet.manageModels")}
+                              {depleted() ? desktop.t("wallet.switchAccount") : desktop.t("wallet.manageModels")}
                             </button>
                           </Show>
                           <button
                             type="button"
-                            class="miao-press rounded-lg border border-v2-border-border-muted bg-v2-background-bg-base px-2.5 py-1.5 text-11-medium text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                            class="miao-press rounded-lg px-2.5 py-1.5 text-11-medium"
+                            classList={{
+                              "miao-accent-bg text-white hover:opacity-90": depleted(),
+                              "border border-v2-border-border-muted bg-v2-background-bg-base text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base":
+                                !depleted(),
+                            }}
                             onClick={() =>
                               props.onOpenExternal?.(wallet().topup_url || "https://miao.biz/zh/account/topup/")
                             }
                           >
-                            {desktop.t("providers.miaoWalletTopup")}
+                            {depleted() ? desktop.t("wallet.topupNow") : desktop.t("providers.miaoWalletTopup")}
                           </button>
                         </div>
                       </div>

@@ -1,6 +1,71 @@
 import type { EngineModelRow } from "@miao/app"
 import type { MiaoAccountStatus } from "./providers-modal"
 
+const WALLET_CACHE_KEY = "miao.desktop.walletCache.v1"
+
+export function readCachedMiaoWallet(): MiaoAccountStatus | undefined {
+  try {
+    const raw = sessionStorage.getItem(WALLET_CACHE_KEY)
+    if (!raw) return undefined
+    const parsed = JSON.parse(raw) as Partial<MiaoAccountStatus>
+    if (!parsed || typeof parsed.connected !== "boolean" || !parsed.connected) return undefined
+    return {
+      connected: true,
+      user_name: typeof parsed.user_name === "string" ? parsed.user_name : null,
+      hub_url: typeof parsed.hub_url === "string" ? parsed.hub_url : "https://hub.miao.biz",
+      currency: typeof parsed.currency === "string" ? parsed.currency : "CNY",
+      used: typeof parsed.used === "number" && Number.isFinite(parsed.used) ? parsed.used : 0,
+      limit: typeof parsed.limit === "number" && Number.isFinite(parsed.limit) ? parsed.limit : null,
+      models: Array.isArray(parsed.models) ? parsed.models.filter((m): m is string => typeof m === "string") : [],
+      topup_url: typeof parsed.topup_url === "string" ? parsed.topup_url : "https://miao.biz/zh/account/topup/",
+      source: typeof parsed.source === "string" ? parsed.source : "cached",
+      newly_synced: false,
+    }
+  } catch {
+    return undefined
+  }
+}
+
+export function writeCachedMiaoWallet(wallet: MiaoAccountStatus | undefined): void {
+  try {
+    if (wallet?.connected) {
+      sessionStorage.setItem(WALLET_CACHE_KEY, JSON.stringify({ ...wallet, newly_synced: false }))
+    } else {
+      sessionStorage.removeItem(WALLET_CACHE_KEY)
+    }
+  } catch {
+    // Ignore restricted storage.
+  }
+}
+
+/**
+ * Returns true when the active model is routed through miao.biz (`miao-cn`) and
+ * the connected wallet has a finite prepaid limit whose remaining balance is <= 0.
+ */
+export function isMiaoWalletDepleted(
+  wallet: MiaoAccountStatus | undefined,
+  activeProvider: string | undefined,
+): boolean {
+  if (!wallet?.connected) return false
+  if ((activeProvider ?? "").trim().toLowerCase() !== "miao-cn") return false
+  if (typeof wallet.limit !== "number" || !Number.isFinite(wallet.limit) || wallet.limit < 0) return false
+  const used = Number.isFinite(wallet.used) ? Math.max(0, wallet.used) : 0
+  return wallet.limit - used <= 1e-6
+}
+
+export function isQuotaExhaustedMessage(message: string | undefined): boolean {
+  if (!message) return false
+  const lower = message.toLowerCase()
+  return (
+    lower.includes("quota_exceeded") ||
+    lower.includes("insufficient_quota") ||
+    lower.includes("insufficient balance") ||
+    lower.includes("余额不足") ||
+    lower.includes("余额为 ¥0.00") ||
+    lower.includes("balance is ¥0.00")
+  )
+}
+
 export type WalletSummary = {
   symbol: string
   remaining?: number

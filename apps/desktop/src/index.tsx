@@ -396,6 +396,10 @@ function Desktop() {
       if (!isTauri) throw new Error("miao.biz account login requires MiaoDesktop native shell")
       return invoke<MiaoAccountStatus>("login_miao_account_github")
     },
+    loginMiaoAccountEmail: async (email, password) => {
+      if (!isTauri) throw new Error("miao.biz account login requires MiaoDesktop native shell")
+      return invoke<MiaoAccountStatus>("login_miao_account_email", { email, password })
+    },
     loginMiaoAccountPhone: async (phone, password) => {
       if (!isTauri) throw new Error("miao.biz account login requires MiaoDesktop native shell")
       return invoke<MiaoAccountStatus>("login_miao_account_phone", { phone, password })

@@ -1,7 +1,13 @@
 import type { EngineModelRow } from "@miao/app"
 import { describe, expect, test } from "bun:test"
 import type { MiaoAccountStatus } from "./providers-modal"
-import { getMiaoPricingWindow, pickAutoSyncedWalletModel, summarizeMiaoWallet } from "./wallet"
+import {
+  getMiaoPricingWindow,
+  isMiaoWalletDepleted,
+  isQuotaExhaustedMessage,
+  pickAutoSyncedWalletModel,
+  summarizeMiaoWallet,
+} from "./wallet"
 
 const baseWallet: MiaoAccountStatus = {
   connected: true,
@@ -118,5 +124,30 @@ describe("getMiaoPricingWindow", () => {
     const saturday = getMiaoPricingWindow(new Date("2026-12-26T02:00:00Z"), true)
     expect(saturday.isPeak).toBe(false)
     expect(saturday.nextChangeText).toBe("周一 09:00 切峰时")
+  })
+})
+
+describe("isMiaoWalletDepleted", () => {
+  test("returns true when miao-cn is active and remaining balance is 0", () => {
+    expect(isMiaoWalletDepleted({ ...baseWallet, limit: 0, used: 0 }, "miao-cn")).toBe(true)
+    expect(isMiaoWalletDepleted({ ...baseWallet, limit: 5, used: 5 }, "miao-cn")).toBe(true)
+    expect(isMiaoWalletDepleted({ ...baseWallet, limit: 5, used: 5.2 }, "MIAO-CN")).toBe(true)
+  })
+
+  test("returns false when balance is positive, limit is null, disconnected, or using BYO provider", () => {
+    expect(isMiaoWalletDepleted(baseWallet, "miao-cn")).toBe(false)
+    expect(isMiaoWalletDepleted({ ...baseWallet, limit: null, used: 0 }, "miao-cn")).toBe(false)
+    expect(isMiaoWalletDepleted({ ...baseWallet, connected: false, limit: 0, used: 0 }, "miao-cn")).toBe(false)
+    expect(isMiaoWalletDepleted({ ...baseWallet, limit: 0, used: 0 }, "openai")).toBe(false)
+    expect(isMiaoWalletDepleted(undefined, "miao-cn")).toBe(false)
+  })
+})
+
+describe("isQuotaExhaustedMessage", () => {
+  test("matches quota exhaustion errors in English and Chinese", () => {
+    expect(isQuotaExhaustedMessage('HTTP 429 {"error":{"type":"quota_exceeded"}}')).toBe(true)
+    expect(isQuotaExhaustedMessage("insufficient_quota")).toBe(true)
+    expect(isQuotaExhaustedMessage("当前 miao.biz 账户余额为 ¥0.00，请先充值")).toBe(true)
+    expect(isQuotaExhaustedMessage("network timeout")).toBe(false)
   })
 })
