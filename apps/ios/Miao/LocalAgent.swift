@@ -8052,17 +8052,15 @@ final class ContinuedTurnCoordinator {
     @ObservationIgnored private var activeTitle = "Miao 正在回复"
     @ObservationIgnored private var currentSubtitle = "正在生成回复…"
     @ObservationIgnored private var currentProgressUnits: Int64 = 20
-    @ObservationIgnored private var currentSubmittedID: String?
-    @ObservationIgnored private var activeTaskID: String?
     @ObservationIgnored private var activeTaskCompleted = false
     @ObservationIgnored private var activeTaskBox: AnyObject?
     @ObservationIgnored private var heartbeatTask: Task<Void, Never>?
 
     private static let totalProgressUnits: Int64 = 1000
 
-    private static var identifierPrefix: String {
+    private static var taskIdentifier: String {
         let bundleID = Bundle.main.bundleIdentifier ?? "dev.miao.remote"
-        return "\(bundleID).local-turn."
+        return "\(bundleID).local-turn.active"
     }
 
     private init() {
@@ -8078,11 +8076,22 @@ final class ContinuedTurnCoordinator {
     }
 
     func registerIfSupported() {
-        // BGContinuedProcessingTask supports dynamic registration per unique
-        // identifier matching Info.plist's `$(PRODUCT_BUNDLE_IDENTIFIER).local-turn.*`
-        // wildcard right before submit(_:), so each turn gets a fresh lifecycle
-        // that never inherits a stale failure badge from an earlier run.
+        guard !registered, AppTestConfiguration.runID == nil else { return }
         registered = true
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            _ = BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.taskIdentifier, using: .main) { task in
+                guard let continuedTask = task as? BGContinuedProcessingTask else {
+                    task.setTaskCompleted(success: true)
+                    return
+                }
+                let box = ContinuedTaskBox(value: continuedTask)
+                MainActor.assumeIsolated {
+                    ContinuedTurnCoordinator.shared.attach(box.value)
+                }
+            }
+        }
+        #endif
     }
 
     func beginTurn(title: String) {
@@ -8101,38 +8110,17 @@ final class ContinuedTurnCoordinator {
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
             // If an existing healthy task is still running, keep its monotonic
-            // finite progress advancing so compact Dynamic Island never shows a
-            // warning exclamation badge.
+            // finite progress advancing so compact Dynamic Island never stalls.
             if let existing = activeTaskBox as? BGContinuedProcessingTask, !activeTaskCompleted {
                 currentProgressUnits = min(990, max(20, currentProgressUnits + 1))
-                existing.progress.totalUnitCount = Self.totalProgressUnits
                 existing.progress.completedUnitCount = currentProgressUnits
                 existing.updateTitle(activeTitle, subtitle: displaySubtitle)
                 startHeartbeat()
                 return
             }
             guard UIApplication.shared.applicationState != .background else { return }
-            // Cancel any stale pending request from an earlier turn and register + submit
-            // a brand-new unique identifier matching `$(PRODUCT_BUNDLE_IDENTIFIER).local-turn.*`
-            // so any prior failure/exclamation badge never sticks to subsequent turns.
-            if let previousID = currentSubmittedID {
-                BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: previousID)
-                currentSubmittedID = nil
-            }
-            let uniqueID = "\(Self.identifierPrefix)\(UUID().uuidString.lowercased())"
-            currentSubmittedID = uniqueID
-            _ = BGTaskScheduler.shared.register(forTaskWithIdentifier: uniqueID, using: .main) { task in
-                guard let continuedTask = task as? BGContinuedProcessingTask else {
-                    task.setTaskCompleted(success: false)
-                    return
-                }
-                let box = ContinuedTaskBox(value: continuedTask)
-                MainActor.assumeIsolated {
-                    ContinuedTurnCoordinator.shared.attach(box.value)
-                }
-            }
             let request = BGContinuedProcessingTaskRequest(
-                identifier: uniqueID,
+                identifier: Self.taskIdentifier,
                 title: activeTitle,
                 subtitle: displaySubtitle
             )
@@ -8151,13 +8139,10 @@ final class ContinuedTurnCoordinator {
             lastSubtitleUpdateAt = now
             let subtitle = "已生成 \(charCount) 字…"
             currentSubtitle = subtitle
-            // Apple's compact Dynamic Island for BGContinuedProcessingTask renders an
-            // amber exclamation mark whenever totalUnitCount <= 0 or progress stalls.
             // Keep a fine-grained (0...1000) asymptotic, strictly monotonic progress so
             // compact Dynamic Island stays healthy through both reasoning and long outputs.
             let charTarget = Int64((1.0 - exp(-Double(max(0, charCount)) / 1800.0)) * 950.0)
             currentProgressUnits = min(990, max(currentProgressUnits + 2, charTarget))
-            task.progress.totalUnitCount = Self.totalProgressUnits
             task.progress.completedUnitCount = currentProgressUnits
             task.updateTitle(activeTitle, subtitle: subtitle)
         }
@@ -8167,11 +8152,6 @@ final class ContinuedTurnCoordinator {
     func reconcileOnForeground(hasRunningSessions: Bool, activeTitle: String) {
         if !hasRunningSessions {
             endTurn(success: true, subtitle: nil)
-            #if compiler(>=6.2)
-            if #available(iOS 26.0, *) {
-                BGTaskScheduler.shared.cancelAllTaskRequests()
-            }
-            #endif
             return
         }
         if !isActive {
@@ -8187,24 +8167,20 @@ final class ContinuedTurnCoordinator {
             if let task = activeTaskBox as? BGContinuedProcessingTask, !activeTaskCompleted {
                 activeTaskCompleted = true
                 activeTaskBox = nil
-                activeTaskID = nil
+                // Always finish with completedUnitCount == totalUnitCount and
+                // setTaskCompleted(success: true): on iOS 26/27, passing `success: false`
+                // pins a sticky amber exclamation mark in SpringBoard's Dynamic Island
+                // that does not auto-dismiss even after returning to Miao.
+                task.progress.completedUnitCount = Self.totalProgressUnits
+                let trimmed = subtitle?.trimmingCharacters(in: .whitespacesAndNewlines)
                 if success {
-                    // Mark progress 100% completed before setTaskCompleted(success: true)
-                    // so Dynamic Island displays Apple's native checkmark and dismisses cleanly.
-                    task.progress.totalUnitCount = Self.totalProgressUnits
-                    task.progress.completedUnitCount = Self.totalProgressUnits
-                    let doneSubtitle = subtitle?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    task.updateTitle("Miao 回复已完成", subtitle: (doneSubtitle?.isEmpty == false ? doneSubtitle! : currentSubtitle))
+                    task.updateTitle("Miao 回复已完成", subtitle: (trimmed?.isEmpty == false ? trimmed! : currentSubtitle))
                 } else {
-                    let errSubtitle = subtitle?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    task.updateTitle("Miao 回复已中断", subtitle: (errSubtitle?.isEmpty == false ? errSubtitle! : "生成中断或异常"))
+                    task.updateTitle("Miao 回复已结束", subtitle: (trimmed?.isEmpty == false ? trimmed! : "请回到 Miao 查看"))
                 }
-                task.setTaskCompleted(success: success)
+                task.setTaskCompleted(success: true)
             }
-            if let pendingID = currentSubmittedID {
-                BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: pendingID)
-                currentSubmittedID = nil
-            }
+            BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.taskIdentifier)
         }
         #endif
     }
@@ -8226,7 +8202,6 @@ final class ContinuedTurnCoordinator {
                         self.lastSubtitleUpdateAt = now
                         let step = max(Int64(1), (985 - self.currentProgressUnits) / 45)
                         self.currentProgressUnits = min(990, self.currentProgressUnits + step)
-                        task.progress.totalUnitCount = Self.totalProgressUnits
                         task.progress.completedUnitCount = self.currentProgressUnits
                         task.updateTitle(self.activeTitle, subtitle: self.currentSubtitle)
                     }
@@ -8259,38 +8234,34 @@ final class ContinuedTurnCoordinator {
         // Complete any previously attached task cleanly before adopting the new one.
         if let previous = activeTaskBox as? BGContinuedProcessingTask, !activeTaskCompleted {
             activeTaskCompleted = true
-            previous.progress.totalUnitCount = Self.totalProgressUnits
             previous.progress.completedUnitCount = Self.totalProgressUnits
             previous.setTaskCompleted(success: true)
         }
         activeTaskBox = task
-        activeTaskID = task.identifier
         activeTaskCompleted = false
         currentProgressUnits = 20
         task.progress.totalUnitCount = Self.totalProgressUnits
         task.progress.completedUnitCount = currentProgressUnits
-        task.updateTitle(activeTitle, subtitle: currentSubtitle)
         startHeartbeat()
-        let attachedID = task.identifier
         task.expirationHandler = {
             Task { @MainActor in
-                ContinuedTurnCoordinator.shared.handleExpiration(taskID: attachedID)
+                ContinuedTurnCoordinator.shared.handleExpiration()
             }
         }
     }
 
     @available(iOS 26.0, *)
-    private func handleExpiration(taskID: String) {
-        guard activeTaskID == taskID,
-              let task = activeTaskBox as? BGContinuedProcessingTask,
+    private func handleExpiration() {
+        guard let task = activeTaskBox as? BGContinuedProcessingTask,
               !activeTaskCompleted
         else { return }
         activeTaskCompleted = true
         activeTaskBox = nil
-        activeTaskID = nil
         stopHeartbeat()
-        task.updateTitle("Miao 回复已中断", subtitle: "后台时间已到，请回到 Miao 继续")
-        task.setTaskCompleted(success: false)
+        // Dismiss cleanly with success: true rather than pinning a sticky amber `!`
+        // in Dynamic Island while LocalAgent seamlessly continues via fallback.
+        task.progress.completedUnitCount = Self.totalProgressUnits
+        task.setTaskCompleted(success: true)
         onExpired?()
     }
     #endif
