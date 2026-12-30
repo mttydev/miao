@@ -845,7 +845,7 @@ pub async fn detect_repo(root: &str) -> Result<RepoInfo, Error> {
         });
     };
 
-    let supported = parsed.provider == "github";
+    let supported = parsed.provider == "github" || parsed.provider == "gitlab";
     let reason = if supported {
         None
     } else {
