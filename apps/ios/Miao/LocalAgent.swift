@@ -443,13 +443,15 @@ final class LocalAgent {
         let config: URLSessionConfiguration = ephemeral ? .ephemeral : .default
         // iOS URLSession.shared caps timeoutIntervalForRequest at 60s regardless of
         // URLRequest.timeoutInterval, which frequently cuts off reasoning models or
-        // long document/story generations. Use generous streaming timeouts and disable
-        // URL caching so SSE streams never stall on cached or stale connections.
-        config.timeoutIntervalForRequest = 600
-        config.timeoutIntervalForResource = 1800
+        // long document/story generations. Use generous streaming timeouts, enable
+        // extended background idle sockets, and disable URL caching so SSE streams
+        // never stall on cached or stale connections.
+        config.timeoutIntervalForRequest = 900
+        config.timeoutIntervalForResource = 3600
         config.waitsForConnectivity = true
         config.allowsExpensiveNetworkAccess = true
         config.allowsConstrainedNetworkAccess = true
+        config.shouldUseExtendedBackgroundIdleMode = true
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.httpMaximumConnectionsPerHost = 6
@@ -1583,7 +1585,8 @@ final class LocalAgent {
     /// Background `URLSession` tasks started while the app was already in the
     /// background are forced by iOS to `isDiscretionary = true` and may stay parked
     /// indefinitely on battery power. When the user returns to foreground, reclaim
-    /// any unfinished background job back to live foreground streaming right away.
+    /// any parked/stalled background job back to live foreground streaming, while
+    /// allowing jobs that are actively receiving bytes to finish without restarting.
     private func scheduleForegroundReclaimIfNeeded() {
         guard !activeBackgroundJobIDs.isEmpty else { return }
         foregroundReclaimTask?.cancel()
@@ -1597,10 +1600,18 @@ final class LocalAgent {
                 self.reclaimBackgroundJobToForeground(sessionID: sessionID, jobID: jobID)
             }
             guard !self.activeBackgroundJobIDs.isEmpty else { return }
-            try? await Task.sleep(for: .milliseconds(900))
+            var baselineBytes: [String: Int] = [:]
+            for (_, jobID) in self.activeBackgroundJobIDs {
+                baselineBytes[jobID] = BackgroundLLMManager.shared.receivedBytes(for: jobID)
+            }
+            try? await Task.sleep(for: .milliseconds(2500))
             guard !Task.isCancelled, !self.isAppInBackground else { return }
             for (sessionID, jobID) in self.activeBackgroundJobIDs {
-                self.reclaimBackgroundJobToForeground(sessionID: sessionID, jobID: jobID)
+                let currentBytes = BackgroundLLMManager.shared.receivedBytes(for: jobID)
+                let previousBytes = baselineBytes[jobID] ?? 0
+                if currentBytes <= previousBytes {
+                    self.reclaimBackgroundJobToForeground(sessionID: sessionID, jobID: jobID)
+                }
             }
         }
     }
@@ -1619,11 +1630,13 @@ final class LocalAgent {
             defer { self?.backgroundHandoffWatcher = nil }
             while let self, self.isAppInBackground, !self.runningSessionIDs.isEmpty, !Task.isCancelled {
                 let remaining = UIApplication.shared.backgroundTimeRemaining
-                if remaining.isFinite && remaining <= 5.0 {
+                // Hand off with ~7s of runway left so OAuth token refresh, body staging,
+                // and `URLSessionUploadTask.resume()` finish cleanly before iOS suspends.
+                if remaining.isFinite && remaining <= 7.0 {
                     self.triggerBackgroundHandoffForActiveForegroundSessions()
                     return
                 }
-                try? await Task.sleep(for: .milliseconds(500))
+                try? await Task.sleep(for: .milliseconds(400))
             }
         }
     }
@@ -1687,7 +1700,14 @@ final class LocalAgent {
         backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "miao.local.turn") { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                let hadForegroundStreams = !self.foregroundStreamTasks.isEmpty
                 self.triggerBackgroundHandoffForActiveForegroundSessions()
+                if hadForegroundStreams {
+                    // Give `completeInBackground` a brief window to stage the body file
+                    // and call `task.resume()` (which calls `releaseBackgroundAssertionIfHandedOff`),
+                    // while still ending the assertion before iOS's hard termination cutoff.
+                    try? await Task.sleep(for: .milliseconds(1500))
+                }
                 self.endBackgroundRun()
             }
         }
@@ -1872,14 +1892,15 @@ final class LocalAgent {
         generatedImages: [String] = []
     ) async throws -> Reply {
         let maxPreTokenAttempts = 6
-        let maxAutoContinuations = 6
-        let maxContinuationRetries = 3
+        let maxAutoContinuations = 12
+        let maxContinuationRetries = 5
 
         var accumulatedPrefix = initialPrefix ?? ""
         var preTokenAttempts = 0
         var continuationCount = 0
         var continuationRetries = 0
         var useFreshConnection = !accumulatedPrefix.isEmpty
+        var pendingBackgroundHandoff = false
 
         while true {
             guard isActiveRun(generation: generation, sessionID: sessionID), !Task.isCancelled else { throw CancellationError() }
@@ -1887,10 +1908,13 @@ final class LocalAgent {
             let remainingBg = UIApplication.shared.backgroundTimeRemaining
             let lowBackgroundTime = isAppInBackground
                 && remainingBg.isFinite
-                && remainingBg <= 6.0
-            let shouldUseBackground = handoffRequestedGenerations[sessionID] == generation || lowBackgroundTime
+                && remainingBg <= 8.0
+            let shouldUseBackground = pendingBackgroundHandoff
+                || handoffRequestedGenerations[sessionID] == generation
+                || lowBackgroundTime
             do {
                 if shouldUseBackground {
+                    pendingBackgroundHandoff = false
                     handoffRequestedGenerations.removeValue(forKey: sessionID)
                     sessionTransientStatuses[sessionID] = "正在后台继续生成…"
                     ContinuedTurnCoordinator.shared.markBackgrounded(
@@ -1948,6 +1972,10 @@ final class LocalAgent {
                     if !latestPartial.isEmpty {
                         accumulatedPrefix = latestPartial
                     }
+                    // Guarantee the next loop iteration enters `completeInBackground`
+                    // even if `beginBackgroundTask` already ended and `backgroundTimeRemaining`
+                    // flipped to `.greatestFiniteMagnitude`.
+                    pendingBackgroundHandoff = true
                     useFreshConnection = true
                     continue
                 }
@@ -2072,7 +2100,7 @@ final class LocalAgent {
         } else if active.authKind == .commandCodeOAuth {
             request.setValue(LocalOAuthClient.commandCodeCLIVersion, forHTTPHeaderField: "x-command-code-version")
         }
-        request.timeoutInterval = 600
+        request.timeoutInterval = 900
         var chatBody: [String: Any] = [
             "model": active.model,
             "messages": wireMessages(for: sessionID, continuationPrefix: continuationPrefix),
@@ -2113,7 +2141,7 @@ final class LocalAgent {
         if !active.oauthAccountID.isEmpty {
             request.setValue(active.oauthAccountID, forHTTPHeaderField: "ChatGPT-Account-Id")
         }
-        request.timeoutInterval = 600
+        request.timeoutInterval = 900
 
         let responsesTools: [[String: Any]] = toolDefinitions().compactMap { item in
             guard let fn = item["function"] as? [String: Any],
@@ -7625,8 +7653,9 @@ final class BackgroundLLMManager: NSObject, URLSessionTaskDelegate, URLSessionDa
         config.waitsForConnectivity = true
         config.allowsExpensiveNetworkAccess = true
         config.allowsConstrainedNetworkAccess = true
-        config.timeoutIntervalForRequest = 300
-        config.timeoutIntervalForResource = 900
+        config.shouldUseExtendedBackgroundIdleMode = true
+        config.timeoutIntervalForRequest = 900
+        config.timeoutIntervalForResource = 3600
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         let queue = OperationQueue()
@@ -7668,7 +7697,7 @@ final class BackgroundLLMManager: NSObject, URLSessionTaskDelegate, URLSessionDa
         _ = session
         // Safety deadline so iOS's background completion handler can never leak.
         Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(20))
+            try? await Task.sleep(for: .seconds(28))
             self?.finishBackgroundEvents(identifier: identifier)
         }
     }
@@ -7713,6 +7742,8 @@ final class BackgroundLLMManager: NSObject, URLSessionTaskDelegate, URLSessionDa
 
         let task = session.uploadTask(with: uploadRequest, fromFile: bodyFileURL)
         task.taskDescription = jobID
+        task.priority = URLSessionTask.highPriority
+        task.earliestBeginDate = nil
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
@@ -7935,7 +7966,7 @@ final class BackgroundLLMManager: NSObject, URLSessionTaskDelegate, URLSessionDa
             case .failure(let failure):
                 continuation.resume(throwing: failure)
             }
-            DispatchQueue.global().asyncAfter(deadline: .now() + 12) { [weak self] in
+            DispatchQueue.global().asyncAfter(deadline: .now() + 24) { [weak self] in
                 self?.markJobFinalized(jobID)
             }
             return
@@ -8083,7 +8114,7 @@ final class ContinuedTurnCoordinator {
         )
         let content = ActivityContent(
             state: runningState,
-            staleDate: Date().addingTimeInterval(20 * 60)
+            staleDate: Date().addingTimeInterval(60 * 60)
         )
 
         // Enforce a single Live Activity at a time so Dynamic Island never stacks duplicates.
@@ -8149,7 +8180,7 @@ final class ContinuedTurnCoordinator {
         )
         let content = ActivityContent(
             state: state,
-            staleDate: Date().addingTimeInterval(20 * 60)
+            staleDate: Date().addingTimeInterval(60 * 60)
         )
         Task {
             await Self.updateActivity(id: activityID, content: content)
@@ -8166,7 +8197,7 @@ final class ContinuedTurnCoordinator {
         )
         let content = ActivityContent(
             state: state,
-            staleDate: Date().addingTimeInterval(20 * 60)
+            staleDate: Date().addingTimeInterval(60 * 60)
         )
         Task {
             await Self.updateActivity(id: activityID, content: content)
