@@ -98,6 +98,10 @@ struct LocalView: View {
 
     private func handleIncomingURL(_ url: URL) {
         if url.host?.lowercased() == "auth" { return }
+        if url.host?.lowercased() == "wallet-refresh" {
+            Task { await remote.syncMiaoWallet() }
+            return
+        }
         if url.host?.lowercased() == "local-session",
            let idString = url.pathComponents.dropFirst().first,
            let sessionID = UUID(uuidString: idString) {
@@ -5324,11 +5328,15 @@ private struct AccountSheetView: View {
                                     .font(.subheadline)
                             }
 
-                            if let topupURL = URL(string: wallet.topupURL) {
+                            if URL(string: wallet.topupURL) != nil {
                                 Button {
-                                    openURL(topupURL)
+                                    Task {
+                                        if let url = await remote.authorizedTopupURL(customURL: wallet.topupURL) {
+                                            openURL(url)
+                                        }
+                                    }
                                 } label: {
-                                    Label("去充值 ↗", systemImage: "creditcard")
+                                    Label("去网页充值 ↗", systemImage: "creditcard")
                                 }
                             }
 
@@ -5885,7 +5893,15 @@ private struct ProviderBalanceSheet: View {
 
                 if let billingURL {
                     Button {
-                        openURL(billingURL)
+                        if kind == .miaoWallet {
+                            Task {
+                                if let url = await remote.authorizedTopupURL(customURL: billingURL.absoluteString) {
+                                    openURL(url)
+                                }
+                            }
+                        } else {
+                            openURL(billingURL)
+                        }
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: "safari")

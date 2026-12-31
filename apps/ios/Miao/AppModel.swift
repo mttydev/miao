@@ -79,6 +79,28 @@ final class AppModel {
     private var pairTask: Task<Void, Never>?
     private var scenes: [UUID: ScenePhase] = [:]
     private var reloadEpoch = 0
+    @ObservationIgnored private var pendingWalletRefreshOnForeground = false
+    @ObservationIgnored private var lastWalletSyncAt: CFAbsoluteTime = 0
+
+    init() {
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleWillEnterForegroundForWallet()
+            }
+        }
+    }
+
+    private func handleWillEnterForegroundForWallet() {
+        guard accountSignedIn, isMiaoBizAccount else { return }
+        let shouldForce = pendingWalletRefreshOnForeground
+        pendingWalletRefreshOnForeground = false
+        guard shouldForce || (CFAbsoluteTimeGetCurrent() - lastWalletSyncAt >= 60) else { return }
+        Task { await syncMiaoWallet() }
+    }
 
     private var notificationPreference: String {
         AppTestConfiguration.runID.map { "miao.remote.ui-test-notifications." + $0 } ?? "miao.remote.notifications"
@@ -548,10 +570,23 @@ final class AppModel {
             guard generation == accountEpoch, accountSignedIn else { return }
             walletSnapshot = snap
             walletError = nil
+            lastWalletSyncAt = CFAbsoluteTimeGetCurrent()
         } catch {
             guard generation == accountEpoch else { return }
             walletError = "钱包余额同步失败，请稍后重试"
         }
+    }
+
+    /// Resolves the web top-up URL synced with the active `miao.biz` account and
+    /// schedules an automatic wallet balance refresh when returning to the app.
+    func authorizedTopupURL(customURL: String? = nil) async -> URL? {
+        pendingWalletRefreshOnForeground = true
+        let base = customURL ?? walletSnapshot?.topupURL
+        if let account, accountSignedIn {
+            return await account.authorizedTopupURL(baseTopupURL: base)
+        }
+        let fallback = (base?.isEmpty == false) ? base! : "https://miao.biz/zh/account/topup/"
+        return URL(string: fallback)
     }
 
     /// Sign in through the Hub's advertised OAuth provider. The
