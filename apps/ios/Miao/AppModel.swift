@@ -1328,13 +1328,21 @@ final class HostClient {
         guard !closed else { return }
         sceneIDs.insert(id)
         if phase == .background {
-            // Keep the relay connection warm during brief app switches and in-flight
-            // photo/file uploads, then quiesce cleanly before iOS suspends the process.
+            // Keep the relay connection warm for the full background execution budget
+            // iOS grants (instead of stopping early at a fixed timer), then quiesce
+            // cleanly right before iOS suspends the process.
             deferredBackgroundScenes.insert(id)
             ensureBackgroundTask(named: "miao.remote.keepalive")
             backgroundGraceTask?.cancel()
-            backgroundGraceTask = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(25))
+            backgroundGraceTask = Task { @MainActor [weak self] in
+                let deadline = Date().addingTimeInterval(60)
+                while let self, !Task.isCancelled, Date() < deadline {
+                    let remaining = UIApplication.shared.backgroundTimeRemaining
+                    if remaining.isFinite && remaining <= 3.0 {
+                        break
+                    }
+                    try? await Task.sleep(for: .milliseconds(500))
+                }
                 guard !Task.isCancelled, let self else { return }
                 self.backgroundGraceTask = nil
                 guard self.activeSends == 0 else { return }
