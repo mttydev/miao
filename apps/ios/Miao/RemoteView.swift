@@ -5697,11 +5697,15 @@ struct MiaoSettingsView: View {
                         }
                     }
 
-                    if let topupURL = URL(string: wallet.topupURL) {
+                    if URL(string: wallet.topupURL) != nil {
                         Button {
-                            openURL(topupURL)
+                            Task {
+                                if let url = await remote.authorizedTopupURL(customURL: wallet.topupURL) {
+                                    openURL(url)
+                                }
+                            }
                         } label: {
-                            settingsRowLabel("钱包充值（\(wallet.models.count) 个模型免配）", icon: "arrow.up.right.square", color: .orange)
+                            settingsRowLabel("网页充值（\(wallet.models.count) 个模型免配）", icon: "arrow.up.right.square", color: .orange)
                         }
                     }
                 }

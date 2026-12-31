@@ -499,6 +499,34 @@ public actor HubAccount {
         return URL(string: "https://miao.biz")
     }
 
+    /// Builds a web top-up URL on `miao.biz` synced with the currently signed-in
+    /// Hub session via a client-only URL fragment (`#hub_token=...`), so Safari
+    /// opens the web top-up page already signed into the exact same account
+    /// without Apple In-App Purchase or sending the token in HTTP requests.
+    public func authorizedTopupURL(baseTopupURL: String? = nil) async -> URL? {
+        let trimmed = baseTopupURL?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let raw = trimmed.isEmpty ? "https://miao.biz/zh/account/topup/" : trimmed
+        guard var components = URLComponents(string: raw) else { return URL(string: raw) }
+        guard let host = components.host?.lowercased(),
+              host == "miao.biz" || host.hasSuffix(".miao.biz")
+        else {
+            return components.url
+        }
+        var items = components.queryItems ?? []
+        if !items.contains(where: { $0.name == "source" }) {
+            items.append(URLQueryItem(name: "source", value: "ios"))
+        }
+        components.queryItems = items
+        if let token = try? await bearer(), !token.isEmpty {
+            var allowed = CharacterSet.urlQueryAllowed
+            allowed.remove(charactersIn: "&=+#")
+            if let encoded = token.addingPercentEncoding(withAllowedCharacters: allowed) {
+                components.percentEncodedFragment = "hub_token=\(encoded)"
+            }
+        }
+        return components.url ?? URL(string: raw)
+    }
+
     /// Fetch the miao.biz CNY wallet balance and auto-provisioned API key/models using the signed-in bearer token.
     public func fetchMiaoWallet(deviceName: String = "ios") async throws -> MiaoWalletSnapshot? {
         guard let walletOrigin = Self.walletOrigin(for: origin) else { return nil }
