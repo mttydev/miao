@@ -2413,7 +2413,6 @@ final class RemoteSession {
                             guard epoch == generation else { return }
                             pending = filteringAnsweredQuestions(from: value)
                             reconcileSlashOutbox(with: pending)
-                            emitTaskNotificationsIfNeeded()
                             if pending["execution"]?["type"]?.string != "running",
                                let failMsg = pending["lastError"]?["message"]?.string,
                                !failMsg.isEmpty {
@@ -2423,6 +2422,7 @@ final class RemoteSession {
                                     self.error = failMsg
                                 }
                             }
+                            emitTaskNotificationsIfNeeded()
                         }
                     } catch is CancellationError {
                         throw CancellationError()
@@ -2466,11 +2466,14 @@ final class RemoteSession {
     }
 
     private func emitTaskNotificationsIfNeeded() {
-        let isRunning = pending["execution"]?["type"]?.string == "running"
+        let executionType = pending["execution"]?["type"]?.string
+        let isRunning = executionType == "running"
         let permissions = pending["permissions"]?.array ?? []
         let questions = pending["questions"]?.array ?? []
         guard let hostRecord = client?.record else {
-            wasRunning = isRunning
+            if executionType != nil {
+                wasRunning = isRunning
+            }
             return
         }
         if let permID = permissions.first?["id"]?.string, !permID.isEmpty, permID != lastNotifiedPermissionID {
@@ -2501,16 +2504,18 @@ final class RemoteSession {
         } else if questions.isEmpty {
             lastNotifiedQuestionID = nil
         }
-        if wasRunning && !isRunning && initialHistoryLoaded && error == nil {
-            AppNotifications.shared.notifyRemoteTaskEvent(
-                hostID: hostRecord.id,
-                hostLabel: hostRecord.host.label,
-                sessionID: summary.id,
-                sessionTitle: summary.title,
-                kind: .completed(preview: latestAssistantPreview())
-            )
+        if executionType != nil {
+            if wasRunning && !isRunning && initialHistoryLoaded && error == nil && permissions.isEmpty && questions.isEmpty {
+                AppNotifications.shared.notifyRemoteTaskEvent(
+                    hostID: hostRecord.id,
+                    hostLabel: hostRecord.host.label,
+                    sessionID: summary.id,
+                    sessionTitle: summary.title,
+                    kind: .completed(preview: latestAssistantPreview())
+                )
+            }
+            wasRunning = isRunning
         }
-        wasRunning = isRunning
     }
 
     /// Loads one bounded earlier history page (`before: earliestSeq`) on demand

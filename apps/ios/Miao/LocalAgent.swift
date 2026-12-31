@@ -1,5 +1,5 @@
 import AVFoundation
-import BackgroundTasks
+import ActivityKit
 import Compression
 import CryptoKit
 import Foundation
@@ -394,9 +394,6 @@ final class LocalAgent {
         importFromEnvironment()
         BackgroundLLMManager.shared.registerPendingCompletionObserver { [weak self] in
             self?.ingestPendingBackgroundCompletions()
-        }
-        ContinuedTurnCoordinator.shared.onExpired = { [weak self] in
-            self?.handleContinuedProcessingExpired()
         }
         NotificationCenter.default.addObserver(
             forName: UIApplication.didEnterBackgroundNotification,
@@ -1297,41 +1294,47 @@ final class LocalAgent {
         AppNotifications.shared.ensureTaskNotificationPermissionIfNeeded()
         beginBackgroundRun()
         let sessionTitle = sessions.first(where: { $0.id == sessionID })?.title ?? "Miao"
-        ContinuedTurnCoordinator.shared.beginTurn(title: sessionTitle)
+        ContinuedTurnCoordinator.shared.beginTurn(sessionID: sessionID, title: sessionTitle)
         sessionTasks[sessionID] = Task { [weak self] in
             guard let self else { return }
-            await self.run(
+            let didComplete = await self.run(
                 generation: generation,
                 sessionID: sessionID,
                 initialContinuationPrefix: initialContinuationPrefix,
                 initialWrittenFiles: initialWrittenFiles
             )
-            var continuedSuccess = true
-            var continuedSubtitle: String? = nil
             if self.sessionGenerations[sessionID] == generation {
                 self.sessionTransientStatuses.removeValue(forKey: sessionID)
                 self.runningSessionIDs.remove(sessionID)
                 self.sessionTasks.removeValue(forKey: sessionID)
                 self.handoffRequestedGenerations.removeValue(forKey: sessionID)
-                if let errText = self.sessionErrors[sessionID], !errText.isEmpty {
-                    continuedSuccess = false
-                    continuedSubtitle = errText
-                } else if !Task.isCancelled,
-                          let finished = self.sessions.first(where: { $0.id == sessionID }),
-                          let lastAssistant = finished.messages.last,
-                          lastAssistant.role == .assistant {
-                    continuedSubtitle = "共生成 \(lastAssistant.text.count) 字"
-                    await AppNotifications.shared.notifyLocalTaskCompletedAsync(
+                if didComplete,
+                   !Task.isCancelled,
+                   (self.sessionErrors[sessionID]?.isEmpty ?? true),
+                   let finished = self.sessions.first(where: { $0.id == sessionID }),
+                   let lastAssistant = finished.messages.last,
+                   lastAssistant.role == .assistant {
+                    let alertedInIsland = await ContinuedTurnCoordinator.shared.endTurnCompleted(
                         sessionID: sessionID,
                         title: finished.title,
-                        preview: lastAssistant.text
+                        preview: lastAssistant.text,
+                        charCount: lastAssistant.text.count
                     )
+                    if !alertedInIsland {
+                        await AppNotifications.shared.notifyLocalTaskCompletedAsync(
+                            sessionID: sessionID,
+                            title: finished.title,
+                            preview: lastAssistant.text
+                        )
+                    }
+                } else {
+                    ContinuedTurnCoordinator.shared.endTurnDismiss(sessionID: sessionID)
                 }
                 self.markSessionDirty(sessionID)
                 self.scheduleChatSync(delayMs: 800)
             }
             self.finalizeBackgroundJobIfNeeded(for: sessionID)
-            self.endBackgroundRunIfIdle(continuedSuccess: continuedSuccess, continuedSubtitle: continuedSubtitle)
+            self.endBackgroundRunIfIdle()
         }
     }
 
@@ -1484,6 +1487,7 @@ final class LocalAgent {
         sessionErrors.removeValue(forKey: sessionID)
         sessionTransientStatuses.removeValue(forKey: sessionID)
         runningSessionIDs.remove(sessionID)
+        ContinuedTurnCoordinator.shared.endTurnDismiss(sessionID: sessionID)
         endBackgroundRunIfIdle()
         persist()
     }
@@ -1564,31 +1568,16 @@ final class LocalAgent {
         backgroundHandoffWatcher = nil
         ingestPendingBackgroundCompletions()
         scheduleForegroundReclaimIfNeeded()
-        // Reconcile Dynamic Island state immediately upon returning to Miao:
-        // - If no turns are running, tear down any lingering task / pending request
-        //   so stale badges disappear right away.
-        // - If a turn is still actively running after an earlier expiration, attach
-        //   a fresh task ID with monotonic progress so completion finishes cleanly.
+        // Reconcile Live Activity state upon returning to Miao:
+        // - Clear any completed or orphaned Dynamic Island activities right away.
+        // - Keep any actively running session's compact Live Activity in sync.
         let activeID = currentID.flatMap { runningSessionIDs.contains($0) ? $0 : nil } ?? runningSessionIDs.first
         let title = activeID.flatMap { id in sessions.first(where: { $0.id == id })?.title } ?? "Miao"
         ContinuedTurnCoordinator.shared.reconcileOnForeground(
-            hasRunningSessions: !runningSessionIDs.isEmpty,
+            runningSessionIDs: runningSessionIDs,
+            activeSessionID: activeID,
             activeTitle: title
         )
-    }
-
-    private func handleContinuedProcessingExpired() {
-        guard isAppInBackground, !runningSessionIDs.isEmpty else { return }
-        // Do NOT prematurely cancel an actively streaming socket just because
-        // BGContinuedProcessingTask expired; acquire a fresh background-task
-        // grace window and let the watcher hand off only when remaining time
-        // is actually about to run out (<= 5s).
-        beginBackgroundRun()
-        startBackgroundHandoffWatcherIfNeeded()
-        let remaining = UIApplication.shared.backgroundTimeRemaining
-        if remaining.isFinite && remaining <= 5.0 {
-            triggerBackgroundHandoffForActiveForegroundSessions()
-        }
     }
 
     /// Background `URLSession` tasks started while the app was already in the
@@ -1629,13 +1618,6 @@ final class LocalAgent {
         backgroundHandoffWatcher = Task { @MainActor [weak self] in
             defer { self?.backgroundHandoffWatcher = nil }
             while let self, self.isAppInBackground, !self.runningSessionIDs.isEmpty, !Task.isCancelled {
-                // On iOS 26+, BGContinuedProcessingTask keeps the live foreground stream
-                // running smoothly for minutes without cutting mid-sentence or triggering
-                // nsurlsessiond's background discretionary delay.
-                if ContinuedTurnCoordinator.shared.isActive {
-                    try? await Task.sleep(for: .milliseconds(500))
-                    continue
-                }
                 let remaining = UIApplication.shared.backgroundTimeRemaining
                 if remaining.isFinite && remaining <= 5.0 {
                     self.triggerBackgroundHandoffForActiveForegroundSessions()
@@ -1705,24 +1687,18 @@ final class LocalAgent {
         backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "miao.local.turn") { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                // If iOS 26+ BGContinuedProcessingTask is actively keeping the app alive,
-                // the ~30s UIApplication background assertion expiring must NOT cancel
-                // our healthy live SSE stream!
-                if !ContinuedTurnCoordinator.shared.isActive {
-                    self.triggerBackgroundHandoffForActiveForegroundSessions()
-                }
+                self.triggerBackgroundHandoffForActiveForegroundSessions()
                 self.endBackgroundRun()
             }
         }
     }
 
-    private func endBackgroundRunIfIdle(continuedSuccess: Bool = true, continuedSubtitle: String? = nil) {
+    private func endBackgroundRunIfIdle() {
         guard runningSessionIDs.isEmpty && !draftBusy else { return }
         backgroundHandoffWatcher?.cancel()
         backgroundHandoffWatcher = nil
         foregroundReclaimTask?.cancel()
         foregroundReclaimTask = nil
-        ContinuedTurnCoordinator.shared.endTurn(success: continuedSuccess, subtitle: continuedSubtitle)
         endBackgroundRun()
     }
 
@@ -1738,7 +1714,7 @@ final class LocalAgent {
         sessionID: UUID,
         initialContinuationPrefix: String? = nil,
         initialWrittenFiles: [String] = []
-    ) async {
+    ) async -> Bool {
         beginBackgroundRun()
         var turnWrittenFiles: [String] = initialWrittenFiles
         var turnGeneratedImages: [String] = []
@@ -1746,7 +1722,7 @@ final class LocalAgent {
         var consecutiveRepeatCount = 0
         // The loop is bounded so a model that keeps asking for tools cannot spin forever.
         for step in 0..<16 {
-            guard isActiveRun(generation: generation, sessionID: sessionID), !Task.isCancelled else { return }
+            guard isActiveRun(generation: generation, sessionID: sessionID), !Task.isCancelled else { return false }
             do {
                 let reply = try await completeWithRetry(
                     generation: generation,
@@ -1755,7 +1731,7 @@ final class LocalAgent {
                     writtenFiles: turnWrittenFiles,
                     generatedImages: turnGeneratedImages
                 )
-                guard isActiveRun(generation: generation, sessionID: sessionID), !Task.isCancelled else { return }
+                guard isActiveRun(generation: generation, sessionID: sessionID), !Task.isCancelled else { return false }
                 sessionTransientStatuses.removeValue(forKey: sessionID)
                 if !reply.tools.isEmpty {
                     if !reply.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1768,7 +1744,7 @@ final class LocalAgent {
                         clearStreamingDraft(for: sessionID)
                     }
                     for call in reply.tools {
-                        guard isActiveRun(generation: generation, sessionID: sessionID), !Task.isCancelled else { return }
+                        guard isActiveRun(generation: generation, sessionID: sessionID), !Task.isCancelled else { return false }
                         let signature = "\(call.name)|\(call.arguments.trimmingCharacters(in: .whitespacesAndNewlines))"
                         if signature == lastToolSignature {
                             consecutiveRepeatCount += 1
@@ -1803,7 +1779,7 @@ final class LocalAgent {
                         sessions[sIdx].updated = Date()
                     }
                     persist()
-                    return
+                    return true
                 }
             } catch {
                 sessionTransientStatuses.removeValue(forKey: sessionID)
@@ -1814,12 +1790,12 @@ final class LocalAgent {
                         commitStreamingDraftIfNeeded(for: sessionID, files: turnWrittenFiles, images: turnGeneratedImages)
                     }
                     persist()
-                    return
+                    return false
                 }
                 let preservedPartial = commitStreamingDraftIfNeeded(for: sessionID, files: turnWrittenFiles, images: turnGeneratedImages)
                 persist()
                 sessionErrors[sessionID] = message(error, hasPartialReply: preservedPartial)
-                return
+                return false
             }
         }
         if isActiveRun(generation: generation, sessionID: sessionID),
@@ -1827,7 +1803,9 @@ final class LocalAgent {
             sessions[sIdx].messages.append(LocalMessage(role: .assistant, text: "（工具调用次数达到上限，先停在这里）", images: turnGeneratedImages, files: turnWrittenFiles))
             sessions[sIdx].updated = Date()
             persist()
+            return true
         }
+        return false
     }
 
     private struct ToolCall: Sendable { let id: String; let name: String; let arguments: String }
@@ -1908,7 +1886,6 @@ final class LocalAgent {
             let beforeCount = sessions.first(where: { $0.id == sessionID })?.messages.count ?? 0
             let remainingBg = UIApplication.shared.backgroundTimeRemaining
             let lowBackgroundTime = isAppInBackground
-                && !ContinuedTurnCoordinator.shared.isActive
                 && remainingBg.isFinite
                 && remainingBg <= 6.0
             let shouldUseBackground = handoffRequestedGenerations[sessionID] == generation || lowBackgroundTime
@@ -1916,6 +1893,10 @@ final class LocalAgent {
                 if shouldUseBackground {
                     handoffRequestedGenerations.removeValue(forKey: sessionID)
                     sessionTransientStatuses[sessionID] = "正在后台继续生成…"
+                    ContinuedTurnCoordinator.shared.markBackgrounded(
+                        sessionID: sessionID,
+                        charCount: accumulatedPrefix.count
+                    )
                     return try await completeInBackground(
                         generation: generation,
                         sessionID: sessionID,
@@ -2070,7 +2051,7 @@ final class LocalAgent {
         }
         streamingTexts[sessionID] = text
         streamed = true
-        ContinuedTurnCoordinator.shared.updateProgress(charCount: text.count)
+        ContinuedTurnCoordinator.shared.updateProgress(sessionID: sessionID, charCount: text.count)
     }
 
     private func buildChatCompletionsRequest(
@@ -7971,23 +7952,31 @@ final class BackgroundLLMManager: NSObject, URLSessionTaskDelegate, URLSessionDa
             guard let self else { return }
             defer { self.markJobFinalized(jobID) }
             let finalText: String
+            let completedCleanly: Bool
             switch result {
             case .success(let reply):
                 let trimmed = reply.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
+                if !reply.tools.isEmpty {
+                    finalText = trimmed.isEmpty
+                        ? (job.continuationPrefix.isEmpty
+                            ? "（后台需要继续执行本地工具，打开 Miao 后可继续）"
+                            : job.continuationPrefix)
+                        : reply.text
+                    completedCleanly = false
+                } else if !trimmed.isEmpty {
                     finalText = reply.text
-                } else if !reply.tools.isEmpty {
-                    finalText = job.continuationPrefix.isEmpty
-                        ? "（后台需要继续执行本地工具，打开 Miao 后可继续）"
-                        : job.continuationPrefix
+                    completedCleanly = true
                 } else {
                     finalText = job.continuationPrefix.isEmpty ? "（模型没有返回内容）" : job.continuationPrefix
+                    completedCleanly = !job.continuationPrefix.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 }
             case .failure:
+                ContinuedTurnCoordinator.shared.endTurnDismiss(sessionID: job.sessionID)
                 guard !job.continuationPrefix.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                     return
                 }
                 finalText = job.continuationPrefix
+                completedCleanly = false
             }
 
             let pending = PendingBackgroundCompletion(
@@ -8001,11 +7990,23 @@ final class BackgroundLLMManager: NSObject, URLSessionTaskDelegate, URLSessionDa
             )
             self.appendPendingCompletion(pending)
             self.pendingCompletionObserver?()
-            await AppNotifications.shared.notifyLocalTaskCompletedAsync(
-                sessionID: job.sessionID,
-                title: job.sessionTitle,
-                preview: finalText
-            )
+            if completedCleanly {
+                let alertedInIsland = await ContinuedTurnCoordinator.shared.endTurnCompleted(
+                    sessionID: job.sessionID,
+                    title: job.sessionTitle,
+                    preview: finalText,
+                    charCount: finalText.count
+                )
+                if !alertedInIsland {
+                    await AppNotifications.shared.notifyLocalTaskCompletedAsync(
+                        sessionID: job.sessionID,
+                        title: job.sessionTitle,
+                        preview: finalText
+                    )
+                }
+            } else {
+                ContinuedTurnCoordinator.shared.endTurnDismiss(sessionID: job.sessionID)
+            }
         }
     }
 
@@ -8026,10 +8027,11 @@ final class BackgroundLLMManager: NSObject, URLSessionTaskDelegate, URLSessionDa
     }
 }
 
-/// Manages an iOS 26+ `BGContinuedProcessingTask` for active local LLM turns so
-/// user-initiated streaming generations continue smoothly in the background for
-/// minutes without cutting off at 30s or hitting `nsurlsessiond`'s background
-/// discretionary deferral.
+/// Manages Miao's native ActivityKit Live Activity in the Dynamic Island:
+/// - While generating, stays in the small compact pill when exiting Miao
+///   (no expanded banner on exit, and never shows iOS system "Task Failed" alerts).
+/// - When a turn genuinely finishes outside Miao, expands the Dynamic Island
+///   via `AlertConfiguration` to notify the user, then dismisses cleanly.
 @MainActor @Observable
 final class ContinuedTurnCoordinator {
     static let shared = ContinuedTurnCoordinator()
@@ -8039,29 +8041,15 @@ final class ContinuedTurnCoordinator {
         didSet {
             UserDefaults.standard.set(liveActivityEnabled, forKey: Self.liveActivityEnabledKey)
             if !liveActivityEnabled {
-                endTurn(success: true, subtitle: nil)
+                dismissAllActivities()
             }
         }
     }
 
-    @ObservationIgnored var onExpired: (() -> Void)?
-
-    @ObservationIgnored private var registered = false
-    @ObservationIgnored private var turnActive = false
-    @ObservationIgnored private var lastSubtitleUpdateAt: CFAbsoluteTime = 0
-    @ObservationIgnored private var activeTitle = "Miao 正在回复"
-    @ObservationIgnored private var currentSubtitle = "正在生成回复…"
-    @ObservationIgnored private var currentProgressUnits: Int64 = 20
-    @ObservationIgnored private var activeTaskCompleted = false
-    @ObservationIgnored private var activeTaskBox: AnyObject?
-    @ObservationIgnored private var heartbeatTask: Task<Void, Never>?
-
-    private static let totalProgressUnits: Int64 = 1000
-
-    private static var taskIdentifier: String {
-        let bundleID = Bundle.main.bundleIdentifier ?? "dev.miao.remote"
-        return "\(bundleID).local-turn.active"
-    }
+    @ObservationIgnored private var activeActivityID: String?
+    @ObservationIgnored private var activeSessionID: UUID?
+    @ObservationIgnored private var lastUpdateAt: CFAbsoluteTime = 0
+    @ObservationIgnored private var pendingDismissTask: Task<Void, Never>?
 
     private init() {
         if UserDefaults.standard.object(forKey: Self.liveActivityEnabledKey) == nil {
@@ -8071,198 +8059,308 @@ final class ContinuedTurnCoordinator {
         }
     }
 
-    var isActive: Bool {
-        activeTaskBox != nil && !activeTaskCompleted
-    }
-
-    func registerIfSupported() {
-        guard !registered, AppTestConfiguration.runID == nil else { return }
-        registered = true
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *) {
-            _ = BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.taskIdentifier, using: .main) { task in
-                guard let continuedTask = task as? BGContinuedProcessingTask else {
-                    task.setTaskCompleted(success: true)
-                    return
-                }
-                let box = ContinuedTaskBox(value: continuedTask)
-                MainActor.assumeIsolated {
-                    ContinuedTurnCoordinator.shared.attach(box.value)
-                }
-            }
-        }
-        #endif
-    }
-
-    func beginTurn(title: String) {
+    func cleanupStaleOnLaunch() {
         guard AppTestConfiguration.runID == nil else { return }
+        dismissAllActivities()
+    }
+
+    func beginTurn(sessionID: UUID, title: String) {
+        guard AppTestConfiguration.runID == nil else { return }
+        pendingDismissTask?.cancel()
+        pendingDismissTask = nil
         guard liveActivityEnabled else {
-            endTurn(success: true, subtitle: nil)
+            dismissAllActivities()
             return
         }
-        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let displaySubtitle = cleanTitle.isEmpty || cleanTitle == "新对话" ? "正在生成回复…" : cleanTitle
-        activeTitle = "Miao 正在回复"
-        currentSubtitle = displaySubtitle
-        turnActive = true
-        lastSubtitleUpdateAt = 0
+        guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
 
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *) {
-            // If an existing healthy task is still running, keep its monotonic
-            // finite progress advancing so compact Dynamic Island never stalls.
-            if let existing = activeTaskBox as? BGContinuedProcessingTask, !activeTaskCompleted {
-                currentProgressUnits = min(990, max(20, currentProgressUnits + 1))
-                existing.progress.completedUnitCount = currentProgressUnits
-                existing.updateTitle(activeTitle, subtitle: displaySubtitle)
-                startHeartbeat()
-                return
+        let sessionKey = sessionID.uuidString
+        let cleanTitle = Self.normalizedTitle(title)
+        let runningState = MiaoTurnAttributes.ContentState(
+            phase: .running,
+            charCount: 0,
+            detail: "正在思考…"
+        )
+        let content = ActivityContent(
+            state: runningState,
+            staleDate: Date().addingTimeInterval(20 * 60)
+        )
+
+        // Enforce a single Live Activity at a time so Dynamic Island never stacks duplicates.
+        let existing = Activity<MiaoTurnAttributes>.activities
+        var reusableID: String?
+        var staleIDs: [String] = []
+        for activity in existing {
+            if reusableID == nil,
+               activity.activityState == .active,
+               activity.attributes.sessionID == sessionKey {
+                reusableID = activity.id
+            } else {
+                staleIDs.append(activity.id)
             }
-            guard UIApplication.shared.applicationState != .background else { return }
-            let request = BGContinuedProcessingTaskRequest(
-                identifier: Self.taskIdentifier,
-                title: activeTitle,
-                subtitle: displaySubtitle
-            )
-            request.strategy = .fail
-            try? BGTaskScheduler.shared.submit(request)
         }
-        #endif
-    }
-
-    func updateProgress(charCount: Int) {
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *) {
-            guard let task = activeTaskBox as? BGContinuedProcessingTask, !activeTaskCompleted else { return }
-            let now = CFAbsoluteTimeGetCurrent()
-            guard now - lastSubtitleUpdateAt >= 1.0 else { return }
-            lastSubtitleUpdateAt = now
-            let subtitle = "已生成 \(charCount) 字…"
-            currentSubtitle = subtitle
-            // Keep a fine-grained (0...1000) asymptotic, strictly monotonic progress so
-            // compact Dynamic Island stays healthy through both reasoning and long outputs.
-            let charTarget = Int64((1.0 - exp(-Double(max(0, charCount)) / 1800.0)) * 950.0)
-            currentProgressUnits = min(990, max(currentProgressUnits + 2, charTarget))
-            task.progress.completedUnitCount = currentProgressUnits
-            task.updateTitle(activeTitle, subtitle: subtitle)
-        }
-        #endif
-    }
-
-    func reconcileOnForeground(hasRunningSessions: Bool, activeTitle: String) {
-        if !hasRunningSessions {
-            endTurn(success: true, subtitle: nil)
-            return
-        }
-        if !isActive {
-            beginTurn(title: activeTitle)
-        }
-    }
-
-    func endTurn(success: Bool, subtitle: String? = nil) {
-        turnActive = false
-        stopHeartbeat()
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *) {
-            if let task = activeTaskBox as? BGContinuedProcessingTask, !activeTaskCompleted {
-                activeTaskCompleted = true
-                activeTaskBox = nil
-                // Always finish with completedUnitCount == totalUnitCount and
-                // setTaskCompleted(success: true): on iOS 26/27, passing `success: false`
-                // pins a sticky amber exclamation mark in SpringBoard's Dynamic Island
-                // that does not auto-dismiss even after returning to Miao.
-                task.progress.completedUnitCount = Self.totalProgressUnits
-                let trimmed = subtitle?.trimmingCharacters(in: .whitespacesAndNewlines)
-                if success {
-                    task.updateTitle("Miao 回复已完成", subtitle: (trimmed?.isEmpty == false ? trimmed! : currentSubtitle))
-                } else {
-                    task.updateTitle("Miao 回复已结束", subtitle: (trimmed?.isEmpty == false ? trimmed! : "请回到 Miao 查看"))
-                }
-                task.setTaskCompleted(success: true)
-            }
-            BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.taskIdentifier)
-        }
-        #endif
-    }
-
-    private func startHeartbeat() {
-        stopHeartbeat()
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *) {
-            heartbeatTask = Task { @MainActor [weak self] in
-                while let self, !Task.isCancelled, self.turnActive, !self.activeTaskCompleted {
-                    try? await Task.sleep(for: .seconds(2))
-                    guard !Task.isCancelled,
-                          self.turnActive,
-                          !self.activeTaskCompleted,
-                          let task = self.activeTaskBox as? BGContinuedProcessingTask
-                    else { return }
-                    let now = CFAbsoluteTimeGetCurrent()
-                    if now - self.lastSubtitleUpdateAt >= 1.8 {
-                        self.lastSubtitleUpdateAt = now
-                        let step = max(Int64(1), (985 - self.currentProgressUnits) / 45)
-                        self.currentProgressUnits = min(990, self.currentProgressUnits + step)
-                        task.progress.completedUnitCount = self.currentProgressUnits
-                        task.updateTitle(self.activeTitle, subtitle: self.currentSubtitle)
-                    }
+        if !staleIDs.isEmpty {
+            let idsToEnd = staleIDs
+            Task {
+                for id in idsToEnd {
+                    await Self.endActivity(id: id, content: nil, dismissalPolicy: .immediate)
                 }
             }
         }
-        #endif
-    }
 
-    private func stopHeartbeat() {
-        heartbeatTask?.cancel()
-        heartbeatTask = nil
-    }
-
-    #if compiler(>=6.2)
-    @available(iOS 26.0, *)
-    private struct ContinuedTaskBox: @unchecked Sendable {
-        let value: BGContinuedProcessingTask
-    }
-
-    @available(iOS 26.0, *)
-    private func attach(_ task: BGContinuedProcessingTask) {
-        // Ignore stale tasks if the turn already ended or user disabled Dynamic Island.
-        guard turnActive, liveActivityEnabled else {
-            task.progress.totalUnitCount = Self.totalProgressUnits
-            task.progress.completedUnitCount = Self.totalProgressUnits
-            task.setTaskCompleted(success: true)
+        if let reusableID {
+            activeActivityID = reusableID
+            activeSessionID = sessionID
+            lastUpdateAt = CFAbsoluteTimeGetCurrent()
+            Task {
+                await Self.updateActivity(id: reusableID, content: content)
+            }
             return
         }
-        // Complete any previously attached task cleanly before adopting the new one.
-        if let previous = activeTaskBox as? BGContinuedProcessingTask, !activeTaskCompleted {
-            activeTaskCompleted = true
-            previous.progress.completedUnitCount = Self.totalProgressUnits
-            previous.setTaskCompleted(success: true)
-        }
-        activeTaskBox = task
-        activeTaskCompleted = false
-        currentProgressUnits = 20
-        task.progress.totalUnitCount = Self.totalProgressUnits
-        task.progress.completedUnitCount = currentProgressUnits
-        startHeartbeat()
-        task.expirationHandler = {
-            Task { @MainActor in
-                ContinuedTurnCoordinator.shared.handleExpiration()
-            }
+
+        guard UIApplication.shared.applicationState != .background else { return }
+        let attributes = MiaoTurnAttributes(
+            sessionID: sessionKey,
+            sessionTitle: cleanTitle
+        )
+        if let created = try? Activity<MiaoTurnAttributes>.request(
+            attributes: attributes,
+            content: content,
+            pushType: nil
+        ) {
+            activeActivityID = created.id
+            activeSessionID = sessionID
+            lastUpdateAt = CFAbsoluteTimeGetCurrent()
         }
     }
 
-    @available(iOS 26.0, *)
-    private func handleExpiration() {
-        guard let task = activeTaskBox as? BGContinuedProcessingTask,
-              !activeTaskCompleted
+    func updateProgress(sessionID: UUID, charCount: Int) {
+        guard liveActivityEnabled, AppTestConfiguration.runID == nil else { return }
+        guard activeSessionID == sessionID,
+              let activityID = resolvedActivityID(for: sessionID)
         else { return }
-        activeTaskCompleted = true
-        activeTaskBox = nil
-        stopHeartbeat()
-        // Dismiss cleanly with success: true rather than pinning a sticky amber `!`
-        // in Dynamic Island while LocalAgent seamlessly continues via fallback.
-        task.progress.completedUnitCount = Self.totalProgressUnits
-        task.setTaskCompleted(success: true)
-        onExpired?()
+        let now = CFAbsoluteTimeGetCurrent()
+        guard now - lastUpdateAt >= 1.5 else { return }
+        lastUpdateAt = now
+        let state = MiaoTurnAttributes.ContentState(
+            phase: .running,
+            charCount: charCount,
+            detail: charCount > 0 ? "已生成 \(charCount) 字…" : "正在生成回复…"
+        )
+        let content = ActivityContent(
+            state: state,
+            staleDate: Date().addingTimeInterval(20 * 60)
+        )
+        Task {
+            await Self.updateActivity(id: activityID, content: content)
+        }
     }
-    #endif
+
+    func markBackgrounded(sessionID: UUID, charCount: Int) {
+        guard liveActivityEnabled, AppTestConfiguration.runID == nil else { return }
+        guard let activityID = resolvedActivityID(for: sessionID) else { return }
+        let state = MiaoTurnAttributes.ContentState(
+            phase: .backgrounded,
+            charCount: charCount,
+            detail: charCount > 0 ? "已生成 \(charCount) 字，后台继续中…" : "正在后台继续生成…"
+        )
+        let content = ActivityContent(
+            state: state,
+            staleDate: Date().addingTimeInterval(20 * 60)
+        )
+        Task {
+            await Self.updateActivity(id: activityID, content: content)
+        }
+    }
+
+    /// Transitions the Dynamic Island to the completed state. When the user is
+    /// outside this chat, supplies an `AlertConfiguration` so the Dynamic Island
+    /// expands prominently to announce completion ("完成了再提示变大").
+    /// Returns `true` when the Live Activity expanded/alerted so callers can avoid
+    /// firing a duplicate overlapping banner notification.
+    func endTurnCompleted(
+        sessionID: UUID,
+        title: String,
+        preview: String,
+        charCount: Int
+    ) async -> Bool {
+        guard AppTestConfiguration.runID == nil else { return false }
+        let activityID = resolvedActivityID(for: sessionID)
+        if activeSessionID == sessionID {
+            activeActivityID = nil
+            activeSessionID = nil
+        }
+        guard let activityID else {
+            return false
+        }
+
+        let suppressed = AppNotifications.shared.shouldSuppressTaskNotification(
+            kind: "local",
+            localSessionID: sessionID.uuidString
+        )
+        let formattedPreview = AppNotifications.formatPreview(
+            preview,
+            fallback: charCount > 0 ? "共生成 \(charCount) 字" : "回复已完成"
+        )
+        let completedState = MiaoTurnAttributes.ContentState(
+            phase: .completed,
+            charCount: charCount,
+            detail: formattedPreview
+        )
+        let completedContent = ActivityContent(
+            state: completedState,
+            staleDate: Date().addingTimeInterval(60)
+        )
+
+        if suppressed || !liveActivityEnabled {
+            await Self.endActivity(id: activityID, content: completedContent, dismissalPolicy: .immediate)
+            return false
+        }
+
+        let displayTitle = Self.normalizedTitle(title)
+        let alertTitle = displayTitle.isEmpty ? "Miao 回复已完成" : "\(displayTitle) · 已完成"
+        let alertConfig = AlertConfiguration(
+            title: LocalizedStringResource(stringLiteral: alertTitle),
+            body: LocalizedStringResource(stringLiteral: formattedPreview),
+            sound: .default
+        )
+        await Self.updateActivity(id: activityID, content: completedContent, alertConfiguration: alertConfig)
+
+        pendingDismissTask?.cancel()
+        pendingDismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(12))
+            guard !Task.isCancelled else { return }
+            await Self.endActivity(
+                id: activityID,
+                content: completedContent,
+                dismissalPolicy: .after(Date().addingTimeInterval(30))
+            )
+            self?.pendingDismissTask = nil
+        }
+        return true
+    }
+
+    func endTurnDismiss(sessionID: UUID?) {
+        guard AppTestConfiguration.runID == nil else { return }
+        if let sessionID {
+            if activeSessionID == sessionID {
+                activeActivityID = nil
+                activeSessionID = nil
+            }
+            let key = sessionID.uuidString
+            let ids = Activity<MiaoTurnAttributes>.activities
+                .filter { $0.attributes.sessionID == key }
+                .map(\.id)
+            guard !ids.isEmpty else { return }
+            Task {
+                for id in ids {
+                    await Self.endActivity(id: id, content: nil, dismissalPolicy: .immediate)
+                }
+            }
+            return
+        }
+        dismissAllActivities()
+    }
+
+    func reconcileOnForeground(
+        runningSessionIDs: Set<UUID>,
+        activeSessionID targetSessionID: UUID?,
+        activeTitle: String
+    ) {
+        guard AppTestConfiguration.runID == nil else { return }
+        pendingDismissTask?.cancel()
+        pendingDismissTask = nil
+        let runningKeys = Set(runningSessionIDs.map(\.uuidString))
+        var keptID: String?
+        var keptSessionID: UUID?
+        var staleIDs: [String] = []
+        for activity in Activity<MiaoTurnAttributes>.activities {
+            if liveActivityEnabled,
+               keptID == nil,
+               activity.activityState == .active,
+               runningKeys.contains(activity.attributes.sessionID),
+               activity.content.state.phase != .completed {
+                keptID = activity.id
+                keptSessionID = UUID(uuidString: activity.attributes.sessionID)
+            } else {
+                staleIDs.append(activity.id)
+            }
+        }
+        if !staleIDs.isEmpty {
+            let idsToEnd = staleIDs
+            Task {
+                for id in idsToEnd {
+                    await Self.endActivity(id: id, content: nil, dismissalPolicy: .immediate)
+                }
+            }
+        }
+        if let keptID {
+            activeActivityID = keptID
+            activeSessionID = keptSessionID
+            return
+        }
+        activeActivityID = nil
+        activeSessionID = nil
+        if liveActivityEnabled,
+           let targetSessionID,
+           UIApplication.shared.applicationState == .active {
+            beginTurn(sessionID: targetSessionID, title: activeTitle)
+        }
+    }
+
+    private func dismissAllActivities() {
+        pendingDismissTask?.cancel()
+        pendingDismissTask = nil
+        activeActivityID = nil
+        activeSessionID = nil
+        let ids = Activity<MiaoTurnAttributes>.activities.map(\.id)
+        guard !ids.isEmpty else { return }
+        Task {
+            for id in ids {
+                await Self.endActivity(id: id, content: nil, dismissalPolicy: .immediate)
+            }
+        }
+    }
+
+    private func resolvedActivityID(for sessionID: UUID) -> String? {
+        if let activeActivityID,
+           Activity<MiaoTurnAttributes>.activities.contains(where: {
+               $0.id == activeActivityID
+                   && $0.attributes.sessionID == sessionID.uuidString
+                   && $0.activityState == .active
+           }) {
+            return activeActivityID
+        }
+        return Activity<MiaoTurnAttributes>.activities.first {
+            $0.attributes.sessionID == sessionID.uuidString && $0.activityState == .active
+        }?.id
+    }
+
+    private nonisolated static func updateActivity(
+        id: String,
+        content: ActivityContent<MiaoTurnAttributes.ContentState>,
+        alertConfiguration: AlertConfiguration? = nil
+    ) async {
+        guard let activity = Activity<MiaoTurnAttributes>.activities.first(where: { $0.id == id }) else {
+            return
+        }
+        await activity.update(content, alertConfiguration: alertConfiguration)
+    }
+
+    private nonisolated static func endActivity(
+        id: String,
+        content: ActivityContent<MiaoTurnAttributes.ContentState>?,
+        dismissalPolicy: ActivityUIDismissalPolicy
+    ) async {
+        guard let activity = Activity<MiaoTurnAttributes>.activities.first(where: { $0.id == id }) else {
+            return
+        }
+        await activity.end(content, dismissalPolicy: dismissalPolicy)
+    }
+
+    private static func normalizedTitle(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == "新对话" { return "" }
+        return trimmed
+    }
 }
