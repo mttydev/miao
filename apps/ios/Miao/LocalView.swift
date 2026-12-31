@@ -98,6 +98,14 @@ struct LocalView: View {
 
     private func handleIncomingURL(_ url: URL) {
         if url.host?.lowercased() == "auth" { return }
+        if url.host?.lowercased() == "local-session",
+           let idString = url.pathComponents.dropFirst().first,
+           let sessionID = UUID(uuidString: idString) {
+            activeRemote = nil
+            agent.selectSession(sessionID)
+            sidebarVisible = false
+            return
+        }
         let raw = url.absoluteString
         guard raw.hasPrefix("miao://pair") || url.host?.lowercased() == "pair" else { return }
         pairingURI = raw
