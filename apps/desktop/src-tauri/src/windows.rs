@@ -158,6 +158,19 @@ impl MainWindow {
             sync_webview2_bounds(&window);
         }
 
+        // The builder background is a light fallback; align the native window
+        // background with the current appearance while still hidden so the
+        // first visible frame matches dark mode before the webview paints.
+        #[cfg(target_os = "macos")]
+        if let Ok(theme) = window.theme() {
+            let background = if matches!(theme, tauri::Theme::Dark) {
+                tauri::window::Color(0x08, 0x08, 0x08, 0xFF)
+            } else {
+                tauri::window::Color(0xFA, 0xFA, 0xFA, 0xFF)
+            };
+            let _ = window.set_background_color(Some(background));
+        }
+
         let _ = window.show();
         // Ensure window is focused after creation (e.g., after update/relaunch)
         let _ = window.set_focus();
