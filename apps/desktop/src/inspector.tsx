@@ -18,6 +18,10 @@ import type {
 } from "@miao/app"
 import { For, Show, createMemo, createSignal, onCleanup } from "solid-js"
 import {
+  summarizeAcpSessionUsage,
+  type AcpExternalSession,
+} from "./acp-sessions"
+import {
   buildCreatorModePrompt,
   buildSandboxedWidgetSrcDoc,
   builtinStarterWidgets,
@@ -181,6 +185,13 @@ export type InspectorProps = {
   onOpenDeliveryProof?: () => void
   onExternalSyncStatus?: () => Promise<EngineExternalSyncStatus>
   onOpenExternalSyncSettings?: () => void
+  acpSession?: AcpExternalSession
+  acpModelLabel?: string
+  acpThoughtLabel?: string
+  acpTier?: string
+  acpProbing?: boolean
+  onOpenAcpModelPicker?: () => void
+  onRefreshAcpProbe?: () => void
 }
 
 const QUICK_SCRIPTS = ["git status", "git diff --stat", "bun test", "bun typecheck", "bun run build"] as const
@@ -808,8 +819,19 @@ export function InspectorPanel(props: InspectorProps) {
     }
   }
 
+  const acpUsageSummary = createMemo(() => summarizeAcpSessionUsage(props.acpSession))
+  const acpPlanEntries = createMemo(() => props.acpSession?.plan ?? [])
+  const acpOpenStepsCount = createMemo(() => {
+    if (!props.acpSession) return 0
+    const plan = acpPlanEntries()
+    if (plan.length > 0) {
+      return plan.filter((entry) => entry.status !== "completed" && entry.status !== "cancelled").length
+    }
+    return acpUsageSummary().toolCalls
+  })
+
   const todos = createMemo(() => extractSessionTodos(props.sessionState))
-  const openTodosCount = createMemo(() => countOpenTodos(todos()))
+  const openTodosCount = createMemo(() => (props.acpSession ? acpOpenStepsCount() : countOpenTodos(todos())))
   const completedTodos = createMemo(() => todos().filter((item) => item.status === "completed").length)
   const files = createMemo(() => props.vcsStatus?.files ?? [])
   const latestScopedFiles = createMemo(() =>
@@ -822,8 +844,29 @@ export function InspectorPanel(props: InspectorProps) {
     return files()
   })
 
-  // Context window: prefer live event telemetry, fall back to `usage.context` from usage_report
+  // Context window: when an external ACP session is open, prefer its ACP telemetry;
+  // otherwise prefer live native event telemetry, falling back to `usage.context`.
   const effectiveContext = createMemo<SessionContextUsage | undefined>(() => {
+    if (props.acpSession) {
+      const acpCtx = props.acpSession.contextUsage
+      const summary = acpUsageSummary()
+      if (acpCtx && (acpCtx.used > 0 || acpCtx.size > 0)) {
+        return {
+          tokens: acpCtx.used,
+          window: acpCtx.size > 0 ? acpCtx.size : undefined,
+          cacheHitRatio: summary.cacheHitRatio,
+          parts: [],
+        }
+      }
+      if (summary.inputTokens > 0) {
+        return {
+          tokens: summary.inputTokens,
+          cacheHitRatio: summary.cacheHitRatio,
+          parts: [],
+        }
+      }
+      return undefined
+    }
     if (props.contextUsage) return props.contextUsage
     const raw = props.usage
     if (!raw || typeof raw !== "object") return undefined
@@ -1287,7 +1330,7 @@ export function InspectorPanel(props: InspectorProps) {
                     <span class="miao-kicker text-v2-text-text-faint">{desktop.t("inspector.context")}</span>
                   </div>
                   <div class="flex items-center gap-1">
-                    <Show when={props.hasActiveSession && props.onCompactSession}>
+                    <Show when={!props.acpSession && props.hasActiveSession && props.onCompactSession}>
                       <button
                         type="button"
                         class="miao-press rounded-md border border-v2-border-border-muted/80 bg-v2-background-bg-deep/70 px-1.5 py-0.5 text-[10.5px] font-medium text-v2-text-text-muted hover:border-v2-border-border-strong hover:text-v2-text-text-base"
@@ -1300,9 +1343,15 @@ export function InspectorPanel(props: InspectorProps) {
                       type="button"
                       class="miao-press inline-flex size-6 items-center justify-center rounded-md text-v2-text-text-faint hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
                       title="Refresh"
-                      onClick={props.onRefreshUsage}
+                      onClick={() => {
+                        if (props.acpSession && props.onRefreshAcpProbe) {
+                          props.onRefreshAcpProbe()
+                        } else {
+                          props.onRefreshUsage()
+                        }
+                      }}
                     >
-                      <RefreshIcon class="size-3" />
+                      <RefreshIcon class={`size-3 ${props.acpSession && props.acpProbing ? "animate-spin" : ""}`} />
                     </button>
                   </div>
                 </div>
@@ -1499,8 +1548,152 @@ export function InspectorPanel(props: InspectorProps) {
                 </Show>
               </div>
 
+              {/* 2. External ACP Session Usage & Model Card (replaces native miao-cn session spend card while viewing an external ACP session) */}
+              <Show when={props.acpSession}>
+                {(acpSession) => (
+                  <div class="rounded-2xl border border-v2-border-border-muted/75 bg-v2-background-bg-base p-3.5">
+                    <div class="flex items-start justify-between gap-2">
+                      <div class="flex min-w-0 items-center gap-1.5">
+                        <TerminalIcon class="size-3.5 shrink-0 miao-accent-text opacity-85" />
+                        <span class="miao-kicker truncate text-v2-text-text-faint">
+                          {desktop.isZh() ? "外部 ACP 会话用量" : "External ACP Session"}
+                        </span>
+                      </div>
+                      <span class="miao-accent-pill shrink-0 rounded-md px-1.5 py-0.5 font-mono text-[10px]">
+                        {acpSession().agentLabel}
+                      </span>
+                    </div>
+
+                    <div class="mt-2.5 flex flex-col gap-1.5 rounded-xl border border-v2-border-border-muted/65 bg-v2-background-bg-deep/75 px-2.5 py-2">
+                      <div class="flex items-center justify-between gap-2 text-[11px]">
+                        <span class="text-v2-text-text-faint">{desktop.isZh() ? "当前模型" : "Active Model"}</span>
+                        <Show when={props.acpTier || acpSession().tier}>
+                          {(tier) => (
+                            <span class="rounded-full bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                              {tier()}
+                            </span>
+                          )}
+                        </Show>
+                      </div>
+                      <div class="flex items-center justify-between gap-2">
+                        <div class="min-w-0 flex-1">
+                          <div class="truncate text-12-medium text-v2-text-text-base">
+                            {props.acpModelLabel || acpSession().model || (desktop.isZh() ? "默认模型" : "Default model")}
+                          </div>
+                          <Show when={props.acpThoughtLabel || acpSession().thoughtLevel}>
+                            {(level) => (
+                              <div class="text-[10.5px] text-v2-text-text-faint">
+                                {desktop.isZh() ? `思考强度: ${level()}` : `Thinking: ${level()}`}
+                              </div>
+                            )}
+                          </Show>
+                        </div>
+                        <Show when={props.onOpenAcpModelPicker}>
+                          <button
+                            type="button"
+                            class="miao-press shrink-0 rounded-lg border miao-accent-border miao-accent-pill px-2 py-1 text-[10.5px] font-medium hover:opacity-90"
+                            onClick={() => props.onOpenAcpModelPicker?.()}
+                          >
+                            {desktop.isZh() ? "切换模型" : "Switch Model"}
+                          </button>
+                        </Show>
+                      </div>
+                      <div class="text-[10.5px] text-v2-text-text-faint">
+                        {desktop.isZh()
+                          ? "复用本机官方 CLI 订阅额度，不消耗 Miao 账户余额"
+                          : "Uses your local official CLI subscription; does not consume Miao balance."}
+                      </div>
+                    </div>
+
+                    <div class="mt-2.5 grid grid-cols-2 gap-1.5">
+                      <div class="rounded-xl bg-v2-background-bg-deep/75 px-2.5 py-2">
+                        <div class="flex items-center gap-1.5 text-[11px] text-v2-text-text-faint">
+                          <RepeatIcon class="size-3 shrink-0 text-v2-text-text-faint" />
+                          <span>{desktop.isZh() ? "轮次" : "Turns"}</span>
+                        </div>
+                        <div class="mt-0.5 font-mono text-[13px] font-medium text-v2-text-text-base">
+                          {acpUsageSummary().turns.toLocaleString()}
+                        </div>
+                      </div>
+                      <div class="rounded-xl bg-v2-background-bg-deep/75 px-2.5 py-2">
+                        <div class="flex items-center gap-1.5 text-[11px] text-v2-text-text-faint">
+                          <WrenchIcon class="size-3 shrink-0 text-v2-text-text-faint" />
+                          <span>{desktop.isZh() ? "工具调用" : "Tools"}</span>
+                        </div>
+                        <div class="mt-0.5 font-mono text-[13px] font-medium text-v2-text-text-base">
+                          {acpUsageSummary().toolCalls.toLocaleString()}
+                        </div>
+                      </div>
+                      <Show when={acpUsageSummary().inputTokens > 0}>
+                        <div class="rounded-xl bg-v2-background-bg-deep/75 px-2.5 py-2">
+                          <div class="flex items-center gap-1.5 text-[11px] text-v2-text-text-faint">
+                            <ArrowDownLeftIcon class="size-3 shrink-0 text-v2-text-text-faint" />
+                            <span>{desktop.isZh() ? "输入" : "Input"}</span>
+                          </div>
+                          <div class="mt-0.5 font-mono text-[13px] font-medium text-v2-text-text-base">
+                            {compactTokens(acpUsageSummary().inputTokens)}
+                          </div>
+                        </div>
+                      </Show>
+                      <Show when={acpUsageSummary().outputTokens > 0}>
+                        <div class="rounded-xl bg-v2-background-bg-deep/75 px-2.5 py-2">
+                          <div class="flex items-center gap-1.5 text-[11px] text-v2-text-text-faint">
+                            <ArrowUpRightIcon class="size-3 shrink-0 text-v2-text-text-faint" />
+                            <span>{desktop.isZh() ? "输出" : "Output"}</span>
+                          </div>
+                          <div class="mt-0.5 font-mono text-[13px] font-medium text-v2-text-text-base">
+                            {compactTokens(acpUsageSummary().outputTokens)}
+                          </div>
+                        </div>
+                      </Show>
+                      <Show when={acpUsageSummary().thoughtTokens > 0}>
+                        <div class="rounded-xl bg-v2-background-bg-deep/75 px-2.5 py-2">
+                          <div class="flex items-center gap-1.5 text-[11px] text-v2-text-text-faint">
+                            <BrainIcon class="size-3 shrink-0 text-v2-text-text-faint" />
+                            <span>{desktop.isZh() ? "推理" : "Thinking"}</span>
+                          </div>
+                          <div class="mt-0.5 font-mono text-[13px] font-medium text-v2-text-text-base">
+                            {compactTokens(acpUsageSummary().thoughtTokens)}
+                          </div>
+                        </div>
+                      </Show>
+                      <Show when={acpUsageSummary().cachedReadTokens > 0}>
+                        <div class="rounded-xl bg-v2-background-bg-deep/75 px-2.5 py-2">
+                          <div class="flex items-center gap-1.5 text-[11px] text-v2-text-text-faint">
+                            <ZapIcon class="size-3 shrink-0 miao-accent-text opacity-80" />
+                            <span>{desktop.isZh() ? "缓存读取" : "Cache Read"}</span>
+                          </div>
+                          <div class="mt-0.5 font-mono text-[13px] font-medium text-v2-text-text-base">
+                            {compactTokens(acpUsageSummary().cachedReadTokens)}
+                          </div>
+                        </div>
+                      </Show>
+                    </div>
+
+                    <Show when={acpUsageSummary().byModel.length > 0}>
+                      <div class="mt-3 flex flex-col gap-1 border-t border-v2-border-border-muted/60 pt-2.5">
+                        <div class="miao-kicker text-[10.5px] text-v2-text-text-faint">
+                          {desktop.isZh() ? "本会话模型分布" : "Models Used"}
+                        </div>
+                        <For each={acpUsageSummary().byModel}>
+                          {(entry) => (
+                            <div class="flex items-center justify-between gap-2 rounded-lg bg-v2-background-bg-deep/65 px-2 py-1 text-[11px]">
+                              <span class="truncate font-mono text-v2-text-text-base">{entry.model}</span>
+                              <span class="shrink-0 font-mono text-v2-text-text-faint">
+                                {entry.turns} {desktop.isZh() ? "轮" : "t"}
+                                {entry.tokens > 0 ? ` · ${compactTokens(entry.tokens)} tok` : ""}
+                              </span>
+                            </div>
+                          )}
+                        </For>
+                      </div>
+                    </Show>
+                  </div>
+                )}
+              </Show>
+
               {/* 2. Plan Quota Card (shown at top for subscription plan models, or on landing when no model is bound) */}
-              <Show when={showPlanQuotaCard()}>
+              <Show when={!props.acpSession && showPlanQuotaCard()}>
                 <div class="rounded-2xl border border-v2-border-border-muted/75 bg-v2-background-bg-base p-3.5">
                   <div class="flex items-center justify-between gap-2">
                     <div class="flex items-center gap-1.5">
@@ -1574,6 +1767,7 @@ export function InspectorPanel(props: InspectorProps) {
               </Show>
 
               {/* 3. Session Billing & Balance (API mode) OR Session Usage (Plan mode) */}
+              <Show when={!props.acpSession}>
               <div class="rounded-2xl border border-v2-border-border-muted/75 bg-v2-background-bg-base p-3.5">
                 <div class="flex items-start justify-between gap-2">
                   <div class="flex min-w-0 items-center gap-1.5">
@@ -1878,6 +2072,7 @@ export function InspectorPanel(props: InspectorProps) {
                   </div>
                 </Show>
               </div>
+              </Show>
 
               {/* 4. 24h Billing & Activity Strip */}
               <div class="rounded-2xl border border-v2-border-border-muted/75 bg-v2-background-bg-base p-3.5">
@@ -2268,7 +2463,10 @@ export function InspectorPanel(props: InspectorProps) {
 
           {/* Steps / Todos */}
           <Show when={props.tab === "plan"}>
-            <div class="miao-tab-enter flex flex-col gap-3">
+            <Show
+              when={props.acpSession}
+              fallback={
+                <div class="miao-tab-enter flex flex-col gap-3">
               <Show when={props.sessionState?.goal?.value?.objective}>
                 {(objective) => (
                   <div class="rounded-2xl border border-v2-border-border-muted/75 bg-v2-background-bg-base p-3.5">
@@ -2588,6 +2786,181 @@ export function InspectorPanel(props: InspectorProps) {
                 </div>
               </Show>
             </div>
+              }
+            >
+              {(acpSession) => {
+                const completedPlan = () =>
+                  acpPlanEntries().filter((entry) => entry.status === "completed").length
+                return (
+                  <div class="miao-tab-enter flex flex-col gap-3">
+                    {/* External ACP Live Plan */}
+                    <Show when={acpPlanEntries().length > 0}>
+                      <div class="rounded-2xl border border-v2-border-border-muted/75 bg-v2-background-bg-base p-3.5">
+                        <div class="flex items-center justify-between gap-2">
+                          <div class="flex items-center gap-1.5">
+                            <ListChecksIcon class="size-3.5 shrink-0 miao-accent-text opacity-85" />
+                            <span class="miao-kicker text-v2-text-text-faint">
+                              {desktop.isZh() ? "外部代理执行计划" : "External Agent Plan"}
+                            </span>
+                          </div>
+                          <span class="font-mono text-[11px] text-v2-text-text-faint">
+                            {completedPlan()}/{acpPlanEntries().length}
+                          </span>
+                        </div>
+                        <div class="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-v2-background-bg-layer-02">
+                          <div
+                            class="miao-bar-grow miao-accent-bg h-full rounded-full"
+                            style={{
+                              width: `${Math.round((completedPlan() / Math.max(1, acpPlanEntries().length)) * 100)}%`,
+                            }}
+                          />
+                        </div>
+                        <div class="mt-2.5 flex flex-col gap-1.5">
+                          <For each={acpPlanEntries()}>
+                            {(entry) => (
+                              <div class="flex items-start gap-2 rounded-xl border border-v2-border-border-muted/65 bg-v2-background-bg-deep/70 px-2.5 py-2">
+                                <div class="mt-0.5">
+                                  {todoIcon(
+                                    entry.status === "completed"
+                                      ? "completed"
+                                      : entry.status === "in_progress"
+                                        ? "in_progress"
+                                        : entry.status === "cancelled"
+                                          ? "cancelled"
+                                          : "pending",
+                                  )}
+                                </div>
+                                <div class="min-w-0 flex-1">
+                                  <div
+                                    class="text-12-regular leading-snug"
+                                    classList={{
+                                      "line-through text-v2-text-text-faint":
+                                        entry.status === "completed" || entry.status === "cancelled",
+                                      "text-v2-text-text-base":
+                                        entry.status !== "completed" && entry.status !== "cancelled",
+                                    }}
+                                  >
+                                    {entry.content}
+                                  </div>
+                                  <Show when={entry.priority}>
+                                    <span class="mt-1 inline-block rounded bg-v2-background-bg-layer-01 px-1.5 py-0.5 text-[10px] text-v2-text-text-faint">
+                                      {entry.priority}
+                                    </span>
+                                  </Show>
+                                </div>
+                              </div>
+                            )}
+                          </For>
+                        </div>
+                      </div>
+                    </Show>
+
+                    {/* External ACP Turn & Tool-Call Timeline */}
+                    <div class="rounded-2xl border border-v2-border-border-muted/75 bg-v2-background-bg-base p-3.5">
+                      <div class="flex items-center justify-between gap-2">
+                        <div class="flex items-center gap-1.5">
+                          <WrenchIcon class="size-3.5 shrink-0 miao-accent-text opacity-85" />
+                          <span class="miao-kicker text-v2-text-text-faint">
+                            {desktop.isZh() ? "外部代理执行步骤" : "External Agent Steps"}
+                          </span>
+                        </div>
+                        <span class="font-mono text-[11px] text-v2-text-text-faint">
+                          {acpSession().turns.length} {desktop.isZh() ? "轮" : "turns"}
+                        </span>
+                      </div>
+
+                      <Show
+                        when={acpSession().turns.length > 0}
+                        fallback={
+                          <p class="mt-2 text-11-regular text-v2-text-text-faint">
+                            {desktop.isZh() ? "发送消息后将在此实时显示执行步骤与工具调用。" : "Steps and tool calls will appear here as turns run."}
+                          </p>
+                        }
+                      >
+                        <div class="mt-2.5 flex flex-col gap-2">
+                          <For each={acpSession().turns}>
+                            {(turn, idx) => (
+                              <div class="rounded-xl border border-v2-border-border-muted/65 bg-v2-background-bg-deep/70 p-2.5">
+                                <div class="flex items-start justify-between gap-2">
+                                  <div class="min-w-0 flex-1">
+                                    <div class="flex items-center gap-1.5">
+                                      <span class="font-mono text-[10px] text-v2-text-text-faint">#{idx() + 1}</span>
+                                      <span class="truncate text-11-medium text-v2-text-text-base">{turn.prompt}</span>
+                                    </div>
+                                    <div class="mt-1 flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-v2-text-text-faint">
+                                      <Show when={turn.model}>
+                                        {(m) => <span class="rounded bg-v2-background-bg-layer-01 px-1.5 py-0.5">{m()}</span>}
+                                      </Show>
+                                      <Show when={turn.thoughtLevel}>
+                                        {(lvl) => <span class="rounded bg-v2-background-bg-layer-01 px-1.5 py-0.5">{lvl()}</span>}
+                                      </Show>
+                                      <Show when={turn.usage && turn.usage.total_tokens > 0}>
+                                        <span>{compactTokens(turn.usage!.total_tokens)} tok</span>
+                                      </Show>
+                                    </div>
+                                  </div>
+                                  <span
+                                    class="shrink-0 rounded-full px-1.5 py-0.5 text-[10px]"
+                                    classList={{
+                                      "miao-accent-pill": turn.state === "running",
+                                      "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300": turn.state === "done",
+                                      "miao-rust-pill": turn.state === "error" || turn.state === "cancelled",
+                                    }}
+                                  >
+                                    {turn.state === "running"
+                                      ? desktop.isZh()
+                                        ? "运行中"
+                                        : "Running"
+                                      : turn.state === "done"
+                                        ? desktop.isZh()
+                                          ? "完成"
+                                          : "Done"
+                                        : turn.state === "cancelled"
+                                          ? desktop.isZh()
+                                            ? "已取消"
+                                            : "Cancelled"
+                                          : desktop.isZh()
+                                            ? "出错"
+                                            : "Error"}
+                                  </span>
+                                </div>
+
+                                <Show when={turn.toolCalls.length > 0}>
+                                  <div class="mt-2 flex flex-col gap-1 border-t border-v2-border-border-muted/50 pt-1.5">
+                                    <For each={turn.toolCalls}>
+                                      {(tc) => (
+                                        <div class="flex items-center justify-between gap-2 text-[11px]">
+                                          <span class="min-w-0 flex-1 truncate font-mono text-v2-text-text-muted">{tc.title}</span>
+                                          <span class="shrink-0 rounded bg-v2-background-bg-layer-01 px-1.5 py-0.5 font-mono text-[9.5px] text-v2-text-text-faint">
+                                            {tc.status}
+                                          </span>
+                                        </div>
+                                      )}
+                                    </For>
+                                  </div>
+                                </Show>
+
+                                <Show when={turn.violations.length > 0}>
+                                  <div class="mt-2 flex flex-col gap-1 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2 py-1.5 text-[10.5px] text-v2-text-text-muted">
+                                    <For each={turn.violations}>
+                                      {(v) => (
+                                        <div>
+                                          <strong>{v.action}:</strong> {v.reason}
+                                        </div>
+                                      )}
+                                    </For>
+                                  </div>
+                                </Show>
+                              </div>
+                            )}
+                          </For>
+                        </div>
+                      </Show>
+                    </div>
+                  </div>
+                )
+              }}
+            </Show>
           </Show>
 
           {/* Git Changes & Unified Diff */}

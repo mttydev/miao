@@ -1,9 +1,14 @@
 import type {
   EngineAcpCapabilityAffordance,
   EngineAcpCapabilityViolation,
+  EngineAcpConfigOption,
+  EngineAcpContextUsage,
   EngineAcpListResponse,
+  EngineAcpModelOption,
+  EngineAcpPlanEntry,
   EngineAcpToolCallSummary,
   EngineAcpTrustTier,
+  EngineAcpTurnUsage,
 } from "@miao/app"
 
 export type AcpSelectableAgent = {
@@ -16,6 +21,25 @@ export type AcpSelectableAgent = {
   configured: boolean
 }
 
+export type AcpModelChoice = {
+  id: string
+  name: string
+  description?: string
+}
+
+export type AcpAgentRuntimeMeta = {
+  models: EngineAcpModelOption[]
+  currentModel?: string
+  configOptions: EngineAcpConfigOption[]
+  tier?: string
+  probedAt: number
+}
+
+export type AcpModelPreference = {
+  model?: string
+  thoughtLevel?: string
+}
+
 export type AcpChatTurn = {
   id: string
   prompt: string
@@ -23,6 +47,9 @@ export type AcpChatTurn = {
   state: "running" | "done" | "error" | "cancelled"
   toolCalls: EngineAcpToolCallSummary[]
   violations: EngineAcpCapabilityViolation[]
+  model?: string
+  thoughtLevel?: string
+  usage?: EngineAcpTurnUsage
   error?: string
   stderrTail?: string
   createdAt: number
@@ -36,12 +63,35 @@ export type AcpExternalSession = {
   title: string
   updatedAt: number
   externalSessionId?: string
+  model?: string
+  thoughtLevel?: string
+  tier?: string
   honestyMatrix?: EngineAcpCapabilityAffordance[]
   effectivePermission?: "read_only" | "prompted" | "auto_approve"
+  contextUsage?: EngineAcpContextUsage
+  plan?: EngineAcpPlanEntry[]
   turns: AcpChatTurn[]
 }
 
+export type AcpSessionUsageSummary = {
+  turns: number
+  toolCalls: number
+  inputTokens: number
+  outputTokens: number
+  cachedReadTokens: number
+  thoughtTokens: number
+  totalTokens: number
+  cacheHitRatio?: number
+  contextUsage?: EngineAcpContextUsage
+  byModel: Array<{
+    model: string
+    turns: number
+    tokens: number
+  }>
+}
+
 const STORAGE_KEY = "miao.desktop.acpSessions.v1"
+const PREFS_STORAGE_KEY = "miao.desktop.acpModelPrefs.v1"
 const MAX_STORED_SESSIONS = 24
 const MAX_STORED_TURNS_PER_SESSION = 40
 
@@ -88,7 +138,12 @@ export function buildSelectableAcpAgents(data: EngineAcpListResponse | undefined
   })
 }
 
-export function createAcpExternalSession(agent: AcpSelectableAgent, prompt: string, workspace?: string): AcpExternalSession {
+export function createAcpExternalSession(
+  agent: AcpSelectableAgent,
+  prompt: string,
+  workspace?: string,
+  initial?: { model?: string; thoughtLevel?: string; tier?: string },
+): AcpExternalSession {
   const cleanTitle = prompt.replace(/\s+/g, " ").trim().slice(0, 60) || agent.label
   return {
     id: `acp_${crypto.randomUUID().replaceAll("-", "").slice(0, 20)}`,
@@ -97,7 +152,143 @@ export function createAcpExternalSession(agent: AcpSelectableAgent, prompt: stri
     workspace,
     title: cleanTitle,
     updatedAt: Date.now(),
+    model: initial?.model,
+    thoughtLevel: initial?.thoughtLevel,
+    tier: initial?.tier,
     turns: [],
+  }
+}
+
+export function extractAcpModelChoices(meta: AcpAgentRuntimeMeta | undefined): {
+  choices: AcpModelChoice[]
+  currentModel?: string
+  thoughtOption?: EngineAcpConfigOption
+  tier?: string
+} {
+  if (!meta) return { choices: [] }
+  const modelConfig = meta.configOptions.find(
+    (opt) => opt.category?.toLowerCase() === "model" || opt.id.toLowerCase() === "model",
+  )
+  const thoughtOption = meta.configOptions.find(
+    (opt) => opt.category?.toLowerCase() === "thought_level" || opt.id.toLowerCase() === "thought_level",
+  )
+  if (modelConfig && modelConfig.options.length > 0) {
+    return {
+      choices: modelConfig.options.map((opt) => ({
+        id: opt.value,
+        name: opt.name,
+        description: opt.description,
+      })),
+      currentModel: modelConfig.current_value ?? meta.currentModel,
+      thoughtOption: thoughtOption && thoughtOption.options.length > 0 ? thoughtOption : undefined,
+      tier: meta.tier,
+    }
+  }
+  return {
+    choices: meta.models.map((item) => ({
+      id: item.id,
+      name: item.name,
+      description: item.description,
+    })),
+    currentModel: meta.currentModel,
+    thoughtOption: thoughtOption && thoughtOption.options.length > 0 ? thoughtOption : undefined,
+    tier: meta.tier,
+  }
+}
+
+export function resolveAcpModelLabel(modelId: string | undefined, choices: AcpModelChoice[]): string | undefined {
+  if (!modelId) return undefined
+  const matched = choices.find((item) => item.id === modelId)
+  return matched?.name ?? modelId
+}
+
+export function resolveAcpThoughtLabel(
+  value: string | undefined,
+  thoughtOption: EngineAcpConfigOption | undefined,
+): string | undefined {
+  if (!value) return undefined
+  const matched = thoughtOption?.options.find((item) => item.value === value)
+  return matched?.name ?? value
+}
+
+export function summarizeAcpSessionUsage(session: AcpExternalSession | undefined): AcpSessionUsageSummary {
+  if (!session) {
+    return {
+      turns: 0,
+      toolCalls: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      cachedReadTokens: 0,
+      thoughtTokens: 0,
+      totalTokens: 0,
+      byModel: [],
+    }
+  }
+  let toolCalls = 0
+  let inputTokens = 0
+  let outputTokens = 0
+  let cachedReadTokens = 0
+  let thoughtTokens = 0
+  let totalTokens = 0
+  const modelMap = new Map<string, { turns: number; tokens: number }>()
+
+  for (const turn of session.turns) {
+    toolCalls += turn.toolCalls.length
+    const u = turn.usage
+    if (u) {
+      inputTokens += u.input_tokens || 0
+      outputTokens += u.output_tokens || 0
+      cachedReadTokens += u.cached_read_tokens || 0
+      thoughtTokens += u.thought_tokens || 0
+      totalTokens += u.total_tokens || 0
+    }
+    const modelKey = turn.model || session.model || session.agentLabel
+    const entry = modelMap.get(modelKey) ?? { turns: 0, tokens: 0 }
+    entry.turns += 1
+    entry.tokens += u?.total_tokens ?? 0
+    modelMap.set(modelKey, entry)
+  }
+
+  const cacheHitRatio =
+    inputTokens > 0 && cachedReadTokens > 0 ? Math.min(1, cachedReadTokens / inputTokens) : undefined
+
+  return {
+    turns: session.turns.length,
+    toolCalls,
+    inputTokens,
+    outputTokens,
+    cachedReadTokens,
+    thoughtTokens,
+    totalTokens,
+    cacheHitRatio,
+    contextUsage: session.contextUsage,
+    byModel: Array.from(modelMap.entries()).map(([model, stats]) => ({
+      model,
+      turns: stats.turns,
+      tokens: stats.tokens,
+    })),
+  }
+}
+
+export function loadAcpModelPrefs(): Record<string, AcpModelPreference> {
+  if (typeof localStorage !== "object") return {}
+  try {
+    const raw = localStorage.getItem(PREFS_STORAGE_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {}
+    return parsed as Record<string, AcpModelPreference>
+  } catch {
+    return {}
+  }
+}
+
+export function saveAcpModelPrefs(prefs: Record<string, AcpModelPreference>): void {
+  if (typeof localStorage !== "object") return
+  try {
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs))
+  } catch {
+    // Ignore storage quota errors cleanly.
   }
 }
 

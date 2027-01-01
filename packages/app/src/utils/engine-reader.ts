@@ -312,6 +312,46 @@ export type EngineAcpCapabilityAffordance = {
   disabled_reason?: string
 }
 
+export type EngineAcpModelOption = {
+  id: string
+  name: string
+  description?: string
+}
+
+export type EngineAcpConfigChoice = {
+  value: string
+  name: string
+  description?: string
+}
+
+export type EngineAcpConfigOption = {
+  id: string
+  name: string
+  category?: string
+  current_value?: string
+  options: EngineAcpConfigChoice[]
+}
+
+export type EngineAcpTurnUsage = {
+  input_tokens: number
+  output_tokens: number
+  cached_read_tokens?: number
+  cached_write_tokens?: number
+  thought_tokens?: number
+  total_tokens: number
+}
+
+export type EngineAcpContextUsage = {
+  used: number
+  size: number
+}
+
+export type EngineAcpPlanEntry = {
+  content: string
+  status: string
+  priority?: string
+}
+
 export type EngineAcpProbeResult = {
   agent: string
   reachable: boolean
@@ -324,6 +364,10 @@ export type EngineAcpProbeResult = {
   }
   honesty_matrix: EngineAcpCapabilityAffordance[]
   agent_info?: Record<string, unknown>
+  models?: EngineAcpModelOption[]
+  current_model?: string
+  config_options?: EngineAcpConfigOption[]
+  tier?: string
   error?: string
 }
 
@@ -355,6 +399,14 @@ export type EngineAcpRunStatus = {
   capabilities?: EngineAcpProbeResult["capabilities"] | null
   honesty_matrix?: EngineAcpCapabilityAffordance[] | null
   effective_permission?: "read_only" | "prompted" | "auto_approve" | null
+  model?: string | null
+  thought_level?: string | null
+  models?: EngineAcpModelOption[]
+  config_options?: EngineAcpConfigOption[]
+  tier?: string | null
+  usage?: EngineAcpTurnUsage | null
+  context_usage?: EngineAcpContextUsage | null
+  plan?: EngineAcpPlanEntry[]
   violations?: EngineAcpCapabilityViolation[]
   stderr_tail?: string | null
   error?: string | null
@@ -925,6 +977,8 @@ export function createEngineReader(input: {
       workspace?: string
       ceiling?: "read_only" | "prompted" | "auto_approve"
       external_session_id?: string
+      model?: string
+      thought_level?: string
     }) {
       return (await transport.request("acp_run_start", {
         name: input.name,
@@ -932,6 +986,8 @@ export function createEngineReader(input: {
         ...(input.workspace ? { workspace: input.workspace } : {}),
         ...(input.ceiling ? { ceiling: input.ceiling } : {}),
         ...(input.external_session_id ? { external_session_id: input.external_session_id } : {}),
+        ...(input.model ? { model: input.model } : {}),
+        ...(input.thought_level ? { thought_level: input.thought_level } : {}),
       })) as EngineAcpRunStartResponse
     },
     /** Poll live streaming status of an external ACP run. */

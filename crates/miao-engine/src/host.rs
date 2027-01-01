@@ -713,6 +713,8 @@ impl Host {
                 workspace,
                 ceiling,
                 external_session_id,
+                model,
+                thought_level,
             } => {
                 let trimmed_prompt = prompt.trim();
                 if trimmed_prompt.is_empty() {
@@ -742,6 +744,8 @@ impl Host {
                     trimmed_prompt.to_owned(),
                     parent_ceiling,
                     external_session_id,
+                    model,
+                    thought_level,
                 );
                 Ok(json!({
                     "run_id": run_id,
@@ -1275,6 +1279,8 @@ fn start_acp_run(
     prompt: String,
     parent_ceiling: crate::acp_client::PermissionCeiling,
     external_session_id: Option<String>,
+    model: Option<String>,
+    thought_level: Option<String>,
 ) -> String {
     let run_id = format!("acprun_{}", uuid::Uuid::new_v4().simple());
     let cancel = tokio_util::sync::CancellationToken::new();
@@ -1312,12 +1318,16 @@ fn start_acp_run(
 
     let run_id_task = run_id.clone();
     tokio::spawn(async move {
-        let outcome = crate::acp_client::run_with_ceiling_and_progress(
+        let outcome = crate::acp_client::run_with_options(
             &agent,
             &cwd,
             &prompt,
             parent_ceiling,
-            external_session_id.as_deref(),
+            crate::acp_client::AcpRunOptions {
+                external_session_id: external_session_id.as_deref(),
+                model: model.as_deref(),
+                thought_level: thought_level.as_deref(),
+            },
             cancel.clone(),
             Some(progress),
         )
@@ -1361,6 +1371,14 @@ fn get_acp_run_status(run_id: &str) -> Option<Value> {
             "capabilities": res.capabilities,
             "honesty_matrix": res.capabilities.honesty_matrix(),
             "effective_permission": res.effective_permission,
+            "model": res.model,
+            "thought_level": res.thought_level,
+            "models": res.models,
+            "config_options": res.config_options,
+            "tier": res.tier,
+            "usage": res.usage,
+            "context_usage": res.context_usage,
+            "plan": res.plan,
             "violations": res.violations,
             "stderr_tail": res.stderr_tail,
             "error": run.error,
@@ -1381,6 +1399,14 @@ fn get_acp_run_status(run_id: &str) -> Option<Value> {
         "capabilities": snap.capabilities,
         "honesty_matrix": honesty_matrix,
         "effective_permission": snap.effective_permission,
+        "model": snap.model,
+        "thought_level": snap.thought_level,
+        "models": snap.models,
+        "config_options": snap.config_options,
+        "tier": snap.tier,
+        "usage": snap.usage,
+        "context_usage": snap.context_usage,
+        "plan": snap.plan,
         "violations": [],
         "error": run.error,
     }))
