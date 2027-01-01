@@ -860,17 +860,17 @@ struct SelectableTextView: UIViewRepresentable {
 /// TextKit 1 `UITextView` subclass used for inline bubble selection.
 /// - Uses TextKit 1 (`NSLayoutManager`) for deterministic, exact height
 ///   measurement so the last lines are never clipped inside `List` cells.
+/// - Selects the exact word under the user's double-tap coordinate and pops
+///   UIKit's native edit menu immediately, matching native chat apps.
 /// - Attaches a passive simultaneous tap recognizer to the enclosing
 ///   `UIScrollView` (`UICollectionView`) so tapping any blank space outside
 ///   the bubble exits inline selection cleanly.
-/// - Prompts the enclosing `UICollectionView` to re-run self-sizing on mount
-///   and unmount so rows below reflow immediately without overlapping or
-///   swallowing text.
 final class DismissibleSelectableTextView: UITextView, UIGestureRecognizerDelegate {
     var onDismissOutside: (() -> Void)?
+    var hasAppliedInitialSelection = false
+    let mountedAt = Date()
     private weak var observedScrollView: UIScrollView?
     private var outsideTapRecognizer: UITapGestureRecognizer?
-    private let mountedAt = Date()
     private var lastMeasuredWidth: CGFloat = 0
 
     init() {
@@ -922,6 +922,123 @@ final class DismissibleSelectableTextView: UITextView, UIGestureRecognizerDelega
 
     private func exactHeight(forWidth width: CGFloat) -> CGFloat {
         exactSize(forMaxWidth: width).height
+    }
+
+    /// Selects the exact word at `tapPoint` (in this text view's coordinate space)
+    /// and immediately displays UIKit's native selection edit menu (`询问 Miao | 拷贝 | 全选 | 查询`).
+    func applyInitialWordSelection(at tapPoint: CGPoint?) {
+        let nsText = (attributedText?.string ?? text ?? "") as NSString
+        guard nsText.length > 0 else {
+            hasAppliedInitialSelection = true
+            return
+        }
+        layoutIfNeeded()
+        layoutManager.ensureLayout(for: textContainer)
+        becomeFirstResponder()
+
+        let chosenRange = resolveWordRange(at: tapPoint, in: nsText)
+        selectedRange = chosenRange
+        hasAppliedInitialSelection = true
+
+        presentNativeEditMenu(for: chosenRange)
+    }
+
+    private func resolveWordRange(at tapPoint: CGPoint?, in nsText: NSString) -> NSRange {
+        guard nsText.length > 0 else { return NSRange(location: 0, length: 0) }
+        var charIndex = 0
+        if let tapPoint, bounds.width > 0, bounds.height > 0 {
+            let clamped = CGPoint(
+                x: min(max(0, tapPoint.x), max(0, bounds.width - 1)),
+                y: min(max(0, tapPoint.y), max(0, bounds.height - 1))
+            )
+            if let pos = closestPosition(to: clamped) {
+                charIndex = offset(from: beginningOfDocument, to: pos)
+            }
+        }
+        charIndex = min(max(0, charIndex), max(0, nsText.length - 1))
+
+        // Prefer UIKit's native UITextInput tokenizer (supports CJK + Latin word segmentation).
+        if let pos = position(from: beginningOfDocument, offset: charIndex) {
+            let candidates: [UITextRange?] = [
+                tokenizer.rangeEnclosingPosition(pos, with: .word, inDirection: .layout(.left)),
+                tokenizer.rangeEnclosingPosition(pos, with: .word, inDirection: .layout(.right)),
+                position(from: pos, offset: -1).flatMap {
+                    tokenizer.rangeEnclosingPosition($0, with: .word, inDirection: .layout(.left))
+                },
+                position(from: pos, offset: 1).flatMap {
+                    tokenizer.rangeEnclosingPosition($0, with: .word, inDirection: .layout(.right))
+                },
+            ]
+            for range in candidates {
+                if let range, !range.isEmpty {
+                    let loc = offset(from: beginningOfDocument, to: range.start)
+                    let len = offset(from: range.start, to: range.end)
+                    if loc >= 0, len > 0, loc + len <= nsText.length {
+                        let sub = nsText.substring(with: NSRange(location: loc, length: len))
+                        if !sub.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            return NSRange(location: loc, length: len)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fallback to Foundation `.byWords` enumeration around `charIndex`.
+        var nearestWord: NSRange?
+        var nearestDistance = Int.max
+        nsText.enumerateSubstrings(
+            in: NSRange(location: 0, length: nsText.length),
+            options: [.byWords, .substringNotRequired]
+        ) { _, subRange, _, stop in
+            if NSLocationInRange(charIndex, subRange) {
+                nearestWord = subRange
+                stop.pointee = true
+                return
+            }
+            let dist = charIndex < subRange.location
+                ? (subRange.location - charIndex)
+                : (charIndex - NSMaxRange(subRange))
+            if dist < nearestDistance {
+                nearestDistance = dist
+                nearestWord = subRange
+            }
+        }
+        if let nearestWord, nearestWord.length > 0 {
+            return nearestWord
+        }
+
+        return nsText.rangeOfComposedCharacterSequence(at: charIndex)
+    }
+
+    private func presentNativeEditMenu(for range: NSRange) {
+        guard range.length > 0,
+              let start = position(from: beginningOfDocument, offset: range.location),
+              let end = position(from: start, offset: range.length),
+              let textRange = textRange(from: start, to: end)
+        else { return }
+
+        let selectionRect = convert(firstRect(for: textRange), from: textInputView)
+        let anchorPoint = CGPoint(
+            x: selectionRect.midX.isFinite ? selectionRect.midX : bounds.midX,
+            y: selectionRect.minY.isFinite ? selectionRect.minY : bounds.minY
+        )
+
+        let builtInMenu = (interactions + textInputView.interactions)
+            .compactMap { $0 as? UIEditMenuInteraction }
+            .first
+        if let builtInMenu {
+            let config = UIEditMenuConfiguration(identifier: nil, sourcePoint: anchorPoint)
+            builtInMenu.presentEditMenu(with: config)
+        } else {
+            // Standard UIKit fallback: `select(nil)` at a caret selects the word
+            // and automatically triggers UIKit's native edit menu.
+            let midpoint = min(range.location + max(0, range.length / 2), (text as NSString?)?.length ?? range.location)
+            selectedRange = NSRange(location: midpoint, length: 0)
+            select(nil)
+            if selectedRange.length == 0 {
+                selectedRange = range
+            }
+        }
     }
 
     override func didMoveToSuperview() {
@@ -1013,19 +1130,285 @@ final class DismissibleSelectableTextView: UITextView, UIGestureRecognizerDelega
     }
 }
 
+/// Renders Markdown into a styled `NSAttributedString` matching `MarkdownChunkView`'s
+/// visual hierarchy (headings, bold/italic, inline code, lists, blockquotes, fenced code)
+/// so double-tapping an assistant bubble enters native text selection without flashing raw
+/// Markdown tokens (`##`, `**`) or shifting line positions under the user's finger.
+@MainActor
+enum InlineMarkdownAttributedBuilder {
+    static func build(
+        from rawMarkdown: String,
+        baseFontSize: CGFloat = 16,
+        textColor: UIColor = .label
+    ) -> NSAttributedString {
+        let sanitized = LocalMarkdown.sanitizeSingleTildes(rawMarkdown)
+        let lines = sanitized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let result = NSMutableAttributedString()
+
+        var activeFenceChar: Character?
+        var activeFenceCount = 0
+        var codeBuffer: [String] = []
+        var paragraphBuffer: [String] = []
+
+        func appendBlock(_ attr: NSAttributedString) {
+            guard attr.length > 0 else { return }
+            if result.length > 0 {
+                result.append(NSAttributedString(string: "\n"))
+            }
+            result.append(attr)
+        }
+
+        func flushParagraph() {
+            guard !paragraphBuffer.isEmpty else { return }
+            let joined = paragraphBuffer.joined(separator: "\n")
+            paragraphBuffer.removeAll(keepingCapacity: true)
+            let style = NSMutableParagraphStyle()
+            style.lineSpacing = 3
+            style.paragraphSpacing = 10
+            appendBlock(inlineAttributed(joined, fontSize: baseFontSize, weight: .regular, color: textColor, paragraphStyle: style))
+        }
+
+        func flushCodeBlock() {
+            guard !codeBuffer.isEmpty else { return }
+            let joined = codeBuffer.joined(separator: "\n")
+            codeBuffer.removeAll(keepingCapacity: true)
+            let style = NSMutableParagraphStyle()
+            style.lineSpacing = 2
+            style.paragraphSpacing = 10
+            style.firstLineHeadIndent = 8
+            style.headIndent = 8
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.monospacedSystemFont(ofSize: max(12, baseFontSize - 1.5), weight: .regular),
+                .foregroundColor: textColor,
+                .backgroundColor: UIColor.secondarySystemFill.withAlphaComponent(0.45),
+                .paragraphStyle: style,
+            ]
+            appendBlock(NSAttributedString(string: joined, attributes: attrs))
+        }
+
+        for line in lines {
+            let strippedIndent = line.drop(while: { $0 == " " })
+            let indentCount = line.count - strippedIndent.count
+
+            if indentCount <= 3, let first = strippedIndent.first, first == "`" || first == "~" {
+                let runCount = strippedIndent.prefix(while: { $0 == first }).count
+                if runCount >= 3 {
+                    if let current = activeFenceChar {
+                        let rest = strippedIndent.dropFirst(runCount).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if first == current && runCount >= activeFenceCount && rest.isEmpty {
+                            flushCodeBlock()
+                            activeFenceChar = nil
+                            activeFenceCount = 0
+                            continue
+                        }
+                    } else {
+                        let info = strippedIndent.dropFirst(runCount)
+                        if first == "~" || !info.contains("`") {
+                            flushParagraph()
+                            activeFenceChar = first
+                            activeFenceCount = runCount
+                            continue
+                        }
+                    }
+                }
+            }
+
+            if activeFenceChar != nil {
+                codeBuffer.append(line)
+                continue
+            }
+
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty {
+                flushParagraph()
+                continue
+            }
+
+            // Horizontal rule (`---`, `***`, `___`)
+            if trimmed.count >= 3,
+               let ch = trimmed.first,
+               (ch == "-" || ch == "*" || ch == "_"),
+               trimmed.allSatisfy({ $0 == ch || $0 == " " }) {
+                flushParagraph()
+                continue
+            }
+
+            // ATX Heading (`# `..`###### `)
+            if let heading = parseHeading(trimmed) {
+                flushParagraph()
+                let headingSize: CGFloat
+                switch heading.level {
+                case 1: headingSize = baseFontSize + 7
+                case 2: headingSize = baseFontSize + 4
+                case 3: headingSize = baseFontSize + 2
+                case 4: headingSize = baseFontSize + 1
+                default: headingSize = baseFontSize
+                }
+                let style = NSMutableParagraphStyle()
+                style.lineSpacing = 3
+                style.paragraphSpacing = 8
+                style.paragraphSpacingBefore = result.length > 0 ? 6 : 0
+                appendBlock(inlineAttributed(heading.text, fontSize: headingSize, weight: .semibold, color: textColor, paragraphStyle: style))
+                continue
+            }
+
+            // Blockquote (`> `)
+            if trimmed.hasPrefix(">") {
+                flushParagraph()
+                var content = String(trimmed.dropFirst())
+                if content.hasPrefix(" ") { content.removeFirst() }
+                let style = NSMutableParagraphStyle()
+                style.lineSpacing = 3
+                style.paragraphSpacing = 6
+                style.firstLineHeadIndent = 12
+                style.headIndent = 12
+                appendBlock(inlineAttributed(content, fontSize: baseFontSize, weight: .regular, color: UIColor.secondaryLabel, paragraphStyle: style))
+                continue
+            }
+
+            // Unordered list (`- `, `* `, `+ `)
+            if trimmed.count >= 2,
+               let first = trimmed.first,
+               (first == "-" || first == "*" || first == "+"),
+               trimmed.dropFirst().first == " " {
+                flushParagraph()
+                let itemText = "• " + String(trimmed.dropFirst(2))
+                let style = NSMutableParagraphStyle()
+                style.lineSpacing = 3
+                style.paragraphSpacing = 5
+                style.firstLineHeadIndent = 4
+                style.headIndent = 16
+                appendBlock(inlineAttributed(itemText, fontSize: baseFontSize, weight: .regular, color: textColor, paragraphStyle: style))
+                continue
+            }
+
+            // Ordered list (`1. `)
+            if let dotIdx = trimmed.firstIndex(of: "."),
+               dotIdx > trimmed.startIndex,
+               trimmed[..<dotIdx].allSatisfy(\.isNumber),
+               trimmed.index(after: dotIdx) < trimmed.endIndex,
+               trimmed[trimmed.index(after: dotIdx)] == " " {
+                flushParagraph()
+                let style = NSMutableParagraphStyle()
+                style.lineSpacing = 3
+                style.paragraphSpacing = 5
+                style.firstLineHeadIndent = 4
+                style.headIndent = 20
+                appendBlock(inlineAttributed(trimmed, fontSize: baseFontSize, weight: .regular, color: textColor, paragraphStyle: style))
+                continue
+            }
+
+            paragraphBuffer.append(line)
+        }
+
+        flushParagraph()
+        flushCodeBlock()
+
+        // Strip trailing paragraph spacing on the final block so bubble height stays snug.
+        if result.length > 0 {
+            let lastRange = NSRange(location: result.length - 1, length: 1)
+            if let existing = result.attribute(.paragraphStyle, at: lastRange.location, effectiveRange: nil) as? NSParagraphStyle,
+               let mutable = existing.mutableCopy() as? NSMutableParagraphStyle {
+                mutable.paragraphSpacing = 0
+                var fullLastPara = NSRange(location: 0, length: 0)
+                _ = result.attribute(.paragraphStyle, at: lastRange.location, effectiveRange: &fullLastPara)
+                result.addAttribute(.paragraphStyle, value: mutable, range: fullLastPara)
+            }
+        }
+        return result
+    }
+
+    private static func parseHeading(_ trimmed: String) -> (level: Int, text: String)? {
+        let hashes = trimmed.prefix(while: { $0 == "#" })
+        guard (1...6).contains(hashes.count) else { return nil }
+        let rest = trimmed.dropFirst(hashes.count)
+        guard rest.first == " " else { return nil }
+        let text = rest.trimmingCharacters(in: .whitespaces)
+        guard !text.isEmpty else { return nil }
+        return (hashes.count, text)
+    }
+
+    private static func inlineAttributed(
+        _ raw: String,
+        fontSize: CGFloat,
+        weight: UIFont.Weight,
+        color: UIColor,
+        paragraphStyle: NSParagraphStyle
+    ) -> NSAttributedString {
+        let baseFont = UIFont.systemFont(ofSize: fontSize, weight: weight)
+        let options = AttributedString.MarkdownParsingOptions(
+            allowsExtendedAttributes: false,
+            interpretedSyntax: .inlineOnlyPreservingWhitespace,
+            failurePolicy: .returnPartiallyParsedIfPossible
+        )
+        guard let parsed = try? AttributedString(markdown: raw, options: options) else {
+            return NSAttributedString(string: raw, attributes: [
+                .font: baseFont,
+                .foregroundColor: color,
+                .paragraphStyle: paragraphStyle,
+            ])
+        }
+
+        let mutable = NSMutableAttributedString(parsed)
+        let fullRange = NSRange(location: 0, length: mutable.length)
+        mutable.addAttribute(.paragraphStyle, value: paragraphStyle, range: fullRange)
+        mutable.addAttribute(.foregroundColor, value: color, range: fullRange)
+
+        mutable.enumerateAttributes(in: fullRange, options: []) { attrs, range, _ in
+            if let existingFont = attrs[.font] as? UIFont {
+                let traits = existingFont.fontDescriptor.symbolicTraits
+                let resolvedFont: UIFont
+                if traits.contains(.traitMonoSpace) {
+                    resolvedFont = UIFont.monospacedSystemFont(ofSize: max(12, fontSize - 1), weight: weight)
+                    mutable.addAttribute(.backgroundColor, value: UIColor.secondarySystemFill.withAlphaComponent(0.5), range: range)
+                } else {
+                    var targetTraits: UIFontDescriptor.SymbolicTraits = []
+                    if traits.contains(.traitBold) || weight == .semibold || weight == .bold {
+                        targetTraits.insert(.traitBold)
+                    }
+                    if traits.contains(.traitItalic) {
+                        targetTraits.insert(.traitItalic)
+                    }
+                    if !targetTraits.isEmpty,
+                       let desc = baseFont.fontDescriptor.withSymbolicTraits(targetTraits) {
+                        resolvedFont = UIFont(descriptor: desc, size: fontSize)
+                    } else {
+                        resolvedFont = baseFont
+                    }
+                }
+                mutable.addAttribute(.font, value: resolvedFont, range: range)
+            } else {
+                mutable.addAttribute(.font, value: baseFont, range: range)
+            }
+            if attrs[.link] != nil {
+                mutable.addAttribute(.foregroundColor, value: UIColor.systemBlue, range: range)
+            }
+        }
+        return mutable
+    }
+}
+
 /// Inline non-scrolling UIKit text view used when the user double-taps a
-/// message bubble so native iOS blue drag-handle selection and system
-/// copy/lookup/translate menus appear directly inside the bubble. Matches
-/// the bubble's exact font size (`16pt` for Markdown assistant chunks, `.body`
-/// for user bubbles) and re-measures cleanly so text is never enlarged or clipped.
+/// message bubble so native iOS word selection, blue drag handles, loupe,
+/// and system edit menus (`询问 Miao | 拷贝 | 全选 | 查询`) appear directly
+/// right on the tapped word—without jumping scroll position or flashing raw Markdown.
 struct InlineSelectableTextView: UIViewRepresentable {
     let text: String
     var font: UIFont = .systemFont(ofSize: 16)
     var scalesWithDynamicType: Bool = false
     var textColor: UIColor = .label
     var tintColor: UIColor = .systemBlue
-    var autoSelectAll: Bool = true
+    var renderMarkdown: Bool = false
+    var initialTapPoint: CGPoint? = nil
+    var onAskAboutSelection: ((String) -> Void)? = nil
     var onDismissOutside: (() -> Void)? = nil
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(
+            onAskAboutSelection: onAskAboutSelection,
+            onDismissOutside: onDismissOutside
+        )
+    }
 
     func makeUIView(context: Context) -> DismissibleSelectableTextView {
         let view = DismissibleSelectableTextView()
@@ -1043,43 +1426,56 @@ struct InlineSelectableTextView: UIViewRepresentable {
         view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         view.setContentCompressionResistancePriority(.required, for: .vertical)
         view.setContentHuggingPriority(.required, for: .vertical)
+        view.delegate = context.coordinator
         view.onDismissOutside = onDismissOutside
-        view.text = text
-        if autoSelectAll, !text.isEmpty {
-            Task { @MainActor in
-                guard view.window != nil else { return }
-                view.becomeFirstResponder()
-                if view.selectedRange.length == 0 {
-                    view.selectAll(nil)
-                }
+        context.coordinator.lastRenderedText = text
+        context.coordinator.lastRenderMarkdown = renderMarkdown
+        context.coordinator.lastFont = font
+        context.coordinator.lastTextColor = textColor
+        applyContent(to: view)
+
+        let tapPoint = initialTapPoint
+        Task { @MainActor in
+            await Task.yield()
+            if view.bounds.width <= 0 {
+                try? await Task.sleep(for: .milliseconds(30))
             }
+            guard view.window != nil else { return }
+            view.applyInitialWordSelection(at: tapPoint)
         }
         return view
     }
 
     func updateUIView(_ uiView: DismissibleSelectableTextView, context: Context) {
+        context.coordinator.onAskAboutSelection = onAskAboutSelection
+        context.coordinator.onDismissOutside = onDismissOutside
         uiView.onDismissOutside = onDismissOutside
-        var needsResize = false
-        if uiView.text != text {
-            uiView.text = text
-            needsResize = true
-        }
-        if uiView.font != font {
-            uiView.font = font
-            needsResize = true
-        }
-        if uiView.adjustsFontForContentSizeCategory != scalesWithDynamicType {
-            uiView.adjustsFontForContentSizeCategory = scalesWithDynamicType
-            needsResize = true
-        }
-        if uiView.textColor != textColor {
-            uiView.textColor = textColor
-        }
-        if uiView.tintColor != tintColor {
-            uiView.tintColor = tintColor
-        }
-        if needsResize {
+        uiView.tintColor = tintColor
+        if context.coordinator.lastRenderedText != text
+            || context.coordinator.lastRenderMarkdown != renderMarkdown
+            || context.coordinator.lastFont != font
+            || context.coordinator.lastTextColor != textColor {
+            context.coordinator.lastRenderedText = text
+            context.coordinator.lastRenderMarkdown = renderMarkdown
+            context.coordinator.lastFont = font
+            context.coordinator.lastTextColor = textColor
+            applyContent(to: uiView)
             uiView.invalidateIntrinsicContentSize()
+        }
+    }
+
+    private func applyContent(to view: DismissibleSelectableTextView) {
+        if renderMarkdown {
+            view.attributedText = InlineMarkdownAttributedBuilder.build(
+                from: text,
+                baseFontSize: font.pointSize,
+                textColor: textColor
+            )
+        } else {
+            view.font = font
+            view.adjustsFontForContentSizeCategory = scalesWithDynamicType
+            view.textColor = textColor
+            view.text = text
         }
     }
 
@@ -1095,8 +1491,66 @@ struct InlineSelectableTextView: UIViewRepresentable {
         return uiView.exactSize(forMaxWidth: maxWidth)
     }
 
-    static func dismantleUIView(_ uiView: DismissibleSelectableTextView, coordinator: ()) {
+    static func dismantleUIView(_ uiView: DismissibleSelectableTextView, coordinator: Coordinator) {
+        uiView.delegate = nil
         uiView.detachOutsideTap()
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var onAskAboutSelection: ((String) -> Void)?
+        var onDismissOutside: (() -> Void)?
+        var lastRenderedText: String?
+        var lastRenderMarkdown: Bool?
+        var lastFont: UIFont?
+        var lastTextColor: UIColor?
+
+        init(
+            onAskAboutSelection: ((String) -> Void)?,
+            onDismissOutside: (() -> Void)?
+        ) {
+            self.onAskAboutSelection = onAskAboutSelection
+            self.onDismissOutside = onDismissOutside
+        }
+
+        func textViewDidChangeSelection(_ textView: UITextView) {
+            guard let dismissible = textView as? DismissibleSelectableTextView,
+                  dismissible.hasAppliedInitialSelection,
+                  Date().timeIntervalSince(dismissible.mountedAt) > 0.30
+            else { return }
+            // Tapping inside the bubble to clear selection exits selection mode cleanly
+            // without needing a separate "完成选择" button.
+            if textView.selectedRange.length == 0 {
+                textView.resignFirstResponder()
+                onDismissOutside?()
+            }
+        }
+
+        func textView(
+            _ textView: UITextView,
+            editMenuForTextIn range: NSRange,
+            suggestedActions: [UIMenuElement]
+        ) -> UIMenu? {
+            guard range.length > 0, let onAskAboutSelection else {
+                return UIMenu(children: suggestedActions)
+            }
+            let nsString = (textView.attributedText?.string ?? textView.text ?? "") as NSString
+            guard range.location >= 0, NSMaxRange(range) <= nsString.length else {
+                return UIMenu(children: suggestedActions)
+            }
+            let selected = nsString.substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !selected.isEmpty else {
+                return UIMenu(children: suggestedActions)
+            }
+            let askAction = UIAction(title: "询问 Miao", image: UIImage(systemName: "sparkles")) { [weak self, weak textView] _ in
+                textView?.resignFirstResponder()
+                self?.onDismissOutside?()
+                self?.onAskAboutSelection?(selected)
+            }
+            var items = suggestedActions
+            items.insert(askAction, at: 0)
+            return UIMenu(children: items)
+        }
     }
 }
 

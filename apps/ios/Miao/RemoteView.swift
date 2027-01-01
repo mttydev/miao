@@ -1508,7 +1508,8 @@ struct SessionView: View {
     @State private var sessionViewVisible = true
     @State private var pinTask: Task<Void, Never>?
     @State private var selectingMessageText: String?
-    @State private var inlineSelectingMessageKey: String?
+    @State private var inlineSelectingRowID: String?
+    @State private var inlineSelectingTapPoint: CGPoint?
     @State private var copiedMessageID: String?
     private let bottomID = "session-bottom"
     /// Queueing is only meaningful while a turn is running.
@@ -1659,19 +1660,6 @@ struct SessionView: View {
             let showDivider = row.index > 0 && row.message["type"]?.string == "user"
             let animateStreaming = session.streamingIDs.contains(row.message.messageID)
             if let longAssistant = Self.flattenableAssistantText(row.message, animateStreaming: animateStreaming) {
-                if inlineSelectingMessageKey == row.id {
-                    result.append(RemoteTranscriptRow(
-                        id: row.id,
-                        messageKey: row.id,
-                        kind: .assistantChunk(chunk: longAssistant, position: .single, fullText: longAssistant)
-                    ))
-                    result.append(RemoteTranscriptRow(
-                        id: "\(row.id)#af",
-                        messageKey: row.id,
-                        kind: .assistantFooter(fullText: longAssistant, message: row.message)
-                    ))
-                    continue
-                }
                 let chunks = MarkdownChunkCache.shared.markdownChunks(for: longAssistant)
                 if chunks.count > 1 {
                     for (chunkIdx, chunk) in chunks.enumerated() {
@@ -1691,19 +1679,6 @@ struct SessionView: View {
                 }
             }
             if let longUser = Self.flattenableUserText(row.message) {
-                if inlineSelectingMessageKey == row.id {
-                    result.append(RemoteTranscriptRow(
-                        id: row.id,
-                        messageKey: row.id,
-                        kind: .userChunk(
-                            chunk: longUser,
-                            position: .single,
-                            fullText: longUser,
-                            showDivider: showDivider
-                        )
-                    ))
-                    continue
-                }
                 let chunks = MarkdownChunkCache.shared.plainTextChunks(for: longUser)
                 if chunks.count > 1 {
                     for (chunkIdx, chunk) in chunks.enumerated() {
@@ -1835,29 +1810,41 @@ struct SessionView: View {
                         sessionID: session.summary.id,
                         row: row,
                         isCopied: copiedMessageID == row.messageKey,
-                        isInlineSelecting: inlineSelectingMessageKey == row.messageKey,
+                        isInlineSelecting: inlineSelectingRowID == row.id,
+                        inlineTapPoint: inlineSelectingRowID == row.id ? inlineSelectingTapPoint : nil,
                         client: client,
                         onPreviewFile: { file in
                             guard sessionViewVisible else { return }
                             previewingFile = file
                         },
                         onSelectText: { selectingMessageText = $0 },
-                        onBeginInlineSelect: {
+                        onBeginInlineSelect: { tapPoint in
                             composing = false
                             var tx = Transaction()
                             tx.disablesAnimations = true
                             withTransaction(tx) {
-                                inlineSelectingMessageKey = row.messageKey
+                                inlineSelectingTapPoint = tapPoint
+                                inlineSelectingRowID = row.id
                             }
                         },
                         onEndInlineSelect: {
-                            if inlineSelectingMessageKey == row.messageKey {
+                            if inlineSelectingRowID == row.id {
                                 var tx = Transaction()
                                 tx.disablesAnimations = true
                                 withTransaction(tx) {
-                                    inlineSelectingMessageKey = nil
+                                    inlineSelectingRowID = nil
+                                    inlineSelectingTapPoint = nil
                                 }
                             }
+                        },
+                        onAskAboutSelection: { selected in
+                            let quoted = selected
+                                .split(separator: "\n", omittingEmptySubsequences: false)
+                                .map { "> \($0)" }
+                                .joined(separator: "\n") + "\n\n"
+                            let existing = session.draft.trimmingCharacters(in: .whitespacesAndNewlines)
+                            session.edit(existing.isEmpty ? quoted : "\(session.draft)\n\(quoted)")
+                            composing = true
                         },
                         onCopy: { key, text in
                             UIPasteboard.general.string = text
@@ -2019,12 +2006,14 @@ struct SessionView: View {
                 bottomAnchorVisible = true
                 userDragging = false
                 session.isUserDragging = false
-                inlineSelectingMessageKey = nil
+                inlineSelectingRowID = nil
+                inlineSelectingTapPoint = nil
                 schedulePin(proxy, followUp: true)
             }
             .onChange(of: composing) { _, active in
                 if active {
-                    inlineSelectingMessageKey = nil
+                    inlineSelectingRowID = nil
+                    inlineSelectingTapPoint = nil
                     followsLatest = true
                     schedulePin(proxy, followUp: true)
                 }
@@ -2676,11 +2665,13 @@ struct SessionView: View {
         let row: RemoteTranscriptRow
         let isCopied: Bool
         let isInlineSelecting: Bool
+        let inlineTapPoint: CGPoint?
         let client: HostClient
         let onPreviewFile: (RemoteDownloadedFile) -> Void
         let onSelectText: (String) -> Void
-        let onBeginInlineSelect: () -> Void
+        let onBeginInlineSelect: (CGPoint) -> Void
         let onEndInlineSelect: () -> Void
+        let onAskAboutSelection: (String) -> Void
         let onCopy: (String, String) -> Void
         let onRevealTick: () -> Void
         let onRevealComplete: (String) -> Void
@@ -2690,6 +2681,7 @@ struct SessionView: View {
                 && lhs.row == rhs.row
                 && lhs.isCopied == rhs.isCopied
                 && lhs.isInlineSelecting == rhs.isInlineSelecting
+                && lhs.inlineTapPoint == rhs.inlineTapPoint
         }
 
         var body: some View {
@@ -2706,10 +2698,12 @@ struct SessionView: View {
                         message: indexed.message,
                         animateStreaming: animateStreaming,
                         isInlineSelecting: isInlineSelecting,
+                        inlineTapPoint: inlineTapPoint,
                         client: client,
                         onPreviewFile: onPreviewFile,
                         onBeginInlineSelect: onBeginInlineSelect,
                         onEndInlineSelect: onEndInlineSelect,
+                        onAskAboutSelection: onAskAboutSelection,
                         onRevealTick: onRevealTick,
                         onRevealComplete: { onRevealComplete(indexed.message.messageID) }
                     )
@@ -2733,6 +2727,9 @@ struct SessionView: View {
                                         scalesWithDynamicType: true,
                                         textColor: .white,
                                         tintColor: .white,
+                                        renderMarkdown: false,
+                                        initialTapPoint: inlineTapPoint,
+                                        onAskAboutSelection: onAskAboutSelection,
                                         onDismissOutside: onEndInlineSelect
                                     )
                                     .fixedSize(horizontal: false, vertical: true)
@@ -2743,6 +2740,12 @@ struct SessionView: View {
                                         .fixedSize(horizontal: false, vertical: true)
                                 }
                             }
+                            .contentShape(Rectangle())
+                            .onTapGesture(count: 2) { location in
+                                if !isInlineSelecting {
+                                    onBeginInlineSelect(location)
+                                }
+                            }
                             .modifier(
                                 UserBubbleSegmentBackground(
                                     position: position,
@@ -2750,22 +2753,6 @@ struct SessionView: View {
                                     verticalPadding: 12
                                 )
                             )
-                            .onTapGesture(count: 2) {
-                                if !isInlineSelecting {
-                                    onBeginInlineSelect()
-                                }
-                            }
-                        }
-                        if isInlineSelecting {
-                            Button {
-                                onEndInlineSelect()
-                            } label: {
-                                Label("完成选择", systemImage: "checkmark.circle.fill")
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(Color.accentColor)
-                            }
-                            .buttonStyle(.borderless)
-                            .padding(.trailing, 8)
                         }
                     }
                 }
@@ -2788,6 +2775,9 @@ struct SessionView: View {
                                     scalesWithDynamicType: false,
                                     textColor: .label,
                                     tintColor: .systemBlue,
+                                    renderMarkdown: true,
+                                    initialTapPoint: inlineTapPoint,
+                                    onAskAboutSelection: onAskAboutSelection,
                                     onDismissOutside: onEndInlineSelect
                                 )
                                 .fixedSize(horizontal: false, vertical: true)
@@ -2813,29 +2803,19 @@ struct SessionView: View {
                                     })
                             }
                         }
+                        .contentShape(Rectangle())
+                        .onTapGesture(count: 2) { location in
+                            if !isInlineSelecting {
+                                onBeginInlineSelect(location)
+                            }
+                        }
                         .modifier(
                             AssistantBubbleSegmentBackground(
                                 position: position,
                                 isShortSingle: false
                             )
                         )
-                        .onTapGesture(count: 2) {
-                            if !isInlineSelecting {
-                                onBeginInlineSelect()
-                            }
-                        }
                         Spacer(minLength: 40)
-                    }
-                    if isInlineSelecting {
-                        Button {
-                            onEndInlineSelect()
-                        } label: {
-                            Label("完成选择", systemImage: "checkmark.circle.fill")
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(Color.accentColor)
-                        }
-                        .buttonStyle(.borderless)
-                        .padding(.leading, 14)
                     }
                 }
                 .contextMenu {
@@ -3803,10 +3783,12 @@ private struct MessageView: View, Equatable {
     let message: JSONValue
     var animateStreaming: Bool = false
     var isInlineSelecting: Bool = false
+    var inlineTapPoint: CGPoint? = nil
     var client: HostClient? = nil
     var onPreviewFile: ((RemoteDownloadedFile) -> Void)? = nil
-    var onBeginInlineSelect: (() -> Void)? = nil
+    var onBeginInlineSelect: ((CGPoint) -> Void)? = nil
     var onEndInlineSelect: (() -> Void)? = nil
+    var onAskAboutSelection: ((String) -> Void)? = nil
     var onRevealTick: (() -> Void)? = nil
     var onRevealComplete: (() -> Void)? = nil
     @State private var copied = false
@@ -3817,6 +3799,7 @@ private struct MessageView: View, Equatable {
             && lhs.message == rhs.message
             && lhs.animateStreaming == rhs.animateStreaming
             && lhs.isInlineSelecting == rhs.isInlineSelecting
+            && lhs.inlineTapPoint == rhs.inlineTapPoint
     }
 
     var body: some View {
@@ -3862,6 +3845,9 @@ private struct MessageView: View, Equatable {
                                             scalesWithDynamicType: true,
                                             textColor: .white,
                                             tintColor: .white,
+                                            renderMarkdown: false,
+                                            initialTapPoint: inlineTapPoint,
+                                            onAskAboutSelection: onAskAboutSelection,
                                             onDismissOutside: onEndInlineSelect
                                         )
                                         .fixedSize(horizontal: false, vertical: true)
@@ -3870,23 +3856,13 @@ private struct MessageView: View, Equatable {
                                             .foregroundStyle(.white)
                                     }
                                 }
-                                .modifier(UserBubbleBackground(isLong: cleanedText.count > 600, verticalPadding: 12))
-                                .onTapGesture(count: 2) {
+                                .contentShape(Rectangle())
+                                .onTapGesture(count: 2) { location in
                                     if !isInlineSelecting, !cleanedText.isEmpty {
-                                        onBeginInlineSelect?()
+                                        onBeginInlineSelect?(location)
                                     }
                                 }
-                            }
-                            if isInlineSelecting {
-                                Button {
-                                    onEndInlineSelect?()
-                                } label: {
-                                    Label("完成选择", systemImage: "checkmark.circle.fill")
-                                        .font(.caption.weight(.medium))
-                                        .foregroundStyle(Color.accentColor)
-                                }
-                                .buttonStyle(.borderless)
-                                .padding(.trailing, 8)
+                                .modifier(UserBubbleBackground(isLong: cleanedText.count > 600, verticalPadding: 12))
                             }
                         }
                     }
@@ -3919,6 +3895,9 @@ private struct MessageView: View, Equatable {
                                     scalesWithDynamicType: false,
                                     textColor: .label,
                                     tintColor: .systemBlue,
+                                    renderMarkdown: true,
+                                    initialTapPoint: inlineTapPoint,
+                                    onAskAboutSelection: onAskAboutSelection,
                                     onDismissOutside: onEndInlineSelect
                                 )
                                 .fixedSize(horizontal: false, vertical: true)
@@ -3944,28 +3923,18 @@ private struct MessageView: View, Equatable {
                                     })
                             }
                         }
+                        .contentShape(Rectangle())
+                        .onTapGesture(count: 2) { location in
+                            if !isInlineSelecting, !plainText.isEmpty {
+                                onBeginInlineSelect?(location)
+                            }
+                        }
                         .modifier(
                             AssistantBubbleBackground(
                                 isLong: plainText.count > 600
                             )
                         )
-                        .onTapGesture(count: 2) {
-                            if !isInlineSelecting, !plainText.isEmpty {
-                                onBeginInlineSelect?()
-                            }
-                        }
                         Spacer(minLength: isTerminalScreenMessage ? 8 : 40)
-                    }
-                    if isInlineSelecting {
-                        Button {
-                            onEndInlineSelect?()
-                        } label: {
-                            Label("完成选择", systemImage: "checkmark.circle.fill")
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(Color.accentColor)
-                        }
-                        .buttonStyle(.borderless)
-                        .padding(.leading, 14)
                     }
                     if message["type"]?.string == "assistant", !isRunning, let client, let onPreviewFile {
                         let fileRefs = extractRemoteFileReferences(from: plainText, message: message)
