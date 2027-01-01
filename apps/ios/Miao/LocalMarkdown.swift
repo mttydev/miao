@@ -18,17 +18,15 @@ struct LocalMarkdown: View, Equatable {
     var body: some View {
         if isStreaming {
             let split = Self.splitForStreaming(text)
-            let tailChunks = split.liveTail.isEmpty ? [] : Self.splitPlainTextChunks(split.liveTail)
+            let tailChunks = split.liveTail.isEmpty
+                ? []
+                : Self.splitMarkdownChunks(Self.sanitizeSingleTildes(split.liveTail))
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(Array(split.settledChunks.enumerated()), id: \.offset) { _, chunk in
                     MarkdownChunkView(text: chunk).equatable()
                 }
                 ForEach(Array(tailChunks.enumerated()), id: \.offset) { _, chunk in
-                    Text(chunk)
-                        .font(.system(size: 16))
-                        .foregroundStyle(.primary)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
+                    MarkdownChunkView(text: chunk).equatable()
                 }
             }
         } else {

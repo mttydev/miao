@@ -3016,7 +3016,9 @@ private struct LocalStreamingRows: View {
             && !agent.streamingText.isEmpty
         if isStreamingThisSession {
             let split = LocalMarkdown.splitForStreaming(agent.streamingText)
-            let tailChunks = split.liveTail.isEmpty ? [] : LocalMarkdown.splitPlainTextChunks(split.liveTail)
+            let tailChunks = split.liveTail.isEmpty
+                ? []
+                : LocalMarkdown.splitMarkdownChunks(LocalMarkdown.sanitizeSingleTildes(split.liveTail))
             let totalCount = split.settledChunks.count + tailChunks.count
             let isShortSingle = totalCount == 1 && agent.streamingText.count <= 600
             ForEach(Array(split.settledChunks.enumerated()), id: \.offset) { idx, chunk in
@@ -3053,11 +3055,15 @@ private struct LocalStreamingRows: View {
                 let globalIndex = split.settledChunks.count + idx
                 let position = BubbleSegmentPosition.position(at: globalIndex, count: totalCount)
                 HStack(alignment: .top, spacing: 0) {
-                    Text(chunk)
-                        .font(.system(size: 16))
-                        .foregroundStyle(.primary)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
+                    MarkdownChunkView(text: chunk)
+                        .equatable()
+                        .environment(\.openURL, OpenURLAction { url in
+                            guard url.scheme?.lowercased() == "file" else {
+                                return .systemAction
+                            }
+                            onOpenFile(url.path)
+                            return .handled
+                        })
                         .modifier(
                             AssistantBubbleSegmentBackground(
                                 position: position,
