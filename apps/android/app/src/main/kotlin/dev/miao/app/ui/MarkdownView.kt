@@ -1234,11 +1234,10 @@ fun StreamingMarkdownView(
             }
         }
         if (liveTail.isNotEmpty()) {
-            Text(
+            MarkdownView(
                 text = liveTail,
-                color = textColor,
-                fontSize = 15.5.sp,
-                lineHeight = 22.5.sp,
+                textColor = textColor,
+                onOpenFileLink = onOpenFileLink,
             )
         }
     }
