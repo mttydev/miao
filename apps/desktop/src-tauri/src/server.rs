@@ -157,12 +157,15 @@ pub fn spawn_local_server(
     let health_check = HealthCheck(tokio::spawn(async move {
         let url = format!("http://{hostname}:{port}");
         let timestamp = Instant::now();
+        // One client for all probes so each 100ms poll reuses pooled
+        // connections instead of paying client setup on every tick.
+        let client = build_health_client(&url).unwrap_or_default();
 
         let ready = async {
             loop {
                 tokio::time::sleep(Duration::from_millis(100)).await;
 
-                if check_health(&url, Some(&password)).await {
+                if check_health(&client, &url).await {
                     tracing::info!(elapsed = ?timestamp.elapsed(), "Server ready");
                     return Ok(());
                 }
@@ -190,10 +193,8 @@ pub fn spawn_local_server(
 
 pub struct HealthCheck(pub JoinHandle<Result<(), String>>);
 
-async fn check_health(url: &str, password: Option<&str>) -> bool {
-    let Ok(url) = reqwest::Url::parse(url) else {
-        return false;
-    };
+fn build_health_client(url: &str) -> Option<reqwest::Client> {
+    let url = reqwest::Url::parse(url).ok()?;
 
     let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(7));
 
@@ -212,7 +213,11 @@ async fn check_health(url: &str, password: Option<&str>) -> bool {
         builder = builder.no_proxy();
     }
 
-    let Ok(client) = builder.build() else {
+    builder.build().ok()
+}
+
+async fn check_health(client: &reqwest::Client, url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(url) else {
         return false;
     };
     // `/api/health` is the engine's one unauthenticated endpoint, so the check
@@ -221,9 +226,9 @@ async fn check_health(url: &str, password: Option<&str>) -> bool {
         return false;
     };
 
-    let _ = password;
-
-    client.get(health_url).send()
+    client
+        .get(health_url)
+        .send()
         .await
         .map(|r| r.status().is_success())
         .unwrap_or(false)
