@@ -135,6 +135,9 @@ function Desktop() {
 
   onMount(() => {
     if (!isTauri) return
+    const readyFrame = requestAnimationFrame(() => {
+      void invoke("mark_frontend_ready").catch(() => {})
+    })
     let unlisten: (() => void) | undefined
     let disposed = false
     const win = getCurrentWindow()
@@ -164,6 +167,7 @@ function Desktop() {
       })
       .catch(() => {})
     onCleanup(() => {
+      cancelAnimationFrame(readyFrame)
       disposed = true
       unlisten?.()
     })
