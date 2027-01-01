@@ -1569,7 +1569,10 @@ export function InspectorPanel(props: InspectorProps) {
                         <div class="flex shrink-0 items-center gap-1.5">
                           <Show when={props.acpTier || acpSession().tier}>
                             {(tier) => (
-                              <span class="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                              <span
+                                class="rounded-full px-2 py-0.5 text-[10px] font-medium"
+                                style={{ background: "rgba(16, 185, 129, 0.12)", color: "#059669" }}
+                              >
                                 {tier()}
                               </span>
                             )}
@@ -1622,6 +1625,8 @@ export function InspectorPanel(props: InspectorProps) {
                                         formatAcpQuotaReset(bucket.reset_time, desktop.isZh(), pricingNow().getTime())
                                       const low = () => remainingPct() <= 15
                                       const warn = () => !low() && remainingPct() <= 40
+                                      const barColor = () => (low() ? "#ef4444" : warn() ? "#f59e0b" : "#10b981")
+                                      const textColor = () => (low() ? "#e11d48" : warn() ? "#d97706" : "#059669")
                                       return (
                                         <div
                                           class="flex flex-col gap-1"
@@ -1632,14 +1637,7 @@ export function InspectorPanel(props: InspectorProps) {
                                               {formatAcpQuotaBucketLabel(bucket, desktop.isZh())}
                                             </span>
                                             <span class="shrink-0 font-mono text-v2-text-text-base">
-                                              <span
-                                                class="font-semibold"
-                                                classList={{
-                                                  "text-rose-600 dark:text-rose-400": low(),
-                                                  "text-amber-600 dark:text-amber-400": warn(),
-                                                  "text-emerald-600 dark:text-emerald-400": !low() && !warn(),
-                                                }}
-                                              >
+                                              <span class="font-semibold" style={{ color: textColor() }}>
                                                 {remainingPct()}%
                                               </span>
                                               <Show when={resetLabel()}>
@@ -1652,12 +1650,10 @@ export function InspectorPanel(props: InspectorProps) {
                                           <div class="h-1.5 w-full overflow-hidden rounded-full bg-v2-background-bg-layer-02">
                                             <div
                                               class="miao-bar-grow h-full rounded-full"
-                                              classList={{
-                                                "bg-rose-500": low(),
-                                                "bg-amber-500": warn(),
-                                                "bg-emerald-500": !low() && !warn(),
+                                              style={{
+                                                width: `${Math.max(remainingPct() > 0 ? 3 : 0, remainingPct())}%`,
+                                                background: barColor(),
                                               }}
-                                              style={{ width: `${Math.max(remainingPct() > 0 ? 3 : 0, remainingPct())}%` }}
                                             />
                                           </div>
                                         </div>
@@ -1709,7 +1705,10 @@ export function InspectorPanel(props: InspectorProps) {
                         <span class="text-v2-text-text-faint">{desktop.isZh() ? "当前模型" : "Active Model"}</span>
                         <Show when={props.acpTier || acpSession().tier}>
                           {(tier) => (
-                            <span class="rounded-full bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                            <span
+                              class="rounded-full px-1.5 py-0.5 text-[10px] font-medium"
+                              style={{ background: "rgba(16, 185, 129, 0.12)", color: "#059669" }}
+                            >
                               {tier()}
                             </span>
                           )}
@@ -3043,9 +3042,13 @@ export function InspectorPanel(props: InspectorProps) {
                                     class="shrink-0 rounded-full px-1.5 py-0.5 text-[10px]"
                                     classList={{
                                       "miao-accent-pill": turn.state === "running",
-                                      "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300": turn.state === "done",
                                       "miao-rust-pill": turn.state === "error" || turn.state === "cancelled",
                                     }}
+                                    style={
+                                      turn.state === "done"
+                                        ? { background: "rgba(16, 185, 129, 0.12)", color: "#059669" }
+                                        : undefined
+                                    }
                                   >
                                     {turn.state === "running"
                                       ? desktop.isZh()
