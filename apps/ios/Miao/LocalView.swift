@@ -1455,33 +1455,17 @@ private struct LocalTranscriptRowView: View, Equatable {
                 VStack(alignment: .trailing, spacing: 4) {
                     HStack {
                         Spacer(minLength: 40)
-                        Group {
-                            if isInlineSelecting {
-                                InlineSelectableTextView(
-                                    text: chunk,
-                                    font: .preferredFont(forTextStyle: .body),
-                                    scalesWithDynamicType: true,
-                                    textColor: .white,
-                                    tintColor: .white,
-                                    renderMarkdown: false,
-                                    initialTapPoint: inlineTapPoint,
-                                    onAskAboutSelection: onAskAboutSelection,
-                                    onDismissOutside: onEndInlineSelect
-                                )
-                                .fixedSize(horizontal: false, vertical: true)
-                            } else {
-                                Text(chunk)
-                                    .foregroundStyle(.white)
-                                    .textSelection(.enabled)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                        }
-                        .contentShape(Rectangle())
-                        .onTapGesture(count: 2) { location in
-                            if !isInlineSelecting {
-                                onBeginInlineSelect(location)
-                            }
-                        }
+                        InlineSelectableTextView(
+                            text: chunk,
+                            font: .preferredFont(forTextStyle: .body),
+                            scalesWithDynamicType: true,
+                            textColor: .white,
+                            tintColor: .white,
+                            renderMarkdown: false,
+                            passiveAlwaysSelectable: true,
+                            onAskAboutSelection: onAskAboutSelection
+                        )
+                        .fixedSize(horizontal: false, vertical: true)
                         .modifier(
                             UserBubbleSegmentBackground(
                                 position: position,
@@ -1504,48 +1488,80 @@ private struct LocalTranscriptRowView: View, Equatable {
                 }
             }
         case .assistantChunk(let chunk, let position, let isShortSingle):
+            let useNativeAlwaysSelectable = LocalMarkdown.canRenderNatively(chunk)
             VStack(alignment: .leading, spacing: 4) {
                 HStack(alignment: .top, spacing: 0) {
-                    Group {
-                        if isInlineSelecting {
-                            InlineSelectableTextView(
-                                text: chunk,
-                                font: .systemFont(ofSize: 16),
-                                scalesWithDynamicType: false,
-                                textColor: .label,
-                                tintColor: .systemBlue,
-                                renderMarkdown: true,
-                                initialTapPoint: inlineTapPoint,
-                                onAskAboutSelection: onAskAboutSelection,
-                                onDismissOutside: onEndInlineSelect
-                            )
-                            .fixedSize(horizontal: false, vertical: true)
-                        } else {
-                            MarkdownChunkView(text: chunk)
-                                .equatable()
-                                .environment(\.openURL, OpenURLAction { url in
-                                    guard url.scheme?.lowercased() == "file" else {
-                                        return .systemAction
-                                    }
-                                    if let local = agent.localDownloadedFile(for: url.path) {
-                                        onPreviewFile(local)
-                                    }
-                                    return .handled
-                                })
-                        }
-                    }
-                    .contentShape(Rectangle())
-                    .onTapGesture(count: 2) { location in
-                        if !isInlineSelecting {
-                            onBeginInlineSelect(location)
-                        }
-                    }
-                    .modifier(
-                        AssistantBubbleSegmentBackground(
-                            position: position,
-                            isShortSingle: isShortSingle
+                    if useNativeAlwaysSelectable {
+                        InlineSelectableTextView(
+                            text: chunk,
+                            font: .systemFont(ofSize: 16),
+                            scalesWithDynamicType: false,
+                            textColor: .label,
+                            tintColor: .systemBlue,
+                            renderMarkdown: true,
+                            passiveAlwaysSelectable: true,
+                            onOpenFileURL: { url in
+                                if let local = agent.localDownloadedFile(for: url.path) {
+                                    onPreviewFile(local)
+                                }
+                            },
+                            onAskAboutSelection: onAskAboutSelection
                         )
-                    )
+                        .fixedSize(horizontal: false, vertical: true)
+                        .modifier(
+                            AssistantBubbleSegmentBackground(
+                                position: position,
+                                isShortSingle: isShortSingle
+                            )
+                        )
+                    } else {
+                        Group {
+                            if isInlineSelecting {
+                                InlineSelectableTextView(
+                                    text: chunk,
+                                    font: .systemFont(ofSize: 16),
+                                    scalesWithDynamicType: false,
+                                    textColor: .label,
+                                    tintColor: .systemBlue,
+                                    renderMarkdown: true,
+                                    passiveAlwaysSelectable: false,
+                                    initialTapPoint: inlineTapPoint,
+                                    onOpenFileURL: { url in
+                                        if let local = agent.localDownloadedFile(for: url.path) {
+                                            onPreviewFile(local)
+                                        }
+                                    },
+                                    onAskAboutSelection: onAskAboutSelection,
+                                    onDismissOutside: onEndInlineSelect
+                                )
+                                .fixedSize(horizontal: false, vertical: true)
+                            } else {
+                                MarkdownChunkView(text: chunk)
+                                    .equatable()
+                                    .environment(\.openURL, OpenURLAction { url in
+                                        guard url.scheme?.lowercased() == "file" else {
+                                            return .systemAction
+                                        }
+                                        if let local = agent.localDownloadedFile(for: url.path) {
+                                            onPreviewFile(local)
+                                        }
+                                        return .handled
+                                    })
+                            }
+                        }
+                        .contentShape(Rectangle())
+                        .onTapGesture(count: 2) { location in
+                            if !isInlineSelecting {
+                                onBeginInlineSelect(location)
+                            }
+                        }
+                        .modifier(
+                            AssistantBubbleSegmentBackground(
+                                position: position,
+                                isShortSingle: isShortSingle
+                            )
+                        )
+                    }
                     Spacer(minLength: 40)
                 }
             }
