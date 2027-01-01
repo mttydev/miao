@@ -850,7 +850,10 @@ export function SessionSurface(props: {
                 </span>
                 <Show when={activeAcpModelInfo().tier ?? activeAcpSession()?.tier}>
                   {(tier) => (
-                    <span class="shrink-0 rounded-full bg-emerald-500/12 px-1.5 py-0.5 text-[9.5px] font-medium text-emerald-700 dark:text-emerald-300">
+                    <span
+                      class="shrink-0 rounded-full px-1.5 py-0.5 text-[9.5px] font-medium"
+                      style={{ background: "rgba(16, 185, 129, 0.12)", color: "#059669" }}
+                    >
                       {tier()}
                     </span>
                   )}
@@ -6302,7 +6305,10 @@ export function SessionSurface(props: {
                             </span>
                             <Show when={activeAcpModelInfo().tier ?? acpSession().tier}>
                               {(tier) => (
-                                <span class="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                                <span
+                                  class="rounded-full px-2 py-0.5 text-[10px] font-medium"
+                                  style={{ background: "rgba(16, 185, 129, 0.12)", color: "#059669" }}
+                                >
                                   {tier()}
                                 </span>
                               )}
@@ -6346,9 +6352,17 @@ export function SessionSurface(props: {
                                     title={cap.disabled_reason ?? cap.label}
                                     class="rounded-full border px-2 py-0.5 text-[10px]"
                                     classList={{
-                                      "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300": cap.supported,
                                       "border-v2-border-border-muted/60 bg-v2-background-bg-layer-01/50 text-v2-text-text-faint opacity-70": !cap.supported,
                                     }}
+                                    style={
+                                      cap.supported
+                                        ? {
+                                            background: "rgba(16, 185, 129, 0.1)",
+                                            "border-color": "rgba(16, 185, 129, 0.35)",
+                                            color: "#059669",
+                                          }
+                                        : undefined
+                                    }
                                   >
                                     {cap.label}: {cap.supported ? (desktop.isZh() ? "支持" : "Yes") : (desktop.isZh() ? "未声明" : "Unavailable")}
                                   </span>
