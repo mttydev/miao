@@ -310,9 +310,45 @@ pub struct AcpRunOptions<'a> {
     pub thought_level: Option<&'a str>,
 }
 
+/// One quota window bucket reported by an external CLI's official `usage`
+/// subcommand (for example `agy usage --json`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct AcpQuotaBucket {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
+    /// Remaining quota fraction in `[0.0, 1.0]`.
+    pub remaining_fraction: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_time: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// One model-family quota group (e.g. `Gemini Models`, `Claude and GPT models`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct AcpQuotaGroup {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub buckets: Vec<AcpQuotaBucket>,
+}
+
+/// Subscription quota snapshot returned by an external CLI's official `usage`
+/// command (mirroring `/usage` without reading or sharing OAuth tokens).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct AcpPlanQuota {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub groups: Vec<AcpQuotaGroup>,
+}
+
 /// Result of probing an external ACP agent via `initialize` (and a lightweight
 /// `session/new` -> `session/close` handshake for model/config discovery).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProbeResult {
     pub agent: String,
     pub reachable: bool,
@@ -328,6 +364,8 @@ pub struct ProbeResult {
     pub config_options: Vec<AcpConfigOption>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_quota: Option<AcpPlanQuota>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -1066,8 +1104,180 @@ fn failed_probe(agent: &str, error: String) -> ProbeResult {
         current_model: None,
         config_options: Vec::new(),
         tier: None,
+        plan_quota: None,
         error: Some(scrub_credentials(&error)),
     }
+}
+
+fn supports_official_usage_json(config: &AgentConfig) -> bool {
+    if config.name.eq_ignore_ascii_case("agy") {
+        return true;
+    }
+    config
+        .command
+        .first()
+        .and_then(|prog| Path::new(prog).file_stem())
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("agy"))
+}
+
+/// Parse official CLI `usage --json` output (e.g. `agy usage --json`) into a
+/// normalized subscription quota snapshot.
+pub fn parse_cli_usage_quota(raw: &str) -> Option<AcpPlanQuota> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed: Value = serde_json::from_str(trimmed).ok().or_else(|| {
+        trimmed
+            .lines()
+            .rev()
+            .find_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
+    })?;
+    let data = parsed
+        .pointer("/command/data")
+        .or_else(|| parsed.get("data"))
+        .unwrap_or(&parsed);
+    let groups_raw = data.get("groups")?.as_array()?;
+    let mut groups = Vec::new();
+    for group in groups_raw {
+        let Some(obj) = group.as_object() else {
+            continue;
+        };
+        let Some(name) = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let description = obj
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(scrub_credentials);
+        let mut buckets = Vec::new();
+        if let Some(bucket_list) = obj.get("buckets").and_then(Value::as_array) {
+            for item in bucket_list {
+                let Some(b) = item.as_object() else {
+                    continue;
+                };
+                let Some(remaining) = b
+                    .get("remaining_fraction")
+                    .or_else(|| b.get("remainingFraction"))
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())
+                else {
+                    continue;
+                };
+                let id = b
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("bucket")
+                    .to_string();
+                let b_name = b
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&id)
+                    .to_string();
+                let window = b
+                    .get("window")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let reset_time = b
+                    .get("reset_time")
+                    .or_else(|| b.get("resetTime"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let b_desc = b
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(scrub_credentials);
+                buckets.push(AcpQuotaBucket {
+                    id,
+                    name: b_name,
+                    window,
+                    remaining_fraction: remaining.clamp(0.0, 1.0),
+                    reset_time,
+                    description: b_desc,
+                });
+            }
+        }
+        if !buckets.is_empty() {
+            groups.push(AcpQuotaGroup {
+                name: scrub_credentials(name),
+                description,
+                buckets,
+            });
+        }
+    }
+    if groups.is_empty() {
+        return None;
+    }
+    let description = data
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(scrub_credentials);
+    Some(AcpPlanQuota {
+        description,
+        groups,
+    })
+}
+
+/// Fetch subscription quota via an external CLI's official `usage --json`
+/// subcommand (never reading or touching OAuth tokens directly).
+pub async fn fetch_agent_quota(config: &AgentConfig, cwd: &Path) -> Option<AcpPlanQuota> {
+    if !supports_official_usage_json(config) {
+        return None;
+    }
+    let program = config.command.first()?.clone();
+    let mut quota_cfg = config.clone();
+    quota_cfg.command = vec![program, "usage".into(), "--json".into()];
+    let mut cmd = build_isolated_command(&quota_cfg, cwd).ok()?;
+    let mut child = cmd.spawn().ok()?;
+    drop(child.stdin.take());
+    let mut stdout = child.stdout.take()?;
+
+    let read_fut = async {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        const MAX_BYTES: usize = 256 * 1024;
+        while let Ok(n) = stdout.read(&mut chunk).await {
+            if n == 0 {
+                break;
+            }
+            let take = n.min(MAX_BYTES.saturating_sub(buf.len()));
+            buf.extend_from_slice(&chunk[..take]);
+            if buf.len() >= MAX_BYTES {
+                break;
+            }
+        }
+        let _ = child.wait().await;
+        String::from_utf8_lossy(&buf).into_owned()
+    };
+
+    let output = match tokio::time::timeout(Duration::from_secs(12), read_fut).await {
+        Ok(text) => text,
+        Err(_) => {
+            terminate_process_tree(&mut child).await;
+            return None;
+        }
+    };
+    parse_cli_usage_quota(&output)
 }
 
 /// Probe an external ACP agent via `initialize` (plus a lightweight
@@ -1194,7 +1404,10 @@ pub async fn probe_capabilities(config: &AgentConfig, cwd: &Path) -> ProbeResult
         Ok::<(Value, ParsedSessionMeta), String>((init_res, session_meta))
     };
 
-    let outcome = tokio::time::timeout(Duration::from_secs(PROBE_TIMEOUT_SECS), probe_fut).await;
+    let (outcome, plan_quota) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(PROBE_TIMEOUT_SECS), probe_fut),
+        fetch_agent_quota(config, cwd),
+    );
     terminate_process_tree(&mut child).await;
 
     match outcome {
@@ -1213,6 +1426,7 @@ pub async fn probe_capabilities(config: &AgentConfig, cwd: &Path) -> ProbeResult
                 current_model,
                 config_options: session_meta.config_options,
                 tier: session_meta.tier,
+                plan_quota,
                 error: None,
             }
         }
@@ -2878,5 +3092,64 @@ mod tests {
         let ctx = result.context_usage.expect("context_usage parsed");
         assert_eq!(ctx.used, 12345);
         assert_eq!(ctx.size, 1048576);
+    }
+
+    #[test]
+    fn parse_cli_usage_quota_extracts_groups_buckets_and_resets() {
+        let raw = r#"{
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "description": "Within each group, models share a weekly limit and a 5-hour limit.",
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "description": "Models within this group: Gemini Neon, Gemini Carbon",
+                            "buckets": [
+                                {
+                                    "id": "gemini-weekly",
+                                    "name": "Weekly Limit Remaining",
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.3492,
+                                    "reset_time": "2027-01-03T00:17:05Z",
+                                    "description": "Resets in 1 day, 10 hours."
+                                },
+                                {
+                                    "id": "gemini-5h",
+                                    "name": "Five Hour Limit Remaining",
+                                    "window": "5h",
+                                    "remaining_fraction": 0.75,
+                                    "reset_time": "2027-01-01T14:40:52Z"
+                                }
+                            ]
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                {
+                                    "id": "3p-weekly",
+                                    "name": "Weekly Limit Remaining",
+                                    "window": "weekly",
+                                    "remaining_fraction": 1.0
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        }"#;
+
+        let parsed = parse_cli_usage_quota(raw).expect("quota parsed");
+        assert_eq!(parsed.groups.len(), 2);
+        assert_eq!(parsed.groups[0].name, "Gemini Models");
+        assert_eq!(parsed.groups[0].buckets.len(), 2);
+        assert_eq!(parsed.groups[0].buckets[0].id, "gemini-weekly");
+        assert!((parsed.groups[0].buckets[0].remaining_fraction - 0.3492).abs() < 1e-6);
+        assert_eq!(
+            parsed.groups[0].buckets[0].reset_time.as_deref(),
+            Some("2027-01-03T00:17:05Z")
+        );
+        assert_eq!(parsed.groups[1].buckets[0].remaining_fraction, 1.0);
     }
 }

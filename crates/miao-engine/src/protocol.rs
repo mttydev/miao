@@ -895,6 +895,13 @@ pub enum Command {
         #[serde(default)]
         workspace: Option<String>,
     },
+    /// Fetch official subscription quota usage for an external ACP CLI
+    /// (e.g. `agy usage --json`) without accessing OAuth tokens directly.
+    AcpQuota {
+        name: String,
+        #[serde(default)]
+        workspace: Option<String>,
+    },
     /// Start an isolated external ACP prompt turn asynchronously and return
     /// a `run_id` for streaming status polling and cancellation.
     AcpRunStart {

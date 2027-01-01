@@ -4,6 +4,8 @@ import {
   buildSelectableAcpAgents,
   createAcpExternalSession,
   extractAcpModelChoices,
+  formatAcpQuotaBucketLabel,
+  formatAcpQuotaReset,
   guardrailToAcpCeiling,
   resolveAcpModelLabel,
   resolveAcpThoughtLabel,
@@ -208,5 +210,24 @@ describe("acp-sessions", () => {
       { model: "gemini-4-neon", turns: 1, tokens: 10300 },
       { model: "claude-sonnet-5-5", turns: 1, tokens: 5350 },
     ])
+  })
+
+  test("formats ACP subscription quota bucket labels and reset countdowns accurately", () => {
+    expect(
+      formatAcpQuotaBucketLabel(
+        { id: "gemini-5h", name: "Five Hour Limit Remaining", window: "5h", remaining_fraction: 0.75 },
+        true,
+      ),
+    ).toBe("5 小时额度剩余")
+    expect(
+      formatAcpQuotaBucketLabel(
+        { id: "gemini-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 0.35 },
+        true,
+      ),
+    ).toBe("每周额度剩余")
+    const now = Date.parse("2027-01-01T13:48:00Z")
+    expect(formatAcpQuotaReset("2027-01-01T14:40:00Z", true, now)).toBe("52m 后刷新")
+    expect(formatAcpQuotaReset("2027-01-03T00:17:05Z", true, now)).toBe("1d 10h 后刷新")
+    expect(formatAcpQuotaReset("2027-01-03T00:17:05Z", false, now)).toBe("Refreshes in 1d 10h")
   })
 })
