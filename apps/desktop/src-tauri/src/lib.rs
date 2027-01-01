@@ -427,6 +427,12 @@ fn resolve_app_path(app_name: &str) -> Option<String> {
 
 #[tauri::command]
 #[specta::specta]
+fn mark_frontend_ready(app: AppHandle) {
+    windows::mark_frontend_ready(&app);
+}
+
+#[tauri::command]
+#[specta::specta]
 fn get_app_info(app: AppHandle) -> DesktopAppInfo {
     let config_dir = dirs::home_dir()
         .map(|home| home.join(".config").join("miao"))
@@ -1211,6 +1217,12 @@ pub fn run() {
                     restore_main_window(app);
                 }
             }
+            if let RunEvent::ExitRequested { api, code, .. } = event {
+                if code.is_none() && windows::is_recovering_main_window() {
+                    tracing::info!("Preventing exit while recovering main window");
+                    api.prevent_exit();
+                }
+            }
             if let RunEvent::Exit = event {
                 tracing::info!("Received Exit");
 
@@ -1224,6 +1236,7 @@ fn restore_main_window(app: &AppHandle) {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
+        windows::sync_main_window_bounds(app);
     }
 }
 
@@ -1290,6 +1303,7 @@ fn make_specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             check_app_exists,
             wsl_path,
             resolve_app_path,
+            mark_frontend_ready,
             get_app_info,
             open_config_dir,
             check_desktop_update,
