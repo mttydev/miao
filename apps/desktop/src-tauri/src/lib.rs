@@ -1217,7 +1217,7 @@ pub fn run() {
                     restore_main_window(app);
                 }
             }
-            if let RunEvent::ExitRequested { api, code, .. } = event {
+            if let RunEvent::ExitRequested { ref api, code, .. } = event {
                 if code.is_none() && windows::is_recovering_main_window() {
                     tracing::info!("Preventing exit while recovering main window");
                     api.prevent_exit();
