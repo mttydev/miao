@@ -33,6 +33,11 @@ import {
   type PendingQuestion,
   type ToolCallEntry,
 } from "./events"
+import { hasCachedTranscript, shouldShowWelcome } from "./welcome-state"
+
+// Only play the welcome entrance rise-in once per app window lifetime so
+// workspace switches, engine reloads, or returning to a draft never double-flash.
+let welcomeHeroAnimated = false
 import { buildCreatorModePrompt } from "./creator-widgets"
 import {
   deriveLiveActivityBanner,
@@ -589,10 +594,12 @@ export function SessionSurface(props: {
   const [sessions, setSessions] = createSignal<EngineSessionSummary[]>([])
   const [liveUpdatedAt, setLiveUpdatedAt] = createSignal<Record<string, number>>({})
   const [sidebarFilter, setSidebarFilter] = createSignal<"all" | "pinned" | "archived">("all")
-  const [selected, setSelected] = createSignal<string>()
+  const [selected, setSelected] = createSignal<string | undefined>(props.initialSessionId)
   const [state, setState] = createSignal<EngineSessionState>()
   const [events, setEvents] = createSignal<EngineEvent[]>([])
-  const [loadingSession, setLoadingSession] = createSignal(false)
+  const [loadingSession, setLoadingSession] = createSignal(Boolean(props.initialSessionId))
+  const [playWelcomeHero, setPlayWelcomeHero] = createSignal(!welcomeHeroAnimated && !props.initialSessionId)
+  if (!props.initialSessionId) welcomeHeroAnimated = true
   const [streamingText, setStreamingText] = createSignal("")
   const [streamingThinking, setStreamingThinking] = createSignal("")
   const [livePhase, setLivePhase] = createSignal<LiveProgressPhase>("idle")
@@ -2125,41 +2132,50 @@ export function SessionSurface(props: {
       !sameWorkspacePath(session.location, props.workspace) &&
       !props.switchingWorkspace
     ) {
+      batch(() => {
+        setLoadingSession(true)
+        setSelected(session.id)
+        setEvents([])
+        setState(undefined)
+      })
       props.onActivateSessionWorkspace(session.location, session.id)
       return
     }
     const seq = ++openSeq
-    setDraftGroupId(undefined)
-    setFinishedSessions((prev) => {
-      if (!prev.has(session.id)) return prev
-      const next = new Set(prev)
-      next.delete(session.id)
-      return next
-    })
-    setPendingQueue([])
-    setEditingInput(undefined)
-    setMentions([])
-    setMentionDismissed(undefined)
     detach?.()
     detach = undefined
     detachProgress?.()
     detachProgress = undefined
     const cached = cachedSessionEvents.get(session.id)
     const cachedTail = cached?.at(-1)?.seq ?? 0
-    setLoadingSession(!cached || cached.length === 0)
-    setSelected(session.id)
-    setState(undefined)
-    setEvents(cached ?? [])
+    const hasCached = hasCachedTranscript(cached)
+    batch(() => {
+      setDraftGroupId(undefined)
+      setFinishedSessions((prev) => {
+        if (!prev.has(session.id)) return prev
+        const next = new Set(prev)
+        next.delete(session.id)
+        return next
+      })
+      setPendingQueue([])
+      setEditingInput(undefined)
+      setMentions([])
+      setMentionDismissed(undefined)
+      setLoadingSession(!hasCached)
+      setSelected(session.id)
+      setState(undefined)
+      setEvents(cached ?? [])
+      setStreamingText("")
+      setStreamingThinking("")
+      resetLiveProgress()
+      setLive(false)
+      setError(undefined)
+      setSessionStateDoc(undefined)
+      setChildSessions([])
+      setSelectedDiffPath(undefined)
+      setSelectedDiff(undefined)
+    })
     scrollToBottom(true)
-    setStreamingText("")
-    setStreamingThinking("")
-    resetLiveProgress()
-    setLive(false)
-    setError(undefined)
-    setSessionStateDoc(undefined)
-    setChildSessions([])
-    setSelectedDiffPath(undefined)
-    setSelectedDiff(undefined)
     hydratedStateRev = 0
     hydratedUsageRev = 0
     hydratedVcsRev = 0
@@ -2203,12 +2219,14 @@ export function SessionSurface(props: {
       const seen = new Set(hydrated.map((event) => event.seq))
       hydrated = [...hydrated, ...fetchedEvents.filter((event) => event.seq > after && !seen.has(event.seq))]
     }
-    if (fetchedEvents !== undefined || cached !== undefined) {
-      setEvents(hydrated)
-      rememberSessionEvents(session.id, hydrated)
-    }
-    // Paint transcript immediately before attaching live SSE & background inspector RPCs.
-    setLoadingSession(false)
+    batch(() => {
+      if (fetchedEvents !== undefined || cached !== undefined) {
+        setEvents(hydrated)
+        rememberSessionEvents(session.id, hydrated)
+      }
+      // Paint transcript immediately before attaching live SSE & background inspector RPCs.
+      setLoadingSession(false)
+    })
     scrollToBottom(true)
     const initialView = view()
     hydratedStateRev = initialView.stateRevision
@@ -3387,10 +3405,28 @@ export function SessionSurface(props: {
   ])
 
   onMount(async () => {
+    if (playWelcomeHero()) {
+      const heroTimer = window.setTimeout(() => setPlayWelcomeHero(false), 650)
+      onCleanup(() => window.clearTimeout(heroTimer))
+    }
     if (props.initialProvidersOpen) {
       props.onConsumeInitialProvidersOpen?.()
     }
     setRecentWorkspaces(rememberWorkspace(props.workspace))
+    const initialSessionId = props.initialSessionId
+    const initialOpenPromise = initialSessionId
+      ? open(
+          {
+            id: initialSessionId,
+            title: "",
+            updatedAt: Date.now(),
+            pinned: false,
+            archived: false,
+            location: props.workspace,
+          },
+          { skipWorkspaceSync: true },
+        )
+      : undefined
     const list = await refreshSessions().catch((cause: unknown) => {
       fail(cause)
       return [] as EngineSessionSummary[]
@@ -3407,10 +3443,12 @@ export function SessionSurface(props: {
         if (report.synced_sessions > 0) void refreshSessions().catch(() => {})
       })
       .catch(() => {})
-    const initial = props.initialSessionId
-      ? list.find((item) => item.id === props.initialSessionId)
-      : undefined
-    if (initial) await open(initial, { skipWorkspaceSync: true })
+    if (initialOpenPromise) {
+      await initialOpenPromise
+      if (selected() === initialSessionId && !list.some((item) => item.id === initialSessionId) && events().length === 0 && !state()) {
+        closeSelected()
+      }
+    }
     try {
       const initialTier = parseGuardrailTier(localStorage.getItem("miao.desktop.accessTier"))
       void selectGuardrailTier(initialTier, { forceSync: true })
@@ -3448,14 +3486,15 @@ export function SessionSurface(props: {
   })
 
   const welcome = () =>
-    !selected() ||
-    (!loadingSession() &&
-      view().timeline.length === 0 &&
-      !view().running &&
-      !streamingText() &&
-      !streamingThinking() &&
-      view().pendingApprovals.length === 0 &&
-      view().pendingQuestions.length === 0)
+    shouldShowWelcome({
+      selected: selected(),
+      loadingSession: loadingSession(),
+      switchingWorkspace: props.switchingWorkspace,
+      timelineLength: view().timeline.length,
+      running: view().running,
+      hasStreaming: Boolean(streamingText() || streamingThinking()),
+      hasPending: view().pendingApprovals.length > 0 || view().pendingQuestions.length > 0,
+    })
 
   const hasComposerPayload = () => draft().trim().length > 0 || attached().length > 0 || mentions().length > 0
   const sendDisabled = () => !hasComposerPayload() || busy()
@@ -4723,7 +4762,7 @@ export function SessionSurface(props: {
             fallback={
               <div class="flex min-h-0 flex-1 flex-col overflow-y-auto">
                 <div class="mx-auto flex min-h-full w-full max-w-[680px] flex-col items-center justify-center px-6 py-14">
-                  <div class="miao-hero-enter flex flex-col items-center">
+                  <div class={`flex flex-col items-center ${playWelcomeHero() ? "miao-hero-enter" : ""}`}>
                     <MiaoCatIcon class="mb-3.5 size-12" />
                     <h1 class="miao-display-title text-center text-[32px] text-v2-text-text-base sm:text-[36px]">
                       {desktop.t("composer.welcomeTitle")}
@@ -4749,7 +4788,7 @@ export function SessionSurface(props: {
                   </div>
 
                   {/* Welcome Composer */}
-                  <div class="miao-hero-delay-1 mt-8 w-full">
+                  <div class={`mt-8 w-full ${playWelcomeHero() ? "miao-hero-delay-1" : ""}`}>
                     <Show when={error()}>
                       {(message) => (
                         <div class="miao-rust-surface mb-3 flex flex-wrap items-center gap-2 rounded-xl border px-3 py-2 text-11-regular">
@@ -5110,7 +5149,7 @@ export function SessionSurface(props: {
                   </div>
 
                   {/* Architectural 2x2 Starter Grid (mtty.dev editorial look) */}
-                  <div class="miao-hero-delay-2 mt-5 grid w-full grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <div class={`mt-5 grid w-full grid-cols-1 gap-2.5 sm:grid-cols-2 ${playWelcomeHero() ? "miao-hero-delay-2" : ""}`}>
                     <For each={STARTER_KEYS}>
                       {(key, idx) => (
                         <button
@@ -7075,7 +7114,18 @@ export function SessionSurface(props: {
           void refreshWorktrees()
         }}
         onOpenBranchSession={(sessionId) => {
-          setSelected(sessionId)
+          const match = sessions().find((item) => item.id === sessionId)
+          void open(
+            match ?? {
+              id: sessionId,
+              title: "",
+              updatedAt: Date.now(),
+              pinned: false,
+              archived: false,
+              location: props.workspace,
+            },
+            { skipWorkspaceSync: true },
+          )
         }}
       />
 
@@ -7138,7 +7188,17 @@ export function SessionSurface(props: {
           }
           const prompt = buildRestoredSessionPrompt(bundle, patchApplied, desktop.isZh())
           await reader.admit(newId, prompt)
-          setSelected(newId)
+          void open(
+            {
+              id: newId,
+              title: `[Migrated] ${bundle.title}`,
+              updatedAt: Date.now(),
+              pinned: false,
+              archived: false,
+              location: props.workspace,
+            },
+            { skipWorkspaceSync: true },
+          )
           void refreshSessions()
           void refreshVcs(newId)
           return { patchApplied }

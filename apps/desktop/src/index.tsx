@@ -8,7 +8,7 @@ import { open } from "@tauri-apps/plugin-dialog"
 import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification"
 import { openUrl } from "@tauri-apps/plugin-opener"
 import { exit, relaunch } from "@tauri-apps/plugin-process"
-import { createEffect, createResource, createSignal, ErrorBoundary, onCleanup, onMount, Show } from "solid-js"
+import { batch, createEffect, createResource, createSignal, ErrorBoundary, onCleanup, onMount, Show } from "solid-js"
 import { render } from "solid-js/web"
 import { SessionSurface } from "./session-surface"
 import type { DesktopAttachment } from "./attachments"
@@ -190,9 +190,11 @@ function Desktop() {
         sessionId: sessionId ?? null,
         relink,
       })
-      setReopenProviders(keepProviders)
-      setTargetSessionId(sessionId)
-      setOverride(next)
+      batch(() => {
+        setReopenProviders(keepProviders)
+        setTargetSessionId(sessionId)
+        setOverride(next)
+      })
     } catch (cause) {
       setSwitchError(cause instanceof Error ? cause.message : String(cause))
     } finally {
@@ -428,65 +430,62 @@ function Desktop() {
     <>
       <Show
         when={active()}
-      fallback={
-        <Show when={!ready.error && !switchError()} fallback={<StartupError message={failure()} onRetry={() => void refetch()} />}>
-          <div class="flex h-dvh items-center justify-center bg-v2-background-bg-deep text-12-regular text-v2-text-text-faint">
-            <span class="size-2 animate-pulse rounded-full miao-accent-bg" />
-          </div>
-        </Show>
-      }
-    >
-      {(data) => (
-        <Show when={data()} keyed>
-          {(current) => (
-            <ErrorBoundary
-              fallback={(err, reset) => (
-                <StartupError
-                  message={err instanceof Error ? err.message : String(err)}
-                  onRetry={reset}
-                />
-              )}
-            >
-              <SessionSurface
-                url={current.url}
-                token={current.password ?? ""}
-                workspace={current.workspace ?? undefined}
-                initialSessionId={targetSessionId()}
-                initialProvidersOpen={reopenProviders()}
-                onConsumeInitialProvidersOpen={() => setReopenProviders(false)}
-                providerBridge={makeProviderBridge(current.workspace)}
-                appInfo={appInfo()}
-                switchingWorkspace={switching()}
-                workspaceError={switchError()}
-                onClearWorkspaceError={() => setSwitchError(undefined)}
-                onPickWorkspace={(sessionId) => void pickWorkspace(sessionId)}
-                onSelectWorkspace={(dir, sessionId) => void switchWorkspace(dir, sessionId, true, false)}
-                onActivateSessionWorkspace={(dir, sessionId) => void switchWorkspace(dir, sessionId, false, false)}
-                onReloadEngine={(sessionId, keepProviders) =>
-                  switchWorkspace(current.workspace ?? undefined, sessionId, false, keepProviders)
-                }
-                onOpenPath={openPath}
-                onPickAttachments={isTauri ? pickAttachments : undefined}
-                onSaveAttachment={saveAttachment}
-                onReadFileBase64={readFileBase64}
-                onLoadWorkspaceWidgets={loadWorkspaceWidgets}
-                onReadWorkspaceDoc={readWorkspaceDoc}
-                onWriteWorkspaceDoc={writeWorkspaceDoc}
-                onOpenConfigDir={openConfigDir}
-                onCheckUpdate={checkUpdate}
-                onInstallUpdate={installUpdate}
-                onOpenExternal={openExternal}
-                onGetRemoteControlStatus={getRemoteControlStatus}
-                onSetRemoteControlEnabled={setRemoteControlEnabled}
-                onNotify={(title, body) => void platform.notify?.(title, body)}
-                closeBehavior={closeBehavior()}
-                onChangeCloseBehavior={updateCloseBehavior}
+        keyed
+        fallback={
+          <Show when={!ready.error && !switchError()} fallback={<StartupError message={failure()} onRetry={() => void refetch()} />}>
+            <div class="flex h-dvh items-center justify-center bg-v2-background-bg-deep text-12-regular text-v2-text-text-faint">
+              <span class="size-2 animate-pulse rounded-full miao-accent-bg" />
+            </div>
+          </Show>
+        }
+      >
+        {(current) => (
+          <ErrorBoundary
+            fallback={(err, reset) => (
+              <StartupError
+                message={err instanceof Error ? err.message : String(err)}
+                onRetry={reset}
               />
-            </ErrorBoundary>
-          )}
-        </Show>
-      )}
-    </Show>
+            )}
+          >
+            <SessionSurface
+              url={current.url}
+              token={current.password ?? ""}
+              workspace={current.workspace ?? undefined}
+              initialSessionId={targetSessionId()}
+              initialProvidersOpen={reopenProviders()}
+              onConsumeInitialProvidersOpen={() => setReopenProviders(false)}
+              providerBridge={makeProviderBridge(current.workspace)}
+              appInfo={appInfo()}
+              switchingWorkspace={switching()}
+              workspaceError={switchError()}
+              onClearWorkspaceError={() => setSwitchError(undefined)}
+              onPickWorkspace={(sessionId) => void pickWorkspace(sessionId)}
+              onSelectWorkspace={(dir, sessionId) => void switchWorkspace(dir, sessionId, true, false)}
+              onActivateSessionWorkspace={(dir, sessionId) => void switchWorkspace(dir, sessionId, false, false)}
+              onReloadEngine={(sessionId, keepProviders) =>
+                switchWorkspace(current.workspace ?? undefined, sessionId, false, keepProviders)
+              }
+              onOpenPath={openPath}
+              onPickAttachments={isTauri ? pickAttachments : undefined}
+              onSaveAttachment={saveAttachment}
+              onReadFileBase64={readFileBase64}
+              onLoadWorkspaceWidgets={loadWorkspaceWidgets}
+              onReadWorkspaceDoc={readWorkspaceDoc}
+              onWriteWorkspaceDoc={writeWorkspaceDoc}
+              onOpenConfigDir={openConfigDir}
+              onCheckUpdate={checkUpdate}
+              onInstallUpdate={installUpdate}
+              onOpenExternal={openExternal}
+              onGetRemoteControlStatus={getRemoteControlStatus}
+              onSetRemoteControlEnabled={setRemoteControlEnabled}
+              onNotify={(title, body) => void platform.notify?.(title, body)}
+              closeBehavior={closeBehavior()}
+              onChangeCloseBehavior={updateCloseBehavior}
+            />
+          </ErrorBoundary>
+        )}
+      </Show>
       <CloseConfirmDialog
         open={closePromptOpen()}
         isMac={macPlatform()}
