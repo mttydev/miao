@@ -240,7 +240,78 @@ pub struct CapabilityViolation {
     pub reason: String,
 }
 
-/// Result of probing an external ACP agent via `initialize`.
+/// One selectable model advertised by an external ACP agent.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpModelOption {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// One choice inside an ACP session config option (e.g. model or thinking level).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpConfigChoice {
+    pub value: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// One selectable ACP `configOptions` entry returned by `session/new` or
+/// `session/set_config_option` (e.g. `model`, `thought_level`, `mode`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpConfigOption {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_value: Option<String>,
+    #[serde(default)]
+    pub options: Vec<AcpConfigChoice>,
+}
+
+/// Token usage reported by an external ACP agent for one prompt turn.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpTurnUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cached_read_tokens: u64,
+    #[serde(default)]
+    pub cached_write_tokens: u64,
+    #[serde(default)]
+    pub thought_tokens: u64,
+    pub total_tokens: u64,
+}
+
+/// Context window utilization reported via ACP `usage_update` notifications.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpContextUsage {
+    pub used: u64,
+    pub size: u64,
+}
+
+/// One plan step emitted via ACP `sessionUpdate: "plan"`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpPlanEntry {
+    pub content: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<String>,
+}
+
+/// Optional per-turn settings passed when starting an external ACP run.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AcpRunOptions<'a> {
+    pub external_session_id: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub thought_level: Option<&'a str>,
+}
+
+/// Result of probing an external ACP agent via `initialize` (and a lightweight
+/// `session/new` -> `session/close` handshake for model/config discovery).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbeResult {
     pub agent: String,
@@ -249,6 +320,14 @@ pub struct ProbeResult {
     pub honesty_matrix: Vec<CapabilityAffordance>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_info: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<AcpModelOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub config_options: Vec<AcpConfigOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -291,6 +370,22 @@ pub struct AcpProgressSnapshot {
     pub capabilities: Option<AgentCapabilities>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_permission: Option<PermissionCeiling>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<AcpModelOption>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub config_options: Vec<AcpConfigOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<AcpTurnUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_usage: Option<AcpContextUsage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plan: Vec<AcpPlanEntry>,
 }
 
 /// Result of one delegated ACP prompt turn.
@@ -303,6 +398,22 @@ pub struct RunResult {
     pub tool_calls: Vec<ToolCallSummary>,
     pub capabilities: AgentCapabilities,
     pub effective_permission: PermissionCeiling,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<AcpModelOption>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub config_options: Vec<AcpConfigOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<AcpTurnUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_usage: Option<AcpContextUsage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plan: Vec<AcpPlanEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub violations: Vec<CapabilityViolation>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -614,6 +725,34 @@ pub async fn run_with_ceiling_and_progress(
     cancel: CancellationToken,
     progress: Option<std::sync::Arc<std::sync::Mutex<AcpProgressSnapshot>>>,
 ) -> Result<RunResult, String> {
+    run_with_options(
+        config,
+        cwd,
+        prompt,
+        parent_ceiling,
+        AcpRunOptions {
+            external_session_id,
+            model: None,
+            thought_level: None,
+        },
+        cancel,
+        progress,
+    )
+    .await
+}
+
+/// Spawn the configured ACP agent binary with explicit per-turn options
+/// (session continuation, model, thought level) and optional live streaming
+/// progress sink.
+pub async fn run_with_options(
+    config: &AgentConfig,
+    cwd: &Path,
+    prompt: &str,
+    parent_ceiling: PermissionCeiling,
+    options: AcpRunOptions<'_>,
+    cancel: CancellationToken,
+    progress: Option<std::sync::Arc<std::sync::Mutex<AcpProgressSnapshot>>>,
+) -> Result<RunResult, String> {
     let program = config
         .command
         .first()
@@ -662,14 +801,14 @@ pub async fn run_with_ceiling_and_progress(
     let cwd_str = cwd.to_string_lossy().to_string();
     let result = tokio::time::timeout(
         Duration::from_secs(config.timeout_secs),
-        run_io_with_ceiling_and_progress(
+        run_io_with_options(
             config,
             BufReader::new(stdout),
             stdin,
             &cwd_str,
             prompt,
             parent_ceiling,
-            external_session_id,
+            options,
             cancel,
             progress,
         ),
@@ -698,57 +837,267 @@ pub async fn run_with_ceiling_and_progress(
     }
 }
 
-/// Probe an external ACP agent via `initialize` and return its honest
-/// capabilities + UI affordance matrix without sending a prompt.
+#[derive(Default)]
+struct ParsedSessionMeta {
+    models: Vec<AcpModelOption>,
+    current_model: Option<String>,
+    config_options: Vec<AcpConfigOption>,
+    tier: Option<String>,
+}
+
+fn parse_config_options(raw: &Value) -> Vec<AcpConfigOption> {
+    let Some(items) = raw.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(id) = obj.get("id").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        if id.is_empty() {
+            continue;
+        }
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id)
+            .to_string();
+        let category = obj
+            .get("category")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let current_value = obj
+            .get("currentValue")
+            .or_else(|| obj.get("current_value"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let mut options = Vec::new();
+        if let Some(opts) = obj.get("options").and_then(Value::as_array) {
+            for opt in opts {
+                // Support both flat choices and grouped `{ group, options: [...] }` shapes.
+                if let Some(group_opts) = opt.get("options").and_then(Value::as_array) {
+                    for nested in group_opts {
+                        if let Some(choice) = parse_config_choice(nested) {
+                            options.push(choice);
+                        }
+                    }
+                } else if let Some(choice) = parse_config_choice(opt) {
+                    options.push(choice);
+                }
+            }
+        }
+        out.push(AcpConfigOption {
+            id: id.to_string(),
+            name,
+            category,
+            current_value,
+            options,
+        });
+    }
+    out
+}
+
+fn parse_config_choice(raw: &Value) -> Option<AcpConfigChoice> {
+    let obj = raw.as_object()?;
+    let value = obj
+        .get("value")
+        .or_else(|| obj.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let name = obj
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&value)
+        .to_string();
+    let description = obj
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(scrub_credentials);
+    Some(AcpConfigChoice {
+        value,
+        name,
+        description,
+    })
+}
+
+fn parse_session_meta(val: &Value) -> ParsedSessionMeta {
+    let mut meta = ParsedSessionMeta::default();
+    if let Some(models_obj) = val.get("models").and_then(Value::as_object) {
+        if let Some(list) = models_obj
+            .get("availableModels")
+            .or_else(|| models_obj.get("available_models"))
+            .and_then(Value::as_array)
+        {
+            for item in list {
+                let Some(obj) = item.as_object() else {
+                    continue;
+                };
+                let Some(id) = obj
+                    .get("modelId")
+                    .or_else(|| obj.get("model_id"))
+                    .or_else(|| obj.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let name = obj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(id)
+                    .to_string();
+                let description = obj
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(scrub_credentials);
+                meta.models.push(AcpModelOption {
+                    id: id.to_string(),
+                    name,
+                    description,
+                });
+            }
+        }
+        meta.current_model = models_obj
+            .get("currentModelId")
+            .or_else(|| models_obj.get("current_model_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
+    if let Some(raw_opts) = val
+        .get("configOptions")
+        .or_else(|| val.get("config_options"))
+    {
+        meta.config_options = parse_config_options(raw_opts);
+    }
+    if let Some(meta_obj) = val.get("_meta").and_then(Value::as_object) {
+        for entry in meta_obj.values() {
+            let tier_name = entry
+                .get("tier")
+                .and_then(|t| t.get("name").or(Some(t)))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(name) = tier_name {
+                meta.tier = Some(scrub_credentials(name));
+                break;
+            }
+        }
+    }
+    meta
+}
+
+fn find_config_option<'a>(
+    options: &'a [AcpConfigOption],
+    category_or_id: &str,
+) -> Option<&'a AcpConfigOption> {
+    options.iter().find(|opt| {
+        opt.category
+            .as_deref()
+            .is_some_and(|c| c.eq_ignore_ascii_case(category_or_id))
+            || opt.id.eq_ignore_ascii_case(category_or_id)
+    })
+}
+
+fn parse_turn_usage(raw: &Value) -> Option<AcpTurnUsage> {
+    let obj = raw.get("usage")?.as_object()?;
+    let pick = |a: &str, b: &str| {
+        obj.get(a)
+            .or_else(|| obj.get(b))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    };
+    let input_tokens = pick("inputTokens", "input_tokens");
+    let output_tokens = pick("outputTokens", "output_tokens");
+    let cached_read_tokens = pick("cachedReadTokens", "cached_read_tokens");
+    let cached_write_tokens = pick("cachedWriteTokens", "cached_write_tokens");
+    let thought_tokens = pick("thoughtTokens", "thought_tokens");
+    let total_tokens = pick("totalTokens", "total_tokens");
+    let computed_total = if total_tokens > 0 {
+        total_tokens
+    } else {
+        input_tokens
+            .saturating_add(output_tokens)
+            .saturating_add(thought_tokens)
+    };
+    if computed_total == 0 && input_tokens == 0 && output_tokens == 0 {
+        return None;
+    }
+    Some(AcpTurnUsage {
+        input_tokens,
+        output_tokens,
+        cached_read_tokens,
+        cached_write_tokens,
+        thought_tokens,
+        total_tokens: computed_total,
+    })
+}
+
+fn failed_probe(agent: &str, error: String) -> ProbeResult {
+    let caps = AgentCapabilities::default();
+    ProbeResult {
+        agent: agent.to_string(),
+        reachable: false,
+        honesty_matrix: caps.honesty_matrix(),
+        capabilities: caps,
+        agent_info: None,
+        models: Vec::new(),
+        current_model: None,
+        config_options: Vec::new(),
+        tier: None,
+        error: Some(scrub_credentials(&error)),
+    }
+}
+
+/// Probe an external ACP agent via `initialize` (plus a lightweight
+/// `session/new` -> `session/close` handshake when supported) and return its
+/// honest capabilities, models, config options, and subscription tier without
+/// sending a prompt.
 pub async fn probe_capabilities(config: &AgentConfig, cwd: &Path) -> ProbeResult {
     let mut cmd = match build_isolated_command(config, cwd) {
         Ok(cmd) => cmd,
-        Err(err) => {
-            let caps = AgentCapabilities::default();
-            return ProbeResult {
-                agent: config.name.clone(),
-                reachable: false,
-                honesty_matrix: caps.honesty_matrix(),
-                capabilities: caps,
-                agent_info: None,
-                error: Some(scrub_credentials(&err)),
-            };
-        }
+        Err(err) => return failed_probe(&config.name, err),
     };
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(err) => {
-            let caps = AgentCapabilities::default();
-            return ProbeResult {
-                agent: config.name.clone(),
-                reachable: false,
-                honesty_matrix: caps.honesty_matrix(),
-                capabilities: caps,
-                agent_info: None,
-                error: Some(scrub_credentials(&format!(
-                    "failed to launch '{}': {err}",
-                    config.name
-                ))),
-            };
+            return failed_probe(
+                &config.name,
+                format!("failed to launch '{}': {err}", config.name),
+            );
         }
     };
 
     let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
         terminate_process_tree(&mut child).await;
-        let caps = AgentCapabilities::default();
-        return ProbeResult {
-            agent: config.name.clone(),
-            reachable: false,
-            honesty_matrix: caps.honesty_matrix(),
-            capabilities: caps,
-            agent_info: None,
-            error: Some("missing stdio pipes".into()),
-        };
+        return failed_probe(&config.name, "missing stdio pipes".into());
     };
 
     let mut reader = BufReader::new(stdout);
     let cancel = CancellationToken::new();
     let mut violations = Vec::new();
+    let cwd_str = cwd.to_string_lossy().to_string();
     let probe_fut = async {
         send_frame(
             &mut stdin,
@@ -767,7 +1116,7 @@ pub async fn probe_capabilities(config: &AgentConfig, cwd: &Path) -> ProbeResult
             }),
         )
         .await?;
-        await_response(
+        let init_res = await_response(
             &mut reader,
             &mut stdin,
             1,
@@ -776,48 +1125,102 @@ pub async fn probe_capabilities(config: &AgentConfig, cwd: &Path) -> ProbeResult
             &mut violations,
             None,
         )
+        .await?;
+
+        // Best-effort lightweight session/new -> session/close to discover
+        // available models, configOptions (e.g. thought_level), and plan tier.
+        let mut session_meta = ParsedSessionMeta::default();
+        if send_frame(
+            &mut stdin,
+            &json!({
+                "jsonrpc": JSONRPC,
+                "id": 2,
+                "method": "session/new",
+                "params": {
+                    "cwd": cwd_str,
+                    "mcpServers": [],
+                },
+            }),
+        )
         .await
+        .is_ok()
+        {
+            if let Ok(Ok(new_res)) = tokio::time::timeout(
+                Duration::from_secs(8),
+                await_response(
+                    &mut reader,
+                    &mut stdin,
+                    2,
+                    PermissionCeiling::ReadOnly,
+                    &cancel,
+                    &mut violations,
+                    None,
+                ),
+            )
+            .await
+            {
+                session_meta = parse_session_meta(&new_res);
+                if let Some(sid) = new_res.get("sessionId").and_then(Value::as_str) {
+                    if send_frame(
+                        &mut stdin,
+                        &json!({
+                            "jsonrpc": JSONRPC,
+                            "id": 3,
+                            "method": "session/close",
+                            "params": { "sessionId": sid },
+                        }),
+                    )
+                    .await
+                    .is_ok()
+                    {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            await_response(
+                                &mut reader,
+                                &mut stdin,
+                                3,
+                                PermissionCeiling::ReadOnly,
+                                &cancel,
+                                &mut violations,
+                                None,
+                            ),
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+
+        Ok::<(Value, ParsedSessionMeta), String>((init_res, session_meta))
     };
 
     let outcome = tokio::time::timeout(Duration::from_secs(PROBE_TIMEOUT_SECS), probe_fut).await;
     terminate_process_tree(&mut child).await;
 
     match outcome {
-        Ok(Ok(init_res)) => {
+        Ok(Ok((init_res, session_meta))) => {
             let caps = AgentCapabilities::from_initialize(&init_res);
+            let current_model = find_config_option(&session_meta.config_options, "model")
+                .and_then(|opt| opt.current_value.clone())
+                .or(session_meta.current_model);
             ProbeResult {
                 agent: config.name.clone(),
                 reachable: true,
                 honesty_matrix: caps.honesty_matrix(),
                 capabilities: caps,
                 agent_info: init_res.get("agentInfo").cloned(),
+                models: session_meta.models,
+                current_model,
+                config_options: session_meta.config_options,
+                tier: session_meta.tier,
                 error: None,
             }
         }
-        Ok(Err(err)) => {
-            let caps = AgentCapabilities::default();
-            ProbeResult {
-                agent: config.name.clone(),
-                reachable: false,
-                honesty_matrix: caps.honesty_matrix(),
-                capabilities: caps,
-                agent_info: None,
-                error: Some(scrub_credentials(&err)),
-            }
-        }
-        Err(_) => {
-            let caps = AgentCapabilities::default();
-            ProbeResult {
-                agent: config.name.clone(),
-                reachable: false,
-                honesty_matrix: caps.honesty_matrix(),
-                capabilities: caps,
-                agent_info: None,
-                error: Some(format!(
-                    "initialize handshake timed out after {PROBE_TIMEOUT_SECS}s"
-                )),
-            }
-        }
+        Ok(Err(err)) => failed_probe(&config.name, err),
+        Err(_) => failed_probe(
+            &config.name,
+            format!("initialize handshake timed out after {PROBE_TIMEOUT_SECS}s"),
+        ),
     }
 }
 
@@ -880,12 +1283,48 @@ where
 #[allow(clippy::too_many_arguments)]
 pub async fn run_io_with_ceiling_and_progress<R, W>(
     config: &AgentConfig,
+    reader: R,
+    writer: W,
+    cwd: &str,
+    prompt: &str,
+    parent_ceiling: PermissionCeiling,
+    external_session_id: Option<&str>,
+    cancel: CancellationToken,
+    progress: Option<std::sync::Arc<std::sync::Mutex<AcpProgressSnapshot>>>,
+) -> Result<RunResult, String>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    run_io_with_options(
+        config,
+        reader,
+        writer,
+        cwd,
+        prompt,
+        parent_ceiling,
+        AcpRunOptions {
+            external_session_id,
+            model: None,
+            thought_level: None,
+        },
+        cancel,
+        progress,
+    )
+    .await
+}
+
+/// Speak one complete ACP turn with explicit per-turn options (session
+/// continuation, model selection, thinking level) and optional live progress.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_io_with_options<R, W>(
+    config: &AgentConfig,
     mut reader: R,
     mut writer: W,
     cwd: &str,
     prompt: &str,
     parent_ceiling: PermissionCeiling,
-    external_session_id: Option<&str>,
+    options: AcpRunOptions<'_>,
     cancel: CancellationToken,
     progress: Option<std::sync::Arc<std::sync::Mutex<AcpProgressSnapshot>>>,
 ) -> Result<RunResult, String>
@@ -946,8 +1385,13 @@ where
 
     // 2. session/load (only when genuinely declared & requested) or session/new
     let mut loaded_session: Option<String> = None;
+    let mut session_meta = ParsedSessionMeta::default();
     if capabilities.load_session {
-        if let Some(existing_sid) = external_session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(existing_sid) = options
+            .external_session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let load_id = alloc_id();
             send_frame(
                 &mut writer,
@@ -963,7 +1407,7 @@ where
                 }),
             )
             .await?;
-            if await_response(
+            if let Ok(load_res) = await_response(
                 &mut reader,
                 &mut writer,
                 load_id,
@@ -973,8 +1417,8 @@ where
                 None,
             )
             .await
-            .is_ok()
             {
+                session_meta = parse_session_meta(&load_res);
                 loaded_session = Some(existing_sid.to_owned());
             }
         }
@@ -1007,6 +1451,7 @@ where
                 None,
             )
             .await?;
+            session_meta = parse_session_meta(&new_res);
             new_res
                 .get("sessionId")
                 .and_then(Value::as_str)
@@ -1015,9 +1460,205 @@ where
         }
     };
 
+    let mut config_options = session_meta.config_options;
+    let mut active_model = find_config_option(&config_options, "model")
+        .and_then(|opt| opt.current_value.clone())
+        .or(session_meta.current_model);
+    let mut active_thought_level = find_config_option(&config_options, "thought_level")
+        .and_then(|opt| opt.current_value.clone());
+
+    // 2b. Apply requested model via `session/set_config_option` (preferred when
+    // advertised in `configOptions`) or standard `session/set_model`.
+    if let Some(requested_model) = options.model.map(str::trim).filter(|s| !s.is_empty()) {
+        let model_cfg = find_config_option(&config_options, "model").cloned();
+        let matches_cfg_choice = model_cfg
+            .as_ref()
+            .is_some_and(|opt| opt.options.iter().any(|c| c.value == requested_model));
+        let mut applied = false;
+        if let Some(cfg) = model_cfg.as_ref().filter(|_| matches_cfg_choice) {
+            let set_id = alloc_id();
+            send_frame(
+                &mut writer,
+                &json!({
+                    "jsonrpc": JSONRPC,
+                    "id": set_id,
+                    "method": "session/set_config_option",
+                    "params": {
+                        "sessionId": session_id,
+                        "configId": cfg.id,
+                        "value": requested_model,
+                    },
+                }),
+            )
+            .await?;
+            if let Ok(set_res) = await_response(
+                &mut reader,
+                &mut writer,
+                set_id,
+                effective_permission,
+                &cancel,
+                &mut violations,
+                None,
+            )
+            .await
+            {
+                if let Some(raw_opts) = set_res
+                    .get("configOptions")
+                    .or_else(|| set_res.get("config_options"))
+                {
+                    let updated = parse_config_options(raw_opts);
+                    if !updated.is_empty() {
+                        config_options = updated;
+                    }
+                }
+                active_model = find_config_option(&config_options, "model")
+                    .and_then(|opt| opt.current_value.clone())
+                    .or_else(|| Some(requested_model.to_string()));
+                active_thought_level = find_config_option(&config_options, "thought_level")
+                    .and_then(|opt| opt.current_value.clone())
+                    .or(active_thought_level);
+                applied = true;
+            }
+        }
+        if !applied {
+            let set_id = alloc_id();
+            send_frame(
+                &mut writer,
+                &json!({
+                    "jsonrpc": JSONRPC,
+                    "id": set_id,
+                    "method": "session/set_model",
+                    "params": {
+                        "sessionId": session_id,
+                        "modelId": requested_model,
+                    },
+                }),
+            )
+            .await?;
+            if await_response(
+                &mut reader,
+                &mut writer,
+                set_id,
+                effective_permission,
+                &cancel,
+                &mut violations,
+                None,
+            )
+            .await
+            .is_ok()
+            {
+                active_model = Some(requested_model.to_string());
+                applied = true;
+            }
+        }
+        // Fallback when `session/load` omitted configOptions but agent accepts
+        // `session/set_config_option` with `configId: "model"`.
+        if !applied {
+            let set_id = alloc_id();
+            send_frame(
+                &mut writer,
+                &json!({
+                    "jsonrpc": JSONRPC,
+                    "id": set_id,
+                    "method": "session/set_config_option",
+                    "params": {
+                        "sessionId": session_id,
+                        "configId": "model",
+                        "value": requested_model,
+                    },
+                }),
+            )
+            .await?;
+            if let Ok(set_res) = await_response(
+                &mut reader,
+                &mut writer,
+                set_id,
+                effective_permission,
+                &cancel,
+                &mut violations,
+                None,
+            )
+            .await
+            {
+                if let Some(raw_opts) = set_res
+                    .get("configOptions")
+                    .or_else(|| set_res.get("config_options"))
+                {
+                    let updated = parse_config_options(raw_opts);
+                    if !updated.is_empty() {
+                        config_options = updated;
+                    }
+                }
+                active_model = Some(requested_model.to_string());
+            }
+        }
+    }
+
+    // 2c. Apply requested thinking level via `session/set_config_option`.
+    if let Some(requested_thought) = options
+        .thought_level
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let thought_cfg = find_config_option(&config_options, "thought_level").cloned();
+        let can_set = thought_cfg.as_ref().is_none_or(|opt| {
+            opt.options.is_empty() || opt.options.iter().any(|c| c.value == requested_thought)
+        });
+        if can_set {
+            let config_id = thought_cfg
+                .as_ref()
+                .map(|opt| opt.id.as_str())
+                .unwrap_or("thought_level");
+            let set_id = alloc_id();
+            send_frame(
+                &mut writer,
+                &json!({
+                    "jsonrpc": JSONRPC,
+                    "id": set_id,
+                    "method": "session/set_config_option",
+                    "params": {
+                        "sessionId": session_id,
+                        "configId": config_id,
+                        "value": requested_thought,
+                    },
+                }),
+            )
+            .await?;
+            if let Ok(set_res) = await_response(
+                &mut reader,
+                &mut writer,
+                set_id,
+                effective_permission,
+                &cancel,
+                &mut violations,
+                None,
+            )
+            .await
+            {
+                if let Some(raw_opts) = set_res
+                    .get("configOptions")
+                    .or_else(|| set_res.get("config_options"))
+                {
+                    let updated = parse_config_options(raw_opts);
+                    if !updated.is_empty() {
+                        config_options = updated;
+                    }
+                }
+                active_thought_level = find_config_option(&config_options, "thought_level")
+                    .and_then(|opt| opt.current_value.clone())
+                    .or_else(|| Some(requested_thought.to_string()));
+            }
+        }
+    }
+
     if let Some(sink) = progress.as_ref() {
         if let Ok(mut guard) = sink.lock() {
             guard.session_id = Some(session_id.clone());
+            guard.model = active_model.clone();
+            guard.thought_level = active_thought_level.clone();
+            guard.models = session_meta.models.clone();
+            guard.config_options = config_options.clone();
+            guard.tier = session_meta.tier.clone();
         }
     }
 
@@ -1038,6 +1679,7 @@ where
     .await?;
 
     let mut acc = TurnAccumulator {
+        config_options,
         progress,
         ..TurnAccumulator::default()
     };
@@ -1057,6 +1699,21 @@ where
         .and_then(Value::as_str)
         .unwrap_or("end_turn")
         .to_string();
+    let usage = parse_turn_usage(&prompt_res);
+    let mut context_usage = acc.context_usage;
+    if let (Some(ctx), Some(turn_usage)) = (context_usage.as_mut(), usage.as_ref()) {
+        if ctx.used == 0 && turn_usage.input_tokens > 0 {
+            ctx.used = turn_usage.input_tokens;
+        }
+    }
+    let final_config_options = acc.config_options;
+    let final_model = active_model.or_else(|| {
+        find_config_option(&final_config_options, "model").and_then(|opt| opt.current_value.clone())
+    });
+    let final_thought_level = active_thought_level.or_else(|| {
+        find_config_option(&final_config_options, "thought_level")
+            .and_then(|opt| opt.current_value.clone())
+    });
 
     Ok(RunResult {
         agent: config.name.clone(),
@@ -1073,6 +1730,14 @@ where
             .collect(),
         capabilities,
         effective_permission,
+        model: final_model,
+        thought_level: final_thought_level,
+        models: session_meta.models,
+        config_options: final_config_options,
+        tier: session_meta.tier,
+        usage,
+        context_usage,
+        plan: acc.plan,
         violations,
         stderr_tail: None,
     })
@@ -1082,6 +1747,9 @@ where
 struct TurnAccumulator {
     text: String,
     tool_calls: Vec<ToolCallSummary>,
+    context_usage: Option<AcpContextUsage>,
+    plan: Vec<AcpPlanEntry>,
+    config_options: Vec<AcpConfigOption>,
     progress: Option<std::sync::Arc<std::sync::Mutex<AcpProgressSnapshot>>>,
 }
 
@@ -1101,6 +1769,11 @@ impl TurnAccumulator {
                     status: tc.status.clone(),
                 })
                 .collect();
+            guard.context_usage = self.context_usage.clone();
+            guard.plan = self.plan.clone();
+            if !self.config_options.is_empty() {
+                guard.config_options = self.config_options.clone();
+            }
         }
     }
 
@@ -1157,6 +1830,56 @@ impl TurnAccumulator {
                 ) {
                     existing.status = status.to_string();
                     self.sync_progress();
+                }
+            }
+            Some("usage_update") => {
+                let used = update.get("used").and_then(Value::as_u64).unwrap_or(0);
+                let size = update.get("size").and_then(Value::as_u64).unwrap_or(0);
+                if size > 0 || used > 0 {
+                    self.context_usage = Some(AcpContextUsage { used, size });
+                    self.sync_progress();
+                }
+            }
+            Some("plan") => {
+                if let Some(entries) = update.get("entries").and_then(Value::as_array) {
+                    let parsed: Vec<AcpPlanEntry> = entries
+                        .iter()
+                        .filter_map(|item| {
+                            let content = item
+                                .get("content")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())?;
+                            let status = item
+                                .get("status")
+                                .and_then(Value::as_str)
+                                .unwrap_or("pending")
+                                .to_string();
+                            let priority = item
+                                .get("priority")
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
+                            Some(AcpPlanEntry {
+                                content: scrub_credentials(content),
+                                status,
+                                priority,
+                            })
+                        })
+                        .collect();
+                    self.plan = parsed;
+                    self.sync_progress();
+                }
+            }
+            Some("config_option_update") => {
+                if let Some(raw_opts) = update
+                    .get("configOptions")
+                    .or_else(|| update.get("config_options"))
+                {
+                    let updated = parse_config_options(raw_opts);
+                    if !updated.is_empty() {
+                        self.config_options = updated;
+                        self.sync_progress();
+                    }
                 }
             }
             _ => {}
@@ -1904,5 +2627,238 @@ mod tests {
             snap.capabilities.as_ref().map(|c| c.load_session),
             Some(true)
         );
+    }
+
+    #[tokio::test]
+    async fn run_io_with_options_applies_model_thought_level_and_tracks_usage_and_plan() {
+        let (client_r, mut server_w) = tokio::io::duplex(16384);
+        let (server_r, client_w) = tokio::io::duplex(16384);
+
+        let server = tokio::spawn(async move {
+            let mut lines = BufReader::new(server_r).lines();
+
+            let init_req: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(init_req["method"], "initialize");
+            send_frame(
+                &mut server_w,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": init_req["id"],
+                    "result": { "agentCapabilities": { "loadSession": true } }
+                }),
+            )
+            .await
+            .unwrap();
+
+            let new_req: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(new_req["method"], "session/new");
+            send_frame(
+                &mut server_w,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": new_req["id"],
+                    "result": {
+                        "sessionId": "ses_model_1",
+                        "models": {
+                            "currentModelId": "gemini-4-neon-high",
+                            "availableModels": [
+                                { "modelId": "gemini-4-neon-high", "name": "Gemini Neon (High)" },
+                                { "modelId": "claude-sonnet-5-5-medium", "name": "Claude Sonnet 5.5 (Medium)" }
+                            ]
+                        },
+                        "configOptions": [
+                            {
+                                "id": "model",
+                                "name": "Model",
+                                "category": "model",
+                                "type": "select",
+                                "currentValue": "gemini-4-neon",
+                                "options": [
+                                    { "value": "gemini-4-neon", "name": "Gemini Neon" },
+                                    { "value": "claude-sonnet-5-5", "name": "Claude Sonnet 5.5" }
+                                ]
+                            },
+                            {
+                                "id": "thought_level",
+                                "name": "Thinking Level",
+                                "category": "thought_level",
+                                "type": "select",
+                                "currentValue": "high",
+                                "options": [
+                                    { "value": "low", "name": "Low" },
+                                    { "value": "medium", "name": "Medium" },
+                                    { "value": "high", "name": "High" }
+                                ]
+                            }
+                        ],
+                        "_meta": {
+                            "antigravity": {
+                                "tier": { "name": "Google AI Ultra", "id": "g1-ultra-tier" }
+                            }
+                        }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+
+            let set_model_req: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(set_model_req["method"], "session/set_config_option");
+            assert_eq!(set_model_req["params"]["configId"], "model");
+            assert_eq!(set_model_req["params"]["value"], "claude-sonnet-5-5");
+            send_frame(
+                &mut server_w,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": set_model_req["id"],
+                    "result": {
+                        "configOptions": [
+                            {
+                                "id": "model",
+                                "name": "Model",
+                                "category": "model",
+                                "type": "select",
+                                "currentValue": "claude-sonnet-5-5",
+                                "options": [
+                                    { "value": "gemini-4-neon", "name": "Gemini Neon" },
+                                    { "value": "claude-sonnet-5-5", "name": "Claude Sonnet 5.5" }
+                                ]
+                            },
+                            {
+                                "id": "thought_level",
+                                "name": "Thinking Level",
+                                "category": "thought_level",
+                                "type": "select",
+                                "currentValue": "medium",
+                                "options": [
+                                    { "value": "low", "name": "Low" },
+                                    { "value": "medium", "name": "Medium" },
+                                    { "value": "high", "name": "High" }
+                                ]
+                            }
+                        ]
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+
+            let set_thought_req: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(set_thought_req["method"], "session/set_config_option");
+            assert_eq!(set_thought_req["params"]["configId"], "thought_level");
+            assert_eq!(set_thought_req["params"]["value"], "low");
+            send_frame(
+                &mut server_w,
+                &json!({ "jsonrpc": "2.0", "id": set_thought_req["id"], "result": {} }),
+            )
+            .await
+            .unwrap();
+
+            let prompt_req: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(prompt_req["method"], "session/prompt");
+
+            send_frame(
+                &mut server_w,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "ses_model_1",
+                        "update": { "sessionUpdate": "usage_update", "used": 0, "size": 1048576 }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+            send_frame(
+                &mut server_w,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "ses_model_1",
+                        "update": {
+                            "sessionUpdate": "plan",
+                            "entries": [
+                                { "content": "Inspect files", "status": "completed", "priority": "high" },
+                                { "content": "Run tests", "status": "in_progress" }
+                            ]
+                        }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+            send_frame(
+                &mut server_w,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "ses_model_1",
+                        "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "Done" } }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+            send_frame(
+                &mut server_w,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": prompt_req["id"],
+                    "result": {
+                        "stopReason": "end_turn",
+                        "usage": {
+                            "inputTokens": 12345,
+                            "outputTokens": 42,
+                            "cachedReadTokens": 4000,
+                            "thoughtTokens": 120,
+                            "totalTokens": 12507
+                        }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        });
+
+        let result = run_io_with_options(
+            &test_config(false),
+            BufReader::new(client_r),
+            client_w,
+            "/tmp",
+            "hello",
+            PermissionCeiling::Prompted,
+            AcpRunOptions {
+                external_session_id: None,
+                model: Some("claude-sonnet-5-5"),
+                thought_level: Some("low"),
+            },
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .expect("run_io_with_options succeeded");
+        server.await.unwrap();
+
+        assert_eq!(result.model.as_deref(), Some("claude-sonnet-5-5"));
+        assert_eq!(result.thought_level.as_deref(), Some("low"));
+        assert_eq!(result.tier.as_deref(), Some("Google AI Ultra"));
+        assert_eq!(result.plan.len(), 2);
+        assert_eq!(result.plan[0].status, "completed");
+        let usage = result.usage.expect("usage parsed");
+        assert_eq!(usage.input_tokens, 12345);
+        assert_eq!(usage.output_tokens, 42);
+        assert_eq!(usage.cached_read_tokens, 4000);
+        assert_eq!(usage.thought_tokens, 120);
+        let ctx = result.context_usage.expect("context_usage parsed");
+        assert_eq!(ctx.used, 12345);
+        assert_eq!(ctx.size, 1048576);
     }
 }

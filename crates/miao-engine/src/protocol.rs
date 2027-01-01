@@ -906,6 +906,10 @@ pub enum Command {
         ceiling: Option<String>,
         #[serde(default)]
         external_session_id: Option<String>,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        thought_level: Option<String>,
     },
     /// Poll live streaming text, tool calls, capabilities, and terminal state
     /// of an external ACP run started by `AcpRunStart`.
