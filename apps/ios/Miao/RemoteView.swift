@@ -5875,7 +5875,7 @@ struct MiaoSettingsView: View {
             Toggle(isOn: liveActivityBinding) {
                 VStack(alignment: .leading, spacing: 2) {
                     settingsRowLabel("灵动岛后台提示", icon: "platter.filled.top.iphone", color: .blue)
-                    Text("生成中保持小胶囊提示，回复完成后自动展开提醒")
+                    Text("切出软件时持续后台生成，并在灵动岛实时显示生成字数")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .padding(.leading, 38)

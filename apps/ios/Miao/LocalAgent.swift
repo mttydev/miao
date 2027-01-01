@@ -1,5 +1,6 @@
 import AVFoundation
 import ActivityKit
+import BackgroundTasks
 import Compression
 import CryptoKit
 import Foundation
@@ -394,6 +395,9 @@ final class LocalAgent {
         importFromEnvironment()
         BackgroundLLMManager.shared.registerPendingCompletionObserver { [weak self] in
             self?.ingestPendingBackgroundCompletions()
+        }
+        ContinuedTurnCoordinator.shared.onExpired = { [weak self] in
+            self?.handleContinuedProcessingExpired()
         }
         NotificationCenter.default.addObserver(
             forName: UIApplication.didEnterBackgroundNotification,
@@ -1310,25 +1314,47 @@ final class LocalAgent {
                 self.runningSessionIDs.remove(sessionID)
                 self.sessionTasks.removeValue(forKey: sessionID)
                 self.handoffRequestedGenerations.removeValue(forKey: sessionID)
+                let remainingActiveID = self.runningSessionIDs.first
                 if didComplete,
                    !Task.isCancelled,
                    (self.sessionErrors[sessionID]?.isEmpty ?? true),
                    let finished = self.sessions.first(where: { $0.id == sessionID }),
                    let lastAssistant = finished.messages.last,
                    lastAssistant.role == .assistant {
-                    let alertedInIsland = await ContinuedTurnCoordinator.shared.endTurnCompleted(
-                        sessionID: sessionID,
-                        title: finished.title,
-                        preview: lastAssistant.text,
-                        charCount: lastAssistant.text.count
-                    )
-                    if !alertedInIsland {
+                    if let remainingActiveID {
+                        let remainingTitle = self.sessions.first(where: { $0.id == remainingActiveID })?.title ?? "Miao"
+                        ContinuedTurnCoordinator.shared.switchActiveSession(
+                            to: remainingActiveID,
+                            title: remainingTitle,
+                            charCount: self.streamingTexts[remainingActiveID]?.count ?? 0
+                        )
                         await AppNotifications.shared.notifyLocalTaskCompletedAsync(
                             sessionID: sessionID,
                             title: finished.title,
                             preview: lastAssistant.text
                         )
+                    } else {
+                        let alertedInIsland = await ContinuedTurnCoordinator.shared.endTurnCompleted(
+                            sessionID: sessionID,
+                            title: finished.title,
+                            preview: lastAssistant.text,
+                            charCount: lastAssistant.text.count
+                        )
+                        if !alertedInIsland {
+                            await AppNotifications.shared.notifyLocalTaskCompletedAsync(
+                                sessionID: sessionID,
+                                title: finished.title,
+                                preview: lastAssistant.text
+                            )
+                        }
                     }
+                } else if let remainingActiveID {
+                    let remainingTitle = self.sessions.first(where: { $0.id == remainingActiveID })?.title ?? "Miao"
+                    ContinuedTurnCoordinator.shared.switchActiveSession(
+                        to: remainingActiveID,
+                        title: remainingTitle,
+                        charCount: self.streamingTexts[remainingActiveID]?.count ?? 0
+                    )
                 } else {
                     ContinuedTurnCoordinator.shared.endTurnDismiss(sessionID: sessionID)
                 }
@@ -1489,7 +1515,16 @@ final class LocalAgent {
         sessionErrors.removeValue(forKey: sessionID)
         sessionTransientStatuses.removeValue(forKey: sessionID)
         runningSessionIDs.remove(sessionID)
-        ContinuedTurnCoordinator.shared.endTurnDismiss(sessionID: sessionID)
+        if let remainingActiveID = runningSessionIDs.first {
+            let remainingTitle = sessions.first(where: { $0.id == remainingActiveID })?.title ?? "Miao"
+            ContinuedTurnCoordinator.shared.switchActiveSession(
+                to: remainingActiveID,
+                title: remainingTitle,
+                charCount: streamingTexts[remainingActiveID]?.count ?? 0
+            )
+        } else {
+            ContinuedTurnCoordinator.shared.endTurnDismiss(sessionID: sessionID)
+        }
         endBackgroundRunIfIdle()
         persist()
     }
@@ -1624,11 +1659,32 @@ final class LocalAgent {
         BackgroundLLMManager.shared.cancel(jobID: jobID)
     }
 
+    private func handleContinuedProcessingExpired() {
+        guard isAppInBackground, !runningSessionIDs.isEmpty else { return }
+        // Do NOT prematurely cancel an actively streaming socket just because
+        // BGContinuedProcessingTask expired; acquire a fresh ~30s UIApplication
+        // background-task grace window and let the watcher hand off to
+        // BackgroundLLMManager only when remaining time is actually <= 7s.
+        beginBackgroundRun()
+        startBackgroundHandoffWatcherIfNeeded()
+        let remaining = UIApplication.shared.backgroundTimeRemaining
+        if remaining.isFinite && remaining <= 7.0 {
+            triggerBackgroundHandoffForActiveForegroundSessions()
+        }
+    }
+
     private func startBackgroundHandoffWatcherIfNeeded() {
         guard isAppInBackground, !runningSessionIDs.isEmpty, backgroundHandoffWatcher == nil else { return }
         backgroundHandoffWatcher = Task { @MainActor [weak self] in
             defer { self?.backgroundHandoffWatcher = nil }
             while let self, self.isAppInBackground, !self.runningSessionIDs.isEmpty, !Task.isCancelled {
+                // On iOS 26+, BGContinuedProcessingTask keeps the live foreground stream
+                // running smoothly for minutes without cutting mid-sentence or triggering
+                // nsurlsessiond's background discretionary deferral.
+                if ContinuedTurnCoordinator.shared.isContinuedProcessingActive {
+                    try? await Task.sleep(for: .milliseconds(500))
+                    continue
+                }
                 let remaining = UIApplication.shared.backgroundTimeRemaining
                 // Hand off with ~7s of runway left so OAuth token refresh, body staging,
                 // and `URLSessionUploadTask.resume()` finish cleanly before iOS suspends.
@@ -1700,6 +1756,13 @@ final class LocalAgent {
         backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "miao.local.turn") { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                // If iOS 26+ BGContinuedProcessingTask is actively keeping the app alive,
+                // the ~30s UIApplication background assertion expiring must NOT cancel
+                // our healthy live SSE stream!
+                if ContinuedTurnCoordinator.shared.isContinuedProcessingActive {
+                    self.endBackgroundRun()
+                    return
+                }
                 let hadForegroundStreams = !self.foregroundStreamTasks.isEmpty
                 self.triggerBackgroundHandoffForActiveForegroundSessions()
                 if hadForegroundStreams {
@@ -1907,6 +1970,7 @@ final class LocalAgent {
             let beforeCount = sessions.first(where: { $0.id == sessionID })?.messages.count ?? 0
             let remainingBg = UIApplication.shared.backgroundTimeRemaining
             let lowBackgroundTime = isAppInBackground
+                && !ContinuedTurnCoordinator.shared.isContinuedProcessingActive
                 && remainingBg.isFinite
                 && remainingBg <= 8.0
             let shouldUseBackground = pendingBackgroundHandoff
@@ -8058,11 +8122,14 @@ final class BackgroundLLMManager: NSObject, URLSessionTaskDelegate, URLSessionDa
     }
 }
 
-/// Manages Miao's native ActivityKit Live Activity in the Dynamic Island:
-/// - While generating, stays in the small compact pill when exiting Miao
-///   (no expanded banner on exit, and never shows iOS system "Task Failed" alerts).
-/// - When a turn genuinely finishes outside Miao, expands the Dynamic Island
-///   via `AlertConfiguration` to notify the user, then dismisses cleanly.
+/// Manages background keep-alive & Dynamic Island status for active local LLM turns:
+/// - On iOS 26+, uses `BGContinuedProcessingTask` so user-initiated streaming
+///   generations stay genuinely alive in background for minutes without hitting
+///   the 30s `beginBackgroundTask` wall or `nsurlsessiond`'s background
+///   discretionary deferral, updating the Dynamic Island character count live
+///   with strictly monotonic, non-stalling progress (preventing false "Task Failed"
+///   expirations on long outputs).
+/// - On iOS < 26, falls back to Miao's compact ActivityKit Live Activity.
 @MainActor @Observable
 final class ContinuedTurnCoordinator {
     static let shared = ContinuedTurnCoordinator()
@@ -8072,15 +8139,58 @@ final class ContinuedTurnCoordinator {
         didSet {
             UserDefaults.standard.set(liveActivityEnabled, forKey: Self.liveActivityEnabledKey)
             if !liveActivityEnabled {
+                endContinuedProcessingTask(title: nil, subtitle: nil)
                 dismissAllActivities()
             }
         }
     }
 
+    @ObservationIgnored var onExpired: (() -> Void)?
+
+    @ObservationIgnored private var registered = false
+    @ObservationIgnored private var turnActive = false
+    @ObservationIgnored private var pendingContinuedSubmission = false
+    @ObservationIgnored private var pendingSubmissionAt: CFAbsoluteTime = 0
+    @ObservationIgnored private var activeTitle = "Miao 正在回复"
+    @ObservationIgnored private var currentSubtitle = "正在生成回复…"
+    @ObservationIgnored private var currentProgressUnits: Int64 = 500
+    @ObservationIgnored private var activeContinuedTaskBox: AnyObject?
+    @ObservationIgnored private var heartbeatTask: Task<Void, Never>?
+
     @ObservationIgnored private var activeActivityID: String?
     @ObservationIgnored private var activeSessionID: UUID?
     @ObservationIgnored private var lastUpdateAt: CFAbsoluteTime = 0
     @ObservationIgnored private var pendingDismissTask: Task<Void, Never>?
+
+    /// Large unit space (100,000) so strictly monotonic progress updates can run
+    /// every second for over an hour without ever flatlining at a ceiling and
+    /// tripping iOS 26's stalled-progress watchdog ("任务失败").
+    private static let totalProgressUnits: Int64 = 100_000
+
+    private static var taskIdentifier: String {
+        let bundleID = Bundle.main.bundleIdentifier ?? "dev.miao.remote"
+        return "\(bundleID).local-turn.active"
+    }
+
+    private static var usesContinuedProcessingTask: Bool {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            return true
+        }
+        #endif
+        return false
+    }
+
+    var isContinuedProcessingActive: Bool {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            if let handle = activeContinuedTaskBox as? ContinuedTaskHandle {
+                return !handle.isCompleted
+            }
+        }
+        #endif
+        return false
+    }
 
     private init() {
         if UserDefaults.standard.object(forKey: Self.liveActivityEnabledKey) == nil {
@@ -8088,6 +8198,25 @@ final class ContinuedTurnCoordinator {
         } else {
             self.liveActivityEnabled = UserDefaults.standard.bool(forKey: Self.liveActivityEnabledKey)
         }
+    }
+
+    func registerIfSupported() {
+        guard !registered, AppTestConfiguration.runID == nil else { return }
+        registered = true
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            _ = BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.taskIdentifier, using: .main) { task in
+                guard let continuedTask = task as? BGContinuedProcessingTask else {
+                    task.setTaskCompleted(success: true)
+                    return
+                }
+                let box = ContinuedTaskBox(value: continuedTask)
+                MainActor.assumeIsolated {
+                    ContinuedTurnCoordinator.shared.attach(box.value)
+                }
+            }
+        }
+        #endif
     }
 
     func cleanupStaleOnLaunch() {
@@ -8100,13 +8229,56 @@ final class ContinuedTurnCoordinator {
         pendingDismissTask?.cancel()
         pendingDismissTask = nil
         guard liveActivityEnabled else {
+            endContinuedProcessingTask(title: nil, subtitle: nil)
             dismissAllActivities()
             return
         }
+
+        let cleanTitle = Self.normalizedTitle(title)
+        let displaySubtitle = cleanTitle.isEmpty ? "正在生成回复…" : cleanTitle
+        activeSessionID = sessionID
+        activeTitle = "Miao 正在回复"
+        currentSubtitle = displaySubtitle
+        turnActive = true
+        lastUpdateAt = 0
+
+        if Self.usesContinuedProcessingTask {
+            // Never stack a duplicate custom ActivityKit pill alongside iOS 26's
+            // BGContinuedProcessingTask Live Activity.
+            dismissAllActivities(keepSessionID: true)
+            #if compiler(>=6.2)
+            if #available(iOS 26.0, *) {
+                if let existing = activeContinuedTaskBox as? ContinuedTaskHandle, !existing.isCompleted {
+                    advanceContinuedProgress(on: existing.task, subtitle: displaySubtitle)
+                    startHeartbeat()
+                    return
+                }
+                guard UIApplication.shared.applicationState != .background else { return }
+                let now = CFAbsoluteTimeGetCurrent()
+                if pendingContinuedSubmission, (now - pendingSubmissionAt) < 5.0 {
+                    return
+                }
+                pendingContinuedSubmission = true
+                pendingSubmissionAt = now
+                let request = BGContinuedProcessingTaskRequest(
+                    identifier: Self.taskIdentifier,
+                    title: activeTitle,
+                    subtitle: displaySubtitle
+                )
+                request.strategy = .fail
+                do {
+                    try BGTaskScheduler.shared.submit(request)
+                } catch {
+                    pendingContinuedSubmission = false
+                }
+            }
+            #endif
+            return
+        }
+
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
 
         let sessionKey = sessionID.uuidString
-        let cleanTitle = Self.normalizedTitle(title)
         let runningState = MiaoTurnAttributes.ContentState(
             phase: .running,
             charCount: 0,
@@ -8165,8 +8337,48 @@ final class ContinuedTurnCoordinator {
         }
     }
 
+    func switchActiveSession(to sessionID: UUID, title: String, charCount: Int) {
+        guard liveActivityEnabled, AppTestConfiguration.runID == nil else { return }
+        let cleanTitle = Self.normalizedTitle(title)
+        let subtitle = charCount > 0
+            ? "已生成 \(charCount) 字…"
+            : (cleanTitle.isEmpty ? "正在生成回复…" : cleanTitle)
+        activeSessionID = sessionID
+        currentSubtitle = subtitle
+        if Self.usesContinuedProcessingTask {
+            #if compiler(>=6.2)
+            if #available(iOS 26.0, *) {
+                if let handle = activeContinuedTaskBox as? ContinuedTaskHandle, !handle.isCompleted {
+                    advanceContinuedProgress(on: handle.task, subtitle: subtitle)
+                } else {
+                    beginTurn(sessionID: sessionID, title: title)
+                }
+            }
+            #endif
+            return
+        }
+        beginTurn(sessionID: sessionID, title: title)
+    }
+
     func updateProgress(sessionID: UUID, charCount: Int) {
         guard liveActivityEnabled, AppTestConfiguration.runID == nil else { return }
+        if Self.usesContinuedProcessingTask {
+            #if compiler(>=6.2)
+            if #available(iOS 26.0, *) {
+                guard activeSessionID == nil || activeSessionID == sessionID else { return }
+                let subtitle = charCount > 0 ? "已生成 \(charCount) 字…" : "正在生成回复…"
+                currentSubtitle = subtitle
+                guard let handle = activeContinuedTaskBox as? ContinuedTaskHandle,
+                      !handle.isCompleted
+                else { return }
+                let now = CFAbsoluteTimeGetCurrent()
+                guard now - lastUpdateAt >= 1.0 else { return }
+                lastUpdateAt = now
+                advanceContinuedProgress(on: handle.task, subtitle: subtitle)
+            }
+            #endif
+            return
+        }
         guard activeSessionID == sessionID,
               let activityID = resolvedActivityID(for: sessionID)
         else { return }
@@ -8189,6 +8401,18 @@ final class ContinuedTurnCoordinator {
 
     func markBackgrounded(sessionID: UUID, charCount: Int) {
         guard liveActivityEnabled, AppTestConfiguration.runID == nil else { return }
+        if Self.usesContinuedProcessingTask {
+            #if compiler(>=6.2)
+            if #available(iOS 26.0, *) {
+                guard let handle = activeContinuedTaskBox as? ContinuedTaskHandle,
+                      !handle.isCompleted
+                else { return }
+                let subtitle = charCount > 0 ? "已生成 \(charCount) 字，后台继续中…" : "正在后台继续生成…"
+                advanceContinuedProgress(on: handle.task, subtitle: subtitle)
+            }
+            #endif
+            return
+        }
         guard let activityID = resolvedActivityID(for: sessionID) else { return }
         let state = MiaoTurnAttributes.ContentState(
             phase: .backgrounded,
@@ -8204,11 +8428,11 @@ final class ContinuedTurnCoordinator {
         }
     }
 
-    /// Transitions the Dynamic Island to the completed state. When the user is
-    /// outside this chat, supplies an `AlertConfiguration` so the Dynamic Island
-    /// expands prominently to announce completion ("完成了再提示变大").
-    /// Returns `true` when the Live Activity expanded/alerted so callers can avoid
-    /// firing a duplicate overlapping banner notification.
+    /// Transitions the Dynamic Island to the completed state.
+    /// Returns `true` only when a custom ActivityKit Live Activity expanded/alerted
+    /// via `AlertConfiguration` so callers avoid firing a duplicate local banner.
+    /// On iOS 26+ `BGContinuedProcessingTask`, returns `false` so `AppNotifications`
+    /// delivers the completion banner/sound outside Miao cleanly.
     func endTurnCompleted(
         sessionID: UUID,
         title: String,
@@ -8216,6 +8440,16 @@ final class ContinuedTurnCoordinator {
         charCount: Int
     ) async -> Bool {
         guard AppTestConfiguration.runID == nil else { return false }
+        if Self.usesContinuedProcessingTask {
+            let finalSubtitle = charCount > 0 ? "共生成 \(charCount) 字" : "回复已完成"
+            endContinuedProcessingTask(title: "Miao 回复已完成", subtitle: finalSubtitle)
+            if activeSessionID == sessionID {
+                activeSessionID = nil
+            }
+            dismissAllActivities()
+            return false
+        }
+
         let activityID = resolvedActivityID(for: sessionID)
         if activeSessionID == sessionID {
             activeActivityID = nil
@@ -8273,6 +8507,14 @@ final class ContinuedTurnCoordinator {
 
     func endTurnDismiss(sessionID: UUID?) {
         guard AppTestConfiguration.runID == nil else { return }
+        if Self.usesContinuedProcessingTask {
+            endContinuedProcessingTask(title: "Miao 回复已结束", subtitle: "请回到 Miao 查看")
+            if sessionID == nil || activeSessionID == sessionID {
+                activeSessionID = nil
+            }
+            dismissAllActivities()
+            return
+        }
         if let sessionID {
             if activeSessionID == sessionID {
                 activeActivityID = nil
@@ -8301,6 +8543,21 @@ final class ContinuedTurnCoordinator {
         guard AppTestConfiguration.runID == nil else { return }
         pendingDismissTask?.cancel()
         pendingDismissTask = nil
+        if Self.usesContinuedProcessingTask {
+            dismissAllActivities(keepSessionID: true)
+            if runningSessionIDs.isEmpty || !liveActivityEnabled {
+                endContinuedProcessingTask(title: nil, subtitle: nil)
+                activeSessionID = nil
+                return
+            }
+            if !isContinuedProcessingActive,
+               let targetSessionID,
+               UIApplication.shared.applicationState == .active {
+                beginTurn(sessionID: targetSessionID, title: activeTitle)
+            }
+            return
+        }
+
         let runningKeys = Set(runningSessionIDs.map(\.uuidString))
         var keptID: String?
         var keptSessionID: UUID?
@@ -8339,11 +8596,171 @@ final class ContinuedTurnCoordinator {
         }
     }
 
-    private func dismissAllActivities() {
+    private func endContinuedProcessingTask(title: String?, subtitle: String?) {
+        turnActive = false
+        pendingContinuedSubmission = false
+        stopHeartbeat()
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            if let handle = activeContinuedTaskBox as? ContinuedTaskHandle {
+                activeContinuedTaskBox = nil
+                handle.completeOnce(title: title, subtitle: subtitle)
+            }
+            BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.taskIdentifier)
+        }
+        #endif
+    }
+
+    private func nextContinuedProgressUnits() -> Int64 {
+        let step: Int64
+        if currentProgressUnits < 50_000 {
+            step = 100
+        } else if currentProgressUnits < 80_000 {
+            step = 50
+        } else if currentProgressUnits < 95_000 {
+            step = 20
+        } else if currentProgressUnits < 99_990 {
+            step = 5
+        } else {
+            step = 1
+        }
+        currentProgressUnits = min(Self.totalProgressUnits - 1, currentProgressUnits + step)
+        return currentProgressUnits
+    }
+
+    #if compiler(>=6.2)
+    @available(iOS 26.0, *)
+    private func advanceContinuedProgress(on task: BGContinuedProcessingTask, subtitle: String) {
+        currentSubtitle = subtitle
+        let next = nextContinuedProgressUnits()
+        task.progress.completedUnitCount = next
+        task.updateTitle(activeTitle, subtitle: subtitle)
+    }
+
+    @available(iOS 26.0, *)
+    private func startHeartbeat() {
+        stopHeartbeat()
+        heartbeatTask = Task { @MainActor [weak self] in
+            while let self, !Task.isCancelled, self.turnActive {
+                try? await Task.sleep(for: .seconds(2))
+                guard !Task.isCancelled,
+                      self.turnActive,
+                      let handle = self.activeContinuedTaskBox as? ContinuedTaskHandle,
+                      !handle.isCompleted
+                else { return }
+                let now = CFAbsoluteTimeGetCurrent()
+                if now - self.lastUpdateAt >= 1.8 {
+                    self.lastUpdateAt = now
+                    self.advanceContinuedProgress(on: handle.task, subtitle: self.currentSubtitle)
+                }
+            }
+        }
+    }
+
+    private func stopHeartbeat() {
+        heartbeatTask?.cancel()
+        heartbeatTask = nil
+    }
+
+    @available(iOS 26.0, *)
+    private struct ContinuedTaskBox: @unchecked Sendable {
+        let value: BGContinuedProcessingTask
+    }
+
+    @available(iOS 26.0, *)
+    private final class ContinuedTaskHandle: @unchecked Sendable {
+        let id = UUID()
+        let task: BGContinuedProcessingTask
+        private let lock = NSLock()
+        private var completed = false
+
+        init(task: BGContinuedProcessingTask) {
+            self.task = task
+        }
+
+        var isCompleted: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return completed
+        }
+
+        /// Atomically marks the `BGContinuedProcessingTask` complete at most once.
+        /// Always finishes with `completedUnitCount == totalUnitCount` and `success: true`
+        /// so SpringBoard never pins a sticky amber `!` ("任务失败") in Dynamic Island.
+        @discardableResult
+        func completeOnce(title: String? = nil, subtitle: String? = nil) -> Bool {
+            lock.lock()
+            if completed {
+                lock.unlock()
+                return false
+            }
+            completed = true
+            lock.unlock()
+            task.progress.completedUnitCount = task.progress.totalUnitCount
+            if let title, let subtitle {
+                task.updateTitle(title, subtitle: subtitle)
+            }
+            task.setTaskCompleted(success: true)
+            return true
+        }
+    }
+
+    @available(iOS 26.0, *)
+    private func attach(_ task: BGContinuedProcessingTask) {
+        pendingContinuedSubmission = false
+        guard turnActive, liveActivityEnabled else {
+            task.progress.totalUnitCount = Self.totalProgressUnits
+            task.progress.completedUnitCount = Self.totalProgressUnits
+            task.setTaskCompleted(success: true)
+            return
+        }
+        if let previous = activeContinuedTaskBox as? ContinuedTaskHandle {
+            activeContinuedTaskBox = nil
+            previous.completeOnce()
+        }
+        let handle = ContinuedTaskHandle(task: task)
+        activeContinuedTaskBox = handle
+        currentProgressUnits = 500
+        task.progress.totalUnitCount = Self.totalProgressUnits
+        task.progress.completedUnitCount = currentProgressUnits
+        task.updateTitle(activeTitle, subtitle: currentSubtitle)
+        lastUpdateAt = CFAbsoluteTimeGetCurrent()
+        startHeartbeat()
+
+        let handleID = handle.id
+        task.expirationHandler = { [weak handle] in
+            guard let handle else { return }
+            let didComplete = handle.completeOnce()
+            guard didComplete else { return }
+            Task { @MainActor in
+                ContinuedTurnCoordinator.shared.handleContinuedTaskExpired(handleID: handleID)
+            }
+        }
+    }
+
+    @available(iOS 26.0, *)
+    private func handleContinuedTaskExpired(handleID: UUID) {
+        if let current = activeContinuedTaskBox as? ContinuedTaskHandle, current.id == handleID {
+            activeContinuedTaskBox = nil
+        }
+        pendingContinuedSubmission = false
+        stopHeartbeat()
+        onExpired?()
+    }
+    #else
+    private func stopHeartbeat() {
+        heartbeatTask?.cancel()
+        heartbeatTask = nil
+    }
+    #endif
+
+    private func dismissAllActivities(keepSessionID: Bool = false) {
         pendingDismissTask?.cancel()
         pendingDismissTask = nil
         activeActivityID = nil
-        activeSessionID = nil
+        if !keepSessionID {
+            activeSessionID = nil
+        }
         let ids = Activity<MiaoTurnAttributes>.activities.map(\.id)
         guard !ids.isEmpty else { return }
         Task {
