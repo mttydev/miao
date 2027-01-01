@@ -47,7 +47,8 @@ struct LocalView: View {
     @State private var viewing: String?
     @State private var previewingLocalFile: RemoteDownloadedFile?
     @State private var selectingMessageText: String?
-    @State private var inlineSelectingMessageID: String?
+    @State private var inlineSelectingRowID: String?
+    @State private var inlineSelectingTapPoint: CGPoint?
     @State private var activeLocalQuestion: QuestionPromptRequest?
     @State private var dismissedLocalQuestionID: String?
     @State private var localQuestionSubmitted = false
@@ -630,7 +631,8 @@ struct LocalView: View {
                 onConfigure: { configuring = true },
                 onFocusOpened: { focusPinToken &+= 1 },
                 onSend: { text, pendingAttachments in
-                    inlineSelectingMessageID = nil
+                    inlineSelectingRowID = nil
+                    inlineSelectingTapPoint = nil
                     followsLatest = true
                     suppressUnpinUntil = Date().addingTimeInterval(0.75)
                     Task {
@@ -975,62 +977,37 @@ struct LocalView: View {
                 }
                 if !message.text.isEmpty {
                     let messageID = message.id.uuidString
-                    if inlineSelectingMessageID == messageID {
+                    let chunks = MarkdownChunkCache.shared.plainTextChunks(for: message.text)
+                    for (chunkIdx, chunk) in chunks.enumerated() {
+                        let position = BubbleSegmentPosition.position(at: chunkIdx, count: chunks.count)
                         rows.append(LocalTranscriptRow(
-                            id: messageID,
+                            id: chunkIdx == 0 ? messageID : "\(messageID):u:\(chunkIdx)",
                             message: message,
                             kind: .userText(
-                                chunk: message.text,
-                                position: .single,
-                                isShortSingle: message.text.count <= 600,
-                                showDivider: !hasMedia && showDivider
+                                chunk: chunk,
+                                position: position,
+                                isShortSingle: chunks.count == 1 && message.text.count <= 600,
+                                showDivider: !hasMedia && showDivider && chunkIdx == 0
                             )
                         ))
-                    } else {
-                        let chunks = MarkdownChunkCache.shared.plainTextChunks(for: message.text)
-                        for (chunkIdx, chunk) in chunks.enumerated() {
-                            let position = BubbleSegmentPosition.position(at: chunkIdx, count: chunks.count)
-                            rows.append(LocalTranscriptRow(
-                                id: chunkIdx == 0 ? messageID : "\(messageID):u:\(chunkIdx)",
-                                message: message,
-                                kind: .userText(
-                                    chunk: chunk,
-                                    position: position,
-                                    isShortSingle: chunks.count == 1 && message.text.count <= 600,
-                                    showDivider: !hasMedia && showDivider && chunkIdx == 0
-                                )
-                            ))
-                        }
                     }
                 }
             case .assistant:
                 let messageID = message.id.uuidString
-                if !message.text.isEmpty, inlineSelectingMessageID == messageID {
+                let chunks = message.text.isEmpty
+                    ? []
+                    : MarkdownChunkCache.shared.markdownChunks(for: message.text)
+                for (chunkIdx, chunk) in chunks.enumerated() {
+                    let position = BubbleSegmentPosition.position(at: chunkIdx, count: chunks.count)
                     rows.append(LocalTranscriptRow(
-                        id: messageID,
+                        id: chunkIdx == 0 ? messageID : "\(messageID):a:\(chunkIdx)",
                         message: message,
                         kind: .assistantChunk(
-                            chunk: message.text,
-                            position: .single,
-                            isShortSingle: message.text.count <= 600
+                            chunk: chunk,
+                            position: position,
+                            isShortSingle: chunks.count == 1 && message.text.count <= 600
                         )
                     ))
-                } else {
-                    let chunks = message.text.isEmpty
-                        ? []
-                        : MarkdownChunkCache.shared.markdownChunks(for: message.text)
-                    for (chunkIdx, chunk) in chunks.enumerated() {
-                        let position = BubbleSegmentPosition.position(at: chunkIdx, count: chunks.count)
-                        rows.append(LocalTranscriptRow(
-                            id: chunkIdx == 0 ? messageID : "\(messageID):a:\(chunkIdx)",
-                            message: message,
-                            kind: .assistantChunk(
-                                chunk: chunk,
-                                position: position,
-                                isShortSingle: chunks.count == 1 && message.text.count <= 600
-                            )
-                        ))
-                    }
                 }
                 _ = agent.workspaceFileRevision
                 let generatedFiles = agent.generatedFiles(for: message)
@@ -1059,27 +1036,37 @@ struct LocalView: View {
                         row: row,
                         isCopied: copiedMessageID == row.message.id,
                         isLastAssistant: row.message.id == lastAssistantID,
-                        isInlineSelecting: inlineSelectingMessageID == row.message.id.uuidString,
+                        isInlineSelecting: inlineSelectingRowID == row.id,
+                        inlineTapPoint: inlineSelectingRowID == row.id ? inlineSelectingTapPoint : nil,
                         agent: agent,
                         onViewImage: { viewing = $0 },
                         onPreviewFile: { previewingLocalFile = $0 },
                         onSelectText: { selectingMessageText = $0 },
-                        onBeginInlineSelect: {
+                        onBeginInlineSelect: { tapPoint in
                             dismissComposerToken &+= 1
                             var tx = Transaction()
                             tx.disablesAnimations = true
                             withTransaction(tx) {
-                                inlineSelectingMessageID = row.message.id.uuidString
+                                inlineSelectingTapPoint = tapPoint
+                                inlineSelectingRowID = row.id
                             }
                         },
                         onEndInlineSelect: {
-                            if inlineSelectingMessageID == row.message.id.uuidString {
+                            if inlineSelectingRowID == row.id {
                                 var tx = Transaction()
                                 tx.disablesAnimations = true
                                 withTransaction(tx) {
-                                    inlineSelectingMessageID = nil
+                                    inlineSelectingRowID = nil
+                                    inlineSelectingTapPoint = nil
                                 }
                             }
+                        },
+                        onAskAboutSelection: { selected in
+                            let quoted = selected
+                                .split(separator: "\n", omittingEmptySubsequences: false)
+                                .map { "> \($0)" }
+                                .joined(separator: "\n") + "\n\n"
+                            pendingEditDraft = LocalEditDraftRequest(text: quoted, attachments: [])
                         },
                         onCopy: { id, text in
                             UIPasteboard.general.string = text
@@ -1204,7 +1191,8 @@ struct LocalView: View {
             )
             .onChange(of: agent.currentID) { _, _ in
                 resetComposerToken &+= 1
-                inlineSelectingMessageID = nil
+                inlineSelectingRowID = nil
+                inlineSelectingTapPoint = nil
                 liveAssistantIDs.removeAll()
                 liveUserIDs.removeAll()
                 streamingPinTask?.cancel()
@@ -1225,7 +1213,8 @@ struct LocalView: View {
                 }
             }
             .onChange(of: focusPinToken) { _, _ in
-                inlineSelectingMessageID = nil
+                inlineSelectingRowID = nil
+                inlineSelectingTapPoint = nil
                 followsLatest = true
                 schedulePin(proxy, followUp: true)
             }
@@ -1418,12 +1407,14 @@ private struct LocalTranscriptRowView: View, Equatable {
     let isCopied: Bool
     let isLastAssistant: Bool
     let isInlineSelecting: Bool
+    let inlineTapPoint: CGPoint?
     let agent: LocalAgent
     let onViewImage: (String) -> Void
     let onPreviewFile: (RemoteDownloadedFile) -> Void
     let onSelectText: (String) -> Void
-    let onBeginInlineSelect: () -> Void
+    let onBeginInlineSelect: (CGPoint) -> Void
     let onEndInlineSelect: () -> Void
+    let onAskAboutSelection: (String) -> Void
     let onCopy: (UUID, String) -> Void
     let onEditAndResend: (LocalMessage) -> Void
     let onRetryLast: () -> Void
@@ -1433,6 +1424,7 @@ private struct LocalTranscriptRowView: View, Equatable {
             && lhs.isCopied == rhs.isCopied
             && lhs.isLastAssistant == rhs.isLastAssistant
             && lhs.isInlineSelecting == rhs.isInlineSelecting
+            && lhs.inlineTapPoint == rhs.inlineTapPoint
     }
 
     var body: some View {
@@ -1471,6 +1463,9 @@ private struct LocalTranscriptRowView: View, Equatable {
                                     scalesWithDynamicType: true,
                                     textColor: .white,
                                     tintColor: .white,
+                                    renderMarkdown: false,
+                                    initialTapPoint: inlineTapPoint,
+                                    onAskAboutSelection: onAskAboutSelection,
                                     onDismissOutside: onEndInlineSelect
                                 )
                                 .fixedSize(horizontal: false, vertical: true)
@@ -1481,6 +1476,12 @@ private struct LocalTranscriptRowView: View, Equatable {
                                     .fixedSize(horizontal: false, vertical: true)
                             }
                         }
+                        .contentShape(Rectangle())
+                        .onTapGesture(count: 2) { location in
+                            if !isInlineSelecting {
+                                onBeginInlineSelect(location)
+                            }
+                        }
                         .modifier(
                             UserBubbleSegmentBackground(
                                 position: position,
@@ -1488,11 +1489,6 @@ private struct LocalTranscriptRowView: View, Equatable {
                                 verticalPadding: 10
                             )
                         )
-                        .onTapGesture(count: 2) {
-                            if !isInlineSelecting {
-                                onBeginInlineSelect()
-                            }
-                        }
                         .contextMenu {
                             Button { UIPasteboard.general.string = row.message.text } label: {
                                 Label("复制", systemImage: "doc.on.doc")
@@ -1504,17 +1500,6 @@ private struct LocalTranscriptRowView: View, Equatable {
                                 onEditAndResend(row.message)
                             } label: { Label("编辑后重发", systemImage: "pencil") }
                         }
-                    }
-                    if isInlineSelecting {
-                        Button {
-                            onEndInlineSelect()
-                        } label: {
-                            Label("完成选择", systemImage: "checkmark.circle.fill")
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(Color.accentColor)
-                        }
-                        .buttonStyle(.borderless)
-                        .padding(.trailing, 8)
                     }
                 }
             }
@@ -1529,6 +1514,9 @@ private struct LocalTranscriptRowView: View, Equatable {
                                 scalesWithDynamicType: false,
                                 textColor: .label,
                                 tintColor: .systemBlue,
+                                renderMarkdown: true,
+                                initialTapPoint: inlineTapPoint,
+                                onAskAboutSelection: onAskAboutSelection,
                                 onDismissOutside: onEndInlineSelect
                             )
                             .fixedSize(horizontal: false, vertical: true)
@@ -1546,29 +1534,19 @@ private struct LocalTranscriptRowView: View, Equatable {
                                 })
                         }
                     }
+                    .contentShape(Rectangle())
+                    .onTapGesture(count: 2) { location in
+                        if !isInlineSelecting {
+                            onBeginInlineSelect(location)
+                        }
+                    }
                     .modifier(
                         AssistantBubbleSegmentBackground(
                             position: position,
                             isShortSingle: isShortSingle
                         )
                     )
-                    .onTapGesture(count: 2) {
-                        if !isInlineSelecting {
-                            onBeginInlineSelect()
-                        }
-                    }
                     Spacer(minLength: 40)
-                }
-                if isInlineSelecting {
-                    Button {
-                        onEndInlineSelect()
-                    } label: {
-                        Label("完成选择", systemImage: "checkmark.circle.fill")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(Color.accentColor)
-                    }
-                    .buttonStyle(.borderless)
-                    .padding(.leading, 14)
                 }
             }
             .contextMenu {
