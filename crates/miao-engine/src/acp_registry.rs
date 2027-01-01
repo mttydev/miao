@@ -629,8 +629,29 @@ pub fn list_agents(tools_root: &Path, config_dirs: &[PathBuf]) -> Vec<ManagedAge
     entries.into_values().collect()
 }
 
-/// Resolve an [`AgentConfig`] by name from either config directories or
-/// `~/.miao/tools/<name>/<version>/manifest.json`.
+/// Built-in curated catalog enriched with live PATH availability.
+pub fn builtin_catalog_with_availability() -> Vec<Value> {
+    builtin_catalog()
+        .into_iter()
+        .map(|entry| {
+            let available = binary_available(&entry.command);
+            json!({
+                "id": entry.id,
+                "name": entry.name,
+                "description": entry.description,
+                "homepage": entry.homepage,
+                "trust": entry.trust,
+                "command": entry.command,
+                "install_hint": entry.install_hint,
+                "available_on_path": available,
+            })
+        })
+        .collect()
+}
+
+/// Resolve an [`AgentConfig`] by name from config directories,
+/// `~/.miao/tools/<name>/<version>/manifest.json`, or a PATH-available
+/// built-in official catalog entry (such as `gemini` or `agy`).
 pub fn resolve_agent_config(
     tools_root: &Path,
     config_dirs: &[PathBuf],
@@ -641,18 +662,35 @@ pub fn resolve_agent_config(
         return Some(cfg.clone());
     }
     let manifests = scan_installed_manifests(tools_root);
-    let m = manifests.get(name)?;
+    if let Some(m) = manifests.get(name) {
+        return Some(AgentConfig {
+            name: m.name.clone(),
+            command: m.command.clone(),
+            description: m.description.clone(),
+            env: BTreeMap::new(),
+            auto_approve: m.auto_approve,
+            timeout_secs: 600,
+            trust: Some(m.trust.as_str().to_owned()),
+            source_url: Some(m.source_url.clone()),
+            version: Some(m.version.clone()),
+            sha256: Some(m.sha256.clone()),
+        });
+    }
+    let cat = builtin_catalog().into_iter().find(|c| c.id == name)?;
+    if !binary_available(&cat.command) {
+        return None;
+    }
     Some(AgentConfig {
-        name: m.name.clone(),
-        command: m.command.clone(),
-        description: m.description.clone(),
+        name: cat.id,
+        command: cat.command,
+        description: Some(cat.description),
         env: BTreeMap::new(),
-        auto_approve: m.auto_approve,
+        auto_approve: false,
         timeout_secs: 600,
-        trust: Some(m.trust.as_str().to_owned()),
-        source_url: Some(m.source_url.clone()),
-        version: Some(m.version.clone()),
-        sha256: Some(m.sha256.clone()),
+        trust: Some(cat.trust.as_str().to_owned()),
+        source_url: Some(cat.homepage),
+        version: None,
+        sha256: None,
     })
 }
 

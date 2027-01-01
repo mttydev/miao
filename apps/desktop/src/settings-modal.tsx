@@ -118,6 +118,7 @@ export function SettingsModal(props: {
   }) => Promise<EngineAcpAgentEntry>
   onAcpRemove?: (name: string) => Promise<{ name: string; removed: boolean }>
   onAcpProbe?: (name: string) => Promise<EngineAcpProbeResult>
+  onAcpChat?: (agentId: string) => void
 }) {
   const desktop = useDesktopText()
   const language = useLanguage()
@@ -1039,6 +1040,19 @@ export function SettingsModal(props: {
                                       </div>
                                     </div>
                                     <div class="flex shrink-0 items-center gap-1.5">
+                                      <Show when={props.onAcpChat && (agent.available_on_path || agent.installed)}>
+                                        <button
+                                          type="button"
+                                          disabled={acpBusy()}
+                                          class="miao-press rounded-lg miao-accent-bg px-2.5 py-1 text-[11px] font-medium text-white hover:opacity-90 disabled:opacity-45"
+                                          onClick={() => {
+                                            props.onAcpChat?.(agent.name)
+                                            props.onClose()
+                                          }}
+                                        >
+                                          {desktop.isZh() ? "对话" : "Chat"}
+                                        </button>
+                                      </Show>
                                       <button
                                         type="button"
                                         disabled={acpBusy()}
@@ -1119,19 +1133,39 @@ export function SettingsModal(props: {
                                         <span class="rounded-full bg-v2-background-bg-layer-01 px-1.5 py-0.5 text-[9.5px] text-v2-text-text-muted">
                                           {trustBadgeLabel(cat.trust)}
                                         </span>
+                                        <Show when={cat.available_on_path}>
+                                          <span class="miao-accent-pill rounded-full px-1.5 py-0.5 text-[9.5px]">
+                                            {desktop.isZh() ? "已安装" : "Ready"}
+                                          </span>
+                                        </Show>
                                       </div>
                                       <div class="mt-0.5 truncate font-mono text-[10px] text-v2-text-text-faint">
                                         {cat.command.join(" ")}
                                       </div>
                                     </div>
-                                    <button
-                                      type="button"
-                                      disabled={acpBusy() || alreadyAdded()}
-                                      class="miao-press shrink-0 rounded-lg border border-v2-border-border-muted px-2 py-1 text-[10.5px] font-medium text-v2-text-text-base hover:bg-v2-background-bg-layer-01 disabled:opacity-45"
-                                      onClick={() => void addCatalogAcp(cat.id)}
-                                    >
-                                      {alreadyAdded() ? "Added" : "Add"}
-                                    </button>
+                                    <div class="flex shrink-0 items-center gap-1">
+                                      <Show when={props.onAcpChat && cat.available_on_path}>
+                                        <button
+                                          type="button"
+                                          disabled={acpBusy()}
+                                          class="miao-press rounded-lg miao-accent-bg px-2 py-1 text-[10.5px] font-medium text-white hover:opacity-90 disabled:opacity-45"
+                                          onClick={() => {
+                                            props.onAcpChat?.(cat.id)
+                                            props.onClose()
+                                          }}
+                                        >
+                                          {desktop.isZh() ? "对话" : "Chat"}
+                                        </button>
+                                      </Show>
+                                      <button
+                                        type="button"
+                                        disabled={acpBusy() || alreadyAdded()}
+                                        class="miao-press shrink-0 rounded-lg border border-v2-border-border-muted px-2 py-1 text-[10.5px] font-medium text-v2-text-text-base hover:bg-v2-background-bg-layer-01 disabled:opacity-45"
+                                        onClick={() => void addCatalogAcp(cat.id)}
+                                      >
+                                        {alreadyAdded() ? "Added" : "Add"}
+                                      </button>
+                                    </div>
                                   </div>
                                 )
                               }}
