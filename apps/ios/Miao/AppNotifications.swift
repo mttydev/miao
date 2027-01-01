@@ -394,6 +394,7 @@ private struct NotificationCompletionBox<Value>: @unchecked Sendable {
 final class MiaoApplicationDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         UNUserNotificationCenter.current().delegate = self
+        ContinuedTurnCoordinator.shared.registerIfSupported()
         ContinuedTurnCoordinator.shared.cleanupStaleOnLaunch()
         return true
     }
