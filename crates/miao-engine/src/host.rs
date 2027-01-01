@@ -723,7 +723,9 @@ impl Host {
                     crate::config_scope::managed_dir().into_iter().collect();
                 dirs.push(crate::acp_registry::default_config_dir());
                 let agent = crate::acp_registry::resolve_agent_config(&tools_root, &dirs, &name)
-                    .ok_or_else(|| Error::Invalid(format!("unknown or unavailable acp agent '{name}'")))?;
+                    .ok_or_else(|| {
+                        Error::Invalid(format!("unknown or unavailable acp agent '{name}'"))
+                    })?;
                 let cwd = workspace
                     .as_deref()
                     .map(std::path::PathBuf::from)
@@ -1364,11 +1366,7 @@ fn get_acp_run_status(run_id: &str) -> Option<Value> {
             "error": run.error,
         }));
     }
-    let snap = run
-        .progress
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
+    let snap = run.progress.lock().map(|g| g.clone()).unwrap_or_default();
     let honesty_matrix = snap
         .capabilities
         .as_ref()

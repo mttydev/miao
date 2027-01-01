@@ -1786,12 +1786,30 @@ mod tests {
 
     #[test]
     fn permission_ceiling_parse_handles_ui_and_wire_names() {
-        assert_eq!(PermissionCeiling::parse("read_only"), Some(PermissionCeiling::ReadOnly));
-        assert_eq!(PermissionCeiling::parse("plan"), Some(PermissionCeiling::ReadOnly));
-        assert_eq!(PermissionCeiling::parse("prompted"), Some(PermissionCeiling::Prompted));
-        assert_eq!(PermissionCeiling::parse("ask"), Some(PermissionCeiling::Prompted));
-        assert_eq!(PermissionCeiling::parse("auto_approve"), Some(PermissionCeiling::AutoApprove));
-        assert_eq!(PermissionCeiling::parse("full"), Some(PermissionCeiling::AutoApprove));
+        assert_eq!(
+            PermissionCeiling::parse("read_only"),
+            Some(PermissionCeiling::ReadOnly)
+        );
+        assert_eq!(
+            PermissionCeiling::parse("plan"),
+            Some(PermissionCeiling::ReadOnly)
+        );
+        assert_eq!(
+            PermissionCeiling::parse("prompted"),
+            Some(PermissionCeiling::Prompted)
+        );
+        assert_eq!(
+            PermissionCeiling::parse("ask"),
+            Some(PermissionCeiling::Prompted)
+        );
+        assert_eq!(
+            PermissionCeiling::parse("auto_approve"),
+            Some(PermissionCeiling::AutoApprove)
+        );
+        assert_eq!(
+            PermissionCeiling::parse("full"),
+            Some(PermissionCeiling::AutoApprove)
+        );
         assert_eq!(PermissionCeiling::parse("unknown"), None);
     }
 
@@ -1804,7 +1822,8 @@ mod tests {
             let mut lines = BufReader::new(server_r).lines();
 
             // 1. initialize declaring loadSession=true
-            let init_req: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let init_req: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             assert_eq!(init_req["method"], "initialize");
             send_frame(
                 &mut server_w,
@@ -1818,7 +1837,8 @@ mod tests {
             .unwrap();
 
             // 2. session/load should be attempted with existing session id
-            let load_req: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let load_req: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             assert_eq!(load_req["method"], "session/load");
             assert_eq!(load_req["params"]["sessionId"], "ses_prev_42");
             send_frame(
@@ -1829,7 +1849,8 @@ mod tests {
             .unwrap();
 
             // 3. session/prompt
-            let prompt_req: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let prompt_req: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             assert_eq!(prompt_req["method"], "session/prompt");
             assert_eq!(prompt_req["params"]["sessionId"], "ses_prev_42");
 
@@ -1879,6 +1900,9 @@ mod tests {
         let snap = progress.lock().unwrap().clone();
         assert_eq!(snap.session_id.as_deref(), Some("ses_prev_42"));
         assert_eq!(snap.text, "resumed with [REDACTED]");
-        assert_eq!(snap.capabilities.as_ref().map(|c| c.load_session), Some(true));
+        assert_eq!(
+            snap.capabilities.as_ref().map(|c| c.load_session),
+            Some(true)
+        );
     }
 }
