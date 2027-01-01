@@ -188,7 +188,16 @@ function extractAttachments(parts: unknown[]): AttachmentPreview[] {
 }
 
 export function deriveSessionView(events: EngineEvent[]): DerivedSessionView {
-  const sorted = [...events].sort((a, b) => a.seq - b.seq)
+  let inSeqOrder = true
+  for (let index = 1; index < events.length; index++) {
+    if (events[index].seq < events[index - 1].seq) {
+      inSeqOrder = false
+      break
+    }
+  }
+  // Engine events arrive append-only in practice; skip the copy and the
+  // O(n log n) sort when the input is already ordered.
+  const sorted = inSeqOrder ? events : [...events].sort((a, b) => a.seq - b.seq)
   const rawItems: Array<TimelineItem | { kind: "tool"; call: ToolCallEntry }> = []
   const callById = new Map<string, ToolCallEntry>()
   const approvals = new Map<string, PendingApproval>()

@@ -2220,15 +2220,41 @@ export function SessionSurface(props: {
     // `snapshot()` responses (such as `message.committed` / `run.finished`)
     // would be skipped and leave the session stuck in "thinking".
     const tailSeq = Math.max(after, hydrated.at(-1)?.seq ?? 0)
+    // Rebuilding the seq set per merge costs O(history) on every SSE event;
+    // cache it against the current array and rebuild only after a wholesale
+    // replace (hydrate, revert, clear) swaps in a different array.
+    let dedupCache: { source: EngineEvent[]; seqs: Set<number> } | undefined
     const merge = (incoming: EngineEvent[]) =>
       setEvents((current) => {
-        const seen = new Set(current.map((event) => event.seq))
-        const filtered = incoming.filter((event) => !seen.has(event.seq))
+        if (dedupCache?.source !== current) {
+          dedupCache = { source: current, seqs: new Set(current.map((event) => event.seq)) }
+        }
+        const cache = dedupCache
+        const filtered = incoming.filter((event) => !cache.seqs.has(event.seq))
         if (filtered.length === 0) return current
+        for (const event of filtered) cache.seqs.add(event.seq)
         const next = [...current, ...filtered]
         rememberSessionEvents(session.id, next)
         return next
       })
+    // Live SSE delivers one event at a time and each merge walks the whole
+    // history, so accumulate for a tick and flush once per batch.
+    let pendingEvents: EngineEvent[] = []
+    let mergeFlush: ReturnType<typeof setTimeout> | undefined
+    const queueMerge = (event: EngineEvent) => {
+      pendingEvents.push(event)
+      if (mergeFlush !== undefined) return
+      mergeFlush = setTimeout(() => {
+        mergeFlush = undefined
+        if (seq !== openSeq) {
+          pendingEvents = []
+          return
+        }
+        const batch = pendingEvents
+        pendingEvents = []
+        if (batch.length > 0) merge(batch)
+      }, 16)
+    }
 
     let acceptingStream = initialView.running
 
@@ -2237,7 +2263,7 @@ export function SessionSurface(props: {
         session.id,
         (event) => {
           if (seq !== openSeq) return
-          if (event.seq > after) merge([event])
+          if (event.seq > after) queueMerge(event)
           if (event.kind === "run.started" || event.kind === "provider.started") {
             acceptingStream = true
             setStreamingText("")
