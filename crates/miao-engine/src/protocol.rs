@@ -895,6 +895,27 @@ pub enum Command {
         #[serde(default)]
         workspace: Option<String>,
     },
+    /// Start an isolated external ACP prompt turn asynchronously and return
+    /// a `run_id` for streaming status polling and cancellation.
+    AcpRunStart {
+        name: String,
+        prompt: String,
+        #[serde(default)]
+        workspace: Option<String>,
+        #[serde(default)]
+        ceiling: Option<String>,
+        #[serde(default)]
+        external_session_id: Option<String>,
+    },
+    /// Poll live streaming text, tool calls, capabilities, and terminal state
+    /// of an external ACP run started by `AcpRunStart`.
+    AcpRunStatus {
+        run_id: String,
+    },
+    /// Cancel a running external ACP turn and terminate its subprocess tree.
+    AcpRunCancel {
+        run_id: String,
+    },
     /// Sessions forked from or delegated to by this one, with the latest run
     /// that decides whether a child is still working (AGT-01). A Session with
     /// no children answers an empty list; an unknown Session is an error.

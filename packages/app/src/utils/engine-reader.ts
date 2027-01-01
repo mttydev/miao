@@ -282,6 +282,7 @@ export type EngineAcpCatalogEntry = {
   trust: EngineAcpTrustTier
   command: string[]
   install_hint: string
+  available_on_path?: boolean
 }
 
 export type EngineAcpAgentEntry = {
@@ -324,6 +325,39 @@ export type EngineAcpProbeResult = {
   honesty_matrix: EngineAcpCapabilityAffordance[]
   agent_info?: Record<string, unknown>
   error?: string
+}
+
+export type EngineAcpToolCallSummary = {
+  id: string
+  title: string
+  status: string
+}
+
+export type EngineAcpCapabilityViolation = {
+  action: string
+  reason: string
+}
+
+export type EngineAcpRunStartResponse = {
+  run_id: string
+  agent: string
+  state: "running"
+}
+
+export type EngineAcpRunStatus = {
+  run_id: string
+  agent: string
+  state: "running" | "done" | "error" | "cancelled"
+  session_id?: string | null
+  stop_reason?: string | null
+  text: string
+  tool_calls: EngineAcpToolCallSummary[]
+  capabilities?: EngineAcpProbeResult["capabilities"] | null
+  honesty_matrix?: EngineAcpCapabilityAffordance[] | null
+  effective_permission?: "read_only" | "prompted" | "auto_approve" | null
+  violations?: EngineAcpCapabilityViolation[]
+  stderr_tail?: string | null
+  error?: string | null
 }
 
 export type EngineDetectedDevPort = {
@@ -883,6 +917,33 @@ export function createEngineReader(input: {
         name,
         ...(workspace ? { workspace } : {}),
       })) as EngineAcpProbeResult
+    },
+    /** Start an isolated external ACP prompt turn and return its `run_id`. */
+    async acpRunStart(input: {
+      name: string
+      prompt: string
+      workspace?: string
+      ceiling?: "read_only" | "prompted" | "auto_approve"
+      external_session_id?: string
+    }) {
+      return (await transport.request("acp_run_start", {
+        name: input.name,
+        prompt: input.prompt,
+        ...(input.workspace ? { workspace: input.workspace } : {}),
+        ...(input.ceiling ? { ceiling: input.ceiling } : {}),
+        ...(input.external_session_id ? { external_session_id: input.external_session_id } : {}),
+      })) as EngineAcpRunStartResponse
+    },
+    /** Poll live streaming status of an external ACP run. */
+    async acpRunStatus(runId: string) {
+      return (await transport.request("acp_run_status", { run_id: runId })) as EngineAcpRunStatus
+    },
+    /** Cancel a running external ACP turn and terminate its subprocess tree. */
+    async acpRunCancel(runId: string) {
+      return (await transport.request("acp_run_cancel", { run_id: runId })) as {
+        run_id: string
+        cancelled: boolean
+      }
     },
     /** Move an idle Session's workspace Location to another directory or worktree. */
     async moveSession(sessionID: string, targetDirectory: string) {

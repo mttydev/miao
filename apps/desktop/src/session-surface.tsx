@@ -33,6 +33,15 @@ import {
   type PendingQuestion,
   type ToolCallEntry,
 } from "./events"
+import {
+  buildSelectableAcpAgents,
+  createAcpExternalSession,
+  guardrailToAcpCeiling,
+  loadAcpExternalSessions,
+  saveAcpExternalSessions,
+  type AcpExternalSession,
+  type AcpSelectableAgent,
+} from "./acp-sessions"
 import { hasCachedTranscript, shouldShowWelcome } from "./welcome-state"
 
 // Only play the welcome entrance rise-in once per app window lifetime so
@@ -631,6 +640,60 @@ export function SessionSurface(props: {
   const [dialog, setDialog] = createSignal<{ kind: "rename" | "delete"; session: EngineSessionSummary; title: string }>()
   const [catalog, setCatalog] = createSignal<EngineModelRow[]>([])
   const [providerCatalog, setProviderCatalog] = createSignal<EngineProviderCatalogRow[]>([])
+  const [acpAgents, setAcpAgents] = createSignal<AcpSelectableAgent[]>([])
+  const [selectedAcpAgentId, setSelectedAcpAgentId] = createSignal<string | undefined>()
+  const [acpMenuOpen, setAcpMenuOpen] = createSignal(false)
+  const [acpSessions, setAcpSessionsRaw] = createSignal<AcpExternalSession[]>(loadAcpExternalSessions())
+  const [activeAcpSessionId, setActiveAcpSessionId] = createSignal<string | undefined>()
+  const [activeAcpRunId, setActiveAcpRunId] = createSignal<string | undefined>()
+  const setAcpSessions = (updater: (prev: AcpExternalSession[]) => AcpExternalSession[]) => {
+    setAcpSessionsRaw((prev) => {
+      const next = updater(prev)
+      saveAcpExternalSessions(next)
+      return next
+    })
+  }
+  const activeAcpSession = () => acpSessions().find((item) => item.id === activeAcpSessionId())
+  const selectedAcpAgent = () => {
+    const id = activeAcpSession()?.agentId ?? selectedAcpAgentId()
+    if (!id) return undefined
+    return acpAgents().find((item) => item.id === id)
+  }
+  const availableAcpAgents = () => acpAgents().filter((item) => item.available)
+  const isAcpRunning = () => Boolean(activeAcpRunId()) || Boolean(activeAcpSession()?.turns.some((turn) => turn.state === "running"))
+  let acpPollTimer: number | undefined
+  const stopAcpPolling = () => {
+    if (acpPollTimer !== undefined) {
+      window.clearInterval(acpPollTimer)
+      acpPollTimer = undefined
+    }
+  }
+  const refreshAcpAgents = async () => {
+    try {
+      const data = await reader.acpList()
+      setAcpAgents(buildSelectableAcpAgents(data))
+    } catch {
+      // External ACP listing is optional and should never block workspace startup.
+    }
+  }
+  const cancelActiveAcpRun = async () => {
+    const runId = activeAcpRunId()
+    if (!runId) return
+    try {
+      await reader.acpRunCancel(runId)
+    } catch (cause) {
+      fail(cause)
+    }
+  }
+  const deleteAcpSession = (sessionId: string) => {
+    if (activeAcpSessionId() === sessionId) {
+      void cancelActiveAcpRun()
+      stopAcpPolling()
+      setActiveAcpRunId(undefined)
+      setActiveAcpSessionId(undefined)
+    }
+    setAcpSessions((prev) => prev.filter((item) => item.id !== sessionId))
+  }
   const [miaoWallet, setMiaoWalletState] = createSignal<MiaoAccountStatus | undefined>(readCachedMiaoWallet())
   const setMiaoWallet = (next: MiaoAccountStatus | undefined) => {
     setMiaoWalletState(next)
@@ -2125,6 +2188,8 @@ export function SessionSurface(props: {
   }
 
   const open = async (session: EngineSessionSummary, options?: { skipWorkspaceSync?: boolean }) => {
+    setActiveAcpSessionId(undefined)
+    setSelectedAcpAgentId(undefined)
     if (
       !options?.skipWorkspaceSync &&
       session.location &&
@@ -2423,8 +2488,28 @@ export function SessionSurface(props: {
   // or adding a placeholder item to the sidebar (matches iOS `#3637`).
   const startNewDraft = (groupId?: string) => {
     closeSelected()
+    setActiveAcpSessionId(undefined)
+    setSelectedAcpAgentId(undefined)
     setDraftGroupId(groupId)
     queueMicrotask(() => composer?.focus())
+  }
+
+  const startAcpChat = (agentId: string) => {
+    closeSelected()
+    setActiveAcpSessionId(undefined)
+    setSelectedAcpAgentId(agentId)
+    setAcpMenuOpen(false)
+    setError(undefined)
+    queueMicrotask(() => composer?.focus())
+  }
+
+  const openAcpSession = (session: AcpExternalSession) => {
+    closeSelected()
+    setActiveAcpSessionId(session.id)
+    setSelectedAcpAgentId(session.agentId)
+    setAcpMenuOpen(false)
+    setError(undefined)
+    scrollToBottom(true)
   }
 
   const ensureSession = async (initialPrompt?: string): Promise<string | undefined> => {
@@ -3039,6 +3124,129 @@ export function SessionSurface(props: {
     }
   }
 
+  const submitAcpPrompt = async (rawText: string) => {
+    const trimmed = rawText.trim()
+    if (!trimmed || busy() || isAcpRunning()) return
+    const agent = selectedAcpAgent()
+    if (!agent) {
+      setError(desktop.isZh() ? "未找到所选外部 ACP 代理，请在设置中刷新列表。" : "Selected external ACP agent is unavailable.")
+      return
+    }
+    if (!agent.available) {
+      setError(
+        desktop.isZh()
+          ? `本机未检测到 ${agent.label} 可执行文件（${agent.command[0] ?? agent.id}），请先安装官方 CLI 后重试。`
+          : `${agent.label} binary (${agent.command[0] ?? agent.id}) was not found on PATH.`,
+      )
+      return
+    }
+
+    setError(undefined)
+    setBusy(true)
+    const existing = activeAcpSession()
+    const targetSession = existing ?? createAcpExternalSession(agent, trimmed, props.workspace)
+    const turnId = `acpturn_${crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`
+    const now = Date.now()
+    setAcpSessions((prev) => {
+      const nextTurn = {
+        id: turnId,
+        prompt: trimmed,
+        text: "",
+        state: "running" as const,
+        toolCalls: [],
+        violations: [],
+        createdAt: now,
+      }
+      if (existing) {
+        return [
+          { ...existing, updatedAt: now, turns: [...existing.turns, nextTurn] },
+          ...prev.filter((item) => item.id !== existing.id),
+        ]
+      }
+      return [{ ...targetSession, updatedAt: now, turns: [nextTurn] }, ...prev]
+    })
+    setActiveAcpSessionId(targetSession.id)
+    setDraft("")
+    setCursorPos(0)
+    setMentions([])
+    setMentionDismissed(undefined)
+    setAttached([])
+    scrollToBottom(true)
+
+    const updateTurn = (
+      patch: Partial<AcpExternalSession["turns"][number]>,
+      sessionPatch?: Partial<Pick<AcpExternalSession, "externalSessionId" | "honestyMatrix" | "effectivePermission">>,
+    ) => {
+      setAcpSessions((prev) =>
+        prev.map((item) => {
+          if (item.id !== targetSession.id) return item
+          return {
+            ...item,
+            ...(sessionPatch ?? {}),
+            updatedAt: Date.now(),
+            turns: item.turns.map((turn) => (turn.id === turnId ? { ...turn, ...patch } : turn)),
+          }
+        }),
+      )
+    }
+
+    try {
+      const started = await reader.acpRunStart({
+        name: agent.id,
+        prompt: trimmed,
+        workspace: props.workspace,
+        ceiling: guardrailToAcpCeiling(activeGuardrail()),
+        external_session_id: existing?.externalSessionId,
+      })
+      setActiveAcpRunId(started.run_id)
+      stopAcpPolling()
+      let inFlight = false
+      acpPollTimer = window.setInterval(() => {
+        if (inFlight) return
+        inFlight = true
+        void reader
+          .acpRunStatus(started.run_id)
+          .then((status) => {
+            updateTurn(
+              {
+                text: status.text ?? "",
+                state: status.state,
+                toolCalls: status.tool_calls ?? [],
+                violations: status.violations ?? [],
+                error: status.error ?? undefined,
+                stderrTail: status.stderr_tail ?? undefined,
+              },
+              {
+                ...(status.session_id ? { externalSessionId: status.session_id } : {}),
+                ...(status.honesty_matrix ? { honestyMatrix: status.honesty_matrix } : {}),
+                ...(status.effective_permission ? { effectivePermission: status.effective_permission } : {}),
+              },
+            )
+            if (pinnedToBottom) applyScrollBottom()
+            if (status.state !== "running") {
+              stopAcpPolling()
+              setActiveAcpRunId(undefined)
+            }
+          })
+          .catch((cause) => {
+            stopAcpPolling()
+            setActiveAcpRunId(undefined)
+            const msg = cause instanceof Error ? cause.message : String(cause)
+            updateTurn({ state: "error", error: msg })
+          })
+          .finally(() => {
+            inFlight = false
+          })
+      }, 150)
+    } catch (cause) {
+      const msg = cause instanceof Error ? cause.message : String(cause)
+      updateTurn({ state: "error", error: msg })
+      setError(msg)
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const submit = async (text: string) => {
     const trimmed = text.trim()
     const currentMentions = mentions()
@@ -3047,6 +3255,10 @@ export function SessionSurface(props: {
       setDraft("")
       setMentions([])
       startNewDraft()
+      return
+    }
+    if (activeAcpSessionId() || selectedAcpAgentId()) {
+      await submitAcpPrompt(text)
       return
     }
     if (trimmed === "/resume" || trimmed.startsWith("/resume ") || trimmed === "/sessions" || trimmed.startsWith("/sessions ")) {
@@ -3432,6 +3644,7 @@ export function SessionSurface(props: {
       return [] as EngineSessionSummary[]
     })
     void refreshProviderAndModelCatalog()
+    void refreshAcpAgents()
     void refreshUsageMetrics(undefined)
     void refreshWorkspaceCrons()
     // Quietly run incremental sync for opted-in external tools on startup (never runs if none enabled)
@@ -3476,6 +3689,7 @@ export function SessionSurface(props: {
   document.addEventListener("visibilitychange", syncSessionsOnVisible)
 
   onCleanup(() => {
+    stopAcpPolling()
     transcriptResizeObserver?.disconnect()
     window.clearInterval(activityTimer)
     window.removeEventListener("focus", syncSessionsOnVisible)
@@ -3486,6 +3700,7 @@ export function SessionSurface(props: {
   })
 
   const welcome = () =>
+    !activeAcpSession() &&
     shouldShowWelcome({
       selected: selected(),
       loadingSession: loadingSession(),
@@ -4421,6 +4636,57 @@ export function SessionSurface(props: {
                   </div>
                 </div>
               </Show>
+              <Show when={acpSessions().length > 0}>
+                <div class="mb-2 flex flex-col gap-1 border-b border-v2-border-border-muted/60 pb-2">
+                  <div class="flex items-center justify-between px-2 py-0.5">
+                    <span class="text-[10.5px] font-medium uppercase tracking-wide text-v2-text-text-faint">
+                      {desktop.isZh() ? "外部 ACP 会话" : "External ACP"}
+                    </span>
+                    <span class="rounded-full bg-v2-background-bg-layer-01 px-1.5 py-0.5 font-mono text-[9.5px] text-v2-text-text-faint">
+                      {acpSessions().length}
+                    </span>
+                  </div>
+                  <For each={acpSessions()}>
+                    {(item) => (
+                      <div
+                        class="group flex items-center gap-1 rounded-xl px-2 py-1.5 transition-colors hover:bg-v2-background-bg-layer-01/80"
+                        classList={{
+                          "bg-v2-background-bg-layer-01": activeAcpSessionId() === item.id,
+                        }}
+                      >
+                        <button
+                          type="button"
+                          class="flex min-w-0 flex-1 flex-col text-left"
+                          onClick={() => openAcpSession(item)}
+                        >
+                          <div class="flex items-center gap-1.5">
+                            <span class="miao-accent-pill shrink-0 rounded px-1 py-0.5 font-mono text-[9px] leading-none">
+                              {item.agentId}
+                            </span>
+                            <span class="min-w-0 flex-1 truncate text-12-medium text-v2-text-text-base">
+                              {item.title}
+                            </span>
+                          </div>
+                          <span class="mt-0.5 truncate text-[10px] text-v2-text-text-faint">
+                            {item.agentLabel} · {item.turns.length} {desktop.isZh() ? "轮" : "turns"}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          class="invisible shrink-0 rounded-md p-1 text-v2-text-text-faint hover:bg-v2-background-bg-layer-02 hover:text-v2-text-text-base group-hover:visible"
+                          title={language.t("desktop.surface.action.delete")}
+                          onClick={(event) => {
+                            event.stopPropagation()
+                            deleteAcpSession(item.id)
+                          }}
+                        >
+                          <Icon name="xmark-small" size="small" />
+                        </button>
+                      </div>
+                    )}
+                  </For>
+                </div>
+              </Show>
               <For each={groups()}>
                 {(group) => (
                   <Show when={group.rows.length > 0 || group.showWhenEmpty}>
@@ -5009,12 +5275,119 @@ export function SessionSurface(props: {
                           <button
                             type="button"
                             class="miao-press inline-flex h-7 max-w-[220px] items-center gap-1.5 rounded-lg border border-v2-border-border-muted/70 bg-v2-background-bg-deep/60 px-2.5 text-11-medium text-v2-text-text-base hover:border-v2-border-border-strong hover:bg-v2-background-bg-layer-01"
-                            onClick={() => setModelPickerOpen(true)}
+                            classList={{ "opacity-55": Boolean(selectedAcpAgent()) }}
+                            onClick={() => {
+                              setSelectedAcpAgentId(undefined)
+                              setModelPickerOpen(true)
+                            }}
                           >
                             <ProviderIcon provider={activeProvider()} model={activeModelLabel()} class="size-3.5 shrink-0 miao-accent-text" />
                             <span class="truncate">{activeModelLabel()}</span>
                             <ChevronDownIcon class="size-3 shrink-0 text-v2-text-text-faint" />
                           </button>
+                        </Show>
+                        <Show when={acpAgents().length > 0}>
+                          <div class="relative">
+                            <button
+                              type="button"
+                              class="miao-press inline-flex h-7 max-w-[200px] items-center gap-1.5 rounded-lg border px-2.5 text-11-medium transition-colors"
+                              classList={{
+                                "miao-accent-border miao-accent-pill": Boolean(selectedAcpAgent()),
+                                "border-v2-border-border-muted/70 bg-v2-background-bg-deep/60 text-v2-text-text-muted hover:border-v2-border-border-strong hover:text-v2-text-text-base": !selectedAcpAgent(),
+                              }}
+                              title={desktop.isZh() ? "通过官方本地 CLI (ACP) 复用本机订阅额度" : "Run official local CLI via ACP using your own subscription"}
+                              onClick={() => setAcpMenuOpen((v) => !v)}
+                            >
+                              <TerminalIcon class="size-3 shrink-0 opacity-85" />
+                              <span class="truncate">
+                                {selectedAcpAgent()
+                                  ? selectedAcpAgent()!.label
+                                  : availableAcpAgents().length > 0
+                                    ? desktop.isZh()
+                                      ? `本地 CLI (${availableAcpAgents().length})`
+                                      : `Local CLI (${availableAcpAgents().length})`
+                                    : desktop.isZh()
+                                      ? "本地 CLI (ACP)"
+                                      : "Local CLI (ACP)"}
+                              </span>
+                              <ChevronDownIcon class="size-2.5 shrink-0 opacity-65" />
+                            </button>
+                            <Show when={acpMenuOpen()}>
+                              <div class="fixed inset-0 z-30" onClick={() => setAcpMenuOpen(false)} />
+                              <div class="miao-popover-enter absolute bottom-full left-0 z-40 mb-1.5 w-72 rounded-2xl border border-v2-border-border-muted bg-v2-background-bg-base p-1.5 shadow-xl">
+                                <div class="px-2 py-1 text-[10px] font-medium text-v2-text-text-faint">
+                                  {desktop.isZh() ? "切换执行引擎 · 官方本地 CLI (ACP)" : "Execution Host · Official Local CLI (ACP)"}
+                                </div>
+                                <button
+                                  type="button"
+                                  class="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left text-11-medium hover:bg-v2-background-bg-layer-01"
+                                  classList={{ "bg-v2-background-bg-layer-01/70 miao-accent-text": !selectedAcpAgent() }}
+                                  onClick={() => {
+                                    setSelectedAcpAgentId(undefined)
+                                    setAcpMenuOpen(false)
+                                  }}
+                                >
+                                  <span>{desktop.isZh() ? "Miao 原生引擎" : "Miao Native Engine"}</span>
+                                  <Show when={!selectedAcpAgent()}>
+                                    <CheckCircleIcon class="size-3 shrink-0 miao-accent-text" />
+                                  </Show>
+                                </button>
+                                <div class="my-1 border-t border-v2-border-border-muted/60" />
+                                <For each={acpAgents()}>
+                                  {(agent) => (
+                                    <button
+                                      type="button"
+                                      disabled={!agent.available}
+                                      class="flex w-full items-start justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left hover:bg-v2-background-bg-layer-01 disabled:cursor-not-allowed disabled:opacity-45"
+                                      classList={{ "bg-v2-background-bg-layer-01/70": selectedAcpAgent()?.id === agent.id }}
+                                      onClick={() => startAcpChat(agent.id)}
+                                    >
+                                      <span class="min-w-0 flex-1">
+                                        <span class="flex items-center gap-1.5 text-11-medium text-v2-text-text-base">
+                                          <span class="truncate">{agent.label}</span>
+                                          <span
+                                            class="shrink-0 rounded-full px-1.5 py-0.5 text-[9.5px]"
+                                            classList={{
+                                              "miao-accent-pill": agent.available,
+                                              "bg-v2-background-bg-layer-02 text-v2-text-text-faint": !agent.available,
+                                            }}
+                                          >
+                                            {agent.available
+                                              ? desktop.isZh()
+                                                ? "本机就绪"
+                                                : "Ready"
+                                              : desktop.isZh()
+                                                ? "未安装"
+                                                : "Not installed"}
+                                          </span>
+                                        </span>
+                                        <span class="mt-0.5 block truncate font-mono text-[10px] text-v2-text-text-faint">
+                                          {agent.command.join(" ")}
+                                        </span>
+                                      </span>
+                                      <Show when={selectedAcpAgent()?.id === agent.id}>
+                                        <CheckCircleIcon class="mt-0.5 size-3 shrink-0 miao-accent-text" />
+                                      </Show>
+                                    </button>
+                                  )}
+                                </For>
+                                <div class="mt-1 border-t border-v2-border-border-muted/60 pt-1">
+                                  <button
+                                    type="button"
+                                    class="flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-[11px] text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                                    onClick={() => {
+                                      setAcpMenuOpen(false)
+                                      setSettingsTab("general")
+                                      setSettingsOpen(true)
+                                    }}
+                                  >
+                                    <span>{desktop.isZh() ? "在设置中管理 / 探测外部 ACP 代理…" : "Manage & probe External ACP Agents…"}</span>
+                                    <ArrowUpRightIcon class="size-3 shrink-0" />
+                                  </button>
+                                </div>
+                              </div>
+                            </Show>
+                          </div>
                         </Show>
                         <Show when={activeModelVariants().length > 0}>
                           <div class="relative">
@@ -5207,6 +5580,10 @@ export function SessionSurface(props: {
                 }}
                 class="mx-auto flex w-full max-w-[760px] flex-col gap-5 px-6 py-7"
               >
+                <Show
+                  when={activeAcpSession()}
+                  fallback={
+                    <>
                 <Show when={(state()?.revertedCount ?? 0) > 0}>
                   <div class="miao-accent-surface flex items-center justify-between gap-3 rounded-xl border px-3.5 py-2 text-11-medium text-v2-text-text-base">
                     <span class="inline-flex items-center gap-2">
@@ -5517,6 +5894,127 @@ export function SessionSurface(props: {
                           {language.t("desktop.surface.action.stop")}
                         </button>
                       </Show>
+                    </div>
+                  )}
+                </Show>
+                    </>
+                  }
+                >
+                  {(acpSession) => (
+                    <div class="flex flex-col gap-5">
+                      <div class="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-v2-border-border-muted/80 bg-v2-background-bg-base/90 px-4 py-3">
+                        <div class="min-w-0 flex-1">
+                          <div class="flex flex-wrap items-center gap-1.5">
+                            <span class="miao-accent-pill rounded-full px-2 py-0.5 text-[10.5px] font-medium">
+                              {desktop.isZh() ? "外部 ACP 代理" : "External Agent"} · {acpSession().agentLabel}
+                            </span>
+                            <span class="rounded-full bg-v2-background-bg-layer-01 px-2 py-0.5 font-mono text-[10px] text-v2-text-text-muted">
+                              BYO Subscription · Isolated Subprocess
+                            </span>
+                            <Show when={acpSession().effectivePermission}>
+                              {(perm) => (
+                                <span class="rounded-full border border-v2-border-border-muted px-2 py-0.5 font-mono text-[10px] text-v2-text-text-faint">
+                                  ceiling: {perm()}
+                                </span>
+                              )}
+                            </Show>
+                          </div>
+                          <div class="mt-1 text-[11px] text-v2-text-text-faint">
+                            {desktop.isZh()
+                              ? "直接调用本机未修改的官方 CLI（不触碰 OAuth token），与 Miao 原生会话隔离，不支持原生 checkpoint 回滚。"
+                              : "Delegates directly to your unmodified local official CLI over ACP (no OAuth token sharing); isolated from native miao checkpoints."}
+                          </div>
+                          <Show when={(acpSession().honestyMatrix?.length ?? 0) > 0}>
+                            <div class="mt-2 flex flex-wrap gap-1.5">
+                              <For each={acpSession().honestyMatrix ?? []}>
+                                {(cap) => (
+                                  <span
+                                    title={cap.disabled_reason ?? cap.label}
+                                    class="rounded-full border px-2 py-0.5 text-[10px]"
+                                    classList={{
+                                      "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300": cap.supported,
+                                      "border-v2-border-border-muted/60 bg-v2-background-bg-layer-01/50 text-v2-text-text-faint opacity-70": !cap.supported,
+                                    }}
+                                  >
+                                    {cap.label}: {cap.supported ? (desktop.isZh() ? "支持" : "Yes") : (desktop.isZh() ? "未声明" : "Unavailable")}
+                                  </span>
+                                )}
+                              </For>
+                            </div>
+                          </Show>
+                        </div>
+                        <button
+                          type="button"
+                          class="miao-press shrink-0 rounded-lg border border-v2-border-border-muted px-2.5 py-1 text-[11px] text-v2-text-text-muted hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                          onClick={() => startNewDraft()}
+                        >
+                          {desktop.isZh() ? "切回 Miao 原生" : "Switch to Miao Native"}
+                        </button>
+                      </div>
+
+                      <For each={acpSession().turns}>
+                        {(turn) => (
+                          <div class="flex flex-col gap-3">
+                            <div class="flex justify-end">
+                              <div class="max-w-[85%] rounded-2xl border border-v2-border-border-muted/70 bg-v2-background-bg-layer-01/90 px-4 py-2.5 text-[14px] leading-relaxed text-v2-text-text-base whitespace-pre-wrap break-words">
+                                {turn.prompt}
+                              </div>
+                            </div>
+                            <div class="flex flex-col gap-2">
+                              <Show when={turn.toolCalls.length > 0}>
+                                <div class="flex flex-col gap-1 rounded-xl border border-v2-border-border-muted/70 bg-v2-background-bg-base/70 px-3 py-2">
+                                  <div class="text-[10.5px] font-medium text-v2-text-text-faint">
+                                    {desktop.isZh() ? `工具调用 (${turn.toolCalls.length})` : `Tool Calls (${turn.toolCalls.length})`}
+                                  </div>
+                                  <For each={turn.toolCalls}>
+                                    {(tc) => (
+                                      <div class="flex items-center justify-between gap-2 text-[11.5px]">
+                                        <span class="min-w-0 flex-1 truncate font-mono text-v2-text-text-base">{tc.title}</span>
+                                        <span class="shrink-0 rounded-md bg-v2-background-bg-layer-01 px-1.5 py-0.5 font-mono text-[10px] text-v2-text-text-muted">
+                                          {tc.status}
+                                        </span>
+                                      </div>
+                                    )}
+                                  </For>
+                                </div>
+                              </Show>
+                              <Show when={turn.violations.length > 0}>
+                                <div class="miao-rust-surface rounded-xl border px-3 py-2 text-[11.5px]">
+                                  <For each={turn.violations}>
+                                    {(v) => (
+                                      <div>
+                                        <strong>{v.action}:</strong> {v.reason}
+                                      </div>
+                                    )}
+                                  </For>
+                                </div>
+                              </Show>
+                              <Show
+                                when={turn.text.trim().length > 0}
+                                fallback={
+                                  <Show when={turn.state === "running"}>
+                                    <div class="inline-flex items-center gap-2 text-12-regular text-v2-text-text-faint">
+                                      <span class="size-2 animate-pulse rounded-full miao-accent-bg" />
+                                      <span>{desktop.isZh() ? `${acpSession().agentLabel} 正在运行…` : `${acpSession().agentLabel} is running…`}</span>
+                                    </div>
+                                  </Show>
+                                }
+                              >
+                                <div class="miao-prose text-[14.5px] leading-relaxed text-v2-text-text-base">
+                                  <Markdown text={turn.text} />
+                                </div>
+                              </Show>
+                              <Show when={turn.error}>
+                                {(err) => (
+                                  <div class="miao-rust-surface rounded-xl border px-3 py-2 text-[11.5px] break-words">
+                                    {err()}
+                                  </div>
+                                )}
+                              </Show>
+                            </div>
+                          </div>
+                        )}
+                      </For>
                     </div>
                   )}
                 </Show>
@@ -5883,6 +6381,10 @@ export function SessionSurface(props: {
                     if (handleMentionKeyDown(event, event.currentTarget)) return
                     if (event.key === "Escape") {
                       event.preventDefault()
+                      if (isAcpRunning()) {
+                        void cancelActiveAcpRun()
+                        return
+                      }
                       const sessionID = selected()
                       if (sessionID && view().running) void reader.cancel(sessionID).catch(fail)
                       return
@@ -5939,28 +6441,42 @@ export function SessionSurface(props: {
                     </Show>
 
                     <Show
-                      when={catalog().length > 0 || modelHistory().length > 0}
+                      when={activeAcpSession()}
                       fallback={
-                        <button
-                          type="button"
-                          class="miao-press miao-accent-pill inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-11-medium hover:opacity-90"
-                          onClick={() => setProvidersOpen(true)}
+                        <Show
+                          when={catalog().length > 0 || modelHistory().length > 0}
+                          fallback={
+                            <button
+                              type="button"
+                              class="miao-press miao-accent-pill inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-11-medium hover:opacity-90"
+                              onClick={() => setProvidersOpen(true)}
+                            >
+                              <KeyIcon class="size-3 shrink-0" />
+                              <span>{desktop.t("providers.configureCta")}</span>
+                            </button>
+                          }
                         >
-                          <KeyIcon class="size-3 shrink-0" />
-                          <span>{desktop.t("providers.configureCta")}</span>
-                        </button>
+                          <button
+                            type="button"
+                            class="miao-press inline-flex h-7 max-w-[220px] items-center gap-1.5 rounded-lg border border-v2-border-border-muted/70 bg-v2-background-bg-deep/60 px-2.5 text-11-medium text-v2-text-text-base hover:border-v2-border-border-strong hover:bg-v2-background-bg-layer-01"
+                            onClick={() => setModelPickerOpen(true)}
+                          >
+                            <ProviderIcon provider={activeProvider()} model={activeModelLabel()} class="size-3.5 shrink-0 miao-accent-text" />
+                            <span class="truncate">{activeModelLabel()}</span>
+                            <ChevronDownIcon class="size-3 shrink-0 text-v2-text-text-faint" />
+                          </button>
+                        </Show>
                       }
                     >
-                      <button
-                        type="button"
-                        class="miao-press inline-flex h-7 max-w-[220px] items-center gap-1.5 rounded-lg border border-v2-border-border-muted/70 bg-v2-background-bg-deep/60 px-2.5 text-11-medium text-v2-text-text-base hover:border-v2-border-border-strong hover:bg-v2-background-bg-layer-01"
-                        onClick={() => setModelPickerOpen(true)}
-                      >
-                        <ProviderIcon provider={activeProvider()} model={activeModelLabel()} class="size-3.5 shrink-0 miao-accent-text" />
-                        <span class="truncate">{activeModelLabel()}</span>
-                        <ChevronDownIcon class="size-3 shrink-0 text-v2-text-text-faint" />
-                      </button>
+                      {(acpSession) => (
+                        <span class="miao-accent-pill inline-flex h-7 max-w-[220px] items-center gap-1.5 rounded-lg border miao-accent-border px-2.5 text-11-medium">
+                          <TerminalIcon class="size-3 shrink-0" />
+                          <span class="truncate">{acpSession().agentLabel}</span>
+                        </span>
+                      )}
+                    </Show>
 
+                    <Show when={!activeAcpSession() && (catalog().length > 0 || modelHistory().length > 0)}>
                       <div class="relative">
                         <button
                           type="button"
@@ -6249,7 +6765,17 @@ export function SessionSurface(props: {
                   </div>
 
                   <div class="flex shrink-0 items-center gap-1.5">
-                    <Show when={view().running && hasComposerPayload()}>
+                    <Show when={isAcpRunning()}>
+                      <button
+                        type="button"
+                        class="miao-press flex size-8 shrink-0 items-center justify-center rounded-full border miao-accent-border miao-accent-text hover:opacity-85"
+                        title={language.t("desktop.surface.action.stop")}
+                        onClick={() => void cancelActiveAcpRun()}
+                      >
+                        <StopIcon class="size-3" />
+                      </button>
+                    </Show>
+                    <Show when={!isAcpRunning() && view().running && hasComposerPayload()}>
                       <button
                         type="button"
                         class="miao-press flex size-8 shrink-0 items-center justify-center rounded-full border border-v2-border-border-muted text-v2-text-text-muted hover:border-v2-border-border-strong hover:text-v2-text-text-base"
@@ -6602,9 +7128,18 @@ export function SessionSurface(props: {
           return report
         }}
         onAcpList={() => reader.acpList()}
-        onAcpAdd={(input) => reader.acpAdd(input)}
-        onAcpRemove={(name) => reader.acpRemove(name)}
+        onAcpAdd={async (input) => {
+          const added = await reader.acpAdd(input)
+          void refreshAcpAgents()
+          return added
+        }}
+        onAcpRemove={async (name) => {
+          const removed = await reader.acpRemove(name)
+          void refreshAcpAgents()
+          return removed
+        }}
         onAcpProbe={(name) => reader.acpProbe(name, props.workspace)}
+        onAcpChat={(agentId) => startAcpChat(agentId)}
       />
       <ProvidersModal
         open={providersOpen()}

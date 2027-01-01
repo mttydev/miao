@@ -647,7 +647,7 @@ impl Host {
                     crate::config_scope::managed_dir().into_iter().collect();
                 dirs.push(crate::acp_registry::default_config_dir());
                 let agents = crate::acp_registry::list_agents(&tools_root, &dirs);
-                let catalog = crate::acp_registry::builtin_catalog();
+                let catalog = crate::acp_registry::builtin_catalog_with_availability();
                 Ok(json!({
                     "tools_root": tools_root.to_string_lossy(),
                     "agents": agents,
@@ -706,6 +706,55 @@ impl Host {
                     });
                 let result = crate::acp_client::probe_capabilities(&agent, &cwd).await;
                 serde_json::to_value(result).map_err(Error::from)
+            }
+            Command::AcpRunStart {
+                name,
+                prompt,
+                workspace,
+                ceiling,
+                external_session_id,
+            } => {
+                let trimmed_prompt = prompt.trim();
+                if trimmed_prompt.is_empty() {
+                    return Err(Error::Invalid("acp prompt cannot be empty".into()));
+                }
+                let tools_root = crate::acp_registry::default_tools_root();
+                let mut dirs: Vec<std::path::PathBuf> =
+                    crate::config_scope::managed_dir().into_iter().collect();
+                dirs.push(crate::acp_registry::default_config_dir());
+                let agent = crate::acp_registry::resolve_agent_config(&tools_root, &dirs, &name)
+                    .ok_or_else(|| Error::Invalid(format!("unknown or unavailable acp agent '{name}'")))?;
+                let cwd = workspace
+                    .as_deref()
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| {
+                        std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+                    });
+                let parent_ceiling = ceiling
+                    .as_deref()
+                    .and_then(crate::acp_client::PermissionCeiling::parse)
+                    .unwrap_or(crate::acp_client::PermissionCeiling::Prompted);
+                let run_id = start_acp_run(
+                    agent,
+                    cwd,
+                    trimmed_prompt.to_owned(),
+                    parent_ceiling,
+                    external_session_id,
+                );
+                Ok(json!({
+                    "run_id": run_id,
+                    "agent": name,
+                    "state": "running",
+                }))
+            }
+            Command::AcpRunStatus { run_id } => get_acp_run_status(&run_id)
+                .ok_or_else(|| Error::Invalid(format!("unknown acp run '{run_id}'"))),
+            Command::AcpRunCancel { run_id } => {
+                let cancelled = cancel_acp_run(&run_id);
+                Ok(json!({
+                    "run_id": run_id,
+                    "cancelled": cancelled,
+                }))
             }
             Command::Devices => Ok(parse_export(
                 std::env::var("MIAO_DEVICES_JSON").ok().as_deref(),
@@ -1193,6 +1242,165 @@ fn parse_export(raw: Option<&str>) -> Value {
     raw.and_then(|raw| serde_json::from_str::<Value>(raw).ok())
         .filter(Value::is_array)
         .unwrap_or_else(|| json!([]))
+}
+
+const MAX_RETAINED_ACP_RUNS: usize = 32;
+
+struct AcpLiveRun {
+    agent: String,
+    state: String,
+    cancel: tokio_util::sync::CancellationToken,
+    progress: std::sync::Arc<std::sync::Mutex<crate::acp_client::AcpProgressSnapshot>>,
+    result: Option<crate::acp_client::RunResult>,
+    error: Option<String>,
+    created_seq: u64,
+}
+
+#[derive(Default)]
+struct AcpRunStore {
+    next_seq: u64,
+    runs: HashMap<String, AcpLiveRun>,
+}
+
+fn acp_run_store() -> &'static std::sync::Mutex<AcpRunStore> {
+    static STORE: std::sync::OnceLock<std::sync::Mutex<AcpRunStore>> = std::sync::OnceLock::new();
+    STORE.get_or_init(|| std::sync::Mutex::new(AcpRunStore::default()))
+}
+
+fn start_acp_run(
+    agent: crate::acp_client::AgentConfig,
+    cwd: std::path::PathBuf,
+    prompt: String,
+    parent_ceiling: crate::acp_client::PermissionCeiling,
+    external_session_id: Option<String>,
+) -> String {
+    let run_id = format!("acprun_{}", uuid::Uuid::new_v4().simple());
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let progress = std::sync::Arc::new(std::sync::Mutex::new(
+        crate::acp_client::AcpProgressSnapshot::default(),
+    ));
+
+    if let Ok(mut store) = acp_run_store().lock() {
+        store.next_seq += 1;
+        let seq = store.next_seq;
+        store.runs.insert(
+            run_id.clone(),
+            AcpLiveRun {
+                agent: agent.name.clone(),
+                state: "running".into(),
+                cancel: cancel.clone(),
+                progress: progress.clone(),
+                result: None,
+                error: None,
+                created_seq: seq,
+            },
+        );
+        // Evict oldest finished runs when above bounded capacity.
+        while store.runs.len() > MAX_RETAINED_ACP_RUNS {
+            let evict_id = store
+                .runs
+                .iter()
+                .filter(|(_, r)| r.state != "running")
+                .min_by_key(|(_, r)| r.created_seq)
+                .map(|(id, _)| id.clone());
+            let Some(id) = evict_id else { break };
+            store.runs.remove(&id);
+        }
+    }
+
+    let run_id_task = run_id.clone();
+    tokio::spawn(async move {
+        let outcome = crate::acp_client::run_with_ceiling_and_progress(
+            &agent,
+            &cwd,
+            &prompt,
+            parent_ceiling,
+            external_session_id.as_deref(),
+            cancel.clone(),
+            Some(progress),
+        )
+        .await;
+
+        if let Ok(mut store) = acp_run_store().lock() {
+            if let Some(entry) = store.runs.get_mut(&run_id_task) {
+                match outcome {
+                    Ok(res) => {
+                        entry.state = "done".into();
+                        entry.result = Some(res);
+                    }
+                    Err(err) => {
+                        entry.state = if cancel.is_cancelled() || err == "cancelled" {
+                            "cancelled".into()
+                        } else {
+                            "error".into()
+                        };
+                        entry.error = Some(err);
+                    }
+                }
+            }
+        }
+    });
+
+    run_id
+}
+
+fn get_acp_run_status(run_id: &str) -> Option<Value> {
+    let store = acp_run_store().lock().ok()?;
+    let run = store.runs.get(run_id)?;
+    if let Some(res) = run.result.as_ref() {
+        return Some(json!({
+            "run_id": run_id,
+            "agent": run.agent,
+            "state": run.state,
+            "session_id": res.session_id,
+            "stop_reason": res.stop_reason,
+            "text": res.text,
+            "tool_calls": res.tool_calls,
+            "capabilities": res.capabilities,
+            "honesty_matrix": res.capabilities.honesty_matrix(),
+            "effective_permission": res.effective_permission,
+            "violations": res.violations,
+            "stderr_tail": res.stderr_tail,
+            "error": run.error,
+        }));
+    }
+    let snap = run
+        .progress
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let honesty_matrix = snap
+        .capabilities
+        .as_ref()
+        .map(crate::acp_client::AgentCapabilities::honesty_matrix);
+    Some(json!({
+        "run_id": run_id,
+        "agent": run.agent,
+        "state": run.state,
+        "session_id": snap.session_id,
+        "text": snap.text,
+        "tool_calls": snap.tool_calls,
+        "capabilities": snap.capabilities,
+        "honesty_matrix": honesty_matrix,
+        "effective_permission": snap.effective_permission,
+        "violations": [],
+        "error": run.error,
+    }))
+}
+
+fn cancel_acp_run(run_id: &str) -> bool {
+    let Ok(mut store) = acp_run_store().lock() else {
+        return false;
+    };
+    let Some(run) = store.runs.get_mut(run_id) else {
+        return false;
+    };
+    if run.state == "running" {
+        run.cancel.cancel();
+        run.state = "cancelled".into();
+        return true;
+    }
+    false
 }
 
 #[cfg(test)]

@@ -70,6 +70,16 @@ const SAFE_BASE_ENV: &[&str] = &[
     "LOCALAPPDATA",
     "PATHEXT",
     "NO_COLOR",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "NODE_EXTRA_CA_CERTS",
+    "SSL_CERT_FILE",
 ];
 
 /// Monotonic permission ceiling for external ACP agents.
@@ -84,6 +94,17 @@ pub enum PermissionCeiling {
 }
 
 impl PermissionCeiling {
+    /// Parse a wire permission ceiling string from CLI/UI (`read_only`,
+    /// `prompted`, `auto_approve`, plus MiaoDesktop guardrail aliases).
+    pub fn parse(raw: &str) -> Option<PermissionCeiling> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "read_only" | "readonly" | "plan" => Some(PermissionCeiling::ReadOnly),
+            "prompted" | "ask" | "assist" => Some(PermissionCeiling::Prompted),
+            "auto_approve" | "auto" | "full" => Some(PermissionCeiling::AutoApprove),
+            _ => None,
+        }
+    }
+
     /// Compute the effective permission ceiling per ADR:
     /// `min(parent_ceiling, declared_capability_ceiling, user_policy_ceiling)`.
     pub fn effective(
@@ -259,6 +280,19 @@ pub struct ToolCallSummary {
     pub status: String,
 }
 
+/// Live streaming progress snapshot updated while an ACP turn is running.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpProgressSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub text: String,
+    pub tool_calls: Vec<ToolCallSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<AgentCapabilities>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_permission: Option<PermissionCeiling>,
+}
+
 /// Result of one delegated ACP prompt turn.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunResult {
@@ -424,6 +458,42 @@ pub fn scrub_credentials(input: &str) -> String {
     scrubbed
 }
 
+#[cfg(windows)]
+fn resolve_windows_program(program: &str) -> (String, bool) {
+    let lower = program.to_ascii_lowercase();
+    if lower.ends_with(".cmd") || lower.ends_with(".bat") {
+        return (program.to_owned(), true);
+    }
+    let path = Path::new(program);
+    if path.is_absolute() || program.contains(['/', '\\']) {
+        return (program.to_owned(), false);
+    }
+    let extensions: Vec<String> = std::env::var("PATHEXT")
+        .unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".into())
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            for ext in &extensions {
+                let candidate = dir.join(format!("{program}{ext}"));
+                if candidate.is_file() {
+                    let ext_lower = ext.to_ascii_lowercase();
+                    let is_batch = ext_lower == ".cmd" || ext_lower == ".bat";
+                    return (candidate.to_string_lossy().into_owned(), is_batch);
+                }
+            }
+            let exact = dir.join(program);
+            if exact.is_file() {
+                return (exact.to_string_lossy().into_owned(), false);
+            }
+        }
+    }
+    (program.to_owned(), false)
+}
+
 /// Build an isolated child command that strips host secret environment
 /// variables and forwards only `SAFE_BASE_ENV` plus explicitly declared
 /// `config.env`.
@@ -431,9 +501,29 @@ fn build_isolated_command(config: &AgentConfig, cwd: &Path) -> Result<Command, S
     let Some((program, args)) = config.command.split_first() else {
         return Err(format!("acp agent '{}' has an empty command", config.name));
     };
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .current_dir(cwd)
+    #[cfg(windows)]
+    let mut cmd = {
+        let (resolved, is_batch) = resolve_windows_program(program);
+        let mut c = if is_batch {
+            let mut shell = Command::new("cmd.exe");
+            shell.arg("/D").arg("/C").arg(&resolved).args(args);
+            shell
+        } else {
+            let mut direct = Command::new(&resolved);
+            direct.args(args);
+            direct
+        };
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        c.creation_flags(CREATE_NO_WINDOW);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut direct = Command::new(program);
+        direct.args(args);
+        direct
+    };
+    cmd.current_dir(cwd)
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -461,7 +551,10 @@ async fn terminate_process_tree(child: &mut tokio::process::Child) {
         }
         #[cfg(windows)]
         {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             let _ = std::process::Command::new("taskkill")
+                .creation_flags(CREATE_NO_WINDOW)
                 .args(["/PID", &pid.to_string(), "/T", "/F"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -505,6 +598,21 @@ pub async fn run_with_ceiling(
     prompt: &str,
     parent_ceiling: PermissionCeiling,
     cancel: CancellationToken,
+) -> Result<RunResult, String> {
+    run_with_ceiling_and_progress(config, cwd, prompt, parent_ceiling, None, cancel, None).await
+}
+
+/// Spawn the configured ACP agent binary with an explicit parent permission
+/// ceiling, optional external session continuation (`session/load` when
+/// declared), and optional live streaming progress sink.
+pub async fn run_with_ceiling_and_progress(
+    config: &AgentConfig,
+    cwd: &Path,
+    prompt: &str,
+    parent_ceiling: PermissionCeiling,
+    external_session_id: Option<&str>,
+    cancel: CancellationToken,
+    progress: Option<std::sync::Arc<std::sync::Mutex<AcpProgressSnapshot>>>,
 ) -> Result<RunResult, String> {
     let program = config
         .command
@@ -554,14 +662,16 @@ pub async fn run_with_ceiling(
     let cwd_str = cwd.to_string_lossy().to_string();
     let result = tokio::time::timeout(
         Duration::from_secs(config.timeout_secs),
-        run_io_with_ceiling(
+        run_io_with_ceiling_and_progress(
             config,
             BufReader::new(stdout),
             stdin,
             &cwd_str,
             prompt,
             parent_ceiling,
+            external_session_id,
             cancel,
+            progress,
         ),
     )
     .await;
@@ -740,12 +850,44 @@ where
 /// Speak one complete ACP turn with an explicit parent permission ceiling.
 pub async fn run_io_with_ceiling<R, W>(
     config: &AgentConfig,
+    reader: R,
+    writer: W,
+    cwd: &str,
+    prompt: &str,
+    parent_ceiling: PermissionCeiling,
+    cancel: CancellationToken,
+) -> Result<RunResult, String>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    run_io_with_ceiling_and_progress(
+        config,
+        reader,
+        writer,
+        cwd,
+        prompt,
+        parent_ceiling,
+        None,
+        cancel,
+        None,
+    )
+    .await
+}
+
+/// Speak one complete ACP turn with an explicit parent permission ceiling,
+/// optional `session/load` continuation, and optional live progress sink.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_io_with_ceiling_and_progress<R, W>(
+    config: &AgentConfig,
     mut reader: R,
     mut writer: W,
     cwd: &str,
     prompt: &str,
     parent_ceiling: PermissionCeiling,
+    external_session_id: Option<&str>,
     cancel: CancellationToken,
+    progress: Option<std::sync::Arc<std::sync::Mutex<AcpProgressSnapshot>>>,
 ) -> Result<RunResult, String>
 where
     R: AsyncBufRead + Unpin,
@@ -795,37 +937,89 @@ where
         capabilities.readonly_declared,
         config.auto_approve,
     );
+    if let Some(sink) = progress.as_ref() {
+        if let Ok(mut guard) = sink.lock() {
+            guard.capabilities = Some(capabilities.clone());
+            guard.effective_permission = Some(effective_permission);
+        }
+    }
 
-    // 2. session/new
-    let new_id = alloc_id();
-    send_frame(
-        &mut writer,
-        &json!({
-            "jsonrpc": JSONRPC,
-            "id": new_id,
-            "method": "session/new",
-            "params": {
-                "cwd": cwd,
-                "mcpServers": [],
-            },
-        }),
-    )
-    .await?;
-    let new_res = await_response(
-        &mut reader,
-        &mut writer,
-        new_id,
-        effective_permission,
-        &cancel,
-        &mut violations,
-        None,
-    )
-    .await?;
-    let session_id = new_res
-        .get("sessionId")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "acp session/new reply missing sessionId".to_string())?
-        .to_string();
+    // 2. session/load (only when genuinely declared & requested) or session/new
+    let mut loaded_session: Option<String> = None;
+    if capabilities.load_session {
+        if let Some(existing_sid) = external_session_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let load_id = alloc_id();
+            send_frame(
+                &mut writer,
+                &json!({
+                    "jsonrpc": JSONRPC,
+                    "id": load_id,
+                    "method": "session/load",
+                    "params": {
+                        "sessionId": existing_sid,
+                        "cwd": cwd,
+                        "mcpServers": [],
+                    },
+                }),
+            )
+            .await?;
+            if await_response(
+                &mut reader,
+                &mut writer,
+                load_id,
+                effective_permission,
+                &cancel,
+                &mut violations,
+                None,
+            )
+            .await
+            .is_ok()
+            {
+                loaded_session = Some(existing_sid.to_owned());
+            }
+        }
+    }
+
+    let session_id = match loaded_session {
+        Some(sid) => sid,
+        None => {
+            let new_id = alloc_id();
+            send_frame(
+                &mut writer,
+                &json!({
+                    "jsonrpc": JSONRPC,
+                    "id": new_id,
+                    "method": "session/new",
+                    "params": {
+                        "cwd": cwd,
+                        "mcpServers": [],
+                    },
+                }),
+            )
+            .await?;
+            let new_res = await_response(
+                &mut reader,
+                &mut writer,
+                new_id,
+                effective_permission,
+                &cancel,
+                &mut violations,
+                None,
+            )
+            .await?;
+            new_res
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "acp session/new reply missing sessionId".to_string())?
+                .to_string()
+        }
+    };
+
+    if let Some(sink) = progress.as_ref() {
+        if let Ok(mut guard) = sink.lock() {
+            guard.session_id = Some(session_id.clone());
+        }
+    }
 
     // 3. session/prompt
     let prompt_id = alloc_id();
@@ -843,7 +1037,10 @@ where
     )
     .await?;
 
-    let mut acc = TurnAccumulator::default();
+    let mut acc = TurnAccumulator {
+        progress,
+        ..TurnAccumulator::default()
+    };
     let prompt_res = await_response(
         &mut reader,
         &mut writer,
@@ -885,9 +1082,28 @@ where
 struct TurnAccumulator {
     text: String,
     tool_calls: Vec<ToolCallSummary>,
+    progress: Option<std::sync::Arc<std::sync::Mutex<AcpProgressSnapshot>>>,
 }
 
 impl TurnAccumulator {
+    fn sync_progress(&self) {
+        let Some(sink) = self.progress.as_ref() else {
+            return;
+        };
+        if let Ok(mut guard) = sink.lock() {
+            guard.text = scrub_credentials(&self.text);
+            guard.tool_calls = self
+                .tool_calls
+                .iter()
+                .map(|tc| ToolCallSummary {
+                    id: tc.id.clone(),
+                    title: scrub_credentials(&tc.title),
+                    status: tc.status.clone(),
+                })
+                .collect();
+        }
+    }
+
     fn handle_update(&mut self, params: &Value) {
         let Some(update) = params.get("update") else {
             return;
@@ -896,6 +1112,7 @@ impl TurnAccumulator {
             Some("agent_message_chunk") => {
                 if let Some(content) = update.get("content") {
                     extract_chunk_text(content, &mut self.text);
+                    self.sync_progress();
                 }
             }
             Some("tool_call") => {
@@ -924,6 +1141,7 @@ impl TurnAccumulator {
                 } else {
                     self.tool_calls.push(ToolCallSummary { id, title, status });
                 }
+                self.sync_progress();
             }
             Some("tool_call_update") => {
                 let id = update
@@ -938,6 +1156,7 @@ impl TurnAccumulator {
                         .find(|c| !id.is_empty() && c.id == id),
                 ) {
                     existing.status = status.to_string();
+                    self.sync_progress();
                 }
             }
             _ => {}
@@ -1563,5 +1782,103 @@ mod tests {
         assert_eq!(result.tool_calls.len(), 1);
         assert_eq!(result.tool_calls[0].title, "read_file");
         assert_eq!(result.tool_calls[0].status, "completed");
+    }
+
+    #[test]
+    fn permission_ceiling_parse_handles_ui_and_wire_names() {
+        assert_eq!(PermissionCeiling::parse("read_only"), Some(PermissionCeiling::ReadOnly));
+        assert_eq!(PermissionCeiling::parse("plan"), Some(PermissionCeiling::ReadOnly));
+        assert_eq!(PermissionCeiling::parse("prompted"), Some(PermissionCeiling::Prompted));
+        assert_eq!(PermissionCeiling::parse("ask"), Some(PermissionCeiling::Prompted));
+        assert_eq!(PermissionCeiling::parse("auto_approve"), Some(PermissionCeiling::AutoApprove));
+        assert_eq!(PermissionCeiling::parse("full"), Some(PermissionCeiling::AutoApprove));
+        assert_eq!(PermissionCeiling::parse("unknown"), None);
+    }
+
+    #[tokio::test]
+    async fn run_io_with_progress_streams_updates_and_uses_session_load_when_declared() {
+        let (client_r, mut server_w) = tokio::io::duplex(8192);
+        let (server_r, client_w) = tokio::io::duplex(8192);
+
+        let server = tokio::spawn(async move {
+            let mut lines = BufReader::new(server_r).lines();
+
+            // 1. initialize declaring loadSession=true
+            let init_req: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(init_req["method"], "initialize");
+            send_frame(
+                &mut server_w,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": init_req["id"],
+                    "result": { "agentCapabilities": { "loadSession": true } }
+                }),
+            )
+            .await
+            .unwrap();
+
+            // 2. session/load should be attempted with existing session id
+            let load_req: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(load_req["method"], "session/load");
+            assert_eq!(load_req["params"]["sessionId"], "ses_prev_42");
+            send_frame(
+                &mut server_w,
+                &json!({ "jsonrpc": "2.0", "id": load_req["id"], "result": {} }),
+            )
+            .await
+            .unwrap();
+
+            // 3. session/prompt
+            let prompt_req: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(prompt_req["method"], "session/prompt");
+            assert_eq!(prompt_req["params"]["sessionId"], "ses_prev_42");
+
+            send_frame(
+                &mut server_w,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "ses_prev_42",
+                        "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "resumed with sk-ant-secret1234567890" } }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+            send_frame(
+                &mut server_w,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": prompt_req["id"],
+                    "result": { "stopReason": "end_turn" }
+                }),
+            )
+            .await
+            .unwrap();
+        });
+
+        let progress = std::sync::Arc::new(std::sync::Mutex::new(AcpProgressSnapshot::default()));
+        let result = run_io_with_ceiling_and_progress(
+            &test_config(false),
+            BufReader::new(client_r),
+            client_w,
+            "/tmp",
+            "continue",
+            PermissionCeiling::Prompted,
+            Some("ses_prev_42"),
+            CancellationToken::new(),
+            Some(progress.clone()),
+        )
+        .await
+        .expect("run_io_with_ceiling_and_progress succeeded");
+        server.await.unwrap();
+
+        assert_eq!(result.session_id, "ses_prev_42");
+        assert_eq!(result.text, "resumed with [REDACTED]");
+        let snap = progress.lock().unwrap().clone();
+        assert_eq!(snap.session_id.as_deref(), Some("ses_prev_42"));
+        assert_eq!(snap.text, "resumed with [REDACTED]");
+        assert_eq!(snap.capabilities.as_ref().map(|c| c.load_session), Some(true));
     }
 }
