@@ -5620,32 +5620,30 @@ export function SessionSurface(props: {
                         >
                           @
                         </button>
-                        <Show
-                          when={catalog().length > 0 || modelHistory().length > 0}
-                          fallback={
+                        <Show when={!selectedAcpAgent()}>
+                          <Show
+                            when={catalog().length > 0 || modelHistory().length > 0}
+                            fallback={
+                              <button
+                                type="button"
+                                class="miao-press miao-accent-pill inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-11-medium hover:opacity-90"
+                                onClick={() => setProvidersOpen(true)}
+                              >
+                                <KeyIcon class="size-3 shrink-0" />
+                                <span>{desktop.t("providers.configureCta")}</span>
+                              </button>
+                            }
+                          >
                             <button
                               type="button"
-                              class="miao-press miao-accent-pill inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-11-medium hover:opacity-90"
-                              onClick={() => setProvidersOpen(true)}
+                              class="miao-press inline-flex h-7 max-w-[220px] items-center gap-1.5 rounded-lg border border-v2-border-border-muted/70 bg-v2-background-bg-deep/60 px-2.5 text-11-medium text-v2-text-text-base hover:border-v2-border-border-strong hover:bg-v2-background-bg-layer-01"
+                              onClick={() => setModelPickerOpen(true)}
                             >
-                              <KeyIcon class="size-3 shrink-0" />
-                              <span>{desktop.t("providers.configureCta")}</span>
+                              <ProviderIcon provider={activeProvider()} model={activeModelLabel()} class="size-3.5 shrink-0 miao-accent-text" />
+                              <span class="truncate">{activeModelLabel()}</span>
+                              <ChevronDownIcon class="size-3 shrink-0 text-v2-text-text-faint" />
                             </button>
-                          }
-                        >
-                          <button
-                            type="button"
-                            class="miao-press inline-flex h-7 max-w-[220px] items-center gap-1.5 rounded-lg border border-v2-border-border-muted/70 bg-v2-background-bg-deep/60 px-2.5 text-11-medium text-v2-text-text-base hover:border-v2-border-border-strong hover:bg-v2-background-bg-layer-01"
-                            classList={{ "opacity-55": Boolean(selectedAcpAgent()) }}
-                            onClick={() => {
-                              setSelectedAcpAgentId(undefined)
-                              setModelPickerOpen(true)
-                            }}
-                          >
-                            <ProviderIcon provider={activeProvider()} model={activeModelLabel()} class="size-3.5 shrink-0 miao-accent-text" />
-                            <span class="truncate">{activeModelLabel()}</span>
-                            <ChevronDownIcon class="size-3 shrink-0 text-v2-text-text-faint" />
-                          </button>
+                          </Show>
                         </Show>
                         <Show when={acpAgents().length > 0}>
                           <div class="relative">
@@ -7427,7 +7425,23 @@ export function SessionSurface(props: {
             setSettingsTab("sync")
             setSettingsOpen(true)
           }}
-          acpSession={activeAcpSession()}
+          acpSession={
+            activeAcpSession() ??
+            (selectedAcpAgent()
+              ? {
+                  id: `acp_draft_${selectedAcpAgent()!.id}`,
+                  agentId: selectedAcpAgent()!.id,
+                  agentLabel: selectedAcpAgent()!.label,
+                  workspace: props.workspace,
+                  title: selectedAcpAgent()!.label,
+                  updatedAt: 0,
+                  model: selectedAcpModelId(),
+                  thoughtLevel: selectedAcpThoughtLevel(),
+                  tier: activeAcpModelInfo().tier,
+                  turns: [],
+                }
+              : undefined)
+          }
           acpModelLabel={selectedAcpModelLabel()}
           acpThoughtLabel={selectedAcpThoughtLabel()}
           acpTier={activeAcpModelInfo().tier ?? activeAcpSession()?.tier}
