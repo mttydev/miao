@@ -1502,21 +1502,30 @@ where
             )
             .await
             {
-                if let Some(raw_opts) = set_res
+                let updated = set_res
                     .get("configOptions")
                     .or_else(|| set_res.get("config_options"))
-                {
-                    let updated = parse_config_options(raw_opts);
-                    if !updated.is_empty() {
-                        config_options = updated;
+                    .map(parse_config_options)
+                    .unwrap_or_default();
+                if !updated.is_empty() {
+                    config_options = updated;
+                    active_model = find_config_option(&config_options, "model")
+                        .and_then(|opt| opt.current_value.clone())
+                        .or_else(|| Some(requested_model.to_string()));
+                    active_thought_level = find_config_option(&config_options, "thought_level")
+                        .and_then(|opt| opt.current_value.clone())
+                        .or(active_thought_level);
+                } else {
+                    if let Some(opt) = config_options.iter_mut().find(|o| {
+                        o.category
+                            .as_deref()
+                            .is_some_and(|c| c.eq_ignore_ascii_case("model"))
+                            || o.id.eq_ignore_ascii_case("model")
+                    }) {
+                        opt.current_value = Some(requested_model.to_string());
                     }
+                    active_model = Some(requested_model.to_string());
                 }
-                active_model = find_config_option(&config_options, "model")
-                    .and_then(|opt| opt.current_value.clone())
-                    .or_else(|| Some(requested_model.to_string()));
-                active_thought_level = find_config_option(&config_options, "thought_level")
-                    .and_then(|opt| opt.current_value.clone())
-                    .or(active_thought_level);
                 applied = true;
             }
         }
@@ -1635,18 +1644,27 @@ where
             )
             .await
             {
-                if let Some(raw_opts) = set_res
+                let updated = set_res
                     .get("configOptions")
                     .or_else(|| set_res.get("config_options"))
-                {
-                    let updated = parse_config_options(raw_opts);
-                    if !updated.is_empty() {
-                        config_options = updated;
+                    .map(parse_config_options)
+                    .unwrap_or_default();
+                if !updated.is_empty() {
+                    config_options = updated;
+                    active_thought_level = find_config_option(&config_options, "thought_level")
+                        .and_then(|opt| opt.current_value.clone())
+                        .or_else(|| Some(requested_thought.to_string()));
+                } else {
+                    if let Some(opt) = config_options.iter_mut().find(|o| {
+                        o.category
+                            .as_deref()
+                            .is_some_and(|c| c.eq_ignore_ascii_case("thought_level"))
+                            || o.id.eq_ignore_ascii_case("thought_level")
+                    }) {
+                        opt.current_value = Some(requested_thought.to_string());
                     }
+                    active_thought_level = Some(requested_thought.to_string());
                 }
-                active_thought_level = find_config_option(&config_options, "thought_level")
-                    .and_then(|opt| opt.current_value.clone())
-                    .or_else(|| Some(requested_thought.to_string()));
             }
         }
     }
