@@ -799,7 +799,7 @@ const MAX_OFFICE_EXTRACT_BYTES: u64 = 32 * 1024 * 1024;
 
 #[tauri::command]
 #[specta::specta]
-fn inspect_local_file(app: AppHandle, path: String) -> Result<LocalFileInspection, String> {
+async fn inspect_local_file(app: AppHandle, path: String) -> Result<LocalFileInspection, String> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return Err("File path is empty".to_string());
@@ -850,7 +850,7 @@ fn inspect_local_file(app: AppHandle, path: String) -> Result<LocalFileInspectio
 
 #[tauri::command]
 #[specta::specta]
-fn save_desktop_attachment(
+async fn save_desktop_attachment(
     app: AppHandle,
     name: String,
     data_base64: String,
@@ -883,7 +883,7 @@ fn save_desktop_attachment(
 
 #[tauri::command]
 #[specta::specta]
-fn read_workspace_file_base64(app: AppHandle, path: String) -> Result<String, String> {
+async fn read_workspace_file_base64(app: AppHandle, path: String) -> Result<String, String> {
     const MAX_PREVIEW_BYTES: u64 = 15 * 1024 * 1024;
     let file_path = PathBuf::from(path.trim());
     let canonical = file_path
@@ -930,7 +930,7 @@ fn read_workspace_file_base64(app: AppHandle, path: String) -> Result<String, St
 
 #[tauri::command]
 #[specta::specta]
-fn list_workspace_widgets(workspace: String) -> Result<Vec<String>, String> {
+async fn list_workspace_widgets(workspace: String) -> Result<Vec<String>, String> {
     const MAX_WIDGET_FILES: usize = 24;
     const MAX_WIDGET_BYTES: u64 = 512 * 1024;
     let dir = PathBuf::from(workspace.trim()).join(".miao").join("widgets");
@@ -986,7 +986,7 @@ fn resolve_workspace_doc_path(workspace: &str, kind: &str) -> Result<PathBuf, St
 
 #[tauri::command]
 #[specta::specta]
-fn read_workspace_doc(workspace: String, kind: String) -> Result<WorkspaceDocResponse, String> {
+async fn read_workspace_doc(workspace: String, kind: String) -> Result<WorkspaceDocResponse, String> {
     const MAX_DOC_BYTES: u64 = 256 * 1024;
     let target = resolve_workspace_doc_path(&workspace, &kind)?;
     let path_str = target.to_string_lossy().into_owned();
@@ -1017,7 +1017,7 @@ fn read_workspace_doc(workspace: String, kind: String) -> Result<WorkspaceDocRes
 
 #[tauri::command]
 #[specta::specta]
-fn write_workspace_doc(
+async fn write_workspace_doc(
     workspace: String,
     kind: String,
     content: String,
