@@ -891,6 +891,9 @@ final class NativeSelectableTextView: UITextView, UIGestureRecognizerDelegate {
     private var outsideTapRecognizer: UITapGestureRecognizer?
     private let blockquoteBarLayer = CAShapeLayer()
     private var lastBarLayoutWidth: CGFloat = 0
+    private var lastMeasuredWidth: CGFloat = 0
+    private var cachedExactWidth: CGFloat = 0
+    private var cachedExactSize: CGSize = .zero
 
     override init(frame: CGRect, textContainer: NSTextContainer?) {
         super.init(frame: frame, textContainer: textContainer)
@@ -908,6 +911,8 @@ final class NativeSelectableTextView: UITextView, UIGestureRecognizerDelegate {
     }
 
     private func configureBarLayer() {
+        clipsToBounds = true
+        textContainer.lineBreakMode = .byWordWrapping
         blockquoteBarLayer.fillColor = UIColor.tertiaryLabel.cgColor
         blockquoteBarLayer.strokeColor = nil
         layer.addSublayer(blockquoteBarLayer)
@@ -916,19 +921,127 @@ final class NativeSelectableTextView: UITextView, UIGestureRecognizerDelegate {
         }
     }
 
+    func invalidateMeasuredLayout() {
+        cachedExactWidth = 0
+        cachedExactSize = .zero
+        lastBarLayoutWidth = 0
+        lastMeasuredWidth = 0
+        setNeedsLayout()
+        invalidateIntrinsicContentSize()
+    }
+
+    override var text: String! {
+        didSet {
+            invalidateMeasuredLayout()
+        }
+    }
+
     override var attributedText: NSAttributedString! {
         didSet {
-            lastBarLayoutWidth = 0
-            setNeedsLayout()
+            invalidateMeasuredLayout()
         }
+    }
+
+    override var intrinsicContentSize: CGSize {
+        let width = bounds.width > 0 ? bounds.width : lastMeasuredWidth
+        guard width > 0 else { return super.intrinsicContentSize }
+        return CGSize(width: UIView.noIntrinsicMetric, height: exactSize(forMaxWidth: width).height)
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        if bounds.width > 0, abs(bounds.width - lastBarLayoutWidth) > 0.5 || blockquoteBarLayer.path == nil {
-            lastBarLayoutWidth = bounds.width
-            updateBlockquoteBarPath()
+        if bounds.width > 0 {
+            let needsWidthSync = abs(textContainer.size.width - bounds.width) > 0.5
+                || abs(bounds.width - lastMeasuredWidth) > 0.5
+            if needsWidthSync {
+                lastMeasuredWidth = bounds.width
+                textContainer.widthTracksTextView = true
+                textContainer.size = CGSize(width: bounds.width, height: .greatestFiniteMagnitude)
+                if let tlm = textLayoutManager {
+                    tlm.ensureLayout(for: tlm.documentRange)
+                }
+                invalidateIntrinsicContentSize()
+            }
+            if abs(bounds.width - lastBarLayoutWidth) > 0.5 || blockquoteBarLayer.path == nil {
+                lastBarLayoutWidth = bounds.width
+                if let tlm = textLayoutManager {
+                    tlm.ensureLayout(for: tlm.documentRange)
+                }
+                updateBlockquoteBarPath()
+            }
         }
+    }
+
+    /// Deterministically computes the exact rendered size at `maxWidth` using
+    /// forced non-lazy TextKit 2 layout + `NSAttributedString.boundingRect` lower
+    /// bound so SwiftUI `List` cells NEVER clip bottom lines or overlap neighbors
+    /// during initial render or cell recycling.
+    func exactSize(forMaxWidth maxWidth: CGFloat) -> CGSize {
+        let width = max(1, floor(maxWidth))
+        if cachedExactWidth > 0, abs(cachedExactWidth - width) < 0.5, cachedExactSize.height > 0 {
+            return cachedExactSize
+        }
+
+        textContainer.widthTracksTextView = false
+        textContainer.size = CGSize(width: width, height: .greatestFiniteMagnitude)
+
+        var measuredWidth: CGFloat = 0
+        var measuredHeight: CGFloat = 0
+
+        if let tlm = textLayoutManager {
+            tlm.ensureLayout(for: tlm.documentRange)
+            tlm.enumerateTextLayoutFragments(
+                from: tlm.documentRange.location,
+                options: [.ensuresLayout]
+            ) { fragment in
+                let frame = fragment.layoutFragmentFrame
+                if !frame.isNull && !frame.isEmpty {
+                    measuredHeight = max(measuredHeight, frame.maxY)
+                    for line in fragment.textLineFragments {
+                        measuredWidth = max(measuredWidth, ceil(line.typographicBounds.width))
+                    }
+                }
+                return true
+            }
+            let usage = tlm.usageBoundsForTextContainer
+            if !usage.isNull && !usage.isEmpty {
+                measuredHeight = max(measuredHeight, usage.maxY)
+                measuredWidth = max(measuredWidth, usage.width)
+            }
+        }
+
+        if let attr = attributedText, attr.length > 0 {
+            let bounding = attr.boundingRect(
+                with: CGSize(width: width, height: .greatestFiniteMagnitude),
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                context: nil
+            )
+            if bounding.height.isFinite {
+                measuredHeight = max(measuredHeight, ceil(bounding.height))
+            }
+            if bounding.width.isFinite {
+                measuredWidth = max(measuredWidth, ceil(bounding.width))
+            }
+        }
+
+        let fitted = sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
+        if fitted.height.isFinite {
+            measuredHeight = max(measuredHeight, ceil(fitted.height))
+        }
+        if measuredWidth <= 0, fitted.width.isFinite {
+            measuredWidth = ceil(fitted.width)
+        }
+
+        let restoredWidth = bounds.width > 0 ? bounds.width : width
+        textContainer.size = CGSize(width: restoredWidth, height: .greatestFiniteMagnitude)
+        textContainer.widthTracksTextView = true
+
+        let finalWidth = min(width, max(1, ceil(measuredWidth) + 2))
+        let finalHeight = max(20, ceil(measuredHeight) + textContainerInset.top + textContainerInset.bottom + 4)
+        let result = CGSize(width: finalWidth, height: finalHeight)
+        cachedExactWidth = width
+        cachedExactSize = result
+        return result
     }
 
     func updateBlockquoteBarPath() {
@@ -1599,16 +1712,15 @@ struct InlineSelectableTextView: UIViewRepresentable {
         let maxWidth: CGFloat
         if let w = proposal.width, w.isFinite, w > 0 {
             maxWidth = w
+        } else if proposal.width == nil {
+            let screenCap = (uiView.window?.windowScene?.screen.bounds.width ?? 393) - 96
+            maxWidth = max(240, screenCap)
         } else if uiView.bounds.width > 0 {
             maxWidth = uiView.bounds.width
         } else {
-            maxWidth = 280
+            maxWidth = 300
         }
-        let fitted = uiView.sizeThatFits(CGSize(width: maxWidth, height: .greatestFiniteMagnitude))
-        return CGSize(
-            width: min(maxWidth, max(1, ceil(fitted.width))),
-            height: max(20, ceil(fitted.height) + 2)
-        )
+        return uiView.exactSize(forMaxWidth: maxWidth)
     }
 
     static func dismantleUIView(_ uiView: NativeSelectableTextView, coordinator: Coordinator) {
