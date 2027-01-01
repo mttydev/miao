@@ -35,17 +35,32 @@ static RECOVERY_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
 static RECOVERY_ATTEMPTS: AtomicU32 = AtomicU32::new(0);
 #[cfg(windows)]
+static ACTIVE_LAUNCH_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+#[cfg(windows)]
 const MAX_WEBVIEW2_RECOVERY_ATTEMPTS: u32 = 2;
 #[cfg(windows)]
 const STARTUP_READY_TIMEOUT: Duration = Duration::from_secs(8);
+#[cfg(windows)]
+const GPU_SANDBOX_FALLBACK_MARKER: &str = "webview2-disable-gpu-sandbox.flag";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WebviewLaunchMode {
     Default,
     #[cfg(windows)]
-    SoftwareGpu,
+    GpuSandboxDisabled,
     #[cfg(windows)]
-    SoftwareGpuIsolated,
+    InProcessSoftwareGpu,
+}
+
+#[cfg(windows)]
+impl WebviewLaunchMode {
+    fn as_u8(self) -> u8 {
+        match self {
+            Self::Default => 0,
+            Self::GpuSandboxDisabled => 1,
+            Self::InProcessSoftwareGpu => 2,
+        }
+    }
 }
 
 pub fn is_recovering_main_window() -> bool {
@@ -54,6 +69,10 @@ pub fn is_recovering_main_window() -> bool {
 
 pub fn mark_frontend_ready(app: &AppHandle) {
     FRONTEND_READY.store(true, Ordering::SeqCst);
+    #[cfg(windows)]
+    if ACTIVE_LAUNCH_MODE.load(Ordering::SeqCst) != WebviewLaunchMode::Default.as_u8() {
+        persist_gpu_sandbox_fallback(app);
+    }
     sync_main_window_bounds(app);
 }
 
@@ -88,7 +107,16 @@ impl MainWindow {
     pub const LABEL: &str = "main";
 
     pub fn create(app: &AppHandle) -> Result<Self, tauri::Error> {
-        Self::create_with_mode(app, WebviewLaunchMode::Default)
+        #[cfg(windows)]
+        let initial_mode = if has_gpu_sandbox_fallback_marker(app) {
+            tracing::info!("Launching Windows WebView2 with --disable-gpu-sandbox from saved fallback");
+            WebviewLaunchMode::GpuSandboxDisabled
+        } else {
+            WebviewLaunchMode::Default
+        };
+        #[cfg(not(windows))]
+        let initial_mode = WebviewLaunchMode::Default;
+        Self::create_with_mode(app, initial_mode)
     }
 
     fn create_with_mode(app: &AppHandle, mode: WebviewLaunchMode) -> Result<Self, tauri::Error> {
@@ -104,6 +132,8 @@ impl MainWindow {
         let generation = WINDOW_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
         #[cfg(not(windows))]
         let _ = generation;
+        #[cfg(windows)]
+        ACTIVE_LAUNCH_MODE.store(mode.as_u8(), Ordering::SeqCst);
         FRONTEND_READY.store(false, Ordering::SeqCst);
 
         let wsl_enabled = get_wsl_config(app.clone())
@@ -225,6 +255,37 @@ fn setup_window_state_listener(app: &AppHandle, window: &WebviewWindow) {
 }
 
 #[cfg(windows)]
+fn gpu_sandbox_fallback_marker_path(app: &AppHandle) -> Option<std::path::PathBuf> {
+    app.path()
+        .app_local_data_dir()
+        .ok()
+        .map(|dir| dir.join(GPU_SANDBOX_FALLBACK_MARKER))
+}
+
+#[cfg(windows)]
+fn has_gpu_sandbox_fallback_marker(app: &AppHandle) -> bool {
+    gpu_sandbox_fallback_marker_path(app)
+        .map(|path| path.is_file())
+        .unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn persist_gpu_sandbox_fallback(app: &AppHandle) {
+    let Some(path) = gpu_sandbox_fallback_marker_path(app) else {
+        return;
+    };
+    if path.is_file() {
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Err(err) = std::fs::write(&path, "1\n") {
+        tracing::warn!(path = %path.display(), error = %err, "Failed to persist WebView2 GPU sandbox fallback marker");
+    }
+}
+
+#[cfg(windows)]
 fn webview2_data_dir(app: &AppHandle, mode: WebviewLaunchMode) -> std::path::PathBuf {
     let base = app
         .path()
@@ -232,8 +293,8 @@ fn webview2_data_dir(app: &AppHandle, mode: WebviewLaunchMode) -> std::path::Pat
         .expect("Failed to get config dir")
         .join(app.config().product_name.clone().unwrap());
     match mode {
-        WebviewLaunchMode::SoftwareGpuIsolated => base.join("safe-mode"),
-        WebviewLaunchMode::Default | WebviewLaunchMode::SoftwareGpu => base,
+        WebviewLaunchMode::InProcessSoftwareGpu => base.join("safe-mode"),
+        WebviewLaunchMode::Default | WebviewLaunchMode::GpuSandboxDisabled => base,
     }
 }
 
@@ -384,10 +445,11 @@ fn trigger_webview2_recovery(app: AppHandle, generation: u64, reason: &'static s
         return;
     }
 
-    let next_mode = if attempt == 1 {
-        WebviewLaunchMode::SoftwareGpu
+    let current_mode = ACTIVE_LAUNCH_MODE.load(Ordering::SeqCst);
+    let next_mode = if attempt == 1 && current_mode == WebviewLaunchMode::Default.as_u8() {
+        WebviewLaunchMode::GpuSandboxDisabled
     } else {
-        WebviewLaunchMode::SoftwareGpuIsolated
+        WebviewLaunchMode::InProcessSoftwareGpu
     };
 
     tracing::warn!(
@@ -414,15 +476,15 @@ fn trigger_webview2_recovery(app: AppHandle, generation: u64, reason: &'static s
             tracing::error!(
                 error = %err,
                 mode = ?next_mode,
-                "Failed to recreate main window in software GPU mode"
+                "Failed to recreate main window in fallback mode"
             );
-            if next_mode != WebviewLaunchMode::SoftwareGpuIsolated {
+            if next_mode != WebviewLaunchMode::InProcessSoftwareGpu {
                 if let Err(fallback_err) =
-                    MainWindow::create_with_mode(&app, WebviewLaunchMode::SoftwareGpuIsolated)
+                    MainWindow::create_with_mode(&app, WebviewLaunchMode::InProcessSoftwareGpu)
                 {
                     tracing::error!(
                         error = %fallback_err,
-                        "Failed to recreate main window in isolated safe mode"
+                        "Failed to recreate main window in isolated in-process software mode"
                     );
                 }
             }
@@ -485,8 +547,11 @@ fn base_window_config<'a, R: Runtime, M: Manager<R>>(
             WebviewLaunchMode::Default => {
                 "--proxy-bypass-list=<-loopback> --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection"
             }
-            WebviewLaunchMode::SoftwareGpu | WebviewLaunchMode::SoftwareGpuIsolated => {
-                "--proxy-bypass-list=<-loopback> --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-gpu --disable-gpu-compositing"
+            WebviewLaunchMode::GpuSandboxDisabled => {
+                "--proxy-bypass-list=<-loopback> --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-gpu-sandbox"
+            }
+            WebviewLaunchMode::InProcessSoftwareGpu => {
+                "--proxy-bypass-list=<-loopback> --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-gpu-sandbox --in-process-gpu --disable-gpu --disable-gpu-compositing"
             }
         };
 
