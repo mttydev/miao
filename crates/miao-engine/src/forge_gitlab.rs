@@ -2,7 +2,7 @@
 //! the shared PrSummary/PrDetail shapes. Auth uses PRIVATE-TOKEN (or
 //! GITLAB_TOKEN env), and the project is addressed by URL-encoded path.
 
-use crate::forge::{PrCheck, PrDetail, PrSummary, PrReviewNote};
+use crate::forge::{PrCheck, PrDetail, PrReviewNote, PrSummary};
 use crate::protocol::Error;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -49,7 +49,10 @@ pub fn project_path(owner: &str, repo: &str) -> String {
 }
 
 fn headers(token: &str) -> [(&'static str, String); 2] {
-    [("PRIVATE-TOKEN", token.to_owned()), ("Accept", "application/json".into())]
+    [
+        ("PRIVATE-TOKEN", token.to_owned()),
+        ("Accept", "application/json".into()),
+    ]
 }
 
 fn redact(input: &str, token: Option<&str>) -> String {
@@ -59,8 +62,11 @@ fn redact(input: &str, token: Option<&str>) -> String {
     input.replace(secret, "[redacted]")
 }
 
-pub async fn get_json(url: &str, token: Option<&str>) -> Result<(Value, bool), crate::protocol::Error> {
-        let cache_key = format!("gitlab:{url}");
+pub async fn get_json(
+    url: &str,
+    token: Option<&str>,
+) -> Result<(Value, bool), crate::protocol::Error> {
+    let cache_key = format!("gitlab:{url}");
     let mut cached_etag: Option<String> = None;
     if let Ok(guard) = cache_store().lock() {
         if let Some(entry) = guard.get(&cache_key) {
@@ -80,7 +86,10 @@ pub async fn get_json(url: &str, token: Option<&str>) -> Result<(Value, bool), c
         req = req.header("If-None-Match", etag);
     }
     let resp = req.send().await.map_err(|error| {
-        Error::Invalid(redact(&format!("GitLab API request failed: {error}"), token))
+        Error::Invalid(redact(
+            &format!("GitLab API request failed: {error}"),
+            token,
+        ))
     })?;
     if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
         if let Ok(mut guard) = cache_store().lock() {
@@ -91,9 +100,16 @@ pub async fn get_json(url: &str, token: Option<&str>) -> Result<(Value, bool), c
         }
     }
     let status = resp.status();
-    let etag = resp.headers().get("etag").and_then(|v| v.to_str().ok()).map(str::to_owned);
+    let etag = resp
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
     let body_text = resp.text().await.map_err(|error| {
-        Error::Invalid(redact(&format!("GitLab API body read failed: {error}"), token))
+        Error::Invalid(redact(
+            &format!("GitLab API body read failed: {error}"),
+            token,
+        ))
     })?;
     if !status.is_success() {
         let message = serde_json::from_str::<Value>(&body_text)
@@ -109,17 +125,29 @@ pub async fn get_json(url: &str, token: Option<&str>) -> Result<(Value, bool), c
         return Err(Error::Invalid(redact(&format!("{hint}: {message}"), token)));
     }
     let value: Value = serde_json::from_str(&body_text).map_err(|error| {
-        Error::Invalid(redact(&format!("GitLab API returned invalid JSON: {error}"), token))
+        Error::Invalid(redact(
+            &format!("GitLab API returned invalid JSON: {error}"),
+            token,
+        ))
     })?;
     if let Ok(mut guard) = cache_store().lock() {
         if guard.len() >= MAX_CACHE_ENTRIES {
-            let oldest_key = guard.iter().min_by_key(|(_, entry)| entry.fetched_at)
+            let oldest_key = guard
+                .iter()
+                .min_by_key(|(_, entry)| entry.fetched_at)
                 .map(|(k, _)| k.clone());
             if let Some(key) = oldest_key {
                 guard.remove(&key);
             }
         }
-        guard.insert(cache_key, CacheEntry { etag, body: value.clone(), fetched_at: Instant::now() });
+        guard.insert(
+            cache_key,
+            CacheEntry {
+                etag,
+                body: value.clone(),
+                fetched_at: Instant::now(),
+            },
+        );
     }
     Ok((value, false))
 }
@@ -150,7 +178,10 @@ fn mr_summary(item: &Value) -> Option<PrSummary> {
         url: item["web_url"].as_str().unwrap_or("").to_string(),
         head_branch: item["source_branch"].as_str().unwrap_or("").to_string(),
         base_branch: item["target_branch"].as_str().unwrap_or("").to_string(),
-        author: item["author"]["username"].as_str().unwrap_or("").to_string(),
+        author: item["author"]["username"]
+            .as_str()
+            .unwrap_or("")
+            .to_string(),
         updated_at: item["updated_at"].as_str().unwrap_or("").to_string(),
     })
 }
@@ -162,14 +193,18 @@ pub async fn fetch_mr_list(
     per_page: usize,
     token: Option<&str>,
 ) -> Result<Vec<PrSummary>, crate::protocol::Error> {
-    let gl_state = match state { "closed" => "closed", _ => "opened" };
+    let gl_state = match state {
+        "closed" => "closed",
+        _ => "opened",
+    };
     let url = format!(
         "{api_base}/projects/{project}/merge_requests?state={gl_state}&sort=updated&direction=desc&per_page={per_page}"
     );
     let (json, _) = get_json(&url, token).await?;
-    Ok(json.as_array().map(|items| {
-        items.iter().filter_map(mr_summary).collect()
-    }).unwrap_or_default())
+    Ok(json
+        .as_array()
+        .map(|items| items.iter().filter_map(mr_summary).collect())
+        .unwrap_or_default())
 }
 
 pub async fn fetch_mr_detail(
@@ -219,19 +254,29 @@ pub async fn fetch_mr_detail(
         }
     }
     let mut review_notes = Vec::new();
-    let notes_url = format!("{api_base}/projects/{project}/merge_requests/{iid}/notes?sort=asc&per_page=20");
+    let notes_url =
+        format!("{api_base}/projects/{project}/merge_requests/{iid}/notes?sort=asc&per_page=20");
     if let Ok((notes, _)) = get_json(&notes_url, token).await {
         if let Some(items) = notes.as_array() {
             for item in items {
-                if item["system"].as_bool().unwrap_or(false) { continue; }
+                if item["system"].as_bool().unwrap_or(false) {
+                    continue;
+                }
                 let body = item["body"].as_str().unwrap_or("").trim();
-                if body.is_empty() { continue; }
+                if body.is_empty() {
+                    continue;
+                }
                 review_notes.push(PrReviewNote {
-                    author: item["author"]["username"].as_str().unwrap_or("reviewer").to_string(),
+                    author: item["author"]["username"]
+                        .as_str()
+                        .unwrap_or("reviewer")
+                        .to_string(),
                     state: None,
                     body: body.chars().take(600).collect(),
-                    submitted_at: item["created_at"].as_str()
-                        .filter(|s| !s.is_empty()).map(str::to_owned),
+                    submitted_at: item["created_at"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
                 });
             }
         }
