@@ -656,6 +656,7 @@ export function SessionSurface(props: {
   const [acpThoughtMenuOpen, setAcpThoughtMenuOpen] = createSignal(false)
   const [acpProbeCache, setAcpProbeCache] = createSignal<Record<string, AcpAgentRuntimeMeta>>({})
   const [acpProbingAgentId, setAcpProbingAgentId] = createSignal<string | undefined>()
+  const [acpQuotaLoading, setAcpQuotaLoading] = createSignal(false)
   const [acpModelPrefs, setAcpModelPrefsRaw] = createSignal<Record<string, AcpModelPreference>>(loadAcpModelPrefs())
   const [acpSessions, setAcpSessionsRaw] = createSignal<AcpExternalSession[]>(loadAcpExternalSessions())
   const [activeAcpSessionId, setActiveAcpSessionId] = createSignal<string | undefined>()
@@ -730,6 +731,7 @@ export function SessionSurface(props: {
           currentModel: res.current_model ?? prev[agentId]?.currentModel,
           configOptions: res.config_options ?? [],
           tier: res.tier ?? prev[agentId]?.tier,
+          planQuota: res.plan_quota ?? prev[agentId]?.planQuota,
           probedAt: Date.now(),
         },
       }))
@@ -751,6 +753,32 @@ export function SessionSurface(props: {
       // Probing models is best-effort and should not block chatting.
     } finally {
       setAcpProbingAgentId((curr) => (curr === agentId ? undefined : curr))
+    }
+  }
+  const refreshAcpQuota = async (agentId: string) => {
+    if (acpQuotaLoading()) return
+    setAcpQuotaLoading(true)
+    try {
+      const res = await reader.acpQuota(agentId, props.workspace)
+      if (!res.plan_quota) return
+      setAcpProbeCache((prev) => {
+        const prior = prev[agentId]
+        return {
+          ...prev,
+          [agentId]: {
+            models: prior?.models ?? [],
+            currentModel: prior?.currentModel,
+            configOptions: prior?.configOptions ?? [],
+            tier: prior?.tier,
+            planQuota: res.plan_quota ?? undefined,
+            probedAt: prior?.probedAt ?? Date.now(),
+          },
+        }
+      })
+    } catch {
+      // Quota refresh is best-effort.
+    } finally {
+      setAcpQuotaLoading(false)
     }
   }
   const selectAcpModel = (modelId: string) => {
@@ -3550,6 +3578,7 @@ export function SessionSurface(props: {
                     currentModel: status.model ?? prior?.currentModel,
                     configOptions: status.config_options?.length ? status.config_options : (prior?.configOptions ?? []),
                     tier: status.tier ?? prior?.tier,
+                    planQuota: prior?.planQuota,
                     probedAt: Date.now(),
                   },
                 }
@@ -3582,6 +3611,7 @@ export function SessionSurface(props: {
             if (status.state !== "running") {
               stopAcpPolling()
               setActiveAcpRunId(undefined)
+              void refreshAcpQuota(agent.id)
               if (inspectorOpen() && inspectorTab() === "changes") {
                 void refreshVcs()
               }
@@ -7445,6 +7475,8 @@ export function SessionSurface(props: {
           acpModelLabel={selectedAcpModelLabel()}
           acpThoughtLabel={selectedAcpThoughtLabel()}
           acpTier={activeAcpModelInfo().tier ?? activeAcpSession()?.tier}
+          acpPlanQuota={activeAcpAgentMeta()?.planQuota}
+          acpQuotaLoading={acpQuotaLoading()}
           acpProbing={Boolean(selectedAcpAgent() && acpProbingAgentId() === selectedAcpAgent()!.id)}
           onOpenAcpModelPicker={() => {
             const id = selectedAcpAgent()?.id
@@ -7455,6 +7487,10 @@ export function SessionSurface(props: {
           onRefreshAcpProbe={() => {
             const id = selectedAcpAgent()?.id
             if (id) void ensureAcpAgentMeta(id, true)
+          }}
+          onRefreshAcpQuota={() => {
+            const id = selectedAcpAgent()?.id
+            if (id) void refreshAcpQuota(id)
           }}
         />
       </div>

@@ -352,6 +352,31 @@ export type EngineAcpPlanEntry = {
   priority?: string
 }
 
+export type EngineAcpQuotaBucket = {
+  id: string
+  name: string
+  window?: string
+  remaining_fraction: number
+  reset_time?: string
+  description?: string
+}
+
+export type EngineAcpQuotaGroup = {
+  name: string
+  description?: string
+  buckets: EngineAcpQuotaBucket[]
+}
+
+export type EngineAcpPlanQuota = {
+  description?: string
+  groups: EngineAcpQuotaGroup[]
+}
+
+export type EngineAcpQuotaResponse = {
+  agent: string
+  plan_quota?: EngineAcpPlanQuota | null
+}
+
 export type EngineAcpProbeResult = {
   agent: string
   reachable: boolean
@@ -368,6 +393,7 @@ export type EngineAcpProbeResult = {
   current_model?: string
   config_options?: EngineAcpConfigOption[]
   tier?: string
+  plan_quota?: EngineAcpPlanQuota
   error?: string
 }
 
@@ -969,6 +995,13 @@ export function createEngineReader(input: {
         name,
         ...(workspace ? { workspace } : {}),
       })) as EngineAcpProbeResult
+    },
+    /** Fetch official CLI subscription quota usage (e.g. `agy usage --json`). */
+    async acpQuota(name: string, workspace?: string) {
+      return (await transport.request("acp_quota", {
+        name,
+        ...(workspace ? { workspace } : {}),
+      })) as EngineAcpQuotaResponse
     },
     /** Start an isolated external ACP prompt turn and return its `run_id`. */
     async acpRunStart(input: {

@@ -6,6 +6,8 @@ import type {
   EngineAcpListResponse,
   EngineAcpModelOption,
   EngineAcpPlanEntry,
+  EngineAcpPlanQuota,
+  EngineAcpQuotaBucket,
   EngineAcpToolCallSummary,
   EngineAcpTrustTier,
   EngineAcpTurnUsage,
@@ -32,6 +34,7 @@ export type AcpAgentRuntimeMeta = {
   currentModel?: string
   configOptions: EngineAcpConfigOption[]
   tier?: string
+  planQuota?: EngineAcpPlanQuota
   probedAt: number
 }
 
@@ -268,6 +271,44 @@ export function summarizeAcpSessionUsage(session: AcpExternalSession | undefined
       tokens: stats.tokens,
     })),
   }
+}
+
+export function formatAcpQuotaBucketLabel(bucket: EngineAcpQuotaBucket, isZh: boolean): string {
+  const win = bucket.window?.toLowerCase()
+  if (win === "5h") return isZh ? "5 小时额度剩余" : "5-hour limit remaining"
+  if (win === "weekly") return isZh ? "每周额度剩余" : "Weekly limit remaining"
+  if (win === "daily") return isZh ? "每日额度剩余" : "Daily limit remaining"
+  if (isZh) {
+    if (/five\s*hour/i.test(bucket.name)) return "5 小时额度剩余"
+    if (/weekly/i.test(bucket.name)) return "每周额度剩余"
+  }
+  return bucket.name
+}
+
+export function formatAcpQuotaReset(
+  resetTimeIso: string | undefined,
+  isZh: boolean,
+  nowMs = Date.now(),
+): string | undefined {
+  if (!resetTimeIso) return undefined
+  const targetMs = Date.parse(resetTimeIso)
+  if (!Number.isFinite(targetMs)) return undefined
+  const leftSec = Math.max(0, Math.floor((targetMs - nowMs) / 1000))
+  if (leftSec === 0) return isZh ? "即将刷新" : "Refreshes now"
+  if (leftSec < 60) return isZh ? `${leftSec}s 后刷新` : `Refreshes in ${leftSec}s`
+  if (leftSec < 3600) {
+    const mins = Math.floor(leftSec / 60)
+    return isZh ? `${mins}m 后刷新` : `Refreshes in ${mins}m`
+  }
+  if (leftSec < 86400) {
+    const hrs = Math.floor(leftSec / 3600)
+    const mins = Math.floor((leftSec % 3600) / 60)
+    return isZh ? `${hrs}h ${mins}m 后刷新` : `Refreshes in ${hrs}h ${mins}m`
+  }
+  const days = Math.floor(leftSec / 86400)
+  const hrs = Math.floor((leftSec % 86400) / 3600)
+  if (hrs > 0) return isZh ? `${days}d ${hrs}h 后刷新` : `Refreshes in ${days}d ${hrs}h`
+  return isZh ? `${days}d 后刷新` : `Refreshes in ${days}d`
 }
 
 export function loadAcpModelPrefs(): Record<string, AcpModelPreference> {

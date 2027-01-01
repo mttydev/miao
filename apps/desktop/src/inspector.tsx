@@ -1,4 +1,5 @@
 import type {
+  EngineAcpPlanQuota,
   EngineChildSession,
   EngineExternalSyncStatus,
   EngineHourlyUsage,
@@ -18,6 +19,8 @@ import type {
 } from "@miao/app"
 import { For, Show, createMemo, createSignal, onCleanup } from "solid-js"
 import {
+  formatAcpQuotaBucketLabel,
+  formatAcpQuotaReset,
   summarizeAcpSessionUsage,
   type AcpExternalSession,
 } from "./acp-sessions"
@@ -189,9 +192,12 @@ export type InspectorProps = {
   acpModelLabel?: string
   acpThoughtLabel?: string
   acpTier?: string
+  acpPlanQuota?: EngineAcpPlanQuota
+  acpQuotaLoading?: boolean
   acpProbing?: boolean
   onOpenAcpModelPicker?: () => void
   onRefreshAcpProbe?: () => void
+  onRefreshAcpQuota?: () => void
 }
 
 const QUICK_SCRIPTS = ["git status", "git diff --stat", "bun test", "bun typecheck", "bun run build"] as const
@@ -1548,7 +1554,141 @@ export function InspectorPanel(props: InspectorProps) {
                 </Show>
               </div>
 
-              {/* 2. External ACP Session Usage & Model Card (replaces native miao-cn session spend card while viewing an external ACP session) */}
+              {/* 2. External ACP Subscription Quota Card (/usage-style) */}
+              <Show when={props.acpSession}>
+                {(acpSession) => (
+                  <Show when={(props.acpPlanQuota?.groups.length ?? 0) > 0 || props.acpQuotaLoading || props.acpProbing}>
+                    <div class="rounded-2xl border border-v2-border-border-muted/75 bg-v2-background-bg-base p-3.5">
+                      <div class="flex items-center justify-between gap-2">
+                        <div class="flex min-w-0 items-center gap-1.5">
+                          <SparklesIcon class="size-3.5 shrink-0 miao-accent-text opacity-90" />
+                          <span class="miao-kicker truncate text-v2-text-text-faint">
+                            {desktop.isZh() ? "订阅额度 · /usage" : "Subscription Quota · /usage"}
+                          </span>
+                        </div>
+                        <div class="flex shrink-0 items-center gap-1.5">
+                          <Show when={props.acpTier || acpSession().tier}>
+                            {(tier) => (
+                              <span class="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                                {tier()}
+                              </span>
+                            )}
+                          </Show>
+                          <Show when={props.onRefreshAcpQuota || props.onRefreshAcpProbe}>
+                            <button
+                              type="button"
+                              class="miao-press inline-flex size-6 items-center justify-center rounded-md text-v2-text-text-faint hover:bg-v2-background-bg-layer-01 hover:text-v2-text-text-base"
+                              title={desktop.isZh() ? "刷新订阅额度" : "Refresh subscription quota"}
+                              onClick={() => {
+                                if (props.onRefreshAcpQuota) props.onRefreshAcpQuota()
+                                else props.onRefreshAcpProbe?.()
+                              }}
+                            >
+                              <RefreshIcon class={`size-3 ${props.acpQuotaLoading || props.acpProbing ? "animate-spin" : ""}`} />
+                            </button>
+                          </Show>
+                        </div>
+                      </div>
+
+                      <Show
+                        when={(props.acpPlanQuota?.groups.length ?? 0) > 0}
+                        fallback={
+                          <p class="mt-2.5 text-11-regular text-v2-text-text-faint">
+                            {desktop.isZh() ? "正在同步本机 /usage 订阅额度…" : "Loading subscription quota from local CLI…"}
+                          </p>
+                        }
+                      >
+                        <div class="mt-2.5 flex flex-col gap-2.5">
+                          <For each={props.acpPlanQuota?.groups ?? []}>
+                            {(group) => (
+                              <div class="flex flex-col gap-2 rounded-xl border border-v2-border-border-muted/65 bg-v2-background-bg-deep/70 p-2.5">
+                                <div class="min-w-0">
+                                  <div class="text-12-medium text-v2-text-text-base">{group.name}</div>
+                                  <Show when={group.description}>
+                                    {(desc) => (
+                                      <div class="mt-0.5 text-[10.5px] leading-snug text-v2-text-text-faint">
+                                        {desc().replace(/^Models within this group:\s*/i, "")}
+                                      </div>
+                                    )}
+                                  </Show>
+                                </div>
+
+                                <div class="flex flex-col gap-2">
+                                  <For each={group.buckets}>
+                                    {(bucket) => {
+                                      const remainingPct = () =>
+                                        Math.max(0, Math.min(100, Math.round(bucket.remaining_fraction * 100)))
+                                      const resetLabel = () =>
+                                        formatAcpQuotaReset(bucket.reset_time, desktop.isZh(), pricingNow().getTime())
+                                      const low = () => remainingPct() <= 15
+                                      const warn = () => !low() && remainingPct() <= 40
+                                      return (
+                                        <div
+                                          class="flex flex-col gap-1"
+                                          title={bucket.description ?? bucket.name}
+                                        >
+                                          <div class="flex items-center justify-between gap-2 text-[11px]">
+                                            <span class="truncate text-v2-text-text-muted">
+                                              {formatAcpQuotaBucketLabel(bucket, desktop.isZh())}
+                                            </span>
+                                            <span class="shrink-0 font-mono text-v2-text-text-base">
+                                              <span
+                                                class="font-semibold"
+                                                classList={{
+                                                  "text-rose-600 dark:text-rose-400": low(),
+                                                  "text-amber-600 dark:text-amber-400": warn(),
+                                                  "text-emerald-600 dark:text-emerald-400": !low() && !warn(),
+                                                }}
+                                              >
+                                                {remainingPct()}%
+                                              </span>
+                                              <Show when={resetLabel()}>
+                                                {(txt) => (
+                                                  <span class="text-v2-text-text-faint"> · {txt()}</span>
+                                                )}
+                                              </Show>
+                                            </span>
+                                          </div>
+                                          <div class="h-1.5 w-full overflow-hidden rounded-full bg-v2-background-bg-layer-02">
+                                            <div
+                                              class="miao-bar-grow h-full rounded-full"
+                                              classList={{
+                                                "bg-rose-500": low(),
+                                                "bg-amber-500": warn(),
+                                                "bg-emerald-500": !low() && !warn(),
+                                              }}
+                                              style={{ width: `${Math.max(remainingPct() > 0 ? 3 : 0, remainingPct())}%` }}
+                                            />
+                                          </div>
+                                        </div>
+                                      )
+                                    }}
+                                  </For>
+                                </div>
+                              </div>
+                            )}
+                          </For>
+
+                          <Show when={props.acpPlanQuota?.description}>
+                            {(note) => (
+                              <p
+                                class="text-[10px] leading-relaxed text-v2-text-text-faint"
+                                title={note()}
+                              >
+                                {desktop.isZh()
+                                  ? "同组模型共享 5 小时与每周额度，按 token 成本比例消耗，不扣除 Miao 余额。"
+                                  : note()}
+                              </p>
+                            )}
+                          </Show>
+                        </div>
+                      </Show>
+                    </div>
+                  </Show>
+                )}
+              </Show>
+
+              {/* 2b. External ACP Session Usage & Model Card (replaces native miao-cn session spend card while viewing an external ACP session) */}
               <Show when={props.acpSession}>
                 {(acpSession) => (
                   <div class="rounded-2xl border border-v2-border-border-muted/75 bg-v2-background-bg-base p-3.5">

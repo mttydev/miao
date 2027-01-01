@@ -707,6 +707,25 @@ impl Host {
                 let result = crate::acp_client::probe_capabilities(&agent, &cwd).await;
                 serde_json::to_value(result).map_err(Error::from)
             }
+            Command::AcpQuota { name, workspace } => {
+                let tools_root = crate::acp_registry::default_tools_root();
+                let mut dirs: Vec<std::path::PathBuf> =
+                    crate::config_scope::managed_dir().into_iter().collect();
+                dirs.push(crate::acp_registry::default_config_dir());
+                let agent = crate::acp_registry::resolve_agent_config(&tools_root, &dirs, &name)
+                    .ok_or_else(|| Error::Invalid(format!("unknown acp agent '{name}'")))?;
+                let cwd = workspace
+                    .as_deref()
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| {
+                        std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+                    });
+                let quota = crate::acp_client::fetch_agent_quota(&agent, &cwd).await;
+                Ok(json!({
+                    "agent": name,
+                    "plan_quota": quota,
+                }))
+            }
             Command::AcpRunStart {
                 name,
                 prompt,
