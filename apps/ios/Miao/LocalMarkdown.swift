@@ -960,7 +960,13 @@ final class NativeSelectableTextView: UITextView, UIGestureRecognizerDelegate {
                 if let tlm = textLayoutManager {
                     tlm.ensureLayout(for: tlm.documentRange)
                 }
-                invalidateIntrinsicContentSize()
+            }
+            if bounds.height > 0 {
+                let neededHeight = exactSize(forMaxWidth: bounds.width).height
+                let shouldScroll = neededHeight > bounds.height + 6
+                if isScrollEnabled != shouldScroll {
+                    isScrollEnabled = shouldScroll
+                }
             }
             if abs(bounds.width - lastBarLayoutWidth) > 0.5 || blockquoteBarLayer.path == nil {
                 lastBarLayoutWidth = bounds.width
@@ -1316,7 +1322,7 @@ enum InlineMarkdownAttributedBuilder {
         var paragraphBuffer: [String] = []
         var quoteBuffer: [String] = []
 
-        func appendSpacerIfNeeded(heightFontSize: CGFloat = 9) {
+        func appendSpacerIfNeeded(heightFontSize: CGFloat = 11) {
             guard result.length > 0 else { return }
             let spacerStyle = NSMutableParagraphStyle()
             spacerStyle.lineSpacing = 0
@@ -1338,9 +1344,9 @@ enum InlineMarkdownAttributedBuilder {
             guard !paragraphBuffer.isEmpty else { return }
             let joined = paragraphBuffer.joined(separator: "\n")
             paragraphBuffer.removeAll(keepingCapacity: true)
-            appendSpacerIfNeeded(heightFontSize: 9)
+            appendSpacerIfNeeded(heightFontSize: 11)
             let style = NSMutableParagraphStyle()
-            style.lineSpacing = 2.5
+            style.lineSpacing = 2.0
             style.paragraphSpacing = 0
             result.append(inlineAttributed(joined, fontSize: baseFontSize, weight: .regular, color: textColor, paragraphStyle: style))
         }
@@ -1349,9 +1355,9 @@ enum InlineMarkdownAttributedBuilder {
             guard !quoteBuffer.isEmpty else { return }
             let joined = quoteBuffer.joined(separator: "\n")
             quoteBuffer.removeAll(keepingCapacity: true)
-            appendSpacerIfNeeded(heightFontSize: 9)
+            appendSpacerIfNeeded(heightFontSize: 11)
             let style = NSMutableParagraphStyle()
-            style.lineSpacing = 2.5
+            style.lineSpacing = 2.0
             style.paragraphSpacing = 0
             style.firstLineHeadIndent = 14
             style.headIndent = 14
@@ -1709,6 +1715,10 @@ struct InlineSelectableTextView: UIViewRepresentable {
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: NativeSelectableTextView, context: Context) -> CGSize {
+        if let w = proposal.width, w.isFinite, w > 0,
+           let h = proposal.height, h.isFinite, h > 0 {
+            return CGSize(width: w, height: h)
+        }
         let maxWidth: CGFloat
         if let w = proposal.width, w.isFinite, w > 0 {
             maxWidth = w

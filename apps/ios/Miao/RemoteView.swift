@@ -2719,24 +2719,39 @@ struct SessionView: View {
                     VStack(alignment: .trailing, spacing: 4) {
                         HStack(alignment: .bottom) {
                             Spacer(minLength: 56)
-                            InlineSelectableTextView(
-                                text: chunk,
-                                font: .preferredFont(forTextStyle: .body),
-                                scalesWithDynamicType: true,
-                                textColor: .white,
-                                tintColor: .white,
-                                renderMarkdown: false,
-                                passiveAlwaysSelectable: true,
-                                onAskAboutSelection: onAskAboutSelection
-                            )
-                            .fixedSize(horizontal: false, vertical: true)
-                            .modifier(
-                                UserBubbleSegmentBackground(
-                                    position: position,
-                                    isShortSingle: false,
-                                    verticalPadding: 12
+                            Text(chunk)
+                                .foregroundStyle(.white)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .opacity(isInlineSelecting ? 0 : 1)
+                                .overlay(alignment: .topLeading) {
+                                    if isInlineSelecting {
+                                        InlineSelectableTextView(
+                                            text: chunk,
+                                            font: .preferredFont(forTextStyle: .body),
+                                            scalesWithDynamicType: true,
+                                            textColor: .white,
+                                            tintColor: .white,
+                                            renderMarkdown: false,
+                                            passiveAlwaysSelectable: false,
+                                            initialTapPoint: inlineTapPoint,
+                                            onAskAboutSelection: onAskAboutSelection,
+                                            onDismissOutside: onEndInlineSelect
+                                        )
+                                    }
+                                }
+                                .contentShape(Rectangle())
+                                .onTapGesture(count: 2) { location in
+                                    if !isInlineSelecting {
+                                        onBeginInlineSelect(location)
+                                    }
+                                }
+                                .modifier(
+                                    UserBubbleSegmentBackground(
+                                        position: position,
+                                        isShortSingle: false,
+                                        verticalPadding: 12
+                                    )
                                 )
-                            )
                         }
                     }
                 }
@@ -2749,42 +2764,29 @@ struct SessionView: View {
                     }
                 }
             case .assistantChunk(let chunk, let position, let fullText):
-                let useNativeAlwaysSelectable = LocalMarkdown.canRenderNatively(chunk)
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(alignment: .top, spacing: 0) {
-                        if useNativeAlwaysSelectable {
-                            InlineSelectableTextView(
-                                text: chunk,
-                                font: .systemFont(ofSize: 16),
-                                scalesWithDynamicType: false,
-                                textColor: .label,
-                                tintColor: .systemBlue,
-                                renderMarkdown: true,
-                                passiveAlwaysSelectable: true,
-                                onOpenFileURL: { url in
-                                    let remotePath = url.path
-                                    guard !remotePath.isEmpty else { return }
-                                    if let cached = client.cachedDownloadedFile(path: remotePath) {
-                                        onPreviewFile(cached)
-                                        return
+                        MarkdownChunkView(text: chunk)
+                            .equatable()
+                            .environment(\.openURL, OpenURLAction { url in
+                                guard url.scheme?.lowercased() == "file" else {
+                                    return .systemAction
+                                }
+                                let remotePath = url.path
+                                guard !remotePath.isEmpty else { return .handled }
+                                if let cached = client.cachedDownloadedFile(path: remotePath) {
+                                    onPreviewFile(cached)
+                                    return .handled
+                                }
+                                Task {
+                                    if let downloaded = try? await client.downloadRemoteFileToTemp(path: remotePath, onProgress: { _ in }) {
+                                        onPreviewFile(downloaded)
                                     }
-                                    Task {
-                                        if let downloaded = try? await client.downloadRemoteFileToTemp(path: remotePath, onProgress: { _ in }) {
-                                            onPreviewFile(downloaded)
-                                        }
-                                    }
-                                },
-                                onAskAboutSelection: onAskAboutSelection
-                            )
-                            .fixedSize(horizontal: false, vertical: true)
-                            .modifier(
-                                AssistantBubbleSegmentBackground(
-                                    position: position,
-                                    isShortSingle: false
-                                )
-                            )
-                        } else {
-                            Group {
+                                }
+                                return .handled
+                            })
+                            .opacity(isInlineSelecting ? 0 : 1)
+                            .overlay(alignment: .topLeading) {
                                 if isInlineSelecting {
                                     InlineSelectableTextView(
                                         text: chunk,
@@ -2798,27 +2800,6 @@ struct SessionView: View {
                                         onAskAboutSelection: onAskAboutSelection,
                                         onDismissOutside: onEndInlineSelect
                                     )
-                                    .fixedSize(horizontal: false, vertical: true)
-                                } else {
-                                    MarkdownChunkView(text: chunk)
-                                        .equatable()
-                                        .environment(\.openURL, OpenURLAction { url in
-                                            guard url.scheme?.lowercased() == "file" else {
-                                                return .systemAction
-                                            }
-                                            let remotePath = url.path
-                                            guard !remotePath.isEmpty else { return .handled }
-                                            if let cached = client.cachedDownloadedFile(path: remotePath) {
-                                                onPreviewFile(cached)
-                                                return .handled
-                                            }
-                                            Task {
-                                                if let downloaded = try? await client.downloadRemoteFileToTemp(path: remotePath, onProgress: { _ in }) {
-                                                    onPreviewFile(downloaded)
-                                                }
-                                            }
-                                            return .handled
-                                        })
                                 }
                             }
                             .contentShape(Rectangle())
@@ -2833,7 +2814,6 @@ struct SessionView: View {
                                     isShortSingle: false
                                 )
                             )
-                        }
                         Spacer(minLength: 40)
                     }
                 }
@@ -3856,32 +3836,32 @@ private struct MessageView: View, Equatable {
                         VStack(alignment: .trailing, spacing: 4) {
                             HStack(alignment: .bottom) {
                                 Spacer(minLength: 56)
-                                Group {
-                                    if isInlineSelecting, !cleanedText.isEmpty {
-                                        InlineSelectableTextView(
-                                            text: cleanedText,
-                                            font: .preferredFont(forTextStyle: .body),
-                                            scalesWithDynamicType: true,
-                                            textColor: .white,
-                                            tintColor: .white,
-                                            renderMarkdown: false,
-                                            initialTapPoint: inlineTapPoint,
-                                            onAskAboutSelection: onAskAboutSelection,
-                                            onDismissOutside: onEndInlineSelect
-                                        )
-                                        .fixedSize(horizontal: false, vertical: true)
-                                    } else {
-                                        userContent(displayText: cleanedText)
-                                            .foregroundStyle(.white)
-                                    }
+                        userContent(displayText: cleanedText)
+                            .foregroundStyle(.white)
+                            .opacity(isInlineSelecting && !cleanedText.isEmpty ? 0 : 1)
+                            .overlay(alignment: .topLeading) {
+                                if isInlineSelecting, !cleanedText.isEmpty {
+                                    InlineSelectableTextView(
+                                        text: cleanedText,
+                                        font: .preferredFont(forTextStyle: .body),
+                                        scalesWithDynamicType: true,
+                                        textColor: .white,
+                                        tintColor: .white,
+                                        renderMarkdown: false,
+                                        passiveAlwaysSelectable: false,
+                                        initialTapPoint: inlineTapPoint,
+                                        onAskAboutSelection: onAskAboutSelection,
+                                        onDismissOutside: onEndInlineSelect
+                                    )
                                 }
-                                .contentShape(Rectangle())
-                                .onTapGesture(count: 2) { location in
-                                    if !isInlineSelecting, !cleanedText.isEmpty {
-                                        onBeginInlineSelect?(location)
-                                    }
+                            }
+                            .contentShape(Rectangle())
+                            .onTapGesture(count: 2) { location in
+                                if !isInlineSelecting, !cleanedText.isEmpty {
+                                    onBeginInlineSelect?(location)
                                 }
-                                .modifier(UserBubbleBackground(isLong: cleanedText.count > 600, verticalPadding: 12))
+                            }
+                            .modifier(UserBubbleBackground(isLong: cleanedText.count > 600, verticalPadding: 12))
                             }
                         }
                     }
@@ -3906,77 +3886,48 @@ private struct MessageView: View, Equatable {
             } else {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(alignment: .top, spacing: 0) {
-                        Group {
-                            if !isRunning && !isTerminalScreenMessage && !plainText.isEmpty && LocalMarkdown.canRenderNatively(plainText) {
-                                InlineSelectableTextView(
-                                    text: plainText,
-                                    font: .systemFont(ofSize: 16),
-                                    scalesWithDynamicType: false,
-                                    textColor: .label,
-                                    tintColor: .systemBlue,
-                                    renderMarkdown: true,
-                                    passiveAlwaysSelectable: true,
-                                    onOpenFileURL: { url in
-                                        guard let client, let onPreviewFile else { return }
-                                        let remotePath = url.path
-                                        guard !remotePath.isEmpty else { return }
-                                        if let cached = client.cachedDownloadedFile(path: remotePath) {
-                                            onPreviewFile(cached)
-                                            return
-                                        }
-                                        Task {
-                                            if let downloaded = try? await client.downloadRemoteFileToTemp(path: remotePath, onProgress: { _ in }) {
-                                                onPreviewFile(downloaded)
-                                            }
-                                        }
-                                    },
-                                    onAskAboutSelection: onAskAboutSelection
-                                )
-                                .fixedSize(horizontal: false, vertical: true)
-                            } else if isInlineSelecting, !plainText.isEmpty {
-                                InlineSelectableTextView(
-                                    text: plainText,
-                                    font: .systemFont(ofSize: 16),
-                                    scalesWithDynamicType: false,
-                                    textColor: .label,
-                                    tintColor: .systemBlue,
-                                    renderMarkdown: true,
-                                    passiveAlwaysSelectable: false,
-                                    initialTapPoint: inlineTapPoint,
-                                    onAskAboutSelection: onAskAboutSelection,
-                                    onDismissOutside: onEndInlineSelect
-                                )
-                                .fixedSize(horizontal: false, vertical: true)
-                            } else {
-                                content
-                                    .environment(\.openURL, OpenURLAction { url in
-                                        guard url.scheme?.lowercased() == "file",
-                                              let client, let onPreviewFile else {
-                                            return .systemAction
-                                        }
-                                        let remotePath = url.path
-                                        guard !remotePath.isEmpty else { return .handled }
-                                        if let cached = client.cachedDownloadedFile(path: remotePath) {
-                                            onPreviewFile(cached)
-                                            return .handled
-                                        }
-                                        Task {
-                                            if let downloaded = try? await client.downloadRemoteFileToTemp(path: remotePath, onProgress: { _ in }) {
-                                                onPreviewFile(downloaded)
-                                            }
-                                        }
-                                        return .handled
-                                    })
+                        content
+                            .environment(\.openURL, OpenURLAction { url in
+                                guard url.scheme?.lowercased() == "file",
+                                      let client, let onPreviewFile else {
+                                    return .systemAction
+                                }
+                                let remotePath = url.path
+                                guard !remotePath.isEmpty else { return .handled }
+                                if let cached = client.cachedDownloadedFile(path: remotePath) {
+                                    onPreviewFile(cached)
+                                    return .handled
+                                }
+                                Task {
+                                    if let downloaded = try? await client.downloadRemoteFileToTemp(path: remotePath, onProgress: { _ in }) {
+                                        onPreviewFile(downloaded)
+                                    }
+                                }
+                                return .handled
+                            })
+                            .opacity(isInlineSelecting && !plainText.isEmpty ? 0 : 1)
+                            .overlay(alignment: .topLeading) {
+                                if isInlineSelecting, !plainText.isEmpty {
+                                    InlineSelectableTextView(
+                                        text: plainText,
+                                        font: .systemFont(ofSize: 16),
+                                        scalesWithDynamicType: false,
+                                        textColor: .label,
+                                        tintColor: .systemBlue,
+                                        renderMarkdown: true,
+                                        passiveAlwaysSelectable: false,
+                                        initialTapPoint: inlineTapPoint,
+                                        onAskAboutSelection: onAskAboutSelection,
+                                        onDismissOutside: onEndInlineSelect
+                                    )
+                                }
                             }
-                        }
-                        .contentShape(Rectangle())
-                        .onTapGesture(count: 2) { location in
-                            if !isInlineSelecting,
-                               !plainText.isEmpty,
-                               (isRunning || isTerminalScreenMessage || !LocalMarkdown.canRenderNatively(plainText)) {
-                                onBeginInlineSelect?(location)
+                            .contentShape(Rectangle())
+                            .onTapGesture(count: 2) { location in
+                                if !isInlineSelecting, !plainText.isEmpty {
+                                    onBeginInlineSelect?(location)
+                                }
                             }
-                        }
                         .modifier(
                             AssistantBubbleBackground(
                                 isLong: plainText.count > 600
