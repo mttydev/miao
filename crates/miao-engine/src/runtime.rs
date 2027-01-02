@@ -6545,6 +6545,9 @@ command: None,
         if invalid_input {
             input_corrections += 1;
         }
+        // Corrections this turn spent: the continuation notice reads per-turn,
+        // while the budget below stays drain-scoped.
+        let schema_before = schema_corrections;
         let mut tools_started: Option<std::time::Instant> = None;
         let mut approval_ms = 0u64;
         let mut hook_ms = 0u64;
@@ -6757,7 +6760,7 @@ command: None,
                                     .record(
                                         session,
                                         "tool.input_error",
-                                        json!({"run_id":run,"step":step,"call_id":id,"tool":name,"reason":"schema","attempt":schema_corrections}),
+                                        json!({"run_id":run,"step":step,"call_id":id,"tool":name,"reason":"input","attempt":schema_corrections}),
                                     )
                                     .await?;
                             }
@@ -7199,7 +7202,7 @@ command: None,
                                                     .record(
                                                         session,
                                                         "tool.input_error",
-                                                        json!({"run_id":run,"step":step,"call_id":id,"tool":name,"reason":"schema","attempt":schema_corrections}),
+                                                        json!({"run_id":run,"step":step,"call_id":id,"tool":name,"reason":"input","attempt":schema_corrections}),
                                                     )
                                                     .await?;
                                             }
@@ -7280,7 +7283,8 @@ command: None,
         if moved {
             return Ok(());
         }
-        let input_recovery = invalid_input || schema_corrections > 0;
+        let schema_this_turn = schema_corrections - schema_before;
+        let input_recovery = invalid_input || schema_this_turn > 0;
         if input_recovery && input_corrections + schema_corrections <= 2 {
             inner
                 .store

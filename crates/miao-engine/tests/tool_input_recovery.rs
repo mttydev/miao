@@ -352,7 +352,7 @@ async fn schema_rejection_settles_as_a_budgeted_input_correction() {
         assert_eq!(
             events
                 .iter()
-                .filter(|event| event.kind == "tool.input_error" && event.data["reason"] == "schema")
+                .filter(|event| event.kind == "tool.input_error" && event.data["reason"] == "input")
                 .count(),
             3
         );
