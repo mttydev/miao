@@ -228,6 +228,7 @@ data class HubChatMessageSync(
     val fileBlobs: Map<String, String> = emptyMap(),
     val fileRefs: Map<String, String> = emptyMap(),
     val attachmentContext: String? = null,
+    val createdAtMs: Long? = null,
 ) {
     fun toJson(): JsonValue {
         val entries = mutableListOf(
@@ -239,6 +240,9 @@ data class HubChatMessageSync(
             "files" to JsonValue.Arr(files.map { JsonValue.of(it) }),
             "attachmentContext" to (attachmentContext?.let { JsonValue.of(it) } ?: JsonValue.Null),
         )
+        if (createdAtMs != null) {
+            entries += "createdAtMs" to JsonValue.of(createdAtMs)
+        }
         if (fileBlobs.isNotEmpty()) {
             entries += "fileBlobs" to JsonValue.Obj(fileBlobs.mapValues { JsonValue.of(it.value) })
         }
@@ -263,6 +267,7 @@ data class HubChatMessageSync(
                 .mapNotNull { (k, v) -> v.string?.trim()?.lowercase()?.takeIf(String::isNotEmpty)?.let { k to it } }
                 .toMap()
             val attachmentContext = value["attachmentContext"]?.takeUnless { it == JsonValue.Null }?.string
+            val createdAtMs = value["createdAtMs"]?.long?.takeIf { it > 0L }
             return HubChatMessageSync(
                 id = id,
                 role = role,
@@ -273,6 +278,7 @@ data class HubChatMessageSync(
                 fileBlobs = fileBlobs,
                 fileRefs = fileRefs,
                 attachmentContext = attachmentContext,
+                createdAtMs = createdAtMs,
             )
         }
     }

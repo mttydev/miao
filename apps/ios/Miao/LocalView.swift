@@ -1500,6 +1500,10 @@ private struct LocalTranscriptRowView: View, Equatable {
                                 } label: { Label("编辑后重发", systemImage: "pencil") }
                             }
                     }
+                    if position == .single || position == .bottom {
+                        MessageTimeLabel(date: row.message.createdAt)
+                            .padding(.trailing, 8)
+                    }
                 }
             }
         case .assistantChunk(let chunk, let position, let isShortSingle):
@@ -1584,6 +1588,7 @@ private struct LocalTranscriptRowView: View, Equatable {
                 }
                 if !row.message.text.isEmpty {
                     HStack(spacing: 14) {
+                        MessageTimeLabel(date: row.message.createdAt)
                         Button {
                             onCopy(row.message.id, row.message.text)
                         } label: {

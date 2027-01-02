@@ -226,4 +226,22 @@ final class HubAccountTests: XCTestCase {
         let refDecoded = try JSONDecoder().decode(HubChatMessageSync.self, from: try JSONEncoder().encode(withRefs))
         XCTAssertEqual(refDecoded.fileRefs, ["report.pdf": sha])
     }
+
+    func testChatMessageCreatedAtMsRoundTripAndLegacyCompatibility() throws {
+        let stamped = HubChatMessageSync(
+            id: "m-time",
+            role: "user",
+            text: "几点了",
+            createdAtMs: 1_720_000_000_000
+        )
+        let decoded = try JSONDecoder().decode(HubChatMessageSync.self, from: try JSONEncoder().encode(stamped))
+        XCTAssertEqual(decoded.createdAtMs, 1_720_000_000_000)
+
+        let legacy = try JSONDecoder().decode(HubChatMessageSync.self, from: Data(#"{"id":"m-legacy","role":"user","text":"hi"}"#.utf8))
+        XCTAssertNil(legacy.createdAtMs)
+
+        let plain = HubChatMessageSync(id: "m-plain", role: "user", text: "hi")
+        let plainObj = try XCTUnwrap(JSONSerialization.jsonObject(with: try JSONEncoder().encode(plain)) as? [String: Any])
+        XCTAssertNil(plainObj["createdAtMs"])
+    }
 }

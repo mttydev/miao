@@ -75,4 +75,24 @@ class HubChatSyncTest {
         val refDecoded = HubChatMessageSync.fromJson(CanonicalJson.parse(CanonicalJson.encodeBytes(withRefs.toJson())))
         assertEquals(mapOf("report.pdf" to sha), refDecoded?.fileRefs)
     }
+
+    @Test
+    fun messageCreatedAtMsRoundTripAndOmitWhenAbsent() {
+        val stamped = HubChatMessageSync(
+            id = "m-time",
+            role = "user",
+            text = "几点了",
+            createdAtMs = 1_720_000_000_000L,
+        )
+        val decoded = HubChatMessageSync.fromJson(CanonicalJson.parse(CanonicalJson.encodeBytes(stamped.toJson())))
+        assertEquals(1_720_000_000_000L, decoded?.createdAtMs)
+
+        val legacy = HubChatMessageSync.fromJson(
+            CanonicalJson.parse("""{"id":"m-legacy","role":"user","text":"hi"}""".toByteArray()),
+        )
+        assertNull(legacy?.createdAtMs)
+
+        val plain = HubChatMessageSync(id = "m-plain", role = "user", text = "hi")
+        assertNull(plain.toJson()["createdAtMs"])
+    }
 }

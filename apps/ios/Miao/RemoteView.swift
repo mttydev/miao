@@ -1552,7 +1552,7 @@ struct SessionView: View {
 
         enum Kind: Equatable {
             case standard(row: IndexedMessageRow, showDivider: Bool, animateStreaming: Bool)
-            case userChunk(chunk: String, position: BubbleSegmentPosition, fullText: String, showDivider: Bool)
+            case userChunk(chunk: String, position: BubbleSegmentPosition, fullText: String, showDivider: Bool, created: Date?)
             case assistantChunk(chunk: String, position: BubbleSegmentPosition, fullText: String)
             case assistantFooter(fullText: String, message: JSONValue)
         }
@@ -1561,7 +1561,7 @@ struct SessionView: View {
             switch kind {
             case .standard:
                 return EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16)
-            case .userChunk(_, let position, _, let showDivider):
+            case .userChunk(_, let position, _, let showDivider, _):
                 switch position {
                 case .single:
                     return EdgeInsets(top: showDivider ? 12 : 10, leading: 16, bottom: 10, trailing: 16)
@@ -1690,7 +1690,8 @@ struct SessionView: View {
                                 chunk: chunk,
                                 position: position,
                                 fullText: longUser,
-                                showDivider: showDivider && chunkIdx == 0
+                                showDivider: showDivider && chunkIdx == 0,
+                                created: row.message.messageCreatedDate
                             )
                         ))
                     }
@@ -2709,7 +2710,7 @@ struct SessionView: View {
                     )
                     .equatable()
                 }
-            case .userChunk(let chunk, let position, let fullText, let showDivider):
+            case .userChunk(let chunk, let position, let fullText, let showDivider, let created):
                 VStack(alignment: .leading, spacing: 12) {
                     if showDivider {
                         Divider()
@@ -2752,6 +2753,10 @@ struct SessionView: View {
                                         verticalPadding: 12
                                     )
                                 )
+                        }
+                        if position == .single || position == .bottom {
+                            MessageTimeLabel(date: created)
+                                .padding(.trailing, 8)
                         }
                     }
                 }
@@ -2842,6 +2847,7 @@ struct SessionView: View {
                     AssistantMetrics(message: message)
                         .padding(.leading, 14)
                     HStack(spacing: 14) {
+                        MessageTimeLabel(date: message.messageCreatedDate)
                         Button {
                             onCopy(row.messageKey, fullText)
                         } label: {
@@ -3863,6 +3869,8 @@ private struct MessageView: View, Equatable {
                             }
                             .modifier(UserBubbleBackground(isLong: cleanedText.count > 600, verticalPadding: 12))
                             }
+                            MessageTimeLabel(date: message.messageCreatedDate)
+                                .padding(.trailing, 8)
                         }
                     }
                 }
@@ -3951,6 +3959,9 @@ private struct MessageView: View, Equatable {
                     }
                     if !isRunning && !plainText.isEmpty {
                         HStack(spacing: 14) {
+                            if !isTerminalScreenMessage {
+                                MessageTimeLabel(date: message.messageCreatedDate)
+                            }
                             Button {
                                 UIPasteboard.general.string = plainText
                                 copied = true

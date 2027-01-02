@@ -683,6 +683,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         if (!hasAnyPayload || busy || !ready) return
 
         val displayPrompt = prompt.ifEmpty { buildAttachmentPlaceholder(mergedImages.size, limitedAttachments) }
+        val now = System.currentTimeMillis()
         val userMsg = LocalMessage(
             role = LocalMessage.Role.User,
             text = displayPrompt,
@@ -690,9 +691,9 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
             files = mergedFiles.distinct(),
             modelImages = mergedModelImages.take(LocalImages.MAX_ATTACHMENTS),
             attachmentContext = contextBlocks.joinToString("\n\n").takeIf { it.isNotBlank() },
+            createdAtMs = now,
         )
 
-        val now = System.currentTimeMillis()
         val targetSessionID: String
         val activeID = currentID
         if (activeID == null || sessions.none { it.id == activeID }) {
@@ -903,6 +904,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                     text = draftText.orEmpty(),
                     images = images,
                     files = files,
+                    createdAtMs = System.currentTimeMillis(),
                 ),
             )
         }
@@ -945,6 +947,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                             text = finalText,
                             images = attachedImages,
                             files = attachedFiles,
+                            createdAtMs = System.currentTimeMillis(),
                         ),
                     )
                 }
@@ -955,7 +958,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
             if (reply.text.isNotBlank()) {
                 streamingTexts = streamingTexts - sessionID
                 updateMessages(sessionID, markUserInput = false) {
-                    it.add(LocalMessage(role = LocalMessage.Role.Assistant, text = reply.text))
+                    it.add(LocalMessage(role = LocalMessage.Role.Assistant, text = reply.text, createdAtMs = System.currentTimeMillis()))
                 }
                 persist()
             } else {
@@ -977,6 +980,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                                 role = LocalMessage.Role.Tool,
                                 text = "你已连续多次用完全相同的参数调用 ${tool.name} 且结果未变化，请不要再重复调用，请直接向用户说明情况或改用其他工具。",
                                 toolName = tool.name,
+                                createdAtMs = System.currentTimeMillis(),
                             ),
                         )
                     }
@@ -997,6 +1001,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                     text = context.getString(R.string.local_tool_limit),
                     images = attachedImages,
                     files = attachedFiles,
+                    createdAtMs = System.currentTimeMillis(),
                 ),
             )
         }
@@ -1573,7 +1578,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
 
     private suspend fun perform(sessionID: String, call: ToolCall) {
         updateMessages(sessionID, markUserInput = false) {
-            it.add(LocalMessage(role = LocalMessage.Role.Tool, text = context.getString(R.string.local_tool_calling, call.name), toolName = call.name))
+            it.add(LocalMessage(role = LocalMessage.Role.Tool, text = context.getString(R.string.local_tool_calling, call.name), toolName = call.name, createdAtMs = System.currentTimeMillis()))
         }
         persist()
         val arguments = try {
@@ -1615,7 +1620,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
             context.getString(R.string.local_tool_failed, message(failure))
         }
         updateMessages(sessionID, markUserInput = false) {
-            it.add(LocalMessage(role = LocalMessage.Role.Tool, text = result, toolName = call.name))
+            it.add(LocalMessage(role = LocalMessage.Role.Tool, text = result, toolName = call.name, createdAtMs = System.currentTimeMillis()))
         }
         persist()
     }

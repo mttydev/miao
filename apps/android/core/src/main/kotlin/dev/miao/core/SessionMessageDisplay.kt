@@ -21,6 +21,7 @@ data class RenderedSessionMessage(
     val isMetaNotice: Boolean = false,
     val isTerminalScreen: Boolean = false,
     val generatedFiles: List<String> = emptyList(),
+    val createdAtMs: Long? = null,
 ) {
     val isLiveOnly: Boolean
         get() = isRunning && text.isEmpty() && errorText == null && attachments.isEmpty()
@@ -67,6 +68,7 @@ object SessionMessageDisplay {
             isUser = true,
             text = text,
             attachments = attachments,
+            createdAtMs = createdMs(message),
         )
     }
 
@@ -139,6 +141,7 @@ object SessionMessageDisplay {
                     tools = toolParts,
                     isRunning = true,
                     liveActivity = liveActivity,
+                    createdAtMs = createdMs(message),
                 )
             }
         }
@@ -162,6 +165,7 @@ object SessionMessageDisplay {
             liveActivity = liveActivity,
             isTerminalScreen = isTerminalScreen,
             generatedFiles = generatedFiles.toList(),
+            createdAtMs = createdMs(message),
         )
     }
 
@@ -178,13 +182,13 @@ object SessionMessageDisplay {
             }
             append("\n```")
         }
-        return RenderedSessionMessage(id = id, type = "shell", isUser = false, text = body)
+        return RenderedSessionMessage(id = id, type = "shell", isUser = false, text = body, createdAtMs = createdMs(message))
     }
 
     private fun parseCompaction(id: String, message: Map<String, JsonValue>): RenderedSessionMessage? {
         val summary = message["summary"]?.string?.trim() ?: message["text"]?.string?.trim() ?: ""
         if (summary.isEmpty()) return null
-        return RenderedSessionMessage(id = id, type = "compaction", isUser = false, text = summary)
+        return RenderedSessionMessage(id = id, type = "compaction", isUser = false, text = summary, createdAtMs = createdMs(message))
     }
 
     private fun parseSwitch(id: String, type: String, message: Map<String, JsonValue>): RenderedSessionMessage? {
@@ -197,7 +201,7 @@ object SessionMessageDisplay {
             if (model.isEmpty()) return null
             "已切换模型 · $model"
         }
-        return RenderedSessionMessage(id = id, type = type, isUser = false, text = label, isMetaNotice = true)
+        return RenderedSessionMessage(id = id, type = type, isUser = false, text = label, isMetaNotice = true, createdAtMs = createdMs(message))
     }
 
     private fun parseFallback(id: String, type: String, message: Map<String, JsonValue>): RenderedSessionMessage? {
@@ -205,8 +209,11 @@ object SessionMessageDisplay {
             ?: message["summary"]?.string?.trim()
             ?: ""
         if (text.isEmpty()) return null
-        return RenderedSessionMessage(id = id, type = type, isUser = false, text = text)
+        return RenderedSessionMessage(id = id, type = type, isUser = false, text = text, createdAtMs = createdMs(message))
     }
+
+    private fun createdMs(message: Map<String, JsonValue>): Long? =
+        message["time"]?.get("created")?.long?.takeIf { it > 0L }
 
     private fun extractAttachments(message: Map<String, JsonValue>): List<String> =
         (message["attachments"]?.array ?: emptyList()).mapNotNull { item ->

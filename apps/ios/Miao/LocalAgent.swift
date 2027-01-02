@@ -128,6 +128,8 @@ struct LocalMessage: Codable, Sendable, Equatable, Identifiable {
     var modelImages: [String] = []
     /// Extracted attachment text / metadata sent only to the model so long files never bloat the chat bubble.
     var attachmentContext: String? = nil
+    /// Local wall-clock creation time; nil for records persisted before this field existed.
+    var createdAt: Date? = nil
 
     var wireText: String {
         guard let ctx = attachmentContext, !ctx.isEmpty else { return text }
@@ -146,7 +148,8 @@ struct LocalMessage: Codable, Sendable, Equatable, Identifiable {
         images: [String] = [],
         files: [String] = [],
         modelImages: [String] = [],
-        attachmentContext: String? = nil
+        attachmentContext: String? = nil,
+        createdAt: Date? = nil
     ) {
         self.id = id
         self.role = role
@@ -156,6 +159,7 @@ struct LocalMessage: Codable, Sendable, Equatable, Identifiable {
         self.files = files
         self.modelImages = modelImages
         self.attachmentContext = attachmentContext
+        self.createdAt = createdAt
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -1164,7 +1168,7 @@ final class LocalAgent {
         let quality: CGFloat = images.count > 6 ? 0.65 : 0.72
         let encoded = images.compactMap { Self.jpeg($0, maxEdge: maxEdge, quality: quality) }
         let title = prompt.isEmpty ? "（\(max(1, encoded.count)) 张图片）" : prompt
-        let userMessage = LocalMessage(role: .user, text: prompt.isEmpty ? title : prompt, images: encoded)
+        let userMessage = LocalMessage(role: .user, text: prompt.isEmpty ? title : prompt, images: encoded, createdAt: Date())
         appendUserMessageAndRun(
             userMessage,
             title: title,
@@ -1180,7 +1184,7 @@ final class LocalAgent {
         let targetDraftGroupID = draftGroupID
         error = nil
         if attachments.isEmpty {
-            let userMessage = LocalMessage(role: .user, text: prompt)
+            let userMessage = LocalMessage(role: .user, text: prompt, createdAt: Date())
             appendUserMessageAndRun(
                 userMessage,
                 title: prompt,
@@ -1234,7 +1238,8 @@ final class LocalAgent {
             images: prepared.images,
             files: prepared.files,
             modelImages: prepared.modelImages,
-            attachmentContext: prepared.context
+            attachmentContext: prepared.context,
+            createdAt: Date()
         )
         appendUserMessageAndRun(
             userMessage,
@@ -1544,7 +1549,7 @@ final class LocalAgent {
               let sIdx = sessions.firstIndex(where: { $0.id == sessionID }) else {
             return false
         }
-        sessions[sIdx].messages.append(LocalMessage(role: .assistant, text: draftText, images: images, files: files))
+        sessions[sIdx].messages.append(LocalMessage(role: .assistant, text: draftText, images: images, files: files, createdAt: Date()))
         sessions[sIdx].updated = Date()
         return true
     }
@@ -1738,7 +1743,8 @@ final class LocalAgent {
                     role: .assistant,
                     text: item.text,
                     images: item.generatedImages,
-                    files: item.writtenFiles
+                    files: item.writtenFiles,
+                    createdAt: Date()
                 )
             )
             sessions[sIdx].updated = Date(timeIntervalSince1970: item.completedAt)
@@ -1820,7 +1826,7 @@ final class LocalAgent {
                     if !reply.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         clearStreamingDraft(for: sessionID)
                         if let sIdx = sessions.firstIndex(where: { $0.id == sessionID }) {
-                            sessions[sIdx].messages.append(LocalMessage(role: .assistant, text: reply.text))
+                            sessions[sIdx].messages.append(LocalMessage(role: .assistant, text: reply.text, createdAt: Date()))
                             sessions[sIdx].updated = Date()
                         }
                     } else {
@@ -1840,7 +1846,8 @@ final class LocalAgent {
                                 LocalMessage(
                                     role: .tool,
                                     text: "你已连续多次用完全相同的参数调用 \(call.name) 且结果未变化，请不要再重复调用，请直接向用户说明情况或改用其他工具。",
-                                    toolName: call.name
+                                    toolName: call.name,
+                                    createdAt: Date()
                                 ),
                                 to: sessionID
                             )
@@ -1858,7 +1865,7 @@ final class LocalAgent {
                 } else {
                     clearStreamingDraft(for: sessionID)
                     if let sIdx = sessions.firstIndex(where: { $0.id == sessionID }) {
-                        sessions[sIdx].messages.append(LocalMessage(role: .assistant, text: reply.text, images: turnGeneratedImages, files: turnWrittenFiles))
+                        sessions[sIdx].messages.append(LocalMessage(role: .assistant, text: reply.text, images: turnGeneratedImages, files: turnWrittenFiles, createdAt: Date()))
                         sessions[sIdx].updated = Date()
                     }
                     persist()
@@ -1883,7 +1890,7 @@ final class LocalAgent {
         }
         if isActiveRun(generation: generation, sessionID: sessionID),
            let sIdx = sessions.firstIndex(where: { $0.id == sessionID }) {
-            sessions[sIdx].messages.append(LocalMessage(role: .assistant, text: "（工具调用次数达到上限，先停在这里）", images: turnGeneratedImages, files: turnWrittenFiles))
+            sessions[sIdx].messages.append(LocalMessage(role: .assistant, text: "（工具调用次数达到上限，先停在这里）", images: turnGeneratedImages, files: turnWrittenFiles, createdAt: Date()))
             sessions[sIdx].updated = Date()
             persist()
             return true
@@ -3790,7 +3797,7 @@ final class LocalAgent {
         } else {
             summary = "调用 \(call.name)"
         }
-        appendToolMessage(LocalMessage(role: .tool, text: summary, toolName: call.name), to: sessionID)
+        appendToolMessage(LocalMessage(role: .tool, text: summary, toolName: call.name, createdAt: Date()), to: sessionID)
         persist()
         let result: String
         var writtenPaths: [String] = []
@@ -3798,7 +3805,7 @@ final class LocalAgent {
         do {
             if !(await allowed(call, sessionID: sessionID)) {
                 result = "用户拒绝了这次操作。"
-                appendToolMessage(LocalMessage(role: .tool, text: result, toolName: call.name), to: sessionID)
+                appendToolMessage(LocalMessage(role: .tool, text: result, toolName: call.name, createdAt: Date()), to: sessionID)
                 persist()
                 return ([], [])
             }
@@ -3874,7 +3881,7 @@ final class LocalAgent {
         if !writtenPaths.isEmpty {
             workspaceFileRevision &+= 1
         }
-        appendToolMessage(LocalMessage(role: .tool, text: result, toolName: call.name), to: sessionID)
+        appendToolMessage(LocalMessage(role: .tool, text: result, toolName: call.name, createdAt: Date()), to: sessionID)
         persist()
         return (writtenPaths, generatedImages)
     }
@@ -6655,7 +6662,8 @@ enum LocalChatSyncEngine {
                 files: resolvedFiles,
                 fileBlobs: blobs,
                 fileRefs: refs,
-                attachmentContext: msg.attachmentContext
+                attachmentContext: msg.attachmentContext,
+                createdAtMs: msg.createdAt.map(dateToMs)
             )
         }
         func makeCandidate(_ msgs: [HubChatMessageSync]) -> HubChatSessionSync {
@@ -6682,7 +6690,8 @@ enum LocalChatSyncEngine {
                 images: $0.images, files: $0.files,
                 fileBlobs: $0.fileBlobs.filter { $0.value.count <= 175_000 },
                 fileRefs: $0.fileRefs,
-                attachmentContext: $0.attachmentContext
+                attachmentContext: $0.attachmentContext,
+                createdAtMs: $0.createdAtMs
             )
         })
         if let data = try? encoder.encode(compactBlobs), data.count <= maxBytes {
@@ -6692,7 +6701,8 @@ enum LocalChatSyncEngine {
             HubChatMessageSync(
                 id: $0.id, role: $0.role, text: $0.text, toolName: $0.toolName,
                 images: $0.images, files: $0.files, fileBlobs: [:], fileRefs: $0.fileRefs,
-                attachmentContext: $0.attachmentContext
+                attachmentContext: $0.attachmentContext,
+                createdAtMs: $0.createdAtMs
             )
         })
         if let data = try? encoder.encode(withoutBlobs), data.count <= maxBytes {
@@ -6702,7 +6712,8 @@ enum LocalChatSyncEngine {
             HubChatMessageSync(
                 id: $0.id, role: $0.role, text: $0.text, toolName: $0.toolName,
                 images: [], files: $0.files, fileBlobs: [:], fileRefs: $0.fileRefs,
-                attachmentContext: $0.attachmentContext
+                attachmentContext: $0.attachmentContext,
+                createdAtMs: $0.createdAtMs
             )
         })
     }
@@ -6875,7 +6886,8 @@ enum LocalChatSyncEngine {
                             images: msg.images,
                             files: msg.files,
                             modelImages: [],
-                            attachmentContext: msg.attachmentContext
+                            attachmentContext: msg.attachmentContext,
+                            createdAt: msg.createdAtMs.map(msToDate)
                         )
                     }
                     guard !localMessages.isEmpty else { continue }
