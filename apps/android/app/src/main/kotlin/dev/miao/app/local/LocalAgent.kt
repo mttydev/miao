@@ -510,7 +510,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
                     LocalOAuthClient.fetchOpenAICodexModels(active.apiKey, active.oauthAccountID)
                 }
                 LocalProvider.AuthKind.CommandCodeOAuth -> LocalOAuthClient.fetchCommandCodeModels(current.apiKey)
-                LocalProvider.AuthKind.ApiKey -> LocalOAuthClient.CodexModelsResult(emptyList(), emptyMap(), emptyMap())
+                LocalProvider.AuthKind.ApiKey -> CodexModelsResult(emptyList(), emptyMap(), emptyMap())
             }
             if (fetched.ids.isNotEmpty() || fetched.names.isNotEmpty() || fetched.efforts.isNotEmpty()) {
                 val latest = providers.firstOrNull { it.id == current.id } ?: current
