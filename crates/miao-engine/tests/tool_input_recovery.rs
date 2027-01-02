@@ -360,7 +360,8 @@ async fn schema_rejection_settles_as_a_budgeted_input_correction() {
             events
                 .iter()
                 .filter(|event| {
-                    event.kind == "tool.completed" && event.data["result"]["input_correction"] == true
+                    event.kind == "tool.completed"
+                        && event.data["result"]["input_correction"] == true
                 })
                 .count(),
             3
