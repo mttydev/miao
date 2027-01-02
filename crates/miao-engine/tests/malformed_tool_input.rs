@@ -282,7 +282,11 @@ async fn repeated_failing_identical_calls_hit_the_same_refusal_bound() {
                     "choices": [{
                         "index": 0,
                         "delta": {"tool_calls": [{"index": 0, "id": format!("r{index}"), "type": "function",
-                            "function": {"name": "read_file", "arguments": r#"{"path":123}"#}}]},
+                            "function": {"name": "write_file", "arguments": json!({
+                                "path": dir.path().join("audit"),
+                                "text": "once",
+                                "expected_sha256": null,
+                            }).to_string()}}]},
                         "finish_reason": "tool_calls",
                     }],
                     "usage": {"prompt_tokens": 1, "completion_tokens": 1},
@@ -295,9 +299,10 @@ async fn repeated_failing_identical_calls_hit_the_same_refusal_bound() {
     let runtime = runtime(store.clone(), &url, dir.path()).await;
     runtime.admit(input("read it"), true).await.unwrap();
     let events = finished(&store).await;
-    // Five failing executions count like five successful ones: the sixth
+    // Five settled executions count like five successful ones: the sixth
     // identical call is refused, and a model that re-issues it anyway ends
-    // the run instead of buying another provider turn.
+    // the run instead of buying another provider turn. Executed work owns
+    // this leash; input-shape rejections have the correction budget below.
     assert_eq!(
         events
             .iter()
@@ -317,17 +322,7 @@ async fn repeated_failing_identical_calls_hit_the_same_refusal_bound() {
             .filter(|event| event.kind == "tool.completed"
                 && event.data["result"]["error"]
                     .as_str()
-                    .is_some_and(|text| text.contains("expects path as a string")))
-            .count(),
-        5
-    );
-    assert_eq!(
-        events
-            .iter()
-            .filter(|event| event.kind == "tool.completed"
-                && event.data["result"]["error"]
-                    .as_str()
-                    .is_some_and(|text| text.contains("Refusing to run read_file again")))
+                    .is_some_and(|text| text.contains("Refusing to run write_file again")))
             .count(),
         4
     );
@@ -350,5 +345,83 @@ async fn repeated_failing_identical_calls_hit_the_same_refusal_bound() {
         count += 1;
     }
     assert_eq!(count, 9);
+    runtime.shutdown().await;
+}
+
+// Identical schema-invalid calls are the correction budget's own case: the
+// call never executes, so on the third strike the drain pauses with an
+// operator-visible notice instead of looping red results until the refusal
+// bound ends the run.
+#[tokio::test]
+async fn schema_invalid_identical_calls_stop_at_the_correction_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let bodies = (0..3)
+        .map(|index| {
+            (
+                200,
+                chat(vec![json!({
+                    "choices": [{
+                        "index": 0,
+                        "delta": {"tool_calls": [{"index": 0, "id": format!("r{index}"), "type": "function",
+                            "function": {"name": "read_file", "arguments": r#"{"path":123}"#}}]},
+                        "finish_reason": "tool_calls",
+                    }],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+                })]),
+            )
+        })
+        .collect();
+    let (url, mut requests, server) = common::endpoint(bodies).await;
+    let store = Store::open(dir.path().join("engine.db")).await.unwrap();
+    let runtime = runtime(store.clone(), &url, dir.path()).await;
+    runtime.admit(input("read it"), true).await.unwrap();
+    let events = finished(&store).await;
+    assert_eq!(
+        events
+            .iter()
+            .find(|event| event.kind == "run.finished")
+            .unwrap()
+            .data["reason"],
+        "completed"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| {
+                event.kind == "tool.completed"
+                    && event.data["result"]["input_correction"] == true
+                    && event.data["result"]["error"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("expects path as a string"))
+            })
+            .count(),
+        3
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind == "tool.input_error" && event.data["reason"] == "input")
+            .count(),
+        3
+    );
+    let stopped = events
+        .iter()
+        .find(|event| event.kind == "tool.input_recovery.stopped")
+        .unwrap();
+    assert_eq!(stopped.data["reason"], "correction_budget");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind == "loop.detected")
+            .count(),
+        0
+    );
+    server.await.unwrap();
+    let mut count = 0;
+    while requests.recv().await.is_some() {
+        count += 1;
+    }
+    // The budget stops the drain at the third strike: no fourth turn.
+    assert_eq!(count, 3);
     runtime.shutdown().await;
 }
