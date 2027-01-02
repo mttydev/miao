@@ -4,6 +4,7 @@ import dev.miao.app.decodeStandardBase64OrNull
 import dev.miao.core.CanonicalJson
 import dev.miao.core.JsonValue
 import java.io.IOException
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -192,14 +193,15 @@ object LocalOAuthClient {
                     val obj = runCatching { executeJson(req, "") }.getOrNull() ?: continue
                     val access = obj["access_token"]?.string
                     if (!access.isNullOrEmpty()) {
-                        val (ids, names) = fetchCopilotModels(access)
+                        val copilot = fetchCopilotModels(access)
                         return@withContext LocalOAuthResult(
                             accessToken = access,
                             refreshToken = access,
                             expiresAt = 0L,
                             accountID = "",
-                            models = ids,
-                            modelNames = names,
+                            models = copilot.ids,
+                            modelNames = copilot.names,
+                            modelReasoningEfforts = copilot.efforts,
                         )
                     }
                     when (val err = obj["error"]?.string.orEmpty()) {
@@ -353,17 +355,20 @@ object LocalOAuthClient {
                 if (seen.add(id)) ids += id
                 val display = (item["display_name"]?.string ?: item["name"]?.string)?.trim().orEmpty()
                 if (display.isNotEmpty()) names[id] = display
-                val rawLevels = item["supported_reasoning_levels"]?.array.orEmpty()
-                val parsedLevels = rawLevels.mapNotNull { entry ->
-                    val level = (entry["effort"]?.string ?: entry.string)?.trim().orEmpty()
-                    level.takeIf { it.isNotEmpty() }
-                }.distinct()
-                if (parsedLevels.isNotEmpty()) efforts[id] = parsedLevels
+                val rawLevelsNode = item["supported_reasoning_levels"]
+                if (rawLevelsNode is JsonValue.Arr) {
+                    val parsedLevels = rawLevelsNode.values.mapNotNull { entry ->
+                        val level = (entry["effort"]?.string ?: entry["id"]?.string ?: entry["level"]?.string ?: entry.string)
+                            ?.trim()?.lowercase(Locale.ROOT).orEmpty()
+                        level.takeIf { it.isNotEmpty() }
+                    }.distinct()
+                    efforts[id] = parsedLevels
+                }
             }
             CodexModelsResult(ids, names, efforts)
         }
 
-    suspend fun fetchCopilotModels(token: String): Pair<List<String>, Map<String, String>> =
+    suspend fun fetchCopilotModels(token: String): CodexModelsResult =
         withContext(Dispatchers.IO) {
             val fallback = LocalPresets.named("github-copilot")?.models ?: listOf("gpt-6.2-sol", "gpt-4.1")
             val req = Request.Builder()
@@ -373,12 +378,15 @@ object LocalOAuthClient {
                 .header("X-GitHub-Api-Version", "2026-06-01")
                 .header("User-Agent", "miao/android")
                 .build()
-            val obj = runCatching { executeJson(req, "") }.getOrNull() ?: return@withContext fallback to emptyMap()
-            val list = obj["data"]?.array ?: return@withContext fallback to emptyMap()
+            val obj = runCatching { executeJson(req, "") }.getOrNull()
+                ?: return@withContext CodexModelsResult(fallback, emptyMap(), emptyMap())
+            val list = obj["data"]?.array ?: return@withContext CodexModelsResult(fallback, emptyMap(), emptyMap())
             val seen = LinkedHashSet<String>()
             val picked = mutableListOf<String>()
             val names = linkedMapOf<String, String>()
+            val efforts = linkedMapOf<String, List<String>>()
             for (item in list) {
+                if (item["policy"]?.get("state")?.string?.equals("disabled", ignoreCase = true) == true) continue
                 if (item["model_picker_enabled"]?.bool != true) continue
                 val id = item["id"]?.string?.trim().orEmpty()
                 if (id.isEmpty()) continue
@@ -387,8 +395,16 @@ object LocalOAuthClient {
                 if (seen.add(id)) picked += id
                 val display = item["name"]?.string?.trim().orEmpty()
                 if (display.isNotEmpty()) names[id] = display
+                val rawEfforts = item["capabilities"]?.get("supports")?.get("reasoning_effort")?.array
+                    ?: item["supported_reasoning_levels"]?.array
+                val parsed = rawEfforts?.mapNotNull { entry ->
+                    val level = (entry["effort"]?.string ?: entry["id"]?.string ?: entry["level"]?.string ?: entry.string)
+                        ?.trim()?.lowercase(Locale.ROOT).orEmpty()
+                    level.takeIf { it.isNotEmpty() }
+                }?.distinct().orEmpty()
+                efforts[id] = parsed
             }
-            (if (picked.isEmpty()) fallback else picked) to names
+            CodexModelsResult(if (picked.isEmpty()) fallback else picked, names, efforts)
         }
 
     // -------------------------------------------------------------------------
@@ -411,18 +427,19 @@ object LocalOAuthClient {
         }
         val user = obj["user"]
         val accountID = user?.get("email")?.string ?: user?.get("userName")?.string ?: ""
-        val (ids, names) = fetchCommandCodeModels(key)
+        val fetched = fetchCommandCodeModels(key)
         LocalOAuthResult(
             accessToken = key,
             refreshToken = key,
             expiresAt = 0L,
             accountID = accountID,
-            models = ids,
-            modelNames = names,
+            models = fetched.ids,
+            modelNames = fetched.names,
+            modelReasoningEfforts = fetched.efforts,
         )
     }
 
-    suspend fun fetchCommandCodeModels(apiKey: String): Pair<List<String>, Map<String, String>> =
+    suspend fun fetchCommandCodeModels(apiKey: String): CodexModelsResult =
         withContext(Dispatchers.IO) {
             val req = Request.Builder()
                 .url("$COMMAND_CODE_API_BASE/provider/v1/models")
@@ -431,19 +448,32 @@ object LocalOAuthClient {
                 .header("Authorization", "Bearer $apiKey")
                 .header("x-command-code-version", COMMAND_CODE_CLI_VERSION)
                 .build()
-            val obj = runCatching { executeJson(req, "") }.getOrNull() ?: return@withContext emptyList<String>() to emptyMap()
-            val list = obj["data"]?.array ?: return@withContext emptyList<String>() to emptyMap()
+            val obj = runCatching { executeJson(req, "") }.getOrNull()
+                ?: return@withContext CodexModelsResult(emptyList(), emptyMap(), emptyMap())
+            val list = obj["data"]?.array ?: return@withContext CodexModelsResult(emptyList(), emptyMap(), emptyMap())
             val seen = LinkedHashSet<String>()
             val ids = mutableListOf<String>()
             val names = linkedMapOf<String, String>()
+            val efforts = linkedMapOf<String, List<String>>()
             for (item in list) {
                 val id = item["id"]?.string?.trim().orEmpty()
                 if (id.isEmpty()) continue
                 if (seen.add(id)) ids += id
                 val display = item["name"]?.string?.trim().orEmpty()
                 if (display.isNotEmpty()) names[id] = display
+                val rawEffortsNode = item["supported_reasoning_levels"]
+                    ?: item["capabilities"]?.get("supports")?.get("reasoning_effort")
+                    ?: item["reasoning_efforts"]
+                if (rawEffortsNode is JsonValue.Arr) {
+                    val parsed = rawEffortsNode.values.mapNotNull { entry ->
+                        val level = (entry["effort"]?.string ?: entry["id"]?.string ?: entry["level"]?.string ?: entry.string)
+                            ?.trim()?.lowercase(Locale.ROOT).orEmpty()
+                        level.takeIf { it.isNotEmpty() }
+                    }.distinct()
+                    efforts[id] = parsed
+                }
             }
-            ids to names
+            CodexModelsResult(ids, names, efforts)
         }
 
     // -------------------------------------------------------------------------

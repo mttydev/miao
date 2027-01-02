@@ -2342,10 +2342,7 @@ private struct LocalConfigView: View {
         let target = group.items.first(where: { $0.id == agent.selectedID }) ?? group.items.first
         guard var updated = target else { return }
         updated.model = modelName
-        if !updated.reasoningEffort.isEmpty,
-           !agent.supportedReasoningEfforts(for: updated).contains(updated.reasoningEffort) {
-            updated.reasoningEffort = ""
-        }
+        updated.reasoningEffort = agent.effectiveReasoningEffort(for: updated)
         agent.save(updated)
         agent.select(updated.id)
     }
@@ -2393,14 +2390,15 @@ private struct LocalConfigView: View {
     private var quickConfigCard: some View {
         let active = agent.provider
         let hasModel = activeGroup != nil && !active.model.isEmpty
+        let showsEffort = hasModel && !agent.supportedReasoningEfforts(for: active).isEmpty
         let showsSpeed = hasModel && agent.supportsServiceTier(for: active)
-        let hasCustomTuning = !active.reasoningEffort.isEmpty || (showsSpeed && !active.serviceTier.isEmpty)
+        let hasCustomTuning = (showsEffort && !agent.effectiveReasoningEffort(for: active).isEmpty) || (showsSpeed && !active.serviceTier.isEmpty)
         return VStack(spacing: 12) {
             VStack(spacing: 0) {
                 providerPickerRow
                 Divider().opacity(0.45).padding(.leading, 16)
                 modelPickerRow
-                if hasModel {
+                if showsEffort {
                     Divider().opacity(0.45).padding(.leading, 16)
                     effortPickerRow(for: active)
                 }
@@ -2572,6 +2570,7 @@ private struct LocalConfigView: View {
 
     private func effortPickerRow(for active: LocalProvider) -> some View {
         let efforts = agent.supportedReasoningEfforts(for: active)
+        let currentEffort = agent.effectiveReasoningEffort(for: active)
         return HStack(spacing: 12) {
             Text("强度")
                 .font(.body)
@@ -2580,7 +2579,7 @@ private struct LocalConfigView: View {
                 Button {
                     agent.updateActiveReasoningEffort("")
                 } label: {
-                    if active.reasoningEffort.isEmpty {
+                    if currentEffort.isEmpty {
                         Label("默认", systemImage: "checkmark")
                     } else {
                         Text("默认")
@@ -2591,7 +2590,7 @@ private struct LocalConfigView: View {
                         agent.updateActiveReasoningEffort(effort)
                     } label: {
                         let label = LocalAgent.reasoningEffortLabel(effort)
-                        if active.reasoningEffort.caseInsensitiveCompare(effort) == .orderedSame {
+                        if currentEffort.caseInsensitiveCompare(effort) == .orderedSame {
                             Label(label, systemImage: "checkmark")
                         } else {
                             Text(label)
@@ -2599,7 +2598,7 @@ private struct LocalConfigView: View {
                     }
                 }
             } label: {
-                menuValueLabel(LocalAgent.reasoningEffortLabel(active.reasoningEffort))
+                menuValueLabel(LocalAgent.reasoningEffortLabel(currentEffort))
             }
             .accessibilityIdentifier("localEffortChoice")
         }
@@ -4465,6 +4464,7 @@ private struct ProviderEditor: View {
                 draft.model = result.models[0]
             }
         }
+        draft.reasoningEffort = agent.effectiveReasoningEffort(for: draft)
         oauthSuccessMessage = "OAuth 授权成功，点右上角「保存」即可使用"
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
     }

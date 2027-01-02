@@ -596,21 +596,32 @@ final class LocalAgent {
                     if !fetched.efforts.isEmpty {
                         latest.modelReasoningEfforts.merge(fetched.efforts) { _, new in new }
                     }
+                    latest.reasoningEffort = effectiveReasoningEffort(for: latest)
                     save(latest)
                 }
             case .githubCopilotOAuth:
                 let fetched = await LocalOAuthClient.fetchCopilotModels(token: active.apiKey)
                 if !fetched.ids.isEmpty {
-                    active.availableModels = fetched.ids
-                    active.modelNames.merge(fetched.names) { _, new in new }
-                    save(active)
+                    var latest = providers.first(where: { $0.id == active.id }) ?? active
+                    latest.availableModels = fetched.ids
+                    latest.modelNames.merge(fetched.names) { _, new in new }
+                    if !fetched.efforts.isEmpty {
+                        latest.modelReasoningEfforts.merge(fetched.efforts) { _, new in new }
+                    }
+                    latest.reasoningEffort = effectiveReasoningEffort(for: latest)
+                    save(latest)
                 }
             case .commandCodeOAuth:
                 let fetched = await LocalOAuthClient.fetchCommandCodeModels(apiKey: active.apiKey)
                 if !fetched.ids.isEmpty {
-                    active.availableModels = fetched.ids
-                    active.modelNames.merge(fetched.names) { _, new in new }
-                    save(active)
+                    var latest = providers.first(where: { $0.id == active.id }) ?? active
+                    latest.availableModels = fetched.ids
+                    latest.modelNames.merge(fetched.names) { _, new in new }
+                    if !fetched.efforts.isEmpty {
+                        latest.modelReasoningEfforts.merge(fetched.efforts) { _, new in new }
+                    }
+                    latest.reasoningEffort = effectiveReasoningEffort(for: latest)
+                    save(latest)
                 }
             case .apiKey:
                 break
@@ -720,9 +731,13 @@ final class LocalAgent {
     }
 
     func save(_ next: LocalProvider) {
-        if let index = providers.firstIndex(where: { $0.id == next.id }) { providers[index] = next }
-        else { providers.append(next) }
-        if selectedID == nil { selectedID = next.id }
+        var sanitized = next
+        if !sanitized.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            sanitized.reasoningEffort = effectiveReasoningEffort(for: sanitized)
+        }
+        if let index = providers.firstIndex(where: { $0.id == sanitized.id }) { providers[index] = sanitized }
+        else { providers.append(sanitized) }
+        if selectedID == nil { selectedID = sanitized.id }
         store()
     }
 
@@ -735,6 +750,7 @@ final class LocalAgent {
         switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "": return "默认"
         case "none": return "关闭"
+        case "enabled": return "开启"
         case "minimal": return "极低"
         case "low": return "低"
         case "medium": return "中"
@@ -755,11 +771,139 @@ final class LocalAgent {
         }
     }
 
+    private enum ReasoningWireDialect {
+        case openaiResponses
+        case githubCopilot
+        case commandCode
+        case volcengineArk
+        case deepseek
+        case zhipu
+        case dashscope
+        case openaiChat
+    }
+
+    private static func reasoningDialect(for provider: LocalProvider) -> ReasoningWireDialect {
+        switch provider.authKind {
+        case .openaiOAuth: return .openaiResponses
+        case .githubCopilotOAuth: return .githubCopilot
+        case .commandCodeOAuth: return .commandCode
+        case .apiKey: break
+        }
+        let host = (URL(string: provider.baseURL)?.host ?? provider.baseURL).lowercased()
+        if host.contains("volces.com") || host.contains("miao.biz") { return .volcengineArk }
+        if host.contains("deepseek.com") { return .deepseek }
+        if host.contains("bigmodel.cn") { return .zhipu }
+        if host.contains("dashscope.aliyuncs.com") { return .dashscope }
+        return .openaiChat
+    }
+
+    private static func isClearlyNonReasoningModel(_ model: String) -> Bool {
+        let lower = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return true }
+        let leaf = lower.split(separator: "/").last.map(String.init) ?? lower
+        let nonReasoningPrefixes = [
+            "gpt-4o", "gpt-4.1", "gpt-4-", "gpt-3.5",
+            "qwen-turbo", "qwen-long",
+            "doubao-lite", "doubao-pro",
+        ]
+        if nonReasoningPrefixes.contains(where: { leaf.hasPrefix($0) }) {
+            return true
+        }
+        return false
+    }
+
     func supportedReasoningEfforts(for provider: LocalProvider) -> [String] {
-        if let fetched = provider.modelReasoningEfforts[provider.model], !fetched.isEmpty {
+        // Explicit live capability list from OAuth /models (including empty `[]` for
+        // non-reasoning models like Copilot `gpt-4.1`) always takes precedence.
+        if let fetched = provider.modelReasoningEfforts[provider.model] {
             return fetched
         }
-        return ["low", "medium", "high", "xhigh"]
+        let modelLower = provider.model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !modelLower.isEmpty else { return [] }
+        let leaf = modelLower.split(separator: "/").last.map(String.init) ?? modelLower
+        let dialect = Self.reasoningDialect(for: provider)
+
+        switch dialect {
+        case .openaiResponses:
+            if Self.isClearlyNonReasoningModel(leaf) { return [] }
+            if leaf.contains("codex-mini") || leaf.hasPrefix("o1") || leaf.hasPrefix("o3") || leaf.hasPrefix("o4") {
+                return ["low", "medium", "high"]
+            }
+            return ["low", "medium", "high", "xhigh"]
+        case .githubCopilot, .commandCode:
+            if Self.isClearlyNonReasoningModel(leaf) { return [] }
+            return ["low", "medium", "high"]
+        case .volcengineArk:
+            if Self.isClearlyNonReasoningModel(leaf) { return [] }
+            return ["minimal", "low", "medium", "high"]
+        case .deepseek:
+            if leaf == "deepseek-reasoner" { return [] }
+            if leaf == "deepseek-chat" { return ["none", "high"] }
+            return ["none", "low", "high", "max"]
+        case .zhipu:
+            return ["none", "enabled"]
+        case .dashscope:
+            if Self.isClearlyNonReasoningModel(leaf) { return [] }
+            return ["none", "low", "medium", "high"]
+        case .openaiChat:
+            if Self.isClearlyNonReasoningModel(leaf) { return [] }
+            let host = (URL(string: provider.baseURL)?.host ?? provider.baseURL).lowercased()
+            if (host.contains("openai.com") || host.contains("openrouter.ai")),
+               (leaf.hasPrefix("gpt-6") || leaf.hasPrefix("gpt-5.4") || leaf.hasPrefix("gpt-5.5") || leaf.hasPrefix("gpt-5.6")) {
+                return ["low", "medium", "high", "xhigh"]
+            }
+            return ["low", "medium", "high"]
+        }
+    }
+
+    func effectiveReasoningEffort(for provider: LocalProvider) -> String {
+        let raw = provider.reasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return "" }
+        let supported = supportedReasoningEfforts(for: provider)
+        if let matched = supported.first(where: { $0.caseInsensitiveCompare(raw) == .orderedSame }) {
+            return matched
+        }
+        return ""
+    }
+
+    private func applyReasoningParameters(to chatBody: inout [String: Any], for active: LocalProvider) {
+        let effort = effectiveReasoningEffort(for: active)
+        guard !effort.isEmpty else { return }
+        switch Self.reasoningDialect(for: active) {
+        case .volcengineArk:
+            if effort == "none" || effort == "minimal" {
+                chatBody["thinking"] = ["type": "disabled"]
+                chatBody["reasoning_effort"] = "minimal"
+            } else {
+                chatBody["thinking"] = ["type": "enabled"]
+                chatBody["reasoning_effort"] = effort
+            }
+        case .deepseek:
+            if effort == "none" {
+                chatBody["thinking"] = ["type": "disabled"]
+            } else {
+                chatBody["thinking"] = ["type": "enabled"]
+                chatBody["reasoning_effort"] = effort
+            }
+        case .zhipu:
+            chatBody["thinking"] = ["type": effort == "none" ? "disabled" : "enabled"]
+        case .dashscope:
+            switch effort {
+            case "none":
+                chatBody["enable_thinking"] = false
+            case "low":
+                chatBody["enable_thinking"] = true
+                chatBody["thinking_budget"] = 2048
+            case "medium":
+                chatBody["enable_thinking"] = true
+                chatBody["thinking_budget"] = 8192
+            default:
+                chatBody["enable_thinking"] = true
+                chatBody["thinking_budget"] = 24576
+            }
+        case .openaiResponses, .githubCopilot, .commandCode, .openaiChat:
+            chatBody["reasoning_effort"] = effort
+        }
     }
 
     func supportsServiceTier(for provider: LocalProvider) -> Bool {
@@ -798,8 +942,9 @@ final class LocalAgent {
         let active = provider
         let baseName = displayName(forModelID: active.model, provider: active)
         var parts: [String] = [baseName.isEmpty ? active.model : baseName]
-        if !active.reasoningEffort.isEmpty {
-            parts.append(Self.reasoningEffortLabel(active.reasoningEffort))
+        let effectiveEffort = effectiveReasoningEffort(for: active)
+        if !effectiveEffort.isEmpty {
+            parts.append(Self.reasoningEffortLabel(effectiveEffort))
         }
         if !active.serviceTier.isEmpty && supportsServiceTier(for: active) {
             parts.append(Self.serviceTierLabel(active.serviceTier))
@@ -2171,10 +2316,7 @@ final class LocalAgent {
             "tools": toolDefinitions(),
             "stream": true,
         ]
-        let effort = active.reasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !effort.isEmpty {
-            chatBody["reasoning_effort"] = effort
-        }
+        applyReasoningParameters(to: &chatBody, for: active)
         let tier = active.serviceTier.trimmingCharacters(in: .whitespacesAndNewlines)
         if !tier.isEmpty && supportsServiceTier(for: active) {
             chatBody["service_tier"] = tier
@@ -2251,7 +2393,7 @@ final class LocalAgent {
             "store": false,
             "stream": true,
         ]
-        let effort = active.reasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effort = effectiveReasoningEffort(for: active)
         if !effort.isEmpty {
             responsesBody["reasoning"] = ["effort": effort]
         }
@@ -6114,7 +6256,8 @@ enum LocalOAuthClient {
                         expiresAt: 0,
                         accountID: "",
                         models: fetched.ids,
-                        modelNames: fetched.names
+                        modelNames: fetched.names,
+                        modelReasoningEfforts: fetched.efforts
                     )
                 }
                 let err = obj["error"] as? String ?? ""
@@ -6300,15 +6443,13 @@ enum LocalOAuthClient {
                         parsed.append(cleaned)
                     }
                 }
-                if !parsed.isEmpty {
-                    efforts[id] = parsed
-                }
+                efforts[id] = parsed
             }
         }
         return (ids, names, efforts)
     }
 
-    static func fetchCopilotModels(token: String) async -> (ids: [String], names: [String: String]) {
+    static func fetchCopilotModels(token: String) async -> (ids: [String], names: [String: String], efforts: [String: [String]]) {
         var req = URLRequest(url: URL(string: "https://api.githubcopilot.com/models")!)
         req.httpMethod = "GET"
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -6320,12 +6461,17 @@ enum LocalOAuthClient {
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let list = obj["data"] as? [[String: Any]] else {
             let fallback = LocalPresets.named("github-copilot")?.models ?? ["gpt-6.2-sol", "gpt-4.1"]
-            return (fallback, [:])
+            return (fallback, [:], [:])
         }
         var seen = Set<String>()
         var picked: [String] = []
         var names: [String: String] = [:]
+        var efforts: [String: [String]] = [:]
         for item in list {
+            if let policy = item["policy"] as? [String: Any],
+               (policy["state"] as? String)?.lowercased() == "disabled" {
+                continue
+            }
             guard item["model_picker_enabled"] as? Bool == true,
                   let id = item["id"] as? String, !id.isEmpty else { continue }
             if let endpoints = item["supported_endpoints"] as? [String],
@@ -6338,9 +6484,33 @@ enum LocalOAuthClient {
                !display.isEmpty {
                 names[id] = display
             }
+            let supports = (item["capabilities"] as? [String: Any])?["supports"] as? [String: Any]
+            let rawEfforts = (supports?["reasoning_effort"] as? [Any])
+                ?? (item["supported_reasoning_levels"] as? [Any])
+            var parsed: [String] = []
+            if let rawEfforts {
+                for entry in rawEfforts {
+                    let level: String?
+                    if let s = entry as? String {
+                        level = s
+                    } else if let dict = entry as? [String: Any] {
+                        level = (dict["effort"] as? String) ?? (dict["id"] as? String) ?? (dict["level"] as? String)
+                    } else {
+                        level = nil
+                    }
+                    if let cleaned = level?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                       !cleaned.isEmpty,
+                       !parsed.contains(cleaned) {
+                        parsed.append(cleaned)
+                    }
+                }
+            }
+            // Store explicitly even when empty so non-reasoning Copilot models (e.g. gpt-4.1)
+            // hide the effort picker instead of falling back to fake levels.
+            efforts[id] = parsed
         }
         let fallback = LocalPresets.named("github-copilot")?.models ?? ["gpt-6.2-sol", "gpt-4.1"]
-        return (picked.isEmpty ? fallback : picked, names)
+        return (picked.isEmpty ? fallback : picked, names, efforts)
     }
 
     // MARK: Command Code Browser Auth
@@ -6371,12 +6541,13 @@ enum LocalOAuthClient {
             expiresAt: 0,
             accountID: accountID,
             models: fetched.ids,
-            modelNames: fetched.names
+            modelNames: fetched.names,
+            modelReasoningEfforts: fetched.efforts
         )
     }
 
-    static func fetchCommandCodeModels(apiKey: String) async -> (ids: [String], names: [String: String]) {
-        guard let url = URL(string: "\(commandCodeAPIBase)/provider/v1/models") else { return ([], [:]) }
+    static func fetchCommandCodeModels(apiKey: String) async -> (ids: [String], names: [String: String], efforts: [String: [String]]) {
+        guard let url = URL(string: "\(commandCodeAPIBase)/provider/v1/models") else { return ([], [:], [:]) }
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -6387,11 +6558,12 @@ enum LocalOAuthClient {
               let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let list = obj["data"] as? [[String: Any]] else {
-            return ([], [:])
+            return ([], [:], [:])
         }
         var seen = Set<String>()
         var ids: [String] = []
         var names: [String: String] = [:]
+        var efforts: [String: [String]] = [:]
         for item in list {
             guard let id = (item["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !id.isEmpty else { continue }
@@ -6400,8 +6572,31 @@ enum LocalOAuthClient {
                !display.isEmpty {
                 names[id] = display
             }
+            let supports = (item["capabilities"] as? [String: Any])?["supports"] as? [String: Any]
+            let rawEfforts = (item["supported_reasoning_levels"] as? [Any])
+                ?? (supports?["reasoning_effort"] as? [Any])
+                ?? (item["reasoning_efforts"] as? [Any])
+            if let rawEfforts {
+                var parsed: [String] = []
+                for entry in rawEfforts {
+                    let level: String?
+                    if let s = entry as? String {
+                        level = s
+                    } else if let dict = entry as? [String: Any] {
+                        level = (dict["effort"] as? String) ?? (dict["id"] as? String) ?? (dict["level"] as? String)
+                    } else {
+                        level = nil
+                    }
+                    if let cleaned = level?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                       !cleaned.isEmpty,
+                       !parsed.contains(cleaned) {
+                        parsed.append(cleaned)
+                    }
+                }
+                efforts[id] = parsed
+            }
         }
-        return (ids, names)
+        return (ids, names, efforts)
     }
 
     // MARK: Helpers

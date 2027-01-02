@@ -1560,10 +1560,16 @@ internal fun LocalConfigSheet(
                 val modelOptions = remember(activeProvider, agent.catalogProviders) {
                     agent.mergedModelOptions(activeProvider)
                 }
-                val effortOptions = remember(activeProvider) {
-                    listOf("" to "默认") + agent.supportedReasoningEfforts(activeProvider).map { level ->
+                val supportedEfforts = remember(activeProvider) {
+                    agent.supportedReasoningEfforts(activeProvider)
+                }
+                val effortOptions = remember(supportedEfforts) {
+                    listOf("" to "默认") + supportedEfforts.map { level ->
                         level to LocalAgent.reasoningEffortLabel(level)
                     }
+                }
+                val effectiveEffort = remember(activeProvider, supportedEfforts) {
+                    agent.effectiveReasoningEffort(activeProvider)
                 }
                 val supportsTier = remember(activeProvider) { agent.supportsServiceTier(activeProvider) }
                 val tierOptions = remember(activeProvider) {
@@ -1598,18 +1604,21 @@ internal fun LocalConfigSheet(
                                 options = modelOptions.map { mid -> mid to agent.displayName(mid, activeProvider) },
                                 selectedKey = activeProvider.model,
                                 onSelect = { chosen ->
-                                    agent.save(activeProvider.copy(model = chosen))
+                                    val updated = activeProvider.copy(model = chosen)
+                                    agent.save(updated.copy(reasoningEffort = agent.effectiveReasoningEffort(updated)))
                                 },
                             )
                         }
-                        HorizontalDivider(color = palette.hairline, modifier = Modifier.padding(horizontal = 16.dp))
-                        ConfigDropdownRow(
-                            label = "思考力度",
-                            currentText = LocalAgent.reasoningEffortLabel(activeProvider.reasoningEffort),
-                            options = effortOptions,
-                            selectedKey = activeProvider.reasoningEffort,
-                            onSelect = { chosen -> agent.updateActiveReasoningEffort(chosen) },
-                        )
+                        if (supportedEfforts.isNotEmpty()) {
+                            HorizontalDivider(color = palette.hairline, modifier = Modifier.padding(horizontal = 16.dp))
+                            ConfigDropdownRow(
+                                label = "思考力度",
+                                currentText = LocalAgent.reasoningEffortLabel(effectiveEffort),
+                                options = effortOptions,
+                                selectedKey = effectiveEffort,
+                                onSelect = { chosen -> agent.updateActiveReasoningEffort(chosen) },
+                            )
+                        }
                         if (supportsTier) {
                             HorizontalDivider(color = palette.hairline, modifier = Modifier.padding(horizontal = 16.dp))
                             ConfigDropdownRow(
