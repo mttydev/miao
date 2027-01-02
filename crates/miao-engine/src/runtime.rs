@@ -5110,6 +5110,11 @@ async fn execute(
     let mut billed_turns = 0u64;
     let mut reset_allowance = true;
     let mut input_corrections = 0;
+    // Schema rejections the model is self-correcting (prepare refused the call
+    // without executing it). Budgeted together with `input_corrections`, so a
+    // model stuck resending an invalid call pauses the drain instead of
+    // looping red failures until the turn allowance runs out.
+    let mut schema_corrections = 0;
     let mut transport_continuations = 0;
     // Context refusals recovered inside this drain. The window is learned from the
     // refusal itself, so one retry re-assembles a bounded request; a second one
@@ -6251,6 +6256,7 @@ command: None,
                             allowance = policy.max_provider_turns();
                             reset_allowance = true;
                             input_corrections = 0;
+                            schema_corrections = 0;
                             repeats.clear();
                             loop_reported.clear();
                             transport_continuations = 0;
@@ -6732,10 +6738,31 @@ command: None,
                         None => tools.prepare(name, block_input).await,
                     };
                     match prepared {
-                        Err(error) => (
-                            json!({"error":inner.tools.rejection(name, &block["input"], &error)}),
-                            true,
-                        ),
+                        Err(error) => {
+                            let schema = matches!(
+                                error,
+                                ToolError::InvalidInput | ToolError::InvalidArgs(_)
+                            );
+                            if schema {
+                                schema_corrections += 1;
+                            }
+                            let mut result = json!({"error":inner.tools.rejection(name, &block["input"], &error)});
+                            if schema {
+                                // The call never executed; the rejection rides back to
+                                // the model as a correction and the UI renders the row
+                                // quiet instead of as a failure.
+                                result["input_correction"] = json!(true);
+                                inner
+                                    .store
+                                    .record(
+                                        session,
+                                        "tool.input_error",
+                                        json!({"run_id":run,"step":step,"call_id":id,"tool":name,"reason":"schema","attempt":schema_corrections}),
+                                    )
+                                    .await?;
+                            }
+                            (result, true)
+                        }
                         Ok(prepared) => {
                             let auth_started = std::time::Instant::now();
                             let allowed = authorize(
@@ -7151,7 +7178,33 @@ command: None,
                                             (output, is_error)
                                         }
                                         Err(ToolError::Interrupted) => return Ok(()),
-                                        Err(error) => (json!({"error":error.to_string()}), true),
+                                        Err(error) => {
+                                            let schema = matches!(
+                                                error,
+                                                ToolError::InvalidInput | ToolError::InvalidArgs(_)
+                                            );
+                                            if schema {
+                                                schema_corrections += 1;
+                                            }
+                                            let mut result = json!({"error":error.to_string()});
+                                            if schema {
+                                                // The call never executed; the rejection is
+                                                // the same correction contract as the
+                                                // prepare-time one: fed back to the model,
+                                                // counted on the shared leash, rendered
+                                                // quiet instead of as a hard failure.
+                                                result["input_correction"] = json!(true);
+                                                inner
+                                                    .store
+                                                    .record(
+                                                        session,
+                                                        "tool.input_error",
+                                                        json!({"run_id":run,"step":step,"call_id":id,"tool":name,"reason":"schema","attempt":schema_corrections}),
+                                                    )
+                                                    .await?;
+                                            }
+                                            (result, true)
+                                        }
                                     }
                                 }
                             }
@@ -7227,29 +7280,30 @@ command: None,
         if moved {
             return Ok(());
         }
-        if invalid_input && input_corrections <= 2 {
+        let input_recovery = invalid_input || schema_corrections > 0;
+        if input_recovery && input_corrections + schema_corrections <= 2 {
             inner
                 .store
                 .record(
                     session,
                     "tool.input_recovery.continuation",
-                    json!({"run_id":run,"step":step,"attempt":input_corrections}),
+                    json!({"run_id":run,"step":step,"attempt":input_corrections + schema_corrections}),
                 )
                 .await?;
         }
         // The allowance corrects a malformed call twice. A model still writing
-        // unparseable arguments after that will not recover inside this run, so
+        // malformed arguments after that will not recover inside this run, so
         // pause the drain the way an exhausted turn allowance does: the third
         // invalid reply is already settled as a visible error result, and the
         // Session stays usable instead of ending in a fatal provider error.
-        if invalid_input && input_corrections > 2 {
-            inner.store.record(session, "tool.input_recovery.stopped", json!({"run_id":run,"step":step,"reason":"correction_budget","attempts":input_corrections})).await?;
+        if input_recovery && input_corrections + schema_corrections > 2 {
+            inner.store.record(session, "tool.input_recovery.stopped", json!({"run_id":run,"step":step,"reason":"correction_budget","attempts":input_corrections + schema_corrections})).await?;
             inner
                 .store
                 .inject(
                     session,
                     &format!("correction-{run}"),
-                    "Stopped after the model repeatedly produced invalid JSON tool arguments. Send a message to continue.",
+                    "Stopped after the model repeatedly produced invalid tool arguments. Send a message to continue.",
                     "engine",
                 )
                 .await?;
@@ -8600,6 +8654,7 @@ command: None,
                 allowance = policy.max_provider_turns();
                 reset_allowance = true;
                 input_corrections = 0;
+                schema_corrections = 0;
                 transport_continuations = 0;
                 empty_completions = 0;
                 context_claim_corrections = 0;

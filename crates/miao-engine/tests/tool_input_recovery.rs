@@ -234,6 +234,158 @@ async fn real_wire_correction_preserves_completed_write_and_durable_error_withou
     }
 }
 
+// A schema-rejected call (a field the write face refuses) never executes: the
+// rejection rides back to the model marked as an input correction, and the
+// same leash that bounds invalid-JSON replies stops the drain at the third
+// strike instead of looping red failures until the turn allowance runs out.
+#[tokio::test]
+async fn schema_rejection_settles_as_a_budgeted_input_correction() {
+    for backend in 0..3 {
+        let dir = tempfile::tempdir().unwrap();
+        let first = fixture(
+            backend,
+            &[(
+                "bad-1",
+                "write_file",
+                &json!({
+                    "path": dir.path().join("audit"),
+                    "text": "once",
+                    "expected_sha256": null,
+                    "unexpected_field": true,
+                })
+                .to_string(),
+            )],
+            None,
+        );
+        let second = fixture(
+            backend,
+            &[(
+                "bad-2",
+                "write_file",
+                &json!({
+                    "path": dir.path().join("audit"),
+                    "text": "twice",
+                    "expected_sha256": null,
+                    "unexpected_field": true,
+                })
+                .to_string(),
+            )],
+            None,
+        );
+        let third = fixture(
+            backend,
+            &[(
+                "bad-3",
+                "write_file",
+                &json!({
+                    "path": dir.path().join("audit"),
+                    "text": "thrice",
+                    "expected_sha256": null,
+                    "unexpected_field": true,
+                })
+                .to_string(),
+            )],
+            None,
+        );
+        let (url, mut requests, server) =
+            common::endpoint(vec![(200, first), (200, second), (200, third)]).await;
+        let provider: Arc<dyn Provider> = match backend {
+            0 => Arc::new(Anthropic::new(url, "fixture".into(), "model".into()).unwrap()),
+            1 => Arc::new(OpenAIChat::new(url, "fixture".into(), "model".into()).unwrap()),
+            _ => Arc::new(OpenAIResponses::new(url, "fixture".into(), "model".into()).unwrap()),
+        };
+        let store = Store::open(dir.path().join("engine.db")).await.unwrap();
+        let runtime = Runtime::with_policy(
+            store.clone(),
+            provider,
+            Tools::new(dir.path()).await.unwrap(),
+            Policy::new(Config {
+                mode: Mode::Workspace,
+                rules: vec![Rule {
+                    tool: "write_file".into(),
+                    path: "**".into(),
+                    decision: Decision::Allow,
+                }],
+                ..Config::default()
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        runtime
+            .admit(
+                Input {
+                    agent_references: Default::default(),
+                    command: None,
+                    session_id: "s".into(),
+                    input_id: "human".into(),
+                    prompt: "write with a field the schema refuses".into(),
+                    delivery: Delivery::Steer,
+                },
+                true,
+            )
+            .await
+            .unwrap();
+        let stopped = async {
+            for _ in 0..1500 {
+                let events = store.events("s", 0, 1000).await.unwrap();
+                if events
+                    .iter()
+                    .any(|event| event.kind == "tool.input_recovery.stopped")
+                {
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            false
+        };
+        let saw_stopped = tokio::time::timeout(std::time::Duration::from_secs(15), stopped)
+            .await
+            .unwrap_or(false);
+        let events = store.events("s", 0, 1000).await.unwrap();
+        if !saw_stopped {
+            panic!(
+                "stopped event never arrived; events: {}",
+                serde_json::to_string(&events).unwrap()
+            );
+        }
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind == "tool.input_error" && event.data["reason"] == "schema")
+                .count(),
+            3
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| {
+                    event.kind == "tool.completed" && event.data["result"]["input_correction"] == true
+                })
+                .count(),
+            3
+        );
+        assert_eq!(
+            events
+                .iter()
+                .find(|event| event.kind == "tool.input_recovery.stopped")
+                .unwrap()
+                .data["reason"],
+            "correction_budget"
+        );
+        // The rejected call never executed, so nothing reached the workspace.
+        assert!(!dir.path().join("audit").exists());
+        server.await.unwrap();
+        let mut captured = Vec::<Value>::new();
+        while let Some(request) = requests.recv().await {
+            captured.push(request);
+        }
+        // The budget stops the drain at the third strike: no fourth turn.
+        assert_eq!(captured.len(), 3);
+        runtime.shutdown().await;
+    }
+}
+
 #[tokio::test]
 async fn changing_invalid_calls_cannot_bypass_the_two_correction_allowance() {
     for backend in 0..3 {

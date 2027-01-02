@@ -125,7 +125,36 @@ pub fn lines(
             fold,
         ),
     }
+    if input_correction(tool) {
+        quiet(&mut out, theme);
+    }
     out
+}
+
+/// Whether the engine settled this failed call as an input correction: the
+/// call never executed and its rejection was fed back for the model to fix,
+/// so the row reads as a quiet retry rather than as a hard failure.
+fn input_correction(tool: &ToolPart) -> bool {
+    tool.failed
+        && tool
+            .output
+            .as_deref()
+            .and_then(parse_json)
+            .and_then(|result| result.get("input_correction").and_then(Value::as_bool))
+            .unwrap_or(false)
+}
+
+/// Demote the rejection body's error colour to muted text for a correcting
+/// call: the model receives the same wording, so painting it as a hard failure
+/// would read as a crashed turn while the run quietly continues.
+fn quiet(rows: &mut [Line<'static>], theme: &Theme) {
+    for line in rows.iter_mut() {
+        for span in &mut line.spans {
+            if span.style.fg == Some(theme.palette.error) {
+                span.style = span.style.fg(theme.palette.text_muted);
+            }
+        }
+    }
 }
 
 /// Engine tool name to the product vocabulary the TS renderers switch on.
@@ -309,7 +338,9 @@ fn header_with(
     // Each state gets its own glyph as well as its own colour: a finished call
     // reads as a tick and a failed one as a cross even in a monochrome theme,
     // where both dots were the same shape and only the colour told them apart.
-    let (glyph, glyph_style) = if tool.failed {
+    let (glyph, glyph_style) = if tool.failed && input_correction(tool) {
+        ("↻", Style::new().fg(palette.warning))
+    } else if tool.failed {
         ("✗", Style::new().fg(palette.error))
     } else if tool.output.is_some() {
         ("✓", Style::new().fg(palette.success))
@@ -1942,6 +1973,32 @@ mod tests {
             failed,
             unreturned: false,
         }
+    }
+
+    /// A schema-rejected call the engine feeds back for correction reads as a
+    /// quiet retry, not as a hard failure: the run continues after this row,
+    /// so the rejection text stays visible but muted and the glyph is the
+    /// retry mark, never the cross.
+    #[test]
+    fn an_input_correction_reads_as_a_quiet_retry_not_a_failure() {
+        let theme = theme();
+        let call = tool(
+            "todowrite",
+            serde_json::json!({"todos": []}),
+            Some(json!({
+                "error": "invalid tool input: todowrite does not accept todos[0].verified",
+                "input_correction": true,
+            })),
+            true,
+        );
+        let text = format!("{:?}", lines(&call, None, &theme, false, None));
+        assert!(text.contains('↻'), "the correction glyph shows: {text}");
+        assert!(!text.contains('✗'), "no failure glyph: {text}");
+        let error_debug = format!("{:?}", theme.palette.error);
+        assert!(
+            !text.contains(&error_debug),
+            "the rejection body is muted, not error-coloured: {text}"
+        );
     }
 
     /// A refused session call must show the engine's own error. The typed
