@@ -250,6 +250,7 @@ fun ChatMessageBubble(
     headerContent: (@Composable () -> Unit)? = null,
     footerInsideContent: (@Composable () -> Unit)? = null,
     footerMeta: String? = null,
+    footerTimeMs: Long? = null,
     showActions: Boolean = !isUser && text.isNotBlank(),
     isTerminalScreen: Boolean = false,
     onOpenSelectSheet: ((String) -> Unit)? = null,
@@ -382,12 +383,17 @@ fun ChatMessageBubble(
             }
         }
 
-        if (showActions || !footerMeta.isNullOrBlank()) {
+        if (showActions || !footerMeta.isNullOrBlank() || footerTimeMs != null) {
             Row(
                 modifier = Modifier.padding(top = 5.dp, start = 4.dp, end = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(14.dp),
             ) {
+                footerTimeMs?.let { ms ->
+                    MessageTime.compact(ms)?.let { stamp ->
+                        Text(text = stamp, fontSize = 11.sp, color = palette.tertiaryText)
+                    }
+                }
                 if (showActions) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,

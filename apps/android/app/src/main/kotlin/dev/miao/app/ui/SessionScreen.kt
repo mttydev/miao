@@ -941,6 +941,7 @@ private fun RemoteMessageBubble(
                     isUser = true,
                     text = cleanedText,
                     showActions = false,
+                    footerTimeMs = item.createdAtMs,
                     onOpenSelectSheet = onOpenSelectSheet,
                     headerContent = if (item.attachments.isNotEmpty()) {
                         {
@@ -990,6 +991,7 @@ private fun RemoteMessageBubble(
             isUser = false,
             text = item.text,
             footerMeta = item.modelLabel,
+            footerTimeMs = if (item.isTerminalScreen) null else item.createdAtMs,
             showActions = !item.isRunning && item.text.isNotBlank(),
             isTerminalScreen = item.isTerminalScreen,
             onOpenSelectSheet = onOpenSelectSheet,

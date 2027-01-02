@@ -124,6 +124,7 @@ data class LocalMessage(
     val files: List<String> = emptyList(),
     val modelImages: List<String> = emptyList(),
     val attachmentContext: String? = null,
+    val createdAtMs: Long? = null,
 ) {
     enum class Role(val wire: String) {
         User("user"),
@@ -155,6 +156,7 @@ data class LocalMessage(
         "files" to JsonValue.Arr(files.map { JsonValue.of(it) }),
         "modelImages" to JsonValue.Arr(modelImages.map { JsonValue.of(it) }),
         "attachmentContext" to (attachmentContext?.let { JsonValue.of(it) } ?: JsonValue.Null),
+        "createdAtMs" to (createdAtMs?.let { JsonValue.of(it) } ?: JsonValue.Null),
     )
 
     companion object {
@@ -169,6 +171,7 @@ data class LocalMessage(
                 files = (value["files"]?.array ?: emptyList()).mapNotNull { it.string },
                 modelImages = (value["modelImages"]?.array ?: emptyList()).mapNotNull { it.string },
                 attachmentContext = value["attachmentContext"]?.string?.takeIf { it.isNotBlank() },
+                createdAtMs = value["createdAtMs"]?.long?.takeIf { it > 0L },
             )
         }
     }

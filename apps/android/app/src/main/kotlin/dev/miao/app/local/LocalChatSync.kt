@@ -228,6 +228,7 @@ object LocalChatSyncEngine {
                 fileBlobs = blobs,
                 fileRefs = refs,
                 attachmentContext = msg.attachmentContext,
+                createdAtMs = msg.createdAtMs,
             )
         }
 
@@ -432,6 +433,7 @@ object LocalChatSyncEngine {
                             files = m.files,
                             modelImages = emptyList(),
                             attachmentContext = m.attachmentContext,
+                            createdAtMs = m.createdAtMs,
                         )
                     }
                     val targetID = existing?.id ?: key

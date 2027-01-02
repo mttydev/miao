@@ -55,6 +55,7 @@ public struct HubChatMessageSync: Codable, Sendable, Equatable {
     public let fileBlobs: [String: String]
     public let fileRefs: [String: String]
     public let attachmentContext: String?
+    public let createdAtMs: Int64?
 
     public init(
         id: String,
@@ -65,7 +66,8 @@ public struct HubChatMessageSync: Codable, Sendable, Equatable {
         files: [String] = [],
         fileBlobs: [String: String] = [:],
         fileRefs: [String: String] = [:],
-        attachmentContext: String? = nil
+        attachmentContext: String? = nil,
+        createdAtMs: Int64? = nil
     ) {
         self.id = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         self.role = role
@@ -76,10 +78,11 @@ public struct HubChatMessageSync: Codable, Sendable, Equatable {
         self.fileBlobs = fileBlobs
         self.fileRefs = fileRefs
         self.attachmentContext = attachmentContext
+        self.createdAtMs = createdAtMs
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, role, text, toolName, images, files, fileBlobs, fileRefs, attachmentContext
+        case id, role, text, toolName, images, files, fileBlobs, fileRefs, attachmentContext, createdAtMs
     }
 
     public init(from decoder: Decoder) throws {
@@ -93,6 +96,7 @@ public struct HubChatMessageSync: Codable, Sendable, Equatable {
         fileBlobs = try container.decodeIfPresent([String: String].self, forKey: .fileBlobs) ?? [:]
         fileRefs = try container.decodeIfPresent([String: String].self, forKey: .fileRefs) ?? [:]
         attachmentContext = try container.decodeIfPresent(String.self, forKey: .attachmentContext)
+        createdAtMs = try container.decodeIfPresent(Int64.self, forKey: .createdAtMs)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -110,6 +114,7 @@ public struct HubChatMessageSync: Codable, Sendable, Equatable {
             try container.encode(fileRefs, forKey: .fileRefs)
         }
         try container.encodeIfPresent(attachmentContext, forKey: .attachmentContext)
+        try container.encodeIfPresent(createdAtMs, forKey: .createdAtMs)
     }
 }
 
