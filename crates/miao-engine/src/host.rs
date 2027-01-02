@@ -734,10 +734,13 @@ impl Host {
                 external_session_id,
                 model,
                 thought_level,
+                attachments,
             } => {
                 let trimmed_prompt = prompt.trim();
-                if trimmed_prompt.is_empty() {
-                    return Err(Error::Invalid("acp prompt cannot be empty".into()));
+                if trimmed_prompt.is_empty() && attachments.is_empty() {
+                    return Err(Error::Invalid(
+                        "acp prompt and attachments cannot both be empty".into(),
+                    ));
                 }
                 let tools_root = crate::acp_registry::default_tools_root();
                 let mut dirs: Vec<std::path::PathBuf> =
@@ -765,6 +768,7 @@ impl Host {
                     external_session_id,
                     model,
                     thought_level,
+                    attachments,
                 );
                 Ok(json!({
                     "run_id": run_id,
@@ -1292,6 +1296,7 @@ fn acp_run_store() -> &'static std::sync::Mutex<AcpRunStore> {
     STORE.get_or_init(|| std::sync::Mutex::new(AcpRunStore::default()))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_acp_run(
     agent: crate::acp_client::AgentConfig,
     cwd: std::path::PathBuf,
@@ -1300,6 +1305,7 @@ fn start_acp_run(
     external_session_id: Option<String>,
     model: Option<String>,
     thought_level: Option<String>,
+    attachments: Vec<crate::acp_client::AcpPromptAttachment>,
 ) -> String {
     let run_id = format!("acprun_{}", uuid::Uuid::new_v4().simple());
     let cancel = tokio_util::sync::CancellationToken::new();
@@ -1346,6 +1352,7 @@ fn start_acp_run(
                 external_session_id: external_session_id.as_deref(),
                 model: model.as_deref(),
                 thought_level: thought_level.as_deref(),
+                attachments: &attachments,
             },
             cancel.clone(),
             Some(progress),

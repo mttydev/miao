@@ -906,6 +906,7 @@ pub enum Command {
     /// a `run_id` for streaming status polling and cancellation.
     AcpRunStart {
         name: String,
+        #[serde(default)]
         prompt: String,
         #[serde(default)]
         workspace: Option<String>,
@@ -917,6 +918,8 @@ pub enum Command {
         model: Option<String>,
         #[serde(default)]
         thought_level: Option<String>,
+        #[serde(default)]
+        attachments: Vec<crate::acp_client::AcpPromptAttachment>,
     },
     /// Poll live streaming text, tool calls, capabilities, and terminal state
     /// of an external ACP run started by `AcpRunStart`.

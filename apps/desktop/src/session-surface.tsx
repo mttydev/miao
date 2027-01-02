@@ -3465,7 +3465,9 @@ export function SessionSurface(props: {
 
   const submitAcpPrompt = async (rawText: string) => {
     const trimmed = rawText.trim()
-    if (!trimmed || busy() || isAcpRunning()) return
+    const currentAttached = attached()
+    const currentMentions = mentions()
+    if ((!trimmed && currentAttached.length === 0 && currentMentions.length === 0) || busy() || isAcpRunning()) return
     const agent = selectedAcpAgent()
     if (!agent) {
       setError(desktop.isZh() ? "未找到所选外部 ACP 代理，请在设置中刷新列表。" : "Selected external ACP agent is unavailable.")
@@ -3480,6 +3482,34 @@ export function SessionSurface(props: {
       return
     }
 
+    const acpAttachments = currentAttached.flatMap((item) =>
+      typeof item.data === "string" && item.data.length > 0
+        ? [{ data: item.data, mime: item.mime, name: item.name }]
+        : [],
+    )
+    const turnAttachments = currentAttached.map((item) => ({
+      name: item.name,
+      mime: item.mime,
+      ...(typeof item.data === "string" && item.mime.startsWith("image/")
+        ? { previewUrl: `data:${item.mime};base64,${item.data}` }
+        : {}),
+    }))
+    const extractedSections = currentAttached
+      .filter((item) => !item.data && typeof item.extractedText === "string" && item.extractedText.trim().length > 0)
+      .map((item) => `[Attachment: ${item.name}]\n${item.extractedText!.trim()}`)
+    const localFiles = currentAttached.filter(
+      (item): item is DesktopAttachment & { localPath: string } =>
+        typeof item.localPath === "string" && item.localPath.length > 0,
+    )
+    const basePrompt = composePromptWithLocalAttachments(
+      composePromptWithMentions(trimmed, currentMentions, {
+        changedFiles: changedFilePaths(),
+        artifactFiles: artifactFilePaths(),
+      }),
+      localFiles,
+    )
+    const composedPrompt = [basePrompt, ...extractedSections].filter((part) => part.trim().length > 0).join("\n\n")
+
     setError(undefined)
     setBusy(true)
     const existing = activeAcpSession()
@@ -3492,6 +3522,7 @@ export function SessionSurface(props: {
         model: chosenModel,
         thoughtLevel: chosenThought,
         tier: chosenTier,
+        fallbackTitle: currentAttached[0]?.name,
       })
     const turnId = `acpturn_${crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`
     const now = Date.now()
@@ -3503,6 +3534,7 @@ export function SessionSurface(props: {
         state: "running" as const,
         toolCalls: [],
         violations: [],
+        ...(turnAttachments.length > 0 ? { attachments: turnAttachments } : {}),
         model: chosenModel,
         thoughtLevel: chosenThought,
         createdAt: now,
@@ -3555,12 +3587,13 @@ export function SessionSurface(props: {
     try {
       const started = await reader.acpRunStart({
         name: agent.id,
-        prompt: trimmed,
+        prompt: composedPrompt,
         workspace: props.workspace,
         ceiling: guardrailToAcpCeiling(activeGuardrail()),
         external_session_id: existing?.externalSessionId,
         model: chosenModel,
         thought_level: chosenThought,
+        ...(acpAttachments.length > 0 ? { attachments: acpAttachments } : {}),
       })
       setActiveAcpRunId(started.run_id)
       stopAcpPolling()
@@ -6384,8 +6417,35 @@ export function SessionSurface(props: {
                         {(turn) => (
                           <div class="flex flex-col gap-3">
                             <div class="flex justify-end">
-                              <div class="max-w-[85%] rounded-2xl border border-v2-border-border-muted/70 bg-v2-background-bg-layer-01/90 px-4 py-2.5 text-[14px] leading-relaxed text-v2-text-text-base whitespace-pre-wrap break-words">
-                                {turn.prompt}
+                              <div class="flex max-w-[85%] flex-col gap-2 rounded-2xl border border-v2-border-border-muted/70 bg-v2-background-bg-layer-01/90 px-4 py-2.5 text-[14px] leading-relaxed text-v2-text-text-base whitespace-pre-wrap break-words">
+                                <Show when={(turn.attachments?.length ?? 0) > 0}>
+                                  <div class="flex flex-wrap gap-2">
+                                    <For each={turn.attachments ?? []}>
+                                      {(att) => (
+                                        <Show
+                                          when={att.previewUrl}
+                                          fallback={
+                                            <span class="inline-flex items-center gap-1 rounded-lg border border-v2-border-border-muted bg-v2-background-bg-base px-2 py-1 text-[11.5px] text-v2-text-text-muted">
+                                              <PaperclipIcon class="size-3 shrink-0" />
+                                              <span class="max-w-[180px] truncate">{att.name}</span>
+                                            </span>
+                                          }
+                                        >
+                                          {(src) => (
+                                            <img
+                                              src={src()}
+                                              alt={att.name}
+                                              class="max-h-48 max-w-[260px] rounded-xl border border-v2-border-border-muted/70 object-contain"
+                                            />
+                                          )}
+                                        </Show>
+                                      )}
+                                    </For>
+                                  </div>
+                                </Show>
+                                <Show when={turn.prompt.length > 0}>
+                                  <div>{turn.prompt}</div>
+                                </Show>
                               </div>
                             </div>
                             <div class="flex flex-col gap-2">

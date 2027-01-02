@@ -230,4 +230,22 @@ describe("acp-sessions", () => {
     expect(formatAcpQuotaReset("2027-01-03T00:17:05Z", true, now)).toBe("1d 10h 后刷新")
     expect(formatAcpQuotaReset("2027-01-03T00:17:05Z", false, now)).toBe("Refreshes in 1d 10h")
   })
+
+  test("createAcpExternalSession uses fallbackTitle when prompt is empty (image-only send)", () => {
+    const session = createAcpExternalSession(
+      {
+        id: "agy",
+        label: "Antigravity (ACP)",
+        description: "Antigravity CLI over ACP",
+        command: ["agy", "acp"],
+        trust: "official",
+        available: true,
+        configured: false,
+      },
+      "   ",
+      "/workspace/demo",
+      { fallbackTitle: "image.png" },
+    )
+    expect(session.title).toBe("image.png")
+  })
 })

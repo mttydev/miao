@@ -3024,7 +3024,9 @@ export function InspectorPanel(props: InspectorProps) {
                                   <div class="min-w-0 flex-1">
                                     <div class="flex items-center gap-1.5">
                                       <span class="font-mono text-[10px] text-v2-text-text-faint">#{idx() + 1}</span>
-                                      <span class="truncate text-11-medium text-v2-text-text-base">{turn.prompt}</span>
+                                      <span class="truncate text-11-medium text-v2-text-text-base">
+                                        {turn.prompt || turn.attachments?.[0]?.name || (desktop.isZh() ? "（附件）" : "(Attachment)")}
+                                      </span>
                                     </div>
                                     <div class="mt-1 flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-v2-text-text-faint">
                                       <Show when={turn.model}>
