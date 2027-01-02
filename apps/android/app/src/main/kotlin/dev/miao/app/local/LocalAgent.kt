@@ -30,6 +30,7 @@ import java.io.File
 import java.io.IOException
 import java.net.ConnectException
 import java.net.SocketTimeoutException
+import java.net.URI
 import java.net.UnknownHostException
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -238,10 +239,146 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         return seen.toList()
     }
 
+    private enum class ReasoningWireDialect {
+        OpenaiResponses,
+        GithubCopilot,
+        CommandCode,
+        VolcengineArk,
+        Deepseek,
+        Zhipu,
+        Dashscope,
+        OpenaiChat,
+    }
+
+    private fun reasoningDialect(target: LocalProvider): ReasoningWireDialect {
+        when (target.authKind) {
+            LocalProvider.AuthKind.OpenaiOAuth -> return ReasoningWireDialect.OpenaiResponses
+            LocalProvider.AuthKind.GithubCopilotOAuth -> return ReasoningWireDialect.GithubCopilot
+            LocalProvider.AuthKind.CommandCodeOAuth -> return ReasoningWireDialect.CommandCode
+            LocalProvider.AuthKind.ApiKey -> Unit
+        }
+        val host = runCatching { URI(target.baseURL).host }.getOrNull()?.lowercase(Locale.ROOT)
+            ?: target.baseURL.lowercase(Locale.ROOT)
+        return when {
+            host.contains("volces.com") || host.contains("miao.biz") -> ReasoningWireDialect.VolcengineArk
+            host.contains("deepseek.com") -> ReasoningWireDialect.Deepseek
+            host.contains("bigmodel.cn") -> ReasoningWireDialect.Zhipu
+            host.contains("dashscope.aliyuncs.com") -> ReasoningWireDialect.Dashscope
+            else -> ReasoningWireDialect.OpenaiChat
+        }
+    }
+
+    private fun isClearlyNonReasoningModel(model: String): Boolean {
+        val lower = model.trim().lowercase(Locale.ROOT)
+        if (lower.isEmpty()) return true
+        val leaf = lower.substringAfterLast('/')
+        return listOf(
+            "gpt-4o", "gpt-4.1", "gpt-4-", "gpt-3.5",
+            "qwen-turbo", "qwen-long",
+            "doubao-lite", "doubao-pro",
+        ).any { leaf.startsWith(it) }
+    }
+
     fun supportedReasoningEfforts(target: LocalProvider = provider): List<String> {
-        val fetched = target.modelReasoningEfforts[target.model]
-        if (!fetched.isNullOrEmpty()) return fetched
-        return listOf("low", "medium", "high", "xhigh")
+        // Explicit live capability list (including empty list for non-reasoning Copilot models)
+        // always takes precedence over heuristics.
+        if (target.modelReasoningEfforts.containsKey(target.model)) {
+            return target.modelReasoningEfforts[target.model].orEmpty()
+        }
+        val modelLower = target.model.trim().lowercase(Locale.ROOT)
+        if (modelLower.isEmpty()) return emptyList()
+        val leaf = modelLower.substringAfterLast('/')
+        return when (reasoningDialect(target)) {
+            ReasoningWireDialect.OpenaiResponses -> when {
+                isClearlyNonReasoningModel(leaf) -> emptyList()
+                leaf.contains("codex-mini") || leaf.startsWith("o1") || leaf.startsWith("o3") || leaf.startsWith("o4") ->
+                    listOf("low", "medium", "high")
+                else -> listOf("low", "medium", "high", "xhigh")
+            }
+            ReasoningWireDialect.GithubCopilot, ReasoningWireDialect.CommandCode ->
+                if (isClearlyNonReasoningModel(leaf)) emptyList() else listOf("low", "medium", "high")
+            ReasoningWireDialect.VolcengineArk ->
+                if (isClearlyNonReasoningModel(leaf)) emptyList() else listOf("minimal", "low", "medium", "high")
+            ReasoningWireDialect.Deepseek -> when (leaf) {
+                "deepseek-reasoner" -> emptyList()
+                "deepseek-chat" -> listOf("none", "high")
+                else -> listOf("none", "low", "high", "max")
+            }
+            ReasoningWireDialect.Zhipu -> listOf("none", "enabled")
+            ReasoningWireDialect.Dashscope ->
+                if (isClearlyNonReasoningModel(leaf)) emptyList() else listOf("none", "low", "medium", "high")
+            ReasoningWireDialect.OpenaiChat -> {
+                if (isClearlyNonReasoningModel(leaf)) return emptyList()
+                val host = runCatching { URI(target.baseURL).host }.getOrNull()?.lowercase(Locale.ROOT)
+                    ?: target.baseURL.lowercase(Locale.ROOT)
+                if ((host.contains("openai.com") || host.contains("openrouter.ai")) &&
+                    (leaf.startsWith("gpt-6") || leaf.startsWith("gpt-5.4") || leaf.startsWith("gpt-5.5") || leaf.startsWith("gpt-5.6"))
+                ) {
+                    listOf("low", "medium", "high", "xhigh")
+                } else {
+                    listOf("low", "medium", "high")
+                }
+            }
+        }
+    }
+
+    fun effectiveReasoningEffort(target: LocalProvider = provider): String {
+        val raw = target.reasoningEffort.trim()
+        if (raw.isEmpty()) return ""
+        val supported = supportedReasoningEfforts(target)
+        return supported.firstOrNull { it.equals(raw, ignoreCase = true) } ?: ""
+    }
+
+    private fun applyReasoningParameters(payloadMap: MutableMap<String, JsonValue>, target: LocalProvider) {
+        val effort = effectiveReasoningEffort(target)
+        if (effort.isEmpty()) return
+        when (reasoningDialect(target)) {
+            ReasoningWireDialect.VolcengineArk -> {
+                if (effort == "none" || effort == "minimal") {
+                    payloadMap["thinking"] = JsonValue.obj("type" to JsonValue.of("disabled"))
+                    payloadMap["reasoning_effort"] = JsonValue.of("minimal")
+                } else {
+                    payloadMap["thinking"] = JsonValue.obj("type" to JsonValue.of("enabled"))
+                    payloadMap["reasoning_effort"] = JsonValue.of(effort)
+                }
+            }
+            ReasoningWireDialect.Deepseek -> {
+                if (effort == "none") {
+                    payloadMap["thinking"] = JsonValue.obj("type" to JsonValue.of("disabled"))
+                } else {
+                    payloadMap["thinking"] = JsonValue.obj("type" to JsonValue.of("enabled"))
+                    payloadMap["reasoning_effort"] = JsonValue.of(effort)
+                }
+            }
+            ReasoningWireDialect.Zhipu -> {
+                payloadMap["thinking"] = JsonValue.obj(
+                    "type" to JsonValue.of(if (effort == "none") "disabled" else "enabled"),
+                )
+            }
+            ReasoningWireDialect.Dashscope -> {
+                when (effort) {
+                    "none" -> payloadMap["enable_thinking"] = JsonValue.of(false)
+                    "low" -> {
+                        payloadMap["enable_thinking"] = JsonValue.of(true)
+                        payloadMap["thinking_budget"] = JsonValue.of(2048)
+                    }
+                    "medium" -> {
+                        payloadMap["enable_thinking"] = JsonValue.of(true)
+                        payloadMap["thinking_budget"] = JsonValue.of(8192)
+                    }
+                    else -> {
+                        payloadMap["enable_thinking"] = JsonValue.of(true)
+                        payloadMap["thinking_budget"] = JsonValue.of(24576)
+                    }
+                }
+            }
+            ReasoningWireDialect.OpenaiResponses,
+            ReasoningWireDialect.GithubCopilot,
+            ReasoningWireDialect.CommandCode,
+            ReasoningWireDialect.OpenaiChat -> {
+                payloadMap["reasoning_effort"] = JsonValue.of(effort)
+            }
+        }
     }
 
     fun supportsServiceTier(target: LocalProvider = provider): Boolean {
@@ -275,8 +412,9 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
             val baseName = displayName(active.model, active).ifBlank { active.model }
             if (baseName.isBlank()) return "配置本地模型"
             val parts = mutableListOf(baseName)
-            if (active.reasoningEffort.isNotBlank()) {
-                parts += reasoningEffortLabel(active.reasoningEffort)
+            val effectiveEffort = effectiveReasoningEffort(active)
+            if (effectiveEffort.isNotBlank()) {
+                parts += reasoningEffortLabel(effectiveEffort)
             }
             if (active.serviceTier.isNotBlank() && supportsServiceTier(active)) {
                 parts += serviceTierLabel(active.serviceTier)
@@ -365,32 +503,27 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         val current = provider
         if (!current.isOAuth || current.apiKey.isBlank()) return
         runCatching {
-            var fetchedEfforts: Map<String, List<String>> = emptyMap()
-            val fetched: Pair<List<String>, Map<String, String>> = when (current.authKind) {
+            val fetched = when (current.authKind) {
                 LocalProvider.AuthKind.GithubCopilotOAuth -> LocalOAuthClient.fetchCopilotModels(current.apiKey)
                 LocalProvider.AuthKind.OpenaiOAuth -> {
                     val active = runCatching { ensureFreshOpenAIToken(current.id, force = false) }.getOrDefault(current)
-                    val codex = LocalOAuthClient.fetchOpenAICodexModels(active.apiKey, active.oauthAccountID)
-                    fetchedEfforts = codex.efforts
-                    codex.ids to codex.names
+                    LocalOAuthClient.fetchOpenAICodexModels(active.apiKey, active.oauthAccountID)
                 }
                 LocalProvider.AuthKind.CommandCodeOAuth -> LocalOAuthClient.fetchCommandCodeModels(current.apiKey)
-                LocalProvider.AuthKind.ApiKey -> emptyList<String>() to emptyMap()
+                LocalProvider.AuthKind.ApiKey -> CodexModelsResult(emptyList(), emptyMap(), emptyMap())
             }
-            val (ids, names) = fetched
-            if (ids.isNotEmpty() || names.isNotEmpty() || fetchedEfforts.isNotEmpty()) {
+            if (fetched.ids.isNotEmpty() || fetched.names.isNotEmpty() || fetched.efforts.isNotEmpty()) {
                 val latest = providers.firstOrNull { it.id == current.id } ?: current
-                val mergedNames = latest.modelNames + names
-                val mergedEfforts = latest.modelReasoningEfforts + fetchedEfforts
-                val nextModel = latest.model.ifBlank { ids.firstOrNull().orEmpty() }
-                save(
-                    latest.copy(
-                        model = nextModel,
-                        availableModels = if (ids.isNotEmpty()) ids else latest.availableModels,
-                        modelNames = mergedNames,
-                        modelReasoningEfforts = mergedEfforts,
-                    ),
+                val mergedNames = latest.modelNames + fetched.names
+                val mergedEfforts = latest.modelReasoningEfforts + fetched.efforts
+                val nextModel = latest.model.ifBlank { fetched.ids.firstOrNull().orEmpty() }
+                val candidate = latest.copy(
+                    model = nextModel,
+                    availableModels = if (fetched.ids.isNotEmpty()) fetched.ids else latest.availableModels,
+                    modelNames = mergedNames,
+                    modelReasoningEfforts = mergedEfforts,
                 )
+                save(candidate.copy(reasoningEffort = effectiveReasoningEffort(candidate)))
             }
         }
     }
@@ -489,12 +622,17 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
     }
 
     fun save(next: LocalProvider) {
-        providers = if (providers.any { it.id == next.id }) {
-            providers.map { if (it.id == next.id) next else it }
+        val sanitized = if (next.model.isNotBlank()) {
+            next.copy(reasoningEffort = effectiveReasoningEffort(next))
         } else {
-            providers + next
+            next
         }
-        if (selectedID == null) selectedID = next.id
+        providers = if (providers.any { it.id == sanitized.id }) {
+            providers.map { if (it.id == sanitized.id) sanitized else it }
+        } else {
+            providers + sanitized
+        }
+        if (selectedID == null) selectedID = sanitized.id
         storeConfig()
     }
 
@@ -1116,10 +1254,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
             "tools" to JsonValue.Arr(toolDefinitions()),
             "stream" to JsonValue.of(true),
         )
-        val effort = current.reasoningEffort.trim()
-        if (effort.isNotEmpty()) {
-            payloadMap["reasoning_effort"] = JsonValue.of(effort)
-        }
+        applyReasoningParameters(payloadMap, current)
         val tier = current.serviceTier.trim()
         if (tier.isNotEmpty() && supportsServiceTier(current)) {
             payloadMap["service_tier"] = JsonValue.of(tier)
@@ -1308,7 +1443,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
             "store" to JsonValue.of(false),
             "stream" to JsonValue.of(true),
         )
-        val effort = active.reasoningEffort.trim()
+        val effort = effectiveReasoningEffort(active)
         if (effort.isNotEmpty()) {
             payloadMap["reasoning"] = JsonValue.obj("effort" to JsonValue.of(effort))
         }
@@ -3144,6 +3279,7 @@ class LocalAgent(private val context: Context, private val scope: CoroutineScope
         fun reasoningEffortLabel(raw: String): String = when (raw.trim().lowercase(Locale.ROOT)) {
             "" -> "默认"
             "none" -> "关闭"
+            "enabled" -> "开启"
             "minimal" -> "极低"
             "low" -> "低"
             "medium" -> "中"

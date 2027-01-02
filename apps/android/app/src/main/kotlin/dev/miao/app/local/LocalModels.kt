@@ -68,8 +68,9 @@ data class LocalProvider(
                 ?: emptyMap()
             val effortsMap = (value["modelReasoningEfforts"] as? JsonValue.Obj)?.entries
                 ?.mapNotNull { (k, v) ->
-                    val levels = (v.array ?: emptyList()).mapNotNull { it.string?.takeIf(String::isNotBlank) }
-                    if (levels.isEmpty()) null else k to levels
+                    val arr = v.array ?: return@mapNotNull null
+                    val levels = arr.mapNotNull { it.string?.takeIf(String::isNotBlank) }
+                    k to levels
                 }
                 ?.toMap()
                 ?: emptyMap()
