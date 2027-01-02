@@ -50,6 +50,7 @@ export {
   type EngineAcpPlanEntry,
   type EngineAcpPlanQuota,
   type EngineAcpProbeResult,
+  type EngineAcpPromptAttachment,
   type EngineAcpQuotaBucket,
   type EngineAcpQuotaGroup,
   type EngineAcpQuotaResponse,

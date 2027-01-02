@@ -43,6 +43,12 @@ export type AcpModelPreference = {
   thoughtLevel?: string
 }
 
+export type AcpTurnAttachment = {
+  name: string
+  mime: string
+  previewUrl?: string
+}
+
 export type AcpChatTurn = {
   id: string
   prompt: string
@@ -50,6 +56,7 @@ export type AcpChatTurn = {
   state: "running" | "done" | "error" | "cancelled"
   toolCalls: EngineAcpToolCallSummary[]
   violations: EngineAcpCapabilityViolation[]
+  attachments?: AcpTurnAttachment[]
   model?: string
   thoughtLevel?: string
   usage?: EngineAcpTurnUsage
@@ -145,9 +152,9 @@ export function createAcpExternalSession(
   agent: AcpSelectableAgent,
   prompt: string,
   workspace?: string,
-  initial?: { model?: string; thoughtLevel?: string; tier?: string },
+  initial?: { model?: string; thoughtLevel?: string; tier?: string; fallbackTitle?: string },
 ): AcpExternalSession {
-  const cleanTitle = prompt.replace(/\s+/g, " ").trim().slice(0, 60) || agent.label
+  const cleanTitle = prompt.replace(/\s+/g, " ").trim().slice(0, 60) || initial?.fallbackTitle || agent.label
   return {
     id: `acp_${crypto.randomUUID().replaceAll("-", "").slice(0, 20)}`,
     agentId: agent.id,
@@ -370,7 +377,14 @@ export function saveAcpExternalSessions(list: AcpExternalSession[]): void {
   try {
     const bounded = list.slice(0, MAX_STORED_SESSIONS).map((session) => ({
       ...session,
-      turns: session.turns.slice(-MAX_STORED_TURNS_PER_SESSION),
+      turns: session.turns.slice(-MAX_STORED_TURNS_PER_SESSION).map((turn) =>
+        turn.attachments?.length
+          ? {
+              ...turn,
+              attachments: turn.attachments.map(({ name, mime }) => ({ name, mime })),
+            }
+          : turn,
+      ),
     }))
     localStorage.setItem(STORAGE_KEY, JSON.stringify(bounded))
   } catch {

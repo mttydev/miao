@@ -414,6 +414,12 @@ export type EngineAcpRunStartResponse = {
   state: "running"
 }
 
+export type EngineAcpPromptAttachment = {
+  data: string
+  mime: string
+  name?: string
+}
+
 export type EngineAcpRunStatus = {
   run_id: string
   agent: string
@@ -1012,6 +1018,7 @@ export function createEngineReader(input: {
       external_session_id?: string
       model?: string
       thought_level?: string
+      attachments?: EngineAcpPromptAttachment[]
     }) {
       return (await transport.request("acp_run_start", {
         name: input.name,
@@ -1021,6 +1028,7 @@ export function createEngineReader(input: {
         ...(input.external_session_id ? { external_session_id: input.external_session_id } : {}),
         ...(input.model ? { model: input.model } : {}),
         ...(input.thought_level ? { thought_level: input.thought_level } : {}),
+        ...(input.attachments?.length ? { attachments: input.attachments } : {}),
       })) as EngineAcpRunStartResponse
     },
     /** Poll live streaming status of an external ACP run. */

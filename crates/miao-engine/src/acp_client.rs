@@ -302,12 +302,23 @@ pub struct AcpPlanEntry {
     pub priority: Option<String>,
 }
 
+/// One inline attachment (e.g. clipboard image or extracted text) sent inside
+/// an ACP `session/prompt` turn.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpPromptAttachment {
+    pub data: String,
+    pub mime: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
 /// Optional per-turn settings passed when starting an external ACP run.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AcpRunOptions<'a> {
     pub external_session_id: Option<&'a str>,
     pub model: Option<&'a str>,
     pub thought_level: Option<&'a str>,
+    pub attachments: &'a [AcpPromptAttachment],
 }
 
 /// One quota window bucket reported by an external CLI's official `usage`
@@ -772,6 +783,7 @@ pub async fn run_with_ceiling_and_progress(
             external_session_id,
             model: None,
             thought_level: None,
+            attachments: &[],
         },
         cancel,
         progress,
@@ -1521,6 +1533,7 @@ where
             external_session_id,
             model: None,
             thought_level: None,
+            attachments: &[],
         },
         cancel,
         progress,
@@ -1896,6 +1909,7 @@ where
 
     // 3. session/prompt
     let prompt_id = alloc_id();
+    let prompt_blocks = build_acp_prompt_blocks(prompt, options.attachments);
     send_frame(
         &mut writer,
         &json!({
@@ -1904,7 +1918,7 @@ where
             "method": "session/prompt",
             "params": {
                 "sessionId": session_id,
-                "prompt": [{ "type": "text", "text": prompt }],
+                "prompt": prompt_blocks,
             },
         }),
     )
@@ -1973,6 +1987,65 @@ where
         violations,
         stderr_tail: None,
     })
+}
+
+fn strip_data_url_prefix(data: &str) -> &str {
+    let trimmed = data.trim();
+    if let Some(rest) = trimmed.strip_prefix("data:") {
+        if let Some((_, b64)) = rest.split_once(";base64,") {
+            return b64.trim();
+        }
+    }
+    trimmed
+}
+
+fn build_acp_prompt_blocks(prompt: &str, attachments: &[AcpPromptAttachment]) -> Vec<Value> {
+    let mut blocks = Vec::new();
+    let trimmed = prompt.trim();
+    if !trimmed.is_empty() {
+        blocks.push(json!({ "type": "text", "text": prompt }));
+    }
+    for (idx, att) in attachments.iter().enumerate() {
+        let clean_b64 = strip_data_url_prefix(&att.data);
+        if clean_b64.is_empty() {
+            continue;
+        }
+        let mime = att.mime.trim();
+        let mime_lower = mime.to_ascii_lowercase();
+        let label = att
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("attachment-{}", idx + 1));
+        if mime_lower.starts_with("image/") {
+            blocks.push(json!({
+                "type": "image",
+                "data": clean_b64,
+                "mimeType": mime,
+            }));
+        } else if mime_lower.starts_with("audio/") {
+            blocks.push(json!({
+                "type": "audio",
+                "data": clean_b64,
+                "mimeType": mime,
+            }));
+        } else {
+            blocks.push(json!({
+                "type": "resource",
+                "resource": {
+                    "uri": format!("file:///{label}"),
+                    "mimeType": if mime.is_empty() { "application/octet-stream" } else { mime },
+                    "blob": clean_b64,
+                },
+            }));
+        }
+    }
+    if blocks.is_empty() {
+        blocks.push(json!({ "type": "text", "text": prompt }));
+    }
+    blocks
 }
 
 #[derive(Default)]
@@ -3071,6 +3144,7 @@ mod tests {
                 external_session_id: None,
                 model: Some("claude-sonnet-5-5"),
                 thought_level: Some("low"),
+                attachments: &[],
             },
             CancellationToken::new(),
             None,
@@ -3151,5 +3225,43 @@ mod tests {
             Some("2027-01-03T00:17:05Z")
         );
         assert_eq!(parsed.groups[1].buckets[0].remaining_fraction, 1.0);
+    }
+
+    #[test]
+    fn build_acp_prompt_blocks_encodes_images_strips_data_url_and_allows_image_only() {
+        let image_only = build_acp_prompt_blocks(
+            "   ",
+            &[AcpPromptAttachment {
+                data: "data:image/png;base64,iVBORw0KGgo=".into(),
+                mime: "image/png".into(),
+                name: Some("image.png".into()),
+            }],
+        );
+        assert_eq!(image_only.len(), 1);
+        assert_eq!(image_only[0]["type"], "image");
+        assert_eq!(image_only[0]["mimeType"], "image/png");
+        assert_eq!(image_only[0]["data"], "iVBORw0KGgo=");
+
+        let with_text = build_acp_prompt_blocks(
+            "What is in this screenshot?",
+            &[
+                AcpPromptAttachment {
+                    data: "AAAA".into(),
+                    mime: "image/jpeg".into(),
+                    name: Some("clip.jpg".into()),
+                },
+                AcpPromptAttachment {
+                    data: "JVBERi0=".into(),
+                    mime: "application/pdf".into(),
+                    name: Some("doc.pdf".into()),
+                },
+            ],
+        );
+        assert_eq!(with_text.len(), 3);
+        assert_eq!(with_text[0]["type"], "text");
+        assert_eq!(with_text[1]["type"], "image");
+        assert_eq!(with_text[1]["mimeType"], "image/jpeg");
+        assert_eq!(with_text[2]["type"], "resource");
+        assert_eq!(with_text[2]["resource"]["mimeType"], "application/pdf");
     }
 }
