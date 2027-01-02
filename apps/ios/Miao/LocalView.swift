@@ -1455,67 +1455,69 @@ private struct LocalTranscriptRowView: View, Equatable {
                 VStack(alignment: .trailing, spacing: 4) {
                     HStack {
                         Spacer(minLength: 40)
-                        InlineSelectableTextView(
-                            text: chunk,
-                            font: .preferredFont(forTextStyle: .body),
-                            scalesWithDynamicType: true,
-                            textColor: .white,
-                            tintColor: .white,
-                            renderMarkdown: false,
-                            passiveAlwaysSelectable: true,
-                            onAskAboutSelection: onAskAboutSelection
-                        )
-                        .fixedSize(horizontal: false, vertical: true)
-                        .modifier(
-                            UserBubbleSegmentBackground(
-                                position: position,
-                                isShortSingle: isShortSingle,
-                                verticalPadding: 10
+                        Text(chunk)
+                            .foregroundStyle(.white)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .opacity(isInlineSelecting ? 0 : 1)
+                            .overlay(alignment: .topLeading) {
+                                if isInlineSelecting {
+                                    InlineSelectableTextView(
+                                        text: chunk,
+                                        font: .preferredFont(forTextStyle: .body),
+                                        scalesWithDynamicType: true,
+                                        textColor: .white,
+                                        tintColor: .white,
+                                        renderMarkdown: false,
+                                        passiveAlwaysSelectable: false,
+                                        initialTapPoint: inlineTapPoint,
+                                        onAskAboutSelection: onAskAboutSelection,
+                                        onDismissOutside: onEndInlineSelect
+                                    )
+                                }
+                            }
+                            .contentShape(Rectangle())
+                            .onTapGesture(count: 2) { location in
+                                if !isInlineSelecting {
+                                    onBeginInlineSelect(location)
+                                }
+                            }
+                            .modifier(
+                                UserBubbleSegmentBackground(
+                                    position: position,
+                                    isShortSingle: isShortSingle,
+                                    verticalPadding: 10
+                                )
                             )
-                        )
-                        .contextMenu {
-                            Button { UIPasteboard.general.string = row.message.text } label: {
-                                Label("复制", systemImage: "doc.on.doc")
+                            .contextMenu {
+                                Button { UIPasteboard.general.string = row.message.text } label: {
+                                    Label("复制", systemImage: "doc.on.doc")
+                                }
+                                Button { onSelectText(row.message.text) } label: {
+                                    Label("选择文本", systemImage: "text.cursor")
+                                }
+                                Button {
+                                    onEditAndResend(row.message)
+                                } label: { Label("编辑后重发", systemImage: "pencil") }
                             }
-                            Button { onSelectText(row.message.text) } label: {
-                                Label("选择文本", systemImage: "text.cursor")
-                            }
-                            Button {
-                                onEditAndResend(row.message)
-                            } label: { Label("编辑后重发", systemImage: "pencil") }
-                        }
                     }
                 }
             }
         case .assistantChunk(let chunk, let position, let isShortSingle):
-            let useNativeAlwaysSelectable = LocalMarkdown.canRenderNatively(chunk)
             VStack(alignment: .leading, spacing: 4) {
                 HStack(alignment: .top, spacing: 0) {
-                    if useNativeAlwaysSelectable {
-                        InlineSelectableTextView(
-                            text: chunk,
-                            font: .systemFont(ofSize: 16),
-                            scalesWithDynamicType: false,
-                            textColor: .label,
-                            tintColor: .systemBlue,
-                            renderMarkdown: true,
-                            passiveAlwaysSelectable: true,
-                            onOpenFileURL: { url in
-                                if let local = agent.localDownloadedFile(for: url.path) {
-                                    onPreviewFile(local)
-                                }
-                            },
-                            onAskAboutSelection: onAskAboutSelection
-                        )
-                        .fixedSize(horizontal: false, vertical: true)
-                        .modifier(
-                            AssistantBubbleSegmentBackground(
-                                position: position,
-                                isShortSingle: isShortSingle
-                            )
-                        )
-                    } else {
-                        Group {
+                    MarkdownChunkView(text: chunk)
+                        .equatable()
+                        .environment(\.openURL, OpenURLAction { url in
+                            guard url.scheme?.lowercased() == "file" else {
+                                return .systemAction
+                            }
+                            if let local = agent.localDownloadedFile(for: url.path) {
+                                onPreviewFile(local)
+                            }
+                            return .handled
+                        })
+                        .opacity(isInlineSelecting ? 0 : 1)
+                        .overlay(alignment: .topLeading) {
                             if isInlineSelecting {
                                 InlineSelectableTextView(
                                     text: chunk,
@@ -1534,19 +1536,6 @@ private struct LocalTranscriptRowView: View, Equatable {
                                     onAskAboutSelection: onAskAboutSelection,
                                     onDismissOutside: onEndInlineSelect
                                 )
-                                .fixedSize(horizontal: false, vertical: true)
-                            } else {
-                                MarkdownChunkView(text: chunk)
-                                    .equatable()
-                                    .environment(\.openURL, OpenURLAction { url in
-                                        guard url.scheme?.lowercased() == "file" else {
-                                            return .systemAction
-                                        }
-                                        if let local = agent.localDownloadedFile(for: url.path) {
-                                            onPreviewFile(local)
-                                        }
-                                        return .handled
-                                    })
                             }
                         }
                         .contentShape(Rectangle())
@@ -1561,7 +1550,6 @@ private struct LocalTranscriptRowView: View, Equatable {
                                 isShortSingle: isShortSingle
                             )
                         )
-                    }
                     Spacer(minLength: 40)
                 }
             }
